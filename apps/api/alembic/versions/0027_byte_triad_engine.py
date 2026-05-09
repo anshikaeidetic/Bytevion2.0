@@ -26,7 +26,7 @@ def upgrade() -> None:
     for column in [
         sa.Column("triad_state", sa.String(length=40), nullable=False, server_default=""),
         sa.Column("triad_mode", sa.String(length=40), nullable=False, server_default=""),
-        sa.Column("triad_win", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("triad_win", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("triad_reason", sa.String(length=160), nullable=False, server_default=""),
         sa.Column("accuracy_state", sa.String(length=40), nullable=False, server_default=""),
         sa.Column("cost_state", sa.String(length=40), nullable=False, server_default=""),
@@ -70,7 +70,7 @@ def upgrade() -> None:
             sa.Column("surface", sa.String(length=80), nullable=False, server_default=""),
             sa.Column("triad_state", sa.String(length=40), nullable=False, server_default=""),
             sa.Column("triad_mode", sa.String(length=40), nullable=False, server_default=""),
-            sa.Column("triad_win", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+            sa.Column("triad_win", sa.Boolean(), nullable=False, server_default=sa.false()),
             sa.Column("triad_reason", sa.String(length=160), nullable=False, server_default=""),
             sa.Column("accuracy_state", sa.String(length=40), nullable=False, server_default=""),
             sa.Column("cost_state", sa.String(length=40), nullable=False, server_default=""),

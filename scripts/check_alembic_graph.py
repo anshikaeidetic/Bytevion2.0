@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSIONS_DIR = ROOT / "apps" / "api" / "alembic" / "versions"
 PREFIX_RE = re.compile(r"^(\d{4})_.+\.py$")
 REVISION_RE = re.compile(r"^\d{4}$")
+BAD_BOOLEAN_DEFAULTS = {"0", "1"}
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,45 @@ def _normalize_down_revision(value: Any) -> str | None:
     raise ValueError(f"unsupported down_revision value: {value!r}")
 
 
+def _dotted_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    return ""
+
+
+def _is_boolean_type(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and _dotted_name(node.func).endswith("Boolean")
+
+
+def _is_bad_boolean_default(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value in BAD_BOOLEAN_DEFAULTS
+    if isinstance(node, ast.Call) and _dotted_name(node.func).endswith("text"):
+        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            return node.args[0].value in BAD_BOOLEAN_DEFAULTS
+    return False
+
+
+def _postgres_boolean_default_failures(path: Path) -> list[str]:
+    failures: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _dotted_name(node.func).endswith("Column"):
+            continue
+        if not any(_is_boolean_type(arg) for arg in node.args):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg == "server_default" and _is_bad_boolean_default(keyword.value):
+                relpath = path.relative_to(ROOT).as_posix()
+                failures.append(
+                    f"{relpath}:{node.lineno}: Boolean server_default must use sa.true() or sa.false()"
+                )
+    return failures
+
+
 def _load_revision(path: Path) -> RevisionFile:
     match = PREFIX_RE.match(path.name)
     if not match:
@@ -79,6 +119,7 @@ def _load_revisions() -> tuple[list[RevisionFile], list[str]]:
     for path in sorted(VERSIONS_DIR.glob("*.py")):
         try:
             records.append(_load_revision(path))
+            failures.extend(_postgres_boolean_default_failures(path))
         except Exception as exc:
             failures.append(f"{path.relative_to(ROOT).as_posix()}: {exc}")
     return records, failures

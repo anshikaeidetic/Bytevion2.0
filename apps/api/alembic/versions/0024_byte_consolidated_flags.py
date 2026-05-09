@@ -10,13 +10,13 @@ depends_on = None
 def upgrade() -> None:
     conn = op.get_bind()
     with op.batch_alter_table("byte_optimization_settings") as batch:
-        batch.add_column(sa.Column("deep_context_enabled", sa.Boolean(), nullable=False, server_default="1"))
-        batch.add_column(sa.Column("work_graph_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("answer_change_detector_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("claim_level_cascade_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("deterministic_verifier_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("reasoning_governor_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("typed_context_enabled", sa.Boolean(), nullable=False, server_default="0"))
+        batch.add_column(sa.Column("deep_context_enabled", sa.Boolean(), nullable=False, server_default=sa.true()))
+        batch.add_column(sa.Column("work_graph_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("answer_change_detector_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("claim_level_cascade_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("deterministic_verifier_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("reasoning_governor_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("typed_context_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
 
     if conn.dialect.name == "postgresql":
         op.execute(
@@ -105,9 +105,9 @@ def downgrade() -> None:
     op.drop_table("byte_work_claims")
 
     with op.batch_alter_table("byte_optimization_settings") as batch:
-        batch.add_column(sa.Column("context_graph_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("edit_delta_enabled", sa.Boolean(), nullable=False, server_default="0"))
-        batch.add_column(sa.Column("tool_gate_enabled", sa.Boolean(), nullable=False, server_default="0"))
+        batch.add_column(sa.Column("context_graph_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("edit_delta_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        batch.add_column(sa.Column("tool_gate_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
 
     with op.batch_alter_table("byte_requests") as batch:
         batch.alter_column("deep_context_status", new_column_name="recursive_context_status")
