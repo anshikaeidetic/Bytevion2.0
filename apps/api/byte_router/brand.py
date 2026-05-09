@@ -81,8 +81,9 @@ def _is_allowed(path: Path, root: Path, legal_allowlist: set[str]) -> bool:
     return False
 
 
-def _should_scan(path: Path) -> bool:
-    if any(part in _SKIP_DIRS for part in path.parts):
+def _should_scan(path: Path, root: Path) -> bool:
+    relative_parts = path.relative_to(root).parts
+    if any(part in _SKIP_DIRS for part in relative_parts):
         return False
     if path.name in _SKIP_FILENAMES:
         return False
@@ -97,7 +98,7 @@ def scan_brand(root: str | Path, legal_allowlist: set[str] | None = None) -> dic
     findings: list[dict[str, Any]] = []
     terms = _terms(root_path)
     for path in root_path.rglob("*"):
-        if not _should_scan(path) or _is_allowed(path, root_path, allowed):
+        if not _should_scan(path, root_path) or _is_allowed(path, root_path, allowed):
             continue
         try:
             text = path.read_text(encoding="utf-8")
