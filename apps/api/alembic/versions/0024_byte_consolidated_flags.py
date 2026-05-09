@@ -8,6 +8,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
     with op.batch_alter_table("byte_optimization_settings") as batch:
         batch.add_column(sa.Column("deep_context_enabled", sa.Boolean(), nullable=False, server_default="1"))
         batch.add_column(sa.Column("work_graph_enabled", sa.Boolean(), nullable=False, server_default="0"))
@@ -17,10 +18,16 @@ def upgrade() -> None:
         batch.add_column(sa.Column("reasoning_governor_enabled", sa.Boolean(), nullable=False, server_default="0"))
         batch.add_column(sa.Column("typed_context_enabled", sa.Boolean(), nullable=False, server_default="0"))
 
-    op.execute(
-        "UPDATE byte_optimization_settings SET deep_context_enabled = "
-        "CAST((CASE WHEN dependency_context_enabled = 1 AND context_graph_enabled = 1 THEN 1 ELSE 0 END) AS BOOLEAN)"
-    )
+    if conn.dialect.name == "postgresql":
+        op.execute(
+            "UPDATE byte_optimization_settings SET deep_context_enabled = "
+            "(dependency_context_enabled IS TRUE AND context_graph_enabled IS TRUE)"
+        )
+    else:
+        op.execute(
+            "UPDATE byte_optimization_settings SET deep_context_enabled = "
+            "CAST((CASE WHEN dependency_context_enabled = 1 AND context_graph_enabled = 1 THEN 1 ELSE 0 END) AS BOOLEAN)"
+        )
 
     with op.batch_alter_table("byte_requests") as batch:
         batch.add_column(sa.Column("work_graph_status", sa.String(length=40), nullable=False, server_default=""))

@@ -22,6 +22,8 @@ def _add_column_if_missing(conn: sa.engine.Connection, table: str, column: sa.Co
 
 def upgrade() -> None:
     conn = op.get_bind()
+    enabled_value = "TRUE" if conn.dialect.name == "postgresql" else "1"
+    disabled_value = "FALSE" if conn.dialect.name == "postgresql" else "0"
     for column in [
         sa.Column("section_reuse_enabled", sa.Boolean(), nullable=False, server_default=sa.true()),
         sa.Column("context_distill_enabled", sa.Boolean(), nullable=False, server_default=sa.true()),
@@ -46,7 +48,7 @@ def upgrade() -> None:
         "typed_context_enabled",
     ]:
         if name in existing:
-            assignments.append(f"{name} = 0")
+            assignments.append(f"{name} = {disabled_value}")
     for name in [
         "work_graph_enabled",
         "answer_change_detector_enabled",
@@ -63,7 +65,7 @@ def upgrade() -> None:
         "multi_model_routing_enabled",
     ]:
         if name in existing:
-            assignments.append(f"{name} = 1")
+            assignments.append(f"{name} = {enabled_value}")
     if assignments:
         op.execute(f"UPDATE byte_optimization_settings SET {', '.join(assignments)}")
 
