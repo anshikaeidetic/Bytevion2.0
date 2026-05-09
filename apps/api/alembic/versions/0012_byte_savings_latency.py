@@ -1,7 +1,7 @@
 """add savings attribution and latency provenance
 
-Revision ID: 0010_byte_savings_latency
-Revises: 0009_byte_model_onboarding
+Revision ID: 0012_byte_savings_latency
+Revises: 0011_byte_model_onboarding
 Create Date: 2026-04-27
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0010_byte_savings_latency"
-down_revision = "0009_byte_model_onboarding"
+revision = "0012_byte_savings_latency"
+down_revision = "0011_byte_model_onboarding"
 branch_labels = None
 depends_on = None
 

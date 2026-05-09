@@ -3,6 +3,7 @@ param(
   [string]$StackName = "bytevion2",
   [string]$Region = "",
   [int]$DesiredCount = 1,
+  [string]$CertificateArn = "",
   [switch]$SkipBuild
 )
 
@@ -35,7 +36,12 @@ function New-Token {
   param([int]$Length = 48)
   $chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
   $bytes = New-Object byte[] $Length
-  [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $rng.GetBytes($bytes)
+  } finally {
+    $rng.Dispose()
+  }
   $buffer = New-Object System.Text.StringBuilder
   foreach ($byte in $bytes) {
     [void]$buffer.Append($chars[$byte % $chars.Length])
@@ -272,7 +278,8 @@ aws cloudformation deploy `
     "WebImageUri=$webRepositoryUri`:$imageTag" `
     "DatabasePassword=$dbPassword" `
     "ByteSecret=$byteSecret" `
-    "DesiredCount=$DesiredCount" | Out-Host
+    "DesiredCount=$DesiredCount" `
+    "CertificateArn=$CertificateArn" | Out-Host
 if ($LASTEXITCODE -ne 0) {
   throw "BYTE_AWS_STACK_DEPLOY_FAILED"
 }

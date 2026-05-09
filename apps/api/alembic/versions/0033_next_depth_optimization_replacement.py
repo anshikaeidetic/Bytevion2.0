@@ -1,8 +1,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0031_next_depth_optimization_replacement"
-down_revision = "0030_byte_chat_message_evidence"
+revision = "0033_next_depth_optimization_replacement"
+down_revision = "0032_byte_chat_message_evidence"
 branch_labels = None
 depends_on = None
 

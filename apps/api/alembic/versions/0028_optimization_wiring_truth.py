@@ -1,8 +1,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0026_optimization_wiring_truth"
-down_revision = "0025_byte_triad_engine"
+revision = "0028_optimization_wiring_truth"
+down_revision = "0027_byte_triad_engine"
 branch_labels = None
 depends_on = None
 

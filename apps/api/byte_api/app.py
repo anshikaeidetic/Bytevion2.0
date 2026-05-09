@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager
 import json
 from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +57,7 @@ from .schemas import (
     SandboxRuntimeOut,
     WorkflowRunOut,
 )
+from .security import configure_security
 from .services import (
     brand_scan_summary,
     compressor_health,
@@ -513,13 +513,7 @@ async def require_api_key(
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[settings.cors_origin, "http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000", "http://127.0.0.1:3001"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    configure_security(app, settings)
 
     @app.get("/api/v1/health")
     async def health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:

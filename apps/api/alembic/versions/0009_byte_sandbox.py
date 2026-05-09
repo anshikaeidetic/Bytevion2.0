@@ -3,8 +3,8 @@ from __future__ import annotations
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0007_byte_sandbox"
-down_revision = "0006_byte_quantizer"
+revision = "0009_byte_sandbox"
+down_revision = "0008_byte_engine_profiles"
 branch_labels = None
 depends_on = None
 

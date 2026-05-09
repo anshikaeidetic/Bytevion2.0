@@ -1,7 +1,7 @@
 """add native optimization core settings and proof fields
 
-Revision ID: 0017_native_optimization_core
-Revises: 0016_cache_modes_single_model
+Revision ID: 0019_native_optimization_core
+Revises: 0018_cache_modes_single_model
 Create Date: 2026-04-30
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0017_native_optimization_core"
-down_revision = "0016_cache_modes_single_model"
+revision = "0019_native_optimization_core"
+down_revision = "0018_cache_modes_single_model"
 branch_labels = None
 depends_on = None
 

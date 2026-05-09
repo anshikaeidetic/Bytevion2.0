@@ -1,7 +1,7 @@
 """Add Byte Deep Context request metrics.
 
-Revision ID: 0021_byte_deep_context
-Revises: 0020_byte_verified_optimization_core
+Revision ID: 0023_byte_deep_context
+Revises: 0022_byte_verified_optimization_core
 Create Date: 2026-05-02 00:00:00.000000
 """
 
@@ -9,8 +9,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0021_byte_deep_context"
-down_revision = "0020_byte_verified_optimization_core"
+revision = "0023_byte_deep_context"
+down_revision = "0022_byte_verified_optimization_core"
 branch_labels = None
 depends_on = None
 

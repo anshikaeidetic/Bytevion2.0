@@ -4,8 +4,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0007_byte_engine_profiles"
-down_revision = "0006_byte_quantizer"
+revision = "0008_byte_engine_profiles"
+down_revision = "0007_byte_quantizer"
 branch_labels = None
 depends_on = None
 

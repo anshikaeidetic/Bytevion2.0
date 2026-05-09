@@ -1,7 +1,7 @@
 """byte verified optimization core
 
-Revision ID: 0020_byte_verified_optimization_core
-Revises: 0019_quality_dominance_profile
+Revision ID: 0022_byte_verified_optimization_core
+Revises: 0021_quality_dominance_profile
 Create Date: 2026-05-01 00:00:00.000000
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0020_byte_verified_optimization_core"
-down_revision = "0019_quality_dominance_profile"
+revision = "0022_byte_verified_optimization_core"
+down_revision = "0021_quality_dominance_profile"
 branch_labels = None
 depends_on = None
 

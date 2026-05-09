@@ -9,10 +9,26 @@ if (Test-Path -LiteralPath $localGo) {
   $go = "go"
 }
 
+function Stop-RepoGatewayProcess {
+  param([string[]]$Paths)
+  $resolved = @($Paths | ForEach-Object { [System.IO.Path]::GetFullPath($_) })
+  $matches = Get-Process | Where-Object {
+    $_.Path -and ($resolved -contains [System.IO.Path]::GetFullPath($_.Path))
+  }
+  foreach ($process in $matches) {
+    Stop-Process -Id $process.Id -Force
+    try {
+      Wait-Process -Id $process.Id -Timeout 10
+    } catch {
+    }
+  }
+}
+
 Push-Location (Join-Path $root "engines\byte-gateway")
 try {
   $target = Join-Path (Get-Location) "byte-gateway.exe"
   $backup = "$target~"
+  Stop-RepoGatewayProcess @($target, $backup)
   if (Test-Path -LiteralPath $backup) {
     Remove-Item -LiteralPath $backup -Force
   }

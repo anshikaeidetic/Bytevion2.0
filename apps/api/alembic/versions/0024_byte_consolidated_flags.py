@@ -1,8 +1,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0022_byte_consolidated_flags"
-down_revision = "0021_byte_deep_context"
+revision = "0024_byte_consolidated_flags"
+down_revision = "0023_byte_deep_context"
 branch_labels = None
 depends_on = None
 

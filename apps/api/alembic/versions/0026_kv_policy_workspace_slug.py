@@ -1,8 +1,8 @@
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
-revision = "0024_kv_policy_workspace_slug"
-down_revision = "0023_byte_work_graph_receipts"
+revision = "0026_kv_policy_workspace_slug"
+down_revision = "0025_byte_work_graph_receipts"
 branch_labels = None
 depends_on = None
 
@@ -17,6 +17,12 @@ def _indexes(conn: sa.engine.Connection) -> list[dict[str, object]]:
 
 def upgrade() -> None:
     conn = op.get_bind()
+    if context.is_offline_mode():
+        op.drop_index("ix_byte_kv_cache_policies_slug", table_name="byte_kv_cache_policies")
+        op.create_index("ix_byte_kv_cache_policies_slug", "byte_kv_cache_policies", ["slug"], unique=False)
+        op.create_index("uq_byte_kv_cache_policies_org_slug_idx", "byte_kv_cache_policies", ["org_id", "slug"], unique=True)
+        return
+
     if conn.dialect.name == "sqlite":
         rows = conn.execute(sa.text("PRAGMA index_list(byte_kv_cache_policies)")).fetchall()
         for row in rows:

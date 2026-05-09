@@ -1,8 +1,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0023_byte_work_graph_receipts"
-down_revision = "0022_byte_consolidated_flags"
+revision = "0025_byte_work_graph_receipts"
+down_revision = "0024_byte_consolidated_flags"
 branch_labels = None
 depends_on = None
 

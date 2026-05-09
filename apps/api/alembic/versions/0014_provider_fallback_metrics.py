@@ -1,7 +1,7 @@
 """add native provider fallback request metrics
 
-Revision ID: 0012_provider_fallback_metrics
-Revises: 0011_native_provider_outcomes
+Revision ID: 0014_provider_fallback_metrics
+Revises: 0013_native_provider_outcomes
 Create Date: 2026-04-28
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0012_provider_fallback_metrics"
-down_revision = "0011_native_provider_outcomes"
+revision = "0014_provider_fallback_metrics"
+down_revision = "0013_native_provider_outcomes"
 branch_labels = None
 depends_on = None
 

@@ -32,6 +32,8 @@ Checks:
 
 ```powershell
 npm run check:api
+npm run check:migrations
+npm run security:audit
 npm run test:api
 npm run check:web
 npm run build:web

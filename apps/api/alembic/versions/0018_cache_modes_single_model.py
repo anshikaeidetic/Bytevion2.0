@@ -1,7 +1,7 @@
 """add cache modes and single model optimization metrics
 
-Revision ID: 0016_cache_modes_single_model
-Revises: 0015_code_context_optimizer
+Revision ID: 0018_cache_modes_single_model
+Revises: 0017_code_context_optimizer
 Create Date: 2026-04-30
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0016_cache_modes_single_model"
-down_revision = "0015_code_context_optimizer"
+revision = "0018_cache_modes_single_model"
+down_revision = "0017_code_context_optimizer"
 branch_labels = None
 depends_on = None
 

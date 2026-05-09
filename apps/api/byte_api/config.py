@@ -9,7 +9,10 @@ class Settings:
     def __init__(self) -> None:
         self.database_url = os.getenv("BYTE_DATABASE_URL", "sqlite+aiosqlite:///./byte_runtime.db")
         self.redis_url = os.getenv("BYTE_REDIS_URL", os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"))
+        self.environment = os.getenv("BYTE_ENV", "development").strip().lower() or "development"
         self.secret = os.getenv("BYTE_SECRET", "byte-development-secret-change-me")
+        if self.environment in {"prod", "production"} and self.secret == "byte-development-secret-change-me":
+            raise RuntimeError("BYTE_SECRET_REQUIRED")
         self.jwt_algorithm = os.getenv("BYTE_JWT_ALGORITHM", "HS256")
         self.access_token_expire_minutes = int(os.getenv("BYTE_ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
         self.refresh_token_expire_days = int(os.getenv("BYTE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
@@ -43,7 +46,12 @@ class Settings:
         self.gateway_source_dir = os.getenv("BYTE_GATEWAY_SOURCE_DIR", ".tools/engine-source/byte-gateway-source").strip()
         self.enable_sidecar_supervision = os.getenv("BYTE_SUPERVISE_GATEWAY", "1") == "1"
         self.request_timeout_seconds = float(os.getenv("BYTE_REQUEST_TIMEOUT_SECONDS", "60"))
-        self.cors_origin = os.getenv("BYTE_WEB_ORIGIN", "http://127.0.0.1:3000")
+        self.cors_origins = [
+            value.strip()
+            for value in os.getenv("BYTE_WEB_ORIGIN", "http://127.0.0.1:3000").split(",")
+            if value.strip()
+        ]
+        self.hsts_enabled = os.getenv("BYTE_HSTS_ENABLED", "1" if self.cookie_secure else "0") == "1"
         self.router_cache_dir = os.getenv("BYTE_ROUTER_CACHE_DIR", ".byte-router-cache")
         self.router_artifact_config = os.getenv("BYTE_ROUTER_ARTIFACT_CONFIG", "")
         self.router_workflow_dir = os.getenv("BYTE_ROUTER_WORKFLOW_DIR", ".byte-router-workflows")

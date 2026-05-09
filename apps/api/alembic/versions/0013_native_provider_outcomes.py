@@ -1,7 +1,7 @@
 """add native provider speculator and compact outcome records
 
-Revision ID: 0011_native_provider_outcomes
-Revises: 0010_byte_savings_latency
+Revision ID: 0013_native_provider_outcomes
+Revises: 0012_byte_savings_latency
 Create Date: 2026-04-28
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0011_native_provider_outcomes"
-down_revision = "0010_byte_savings_latency"
+revision = "0013_native_provider_outcomes"
+down_revision = "0012_byte_savings_latency"
 branch_labels = None
 depends_on = None
 

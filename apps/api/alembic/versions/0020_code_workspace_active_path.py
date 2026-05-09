@@ -6,8 +6,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0018_code_workspace_active_path"
-down_revision = "0017_native_optimization_core"
+revision = "0020_code_workspace_active_path"
+down_revision = "0019_native_optimization_core"
 branch_labels = None
 depends_on = None
 

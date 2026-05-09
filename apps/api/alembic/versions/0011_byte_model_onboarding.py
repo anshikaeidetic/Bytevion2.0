@@ -1,7 +1,7 @@
 """add beta model onboarding and pricing provenance
 
-Revision ID: 0009_byte_model_onboarding
-Revises: 0008_byte_product
+Revision ID: 0011_byte_model_onboarding
+Revises: 0010_byte_product
 Create Date: 2026-04-26
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0009_byte_model_onboarding"
-down_revision = "0008_byte_product"
+revision = "0011_byte_model_onboarding"
+down_revision = "0010_byte_product"
 branch_labels = None
 depends_on = None
 

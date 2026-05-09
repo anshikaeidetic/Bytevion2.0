@@ -32,4 +32,4 @@ COPY --from=gateway-build /out/byte-gateway /app/engines/byte-gateway/byte-gatew
 
 EXPOSE 8010
 
-CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "apps/api", "--host", "0.0.0.0", "--port", "8010"]
+CMD ["sh", "-c", "python -m alembic -c apps/api/alembic.ini upgrade head && exec python -m uvicorn main:app --app-dir apps/api --host 0.0.0.0 --port 8010"]

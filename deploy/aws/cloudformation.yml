@@ -28,13 +28,19 @@ Parameters:
   DesiredCount:
     Type: Number
     Default: 1
+  CertificateArn:
+    Type: String
+    Default: ""
+
+Conditions:
+  UseHttps: !Not [!Equals [!Ref CertificateArn, ""]]
 
 Resources:
   LogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub /ecs/${ProjectName}
-      RetentionInDays: 14
+      RetentionInDays: 30
 
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -46,6 +52,13 @@ Resources:
           FromPort: 80
           ToPort: 80
           CidrIp: 0.0.0.0/0
+        - !If
+          - UseHttps
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: 0.0.0.0/0
+          - !Ref AWS::NoValue
       SecurityGroupEgress:
         - IpProtocol: -1
           CidrIp: 0.0.0.0/0
@@ -90,7 +103,7 @@ Resources:
 
   Database:
     Type: AWS::RDS::DBInstance
-    DeletionPolicy: Snapshot
+    DeletionPolicy: Delete
     UpdateReplacePolicy: Snapshot
     Properties:
       DBInstanceIdentifier: !Sub ${ProjectName}-db
@@ -98,12 +111,19 @@ Resources:
       DBInstanceClass: db.t4g.micro
       AllocatedStorage: 20
       StorageType: gp3
+      StorageEncrypted: true
       DBName: !Ref DatabaseName
       MasterUsername: !Ref DatabaseUsername
       MasterUserPassword: !Ref DatabasePassword
       PubliclyAccessible: false
       MultiAZ: false
       BackupRetentionPeriod: 7
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: true
+      EnableCloudwatchLogsExports:
+        - postgresql
+        - upgrade
       DeletionProtection: false
       DBSubnetGroupName: !Ref DatabaseSubnetGroup
       VPCSecurityGroups:
@@ -183,6 +203,8 @@ Resources:
             - ContainerPort: 8010
               Protocol: tcp
           Environment:
+            - Name: BYTE_ENV
+              Value: production
             - Name: BYTE_API_URL
               Value: http://127.0.0.1:8010
             - Name: BYTE_WEB_ORIGIN
@@ -204,7 +226,9 @@ Resources:
             - Name: BYTE_SUPERVISE_GATEWAY
               Value: "1"
             - Name: BYTE_COOKIE_SECURE
-              Value: "0"
+              Value: !If [UseHttps, "1", "0"]
+            - Name: BYTE_HSTS_ENABLED
+              Value: !If [UseHttps, "1", "0"]
             - Name: BYTE_COMPRESSOR_ENABLED
               Value: "1"
             - Name: BYTE_KV_CACHE_ENABLED
@@ -299,13 +323,34 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
+        - !If
+          - UseHttps
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: "443"
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref WebTargetGroup
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseHttps
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref WebTargetGroup
 
   ApiListenerRule:
     Type: AWS::ElasticLoadBalancingV2::ListenerRule
     Properties:
-      ListenerArn: !Ref HttpListener
+      ListenerArn: !If [UseHttps, !Ref HttpsListener, !Ref HttpListener]
       Priority: 10
       Conditions:
         - Field: path-pattern
@@ -344,7 +389,10 @@ Resources:
 
 Outputs:
   ServiceUrl:
-    Value: !Sub http://${LoadBalancer.DNSName}
+    Value: !If
+      - UseHttps
+      - !Sub https://${LoadBalancer.DNSName}
+      - !Sub http://${LoadBalancer.DNSName}
   LoadBalancerDnsName:
     Value: !GetAtt LoadBalancer.DNSName
   ClusterName:

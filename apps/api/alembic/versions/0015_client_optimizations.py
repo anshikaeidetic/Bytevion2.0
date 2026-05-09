@@ -1,7 +1,7 @@
 """add client optimization settings and benchmark runs
 
-Revision ID: 0013_client_optimizations
-Revises: 0012_provider_fallback_metrics
+Revision ID: 0015_client_optimizations
+Revises: 0014_provider_fallback_metrics
 Create Date: 2026-04-29
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0013_client_optimizations"
-down_revision = "0012_provider_fallback_metrics"
+revision = "0015_client_optimizations"
+down_revision = "0014_provider_fallback_metrics"
 branch_labels = None
 depends_on = None
 

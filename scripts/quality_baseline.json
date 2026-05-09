@@ -2,13 +2,13 @@
   "generated_by": "scripts/code_quality_audit.py",
   "max_counts": {
     "brand_regression_count": 0,
-    "broad_suppression_count": 1,
+    "broad_suppression_count": 0,
     "docs_gap_count": 0,
     "duplicate_block_count": 17,
     "maintenance_marker_count": 0
   },
   "oversized_files": {
-    "apps/api/byte_api/app.py": 1035,
+    "apps/api/byte_api/app.py": 1029,
     "apps/api/byte_api/models.py": 1023,
     "apps/api/byte_api/product.py": 3755,
     "apps/api/byte_api/services.py": 8372,
@@ -18,7 +18,7 @@
   },
   "python_complexity": {
     "apps/api/byte_api/app.py:create_app:513": 115,
-    "apps/api/byte_api/app.py:list_requests:972": 24,
+    "apps/api/byte_api/app.py:list_requests:966": 24,
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:135": 53,
     "apps/api/byte_api/native_adapters.py:stream:610": 53,
     "apps/api/byte_api/services.py:_apply_deep_context:5738": 35,

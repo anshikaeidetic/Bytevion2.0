@@ -1,7 +1,7 @@
 """add Byte code context optimizer controls and metrics
 
-Revision ID: 0015_code_context_optimizer
-Revises: 0014_endpoint_org_label_scope
+Revision ID: 0017_code_context_optimizer
+Revises: 0016_endpoint_org_label_scope
 Create Date: 2026-04-29
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0015_code_context_optimizer"
-down_revision = "0014_endpoint_org_label_scope"
+revision = "0017_code_context_optimizer"
+down_revision = "0016_endpoint_org_label_scope"
 branch_labels = None
 depends_on = None
 
