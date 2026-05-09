@@ -1,0 +1,355 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Byte control plane on ECS Fargate with managed PostgreSQL.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: bytevion2
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  ApiImageUri:
+    Type: String
+  WebImageUri:
+    Type: String
+  DatabaseName:
+    Type: String
+    Default: bytedb
+  DatabaseUsername:
+    Type: String
+    Default: byteadmin
+  DatabasePassword:
+    Type: String
+    NoEcho: true
+  ByteSecret:
+    Type: String
+    NoEcho: true
+  DesiredCount:
+    Type: Number
+    Default: 1
+
+Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}
+      RetentionInDays: 14
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub ${ProjectName} load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub ${ProjectName} service
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 8010
+          ToPort: 8010
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub ${ProjectName} database
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ServiceSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub ${ProjectName} database subnets
+      SubnetIds: !Ref SubnetIds
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub ${ProjectName}-db
+      Engine: postgres
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: 20
+      StorageType: gp3
+      DBName: !Ref DatabaseName
+      MasterUsername: !Ref DatabaseUsername
+      MasterUserPassword: !Ref DatabasePassword
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+
+  RuntimeSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${ProjectName}/runtime
+      SecretString: !Sub
+        - '{"BYTE_SECRET":"${SecretValue}","BYTE_DATABASE_URL":"postgresql+asyncpg://${DbUser}:${DbPasswordValue}@${DbHost}:5432/${DbName}"}'
+        - SecretValue: !Ref ByteSecret
+          DbUser: !Ref DatabaseUsername
+          DbPasswordValue: !Ref DatabasePassword
+          DbHost: !GetAtt Database.Endpoint.Address
+          DbName: !Ref DatabaseName
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref ProjectName
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-task-execution
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: !Sub ${ProjectName}-runtime-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref RuntimeSecret
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-task
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref ProjectName
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: api
+          Image: !Ref ApiImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8010
+              Protocol: tcp
+          Environment:
+            - Name: BYTE_API_URL
+              Value: http://127.0.0.1:8010
+            - Name: BYTE_WEB_ORIGIN
+              Value: http://localhost:3000
+            - Name: BYTE_GATEWAY_BIN
+              Value: /app/engines/byte-gateway/byte-gateway
+            - Name: BYTE_GATEWAY_HOST
+              Value: 127.0.0.1
+            - Name: BYTE_GATEWAY_PORT
+              Value: "8090"
+            - Name: BYTE_GATEWAY_URL
+              Value: http://127.0.0.1:8090
+            - Name: BYTE_MODEL_GATEWAY_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_MODEL_GATEWAY_AUTO_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_MODEL_GATEWAY_COMPATIBLE_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_SUPERVISE_GATEWAY
+              Value: "1"
+            - Name: BYTE_COOKIE_SECURE
+              Value: "0"
+            - Name: BYTE_COMPRESSOR_ENABLED
+              Value: "1"
+            - Name: BYTE_KV_CACHE_ENABLED
+              Value: "1"
+            - Name: BYTE_NATIVE_OUTCOME_ENABLED
+              Value: "1"
+            - Name: BYTE_CODE_CONTEXT_OPTIMIZER_ENABLED
+              Value: "1"
+            - Name: BYTE_DEEP_CONTEXT_ENABLED
+              Value: "1"
+            - Name: BYTE_WORK_GRAPH_ENABLED
+              Value: "1"
+            - Name: BYTE_ANSWER_CHANGE_DETECTOR_ENABLED
+              Value: "1"
+            - Name: BYTE_CLAIM_LEVEL_CASCADE_ENABLED
+              Value: "1"
+            - Name: BYTE_DETERMINISTIC_VERIFIER_ENABLED
+              Value: "1"
+            - Name: BYTE_REASONING_GOVERNOR_ENABLED
+              Value: "1"
+            - Name: BYTE_TYPED_CONTEXT_ENABLED
+              Value: "1"
+            - Name: BYTE_ENGINE_BACKEND
+              Value: byte_provider
+          Secrets:
+            - Name: BYTE_SECRET
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_SECRET::"
+            - Name: BYTE_DATABASE_URL
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_DATABASE_URL::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+        - Name: web
+          Image: !Ref WebImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: NEXT_PUBLIC_BYTE_API_URL
+              Value: ""
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: web
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${ProjectName}-alb
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref LoadBalancerSecurityGroup
+      Subnets: !Ref SubnetIds
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${ProjectName}-web
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3000
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+      Matcher:
+        HttpCode: 200-399
+
+  ApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${ProjectName}-api
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8010
+      HealthCheckPath: /api/v1/health
+      HealthCheckProtocol: HTTP
+      Matcher:
+        HttpCode: 200-399
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  ApiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/*
+            - /v1/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpListener
+      - ApiListenerRule
+    Properties:
+      ServiceName: !Ref ProjectName
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: 180
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+          Subnets: !Ref SubnetIds
+      LoadBalancers:
+        - ContainerName: web
+          ContainerPort: 3000
+          TargetGroupArn: !Ref WebTargetGroup
+        - ContainerName: api
+          ContainerPort: 8010
+          TargetGroupArn: !Ref ApiTargetGroup
+
+Outputs:
+  ServiceUrl:
+    Value: !Sub http://${LoadBalancer.DNSName}
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address

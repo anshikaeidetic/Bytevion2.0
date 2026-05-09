@@ -26,8 +26,8 @@ import type {
 
 const CLIENT_BASE =
   typeof window !== "undefined"
-    ? process.env.NEXT_PUBLIC_BYTE_API_URL || "http://127.0.0.1:8011"
-    : "http://127.0.0.1:8011";
+    ? process.env.NEXT_PUBLIC_BYTE_API_URL || window.location.origin
+    : process.env.BYTE_INTERNAL_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "http://127.0.0.1:8011";
 
 export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;
