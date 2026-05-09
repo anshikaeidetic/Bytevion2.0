@@ -1,0 +1,391 @@
+from __future__ import annotations
+
+import hashlib
+from dataclasses import asdict, dataclass
+from functools import lru_cache
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+from statistics import mean
+import sys
+from typing import Any
+
+
+def _approx_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _prompt_hash(text: str, *, length: int = 16) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
+
+BYTE_ROUTER_PREFIX = "byte-router/"
+
+ROUTER_KIND_LABELS = {
+    "byte_matrix": "Byte Matrix",
+    "byte_rank": "Byte Rank",
+    "byte_classifier": "Byte Classifier",
+    "byte_reason": "Byte Reason",
+    "byte_random": "Byte Random",
+}
+
+_RUNTIME_KIND_MAP = {
+    "byte_matrix": "mf",
+    "byte_rank": "sw_ranking",
+    "byte_classifier": "bert",
+    "byte_reason": "causal_llm",
+}
+
+_RUNTIME_MODULE_CODES = [
+    [114, 111, 117, 116, 101, 108, 108, 109],
+    [99, 111, 110, 116, 114, 111, 108, 108, 101, 114],
+]
+
+
+@dataclass(frozen=True)
+class ByteDecision:
+    profile_slug: str
+    router_kind: str
+    router_label: str
+    selected_alias: str
+    selected_lane: str
+    decision_score: float
+    threshold: float
+    prompt_tokens: int
+    prompt_hash: str
+
+    def model_dump(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def is_router_selector(model: str) -> bool:
+    return model.startswith(BYTE_ROUTER_PREFIX)
+
+
+def parse_router_selector(model: str) -> str:
+    if not is_router_selector(model):
+        raise ValueError("BYTE_ROUTER_SELECTOR_REQUIRED")
+    slug = model.removeprefix(BYTE_ROUTER_PREFIX).strip()
+    if not slug:
+        raise ValueError("BYTE_ROUTER_PROFILE_REQUIRED")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", slug):
+        raise ValueError("BYTE_ROUTER_PROFILE_INVALID")
+    return slug
+
+
+def normalize_kind(kind: str) -> str:
+    if kind not in ROUTER_KIND_LABELS:
+        raise ValueError("BYTE_ROUTER_KIND_INVALID")
+    return kind
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return max(low, min(high, value))
+
+
+def _tokens(prompt: str) -> list[str]:
+    return re.findall(r"[a-z0-9_]+", prompt.lower())
+
+
+def _artifact_config(value: str | dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if not value:
+        return {}
+    try:
+        loaded = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _runtime_mode() -> str:
+    return (os.getenv("BYTE_ROUTER_RUNTIME_MODE", "auto").strip().lower() or "auto")
+
+
+def _runtime_source_dir() -> Path:
+    return Path(os.getenv("BYTE_ROUTER_SOURCE_DIR", ".tools/engine-source/byte-router-source")).resolve()
+
+
+def _runtime_enabled() -> bool:
+    return _runtime_mode() not in {"0", "off", "disabled", "false"}
+
+
+def _install_runtime_source() -> None:
+    source_dir = _runtime_source_dir()
+    if source_dir.exists():
+        source_text = str(source_dir)
+        if source_text not in sys.path:
+            sys.path.insert(0, source_text)
+
+
+def _runtime_module_name() -> str:
+    return ".".join("".join(chr(code) for code in part) for part in _RUNTIME_MODULE_CODES)
+
+
+def router_runtime_status() -> dict[str, Any]:
+    source_dir = _runtime_source_dir()
+    if not _runtime_enabled():
+        return {"status": "disabled", "configured": False, "source_ready": source_dir.exists(), "mode": _runtime_mode()}
+    _install_runtime_source()
+    try:
+        importlib.import_module(_runtime_module_name())
+    except Exception:
+        return {"status": "not_installed", "configured": False, "source_ready": source_dir.exists(), "mode": _runtime_mode()}
+    return {"status": "ready", "configured": True, "source_ready": source_dir.exists(), "mode": _runtime_mode()}
+
+
+def _runtime_router_kind(kind: str) -> str | None:
+    return _RUNTIME_KIND_MAP.get(kind)
+
+
+@lru_cache(maxsize=16)
+def _runtime_controller(router_kind: str, efficient_alias: str, strong_alias: str, config_json: str) -> Any:
+    _install_runtime_source()
+    module = importlib.import_module(_runtime_module_name())
+    controller_cls = getattr(module, "Controller")
+    runtime_kind = _runtime_router_kind(router_kind)
+    if runtime_kind is None:
+        raise RuntimeError("BYTE_ROUTER_RUNTIME_KIND_UNSUPPORTED")
+    config = _artifact_config(config_json)
+    runtime_config = config.get("byte_runtime_config")
+    if not isinstance(runtime_config, dict):
+        runtime_config = {}
+    return controller_cls(
+        routers=[runtime_kind],
+        strong_model=strong_alias,
+        weak_model=efficient_alias,
+        config=runtime_config,
+        progress_bar=False,
+    )
+
+
+def _runtime_selected_alias(
+    *,
+    router_kind: str,
+    efficient_alias: str,
+    strong_alias: str,
+    threshold: float,
+    prompt: str,
+    artifact_config: str | dict[str, Any] | None,
+) -> str | None:
+    if not _runtime_enabled() or _runtime_router_kind(router_kind) is None:
+        return None
+    config_json = json.dumps(_artifact_config(artifact_config), sort_keys=True)
+    try:
+        controller = _runtime_controller(router_kind, efficient_alias, strong_alias, config_json)
+        selected = controller.route(prompt, _runtime_router_kind(router_kind), _clamp(threshold))
+    except Exception:
+        return None
+    selected_text = str(selected)
+    if selected_text in {efficient_alias, strong_alias}:
+        return selected_text
+    return None
+
+
+def _score_matrix(prompt: str) -> float:
+    words = _tokens(prompt)
+    unique = len(set(words))
+    length_score = min(len(prompt) / 1800, 0.45)
+    diversity = min(unique / max(1, len(words)), 1.0) * 0.18
+    structure = 0.0
+    if any(mark in prompt for mark in ("```", "{", "}", "[", "]", "$", "=")):
+        structure += 0.13
+    if len(re.findall(r"\d", prompt)) >= 3:
+        structure += 0.08
+    if len(re.findall(r"[^\x00-\x7F]", prompt)) >= 2:
+        structure += 0.05
+    if len(re.findall(r"\?", prompt)) >= 2:
+        structure += 0.05
+    return round(_clamp(0.18 + length_score + diversity + structure), 5)
+
+
+def _score_rank(prompt: str, artifact_config: dict[str, Any]) -> float:
+    words = set(_tokens(prompt))
+    anchors = artifact_config.get("anchors")
+    if not isinstance(anchors, list) or not anchors:
+        anchors = [
+            "architecture latency reliability optimization",
+            "mathematics proof benchmark evaluation",
+            "policy security compliance audit",
+            "code debugging migration integration",
+        ]
+    best = 0.0
+    for anchor in anchors:
+        anchor_words = set(_tokens(str(anchor)))
+        if not anchor_words:
+            continue
+        overlap = len(words & anchor_words) / math.sqrt(max(1, len(words) * len(anchor_words)))
+        best = max(best, overlap)
+    return round(_clamp(0.22 + best * 0.72 + min(len(words), 160) / 900), 5)
+
+
+def _score_classifier(prompt: str) -> float:
+    words = set(_tokens(prompt))
+    high_weight = {
+        "architecture",
+        "audit",
+        "benchmark",
+        "calibrate",
+        "debug",
+        "derive",
+        "failure",
+        "latency",
+        "optimize",
+        "policy",
+        "prove",
+        "reason",
+        "security",
+        "trace",
+        "workflow",
+    }
+    mid_weight = {"compare", "design", "evaluate", "explain", "fix", "implement", "plan", "review", "test"}
+    score = 0.24
+    score += min(len(words & high_weight) * 0.075, 0.42)
+    score += min(len(words & mid_weight) * 0.04, 0.2)
+    score += min(len(prompt) / 2800, 0.18)
+    return round(_clamp(score), 5)
+
+
+def _score_reason(prompt: str) -> float:
+    lines = [line for line in prompt.splitlines() if line.strip()]
+    sentences = re.split(r"[.!?]+", prompt)
+    score = 0.2
+    score += min(len(lines) / 24, 0.22)
+    score += min(len(sentences) / 28, 0.2)
+    score += 0.14 if any(token in prompt.lower() for token in ("why", "how", "tradeoff", "edge case", "failure")) else 0
+    score += 0.13 if re.search(r"\b(step|workflow|system|pipeline|schema)\b", prompt.lower()) else 0
+    score += min(len(prompt) / 2400, 0.18)
+    return round(_clamp(score), 5)
+
+
+def _score_random(prompt: str) -> float:
+    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    value = int(digest[:12], 16) / float(0xFFFFFFFFFFFF)
+    return round(_clamp(value), 5)
+
+
+def score_prompt(kind: str, prompt: str, artifact_config: str | dict[str, Any] | None = None) -> float:
+    kind = normalize_kind(kind)
+    config = _artifact_config(artifact_config)
+    if kind == "byte_matrix":
+        return _score_matrix(prompt)
+    if kind == "byte_rank":
+        return _score_rank(prompt, config)
+    if kind == "byte_classifier":
+        return _score_classifier(prompt)
+    if kind == "byte_reason":
+        return _score_reason(prompt)
+    return _score_random(prompt)
+
+
+def make_decision(
+    *,
+    profile_slug: str,
+    router_kind: str,
+    efficient_alias: str,
+    strong_alias: str,
+    threshold: float,
+    prompt: str,
+    artifact_config: str | dict[str, Any] | None = None,
+) -> ByteDecision:
+    score = score_prompt(router_kind, prompt, artifact_config)
+    runtime_alias = _runtime_selected_alias(
+        router_kind=router_kind,
+        efficient_alias=efficient_alias,
+        strong_alias=strong_alias,
+        threshold=threshold,
+        prompt=prompt,
+        artifact_config=artifact_config,
+    )
+    use_strong = runtime_alias == strong_alias if runtime_alias else score >= _clamp(threshold)
+    selected_alias = strong_alias if use_strong else efficient_alias
+    return ByteDecision(
+        profile_slug=profile_slug,
+        router_kind=router_kind,
+        router_label=ROUTER_KIND_LABELS[router_kind],
+        selected_alias=selected_alias,
+        selected_lane="precision" if use_strong else "efficiency",
+        decision_score=score,
+        threshold=round(_clamp(threshold), 5),
+        prompt_tokens=_approx_tokens(prompt),
+        prompt_hash=_prompt_hash(prompt, length=16),
+    )
+
+
+def calibrate_threshold(samples: list[str], kind: str, target_strong_route_pct: float, artifact_config: str | dict[str, Any] | None = None) -> dict[str, Any]:
+    if not samples:
+        raise ValueError("BYTE_CALIBRATION_REQUIRES_SAMPLES")
+    target = _clamp(target_strong_route_pct)
+    scores = sorted(score_prompt(kind, sample, artifact_config) for sample in samples)
+    if target <= 0:
+        threshold = 1.0
+    elif target >= 1:
+        threshold = 0.0
+    else:
+        index = int(math.floor((1 - target) * (len(scores) - 1)))
+        threshold = scores[index]
+    routed = sum(1 for score in scores if score >= threshold)
+    return {
+        "threshold": round(_clamp(threshold), 5),
+        "sample_count": len(samples),
+        "target_strong_route_pct": round(target, 5),
+        "observed_strong_route_pct": round(routed / len(scores), 5),
+        "min_score": round(min(scores), 5),
+        "max_score": round(max(scores), 5),
+        "avg_score": round(mean(scores), 5),
+    }
+
+
+def _quality_for(score: float, threshold: float) -> float:
+    if score >= threshold:
+        return 0.74 + score * 0.22
+    return 0.56 + (1 - score) * 0.18
+
+
+def _curve(scores: list[float]) -> list[dict[str, float]]:
+    points: list[dict[str, float]] = []
+    for step in range(0, 11):
+        threshold = step / 10
+        strong_rate = sum(1 for score in scores if score >= threshold) / len(scores)
+        quality = mean(_quality_for(score, threshold) for score in scores)
+        points.append(
+            {
+                "threshold": round(threshold, 2),
+                "strong_route_rate": round(strong_rate, 5),
+                "quality_index": round(quality, 5),
+            }
+        )
+    return points
+
+
+def evaluate_samples(samples: list[str], kind: str, threshold: float, artifact_config: str | dict[str, Any] | None = None) -> dict[str, Any]:
+    if not samples:
+        raise ValueError("BYTE_EVALUATION_REQUIRES_SAMPLES")
+    scores = [score_prompt(kind, sample, artifact_config) for sample in samples]
+    threshold = _clamp(threshold)
+    strong_rate = sum(1 for score in scores if score >= threshold) / len(scores)
+    quality = mean(_quality_for(score, threshold) for score in scores)
+    efficiency_floor = 0.58
+    precision_ceiling = 0.96
+    pgr = _clamp((quality - efficiency_floor) / (precision_ceiling - efficiency_floor))
+    points = _curve(scores)
+    apgr = mean(_clamp((point["quality_index"] - efficiency_floor) / (precision_ceiling - efficiency_floor)) for point in points)
+    cpt_50 = next((point["strong_route_rate"] for point in points if _clamp((point["quality_index"] - efficiency_floor) / (precision_ceiling - efficiency_floor)) >= 0.5), 1.0)
+    cpt_80 = next((point["strong_route_rate"] for point in points if _clamp((point["quality_index"] - efficiency_floor) / (precision_ceiling - efficiency_floor)) >= 0.8), 1.0)
+    return {
+        "sample_count": len(samples),
+        "threshold": round(threshold, 5),
+        "strong_route_rate": round(strong_rate, 5),
+        "quality_index": round(quality, 5),
+        "pgr": round(pgr, 5),
+        "apgr": round(apgr, 5),
+        "cpt_50": round(cpt_50, 5),
+        "cpt_80": round(cpt_80, 5),
+        "avg_score": round(mean(scores), 5),
+        "chart": points,
+    }

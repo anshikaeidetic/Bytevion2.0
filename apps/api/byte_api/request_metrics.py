@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+
+def _dict(values: Mapping[str, Any], key: str) -> dict[str, Any]:
+    value = values.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _text(values: Mapping[str, Any], key: str, default: str = "") -> str:
+    value = values.get(key)
+    if value is None:
+        return default
+    return str(value)
+
+
+def _int(values: Mapping[str, Any], key: str, default: int = 0) -> int:
+    try:
+        return int(values.get(key, default) or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _float(values: Mapping[str, Any], key: str, default: float = 0.0) -> float:
+    try:
+        return float(values.get(key, default) or 0.0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool(values: Mapping[str, Any], key: str) -> bool:
+    return bool(values.get(key))
+
+
+def _nested_int(values: Mapping[str, Any], mapping_key: str, key: str, default: int = 0) -> int:
+    try:
+        return int(_dict(values, mapping_key).get(key, default) or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _nested_float(values: Mapping[str, Any], mapping_key: str, key: str, default: float = 0.0) -> float:
+    try:
+        return float(_dict(values, mapping_key).get(key, default) or 0.0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _mapping_status(values: Mapping[str, Any], key: str, default: str) -> str:
+    value = values.get(key)
+    return str(value) if value else default
+
+
+def _triad_mode_won(values: Mapping[str, Any], mode: str) -> bool:
+    return _bool(values, "triad_win") and _text(values, "triad_mode") == mode
+
+
+def _calibrated_status(values: Mapping[str, Any], optimizations: Mapping[str, Any], key: str, mode: str) -> str:
+    if _triad_mode_won(values, mode):
+        return "won"
+    if optimizations.get(key):
+        return "needs_calibration"
+    return "disabled"
+
+
+def _verified_reuse_status(values: Mapping[str, Any], response_reuse: Mapping[str, Any]) -> str:
+    if _bool(values, "provider_call_skipped") and _bool(values, "triad_win"):
+        return "won"
+    return _mapping_status(response_reuse, "status", "skipped")
+
+
+def _section_reuse_status(values: Mapping[str, Any], optimizations: Mapping[str, Any]) -> str:
+    if _triad_mode_won(values, "section_reuse"):
+        return "won"
+    return _mapping_status(optimizations, "work_graph_status", "skipped")
+
+
+def _measured_or_status(values: Mapping[str, Any], amount_key: str, status_key: str) -> str:
+    if _int(values, amount_key) > 0:
+        return "measured"
+    return _text(values, status_key)
+
+
+def _slo_status(optimizations: Mapping[str, Any], slo_metrics: Mapping[str, Any]) -> str:
+    if not optimizations.get("gateway_slo_scheduler"):
+        return "disabled"
+    return _mapping_status(slo_metrics, "status", "active")
+
+
+def _batch_status(values: Mapping[str, Any], optimizations: Mapping[str, Any]) -> str:
+    if _text(values, "batch_job_id"):
+        return "measured"
+    if optimizations.get("batch_offline"):
+        return "ready"
+    return "disabled"
+
+
+def _runtime_evidence_status(native_outcome: Mapping[str, Any]) -> str:
+    return str(native_outcome.get("provider_cache_state") or native_outcome.get("native_outcome_status") or "not_reported")
+
+
+def _dict_status(values: Mapping[str, Any], key: str, field: str, default: str) -> str:
+    return _mapping_status(_dict(values, key), field, default)
+
+
+def _routing_status(values: Mapping[str, Any], optimizations: Mapping[str, Any], claim_level_cascade: Mapping[str, Any]) -> str:
+    if values.get("decision"):
+        return "active"
+    return str(claim_level_cascade.get("status") or optimizations.get("routing_status") or "single_model")
+
+
+def _reasoning_status(optimizations: Mapping[str, Any], reasoning_governor: Mapping[str, Any]) -> str:
+    if reasoning_governor.get("applied"):
+        return str(reasoning_governor["applied"])
+    if optimizations.get("reasoning_budget_state"):
+        return str(optimizations["reasoning_budget_state"])
+    return "needs_calibration" if optimizations.get("reasoning_budget_gate") else "disabled"
+
+
+def _claim_cascade_status(optimizations: Mapping[str, Any], claim_level_cascade: Mapping[str, Any]) -> str:
+    if claim_level_cascade.get("status"):
+        return str(claim_level_cascade["status"])
+    return "needs_calibration" if optimizations.get("claim_level_cascade") else "disabled"
+
+
+def _capability_status(values: Mapping[str, Any]) -> str:
+    reason = _text(values, "capability_route_reason")
+    return reason if reason else "observed"
+
+
+def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
+    response_reuse = _dict(values, "response_reuse")
+    optimizations = _dict(values, "optimizations")
+    slo_metrics = _dict(values, "slo_metrics")
+    native_outcome = _dict(values, "native_outcome")
+    single_model_governor = _dict(values, "single_model_governor")
+    prompt_module = _dict(values, "prompt_module")
+    evidence_sketch = _dict(values, "evidence_sketch")
+    output_governor = _dict(values, "output_governor")
+    reasoning_governor = _dict(values, "reasoning_governor")
+    provider_payload_compiler = _dict(values, "provider_payload_compiler")
+    session_memory = _dict(values, "session_memory")
+    tool_result_cache = _dict(values, "tool_result_cache")
+    adaptive_policy = _dict(values, "adaptive_policy")
+    output_contract_compiler = _dict(values, "output_contract_compiler")
+    claim_level_cascade = optimizations.get("claim_level_cascade_state")
+    claim_level_cascade = claim_level_cascade if isinstance(claim_level_cascade, dict) else {}
+    return {
+        "verified_reuse": _verified_reuse_status(values, response_reuse),
+        "section_reuse": _section_reuse_status(values, optimizations),
+        "context_distill": _calibrated_status(values, optimizations, "context_distill", "context_distill"),
+        "rag_budget_controller": _measured_or_status(values, "retrieval_tokens_saved", "rag_budget_status"),
+        "tool_contract_gate": _measured_or_status(values, "schema_tokens_avoided", "tool_contract_status"),
+        "output_bound": _calibrated_status(values, optimizations, "output_bound", "output_bound"),
+        "repair_not_retry": _text(values, "repair_status"),
+        "savings_ledger": _text(values, "savings_ledger_state"),
+        "gateway_slo_scheduler": _slo_status(optimizations, slo_metrics),
+        "batch_offline": _batch_status(values, optimizations),
+        "runtime_evidence": _runtime_evidence_status(native_outcome),
+        "single_model_governor": _dict_status(values, "single_model_governor", "status", "active" if single_model_governor else "observed"),
+        "prompt_module": _mapping_status(prompt_module, "status", "observed"),
+        "evidence_sketch": _mapping_status(evidence_sketch, "status", "skipped"),
+        "output_governor": _mapping_status(output_governor, "status", _text(values, "output_contract_status")),
+        "multi_model_routing": _routing_status(values, optimizations, claim_level_cascade),
+        "reasoning_budget_gate": _reasoning_status(optimizations, reasoning_governor),
+        "claim_level_cascade": _claim_cascade_status(optimizations, claim_level_cascade),
+        "prediction_prepared_tokens": _text(values, "code_delta_status"),
+        "verification": _text(values, "quality_guard_state"),
+        "provider_payload_compiler": _mapping_status(provider_payload_compiler, "status", "compiled"),
+        "session_memory": _mapping_status(session_memory, "status", "miss"),
+        "verifier_receipts_v2": _text(values, "verifier_receipt_status"),
+        "streaming_coalescing": str(slo_metrics.get("stream_status") or slo_metrics.get("status") or "active"),
+        "tool_result_cache": _mapping_status(tool_result_cache, "status", "miss"),
+        "adaptive_calibration": _mapping_status(adaptive_policy, "status", "active"),
+        "capability_route_planner": _capability_status(values),
+        "output_contract_compiler": _mapping_status(output_contract_compiler, "status", _text(values, "output_contract_status")),
+    }
+
+
+def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
+    prompt_module = _dict(values, "prompt_module")
+    evidence_sketch = _dict(values, "evidence_sketch")
+    output_governor = _dict(values, "output_governor")
+    provider_payload_compiler = _dict(values, "provider_payload_compiler")
+    session_memory = _dict(values, "session_memory")
+    slo_metrics = _dict(values, "slo_metrics")
+    tool_result_cache = _dict(values, "tool_result_cache")
+    optimizations = _dict(values, "optimizations")
+    billing_summary = _dict(values, "billing_summary")
+    reasoning_governor = _dict(values, "reasoning_governor")
+    return {
+        "verified_reuse": _nested_float(values, "billing_summary", "cache_savings_usd") if _bool(values, "provider_call_skipped") else 0.0,
+        "section_reuse": max(0, _int(values, "reused_output_tokens")) if _text(values, "triad_mode") == "section_reuse" else 0,
+        "context_distill": max(0, _int(values, "context_tokens_saved")) if _text(values, "triad_mode") == "context_distill" else 0,
+        "rag_budget_controller": _int(values, "retrieval_tokens_saved"),
+        "tool_contract_gate": _int(values, "schema_tokens_avoided"),
+        "output_bound": max(0, _int(values, "output_tokens_avoided")) if _text(values, "triad_mode") == "output_bound" else 0,
+        "repair_not_retry": _int(values, "repair_attempts"),
+        "savings_ledger": _float(values, "cost_delta_usd"),
+        "gateway_slo_scheduler": _int(values, "queue_wait_ms"),
+        "batch_offline": _text(values, "batch_job_id"),
+        "runtime_evidence": _int(values, "provider_cached_tokens"),
+        "single_model_governor": _nested_int(values, "prompt_module", "tokens_saved") + _nested_int(values, "evidence_sketch", "tokens_saved") + _int(values, "output_contract_tokens_saved") + _nested_int(values, "provider_payload_compiler", "tokens_avoided"),
+        "prompt_module": int(prompt_module.get("tokens_saved") or 0),
+        "evidence_sketch": int(evidence_sketch.get("tokens_saved") or 0),
+        "output_governor": int(output_governor.get("tokens_saved") or 0),
+        "multi_model_routing": float(billing_summary.get("routing_savings_usd") or 0.0),
+        "reasoning_budget_gate": int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0),
+        "claim_level_cascade": float(optimizations.get("cascade_savings_usd") or 0.0),
+        "prediction_prepared_tokens": _int(values, "prediction_prepared_tokens"),
+        "verification": str(optimizations.get("verification_status") or ""),
+        "provider_payload_compiler": int(provider_payload_compiler.get("tokens_avoided") or 0),
+        "session_memory": int(session_memory.get("tokens_saved") or 0),
+        "verifier_receipts_v2": _int(values, "verifier_receipt_count"),
+        "streaming_coalescing": max(0, int(slo_metrics.get("stream_subscribers") or 0)),
+        "tool_result_cache": int(tool_result_cache.get("tokens_saved") or 0),
+        "adaptive_calibration": _int(values, "calibration_policy_version"),
+        "capability_route_planner": _float(values, "capability_score"),
+        "output_contract_compiler": _int(values, "output_contract_tokens_saved"),
+    }

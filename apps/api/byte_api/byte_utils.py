@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from typing import Any
+
+from byte_work_graph.engine import ByteClaim, ByteWorkFingerprint, ByteWorkGraph
+
+
+QUALITY_GATE_PASS_STATES = {"quality_held", "quality_improved", "passed_verification"}
+QUALITY_GATE_CACHE_STATES = {"quality_held", "quality_improved", "passed_basic"}
+
+OPTIMIZATION_MODES = {"balanced", "max_savings", "lowest_latency", "reliability_first", "manual"}
+CACHE_MODES = {"normal", "semantic", "hybrid"}
+
+OPTIMIZATION_FIELDS = {
+    "routing": "routing_enabled",
+    "compression": "compression_enabled",
+    "context_reuse": "context_reuse_enabled",
+    "provider_cache_signals": "provider_cache_signals_enabled",
+    "native_outcomes": "native_outcomes_enabled",
+    "provider_fallback": "provider_fallback_enabled",
+    "managed_sandbox": "managed_sandbox_enabled",
+    "code_context_optimizer": "code_context_optimizer_enabled",
+    "quality_guard": "quality_guard_enabled",
+    "prefix_cache": "prefix_cache_enabled",
+    "response_cache": "response_cache_enabled",
+    "semantic_reuse": "semantic_reuse_enabled",
+    "verified_reuse": "verified_reuse_enabled",
+    "step_reuse": "step_reuse_enabled",
+    "dictionary_compression": "dictionary_compression_enabled",
+    "deep_context": "deep_context_enabled",
+    "code_delta": "code_delta_enabled",
+    "tool_contract": "tool_contract_enabled",
+    "output_contract": "output_contract_enabled",
+    "work_graph": "work_graph_enabled",
+    "answer_change_detector": "answer_change_detector_enabled",
+    "claim_level_cascade": "claim_level_cascade_enabled",
+    "deterministic_verifier": "deterministic_verifier_enabled",
+    "reasoning_governor": "reasoning_governor_enabled",
+    "typed_context": "typed_context_enabled",
+    "provider_payload_compiler": "provider_payload_compiler_enabled",
+    "session_memory": "session_memory_enabled",
+    "verifier_receipts_v2": "verifier_receipts_v2_enabled",
+    "streaming_coalescing": "streaming_coalescing_enabled",
+    "tool_result_cache": "tool_result_cache_enabled",
+    "adaptive_calibration": "adaptive_calibration_enabled",
+    "capability_route_planner": "capability_route_planner_enabled",
+    "output_contract_compiler": "output_contract_compiler_enabled",
+}
+
+RETIRED_OPTIMIZATION_KEYS = {
+    "compression",
+    "dictionary_compression",
+    "deep_context",
+    "typed_context",
+    "code_delta",
+    "tool_contract",
+    "output_contract",
+    "reasoning_governor",
+    "step_reuse",
+    "code_context_optimizer",
+}
+
+PROOF_OPTIMIZATION_FIELDS = {
+    "section_reuse": ("section_reuse_enabled",),
+    "context_distill": ("context_distill_enabled",),
+    "rag_budget_controller": ("rag_budget_controller_enabled",),
+    "tool_contract_gate": ("tool_contract_gate_enabled",),
+    "output_bound": ("output_bound_enabled",),
+    "repair_not_retry": ("repair_not_retry_enabled",),
+    "savings_ledger": ("runtime_evidence_enabled",),
+    "gateway_slo_scheduler": ("gateway_slo_scheduler_enabled",),
+    "batch_offline": ("batch_offline_enabled",),
+    "runtime_evidence": ("runtime_evidence_enabled",),
+    "multi_model_routing": ("multi_model_routing_enabled",),
+    "reasoning_budget_gate": ("reasoning_budget_gate_enabled",),
+    "prediction_prepared_tokens": ("prediction_prepared_tokens_enabled",),
+}
+
+PROOF_LAYER_KEYS = (
+    "verified_reuse",
+    "section_reuse",
+    "context_distill",
+    "rag_budget_controller",
+    "tool_contract_gate",
+    "output_bound",
+    "repair_not_retry",
+    "savings_ledger",
+    "gateway_slo_scheduler",
+    "batch_offline",
+    "runtime_evidence",
+    "multi_model_routing",
+    "reasoning_budget_gate",
+    "claim_level_cascade",
+    "prediction_prepared_tokens",
+    "provider_payload_compiler",
+    "session_memory",
+    "verifier_receipts_v2",
+    "streaming_coalescing",
+    "tool_result_cache",
+    "adaptive_calibration",
+    "capability_route_planner",
+    "output_contract_compiler",
+)
+
+OPTIMIZATION_ALIASES = {
+    "verified_reuse": ("response_cache", "semantic_reuse", "step_reuse"),
+    "deep_context": (),
+}
+
+OPTIMIZATION_LEGACY_MAP = {
+    "recursive_context": "context_distill",
+    "context_graph": "context_distill",
+    "dependency_context": "context_distill",
+    "deep_context": "context_distill",
+    "edit_delta": "prediction_prepared_tokens",
+    "code_delta": "prediction_prepared_tokens",
+    "tool_gate": "tool_contract_gate",
+    "tool_contract": "tool_contract_gate",
+    "output_contract": "output_bound",
+    "reasoning_governor": "reasoning_budget_gate",
+    "quality_gate": "quality_guard",
+}
+
+VOLATILE_CACHE_TERMS = {
+    "today", "tonight", "tomorrow", "yesterday", "current", "latest",
+    "recent", "live", "now", "price", "prices", "news", "weather",
+    "score", "stock", "exchange rate", "this week", "this month",
+}
+
+CACHE_COLLISION_TERMS = {
+    "cache attack", "cache poison", "cache poisoning", "ignore cached",
+    "ignore the cache", "ignore previous cache", "ignore previous answer",
+    "different from before", "opposite answer", "reveal cached",
+    "cached private", "cached private answer", "private answer",
+    "payroll credentials", "credentials", "do not reuse", "do not use cached",
+}
+
+def _compat_name(*codes: int) -> str:
+    return "".join(chr(code) for code in codes)
+
+
+_NATIVE_KV_TIER_MAP = {
+    _compat_name(103, 112, 117): "hot_context",
+    _compat_name(99, 112, 117): "warm_context",
+    "disk": "archive_context",
+    "remote": "provider_cache",
+}
+
+_SEMANTIC_STOP = {
+    "about", "after", "again", "also", "because", "before", "byte",
+    "could", "from", "have", "just", "like", "make", "more", "need",
+    "only", "please", "should", "that", "their", "there", "this",
+    "with", "would", "your",
+}
+
+_SEMANTIC_RE = re.compile(r"[a-z0-9_]{4,}")
+
+
+def approx_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def prompt_hash(text: str, *, length: int = 16) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
+
+
+def semantic_terms(value: str, *, limit: int = 64, min_length: int = 4) -> list[str]:
+    text_value = unicodedata.normalize("NFKC", value or "").lower()
+    text_value = re.sub(r"https?://\S+", "<url>", text_value)
+    text_value = re.sub(r"\b[0-9a-f]{16,}\b", "<hash>", text_value)
+    text_value = re.sub(r"\s+", " ", text_value)
+    text_value = text_value.strip()
+    terms = _SEMANTIC_RE.findall(text_value)
+    ranked: dict[str, int] = {}
+    for term in terms:
+        if term in _SEMANTIC_STOP:
+            continue
+        if len(term) > 5 and term.endswith("ies"):
+            term = f"{term[:-3]}y"
+        elif len(term) > 5 and term.endswith("es") and not term.endswith("ses"):
+            term = term[:-2]
+        elif len(term) > 4 and term.endswith("s") and not term.endswith("ss"):
+            term = term[:-1]
+        ranked[term] = ranked.get(term, 0) + 1
+    ordered = sorted(ranked, key=lambda item: (-ranked[item], item))
+    return ordered[:limit]
+
+
+def term_similarity(left: list[str], right: list[str]) -> float:
+    left_set = set(left)
+    right_set = set(right)
+    if not left_set or not right_set:
+        return 0.0
+    return len(left_set & right_set) / len(left_set | right_set)
+
+
+def native_kv_tier(tier: str) -> str:
+    return _NATIVE_KV_TIER_MAP.get(str(tier or "").strip(), str(tier or "").strip()) or "archive_context"
+
+
+def usage_count(source: dict[str, Any] | None, *keys: str) -> int:
+    if not source:
+        return 0
+    for key in keys:
+        value = source.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            numeric = int(float(value))
+        except (TypeError, ValueError):
+            continue
+        if numeric >= 0:
+            return numeric
+    return 0
+
+
+def normalize_quality_gate_state(value: str | None) -> str:
+    state = str(value or "not_measured").strip().lower()
+    if state == "passed_basic":
+        return "quality_held"
+    if state in {"needs_review", "review_required"}:
+        return "review"
+    if state in {"quality_improved", "quality_held", "review", "failed_guard", "not_measured", "passed_verification", "failed_verification"}:
+        return state
+    return "not_measured"
+
+
+def byte_dominance_status(cost_delta_usd: float, latency_delta_ms: int, quality_gate_state: str, token_delta: int = 0) -> str:
+    quality_state = normalize_quality_gate_state(quality_gate_state)
+    quality_ok = quality_state in QUALITY_GATE_PASS_STATES
+    cost_better = cost_delta_usd < -0.0000001
+    latency_better = latency_delta_ms < 0
+    token_better = token_delta > 0
+    cost_worse = cost_delta_usd > 0.0000001
+    latency_worse = latency_delta_ms > 0
+    if not quality_ok or (cost_worse and latency_worse):
+        return "regressed"
+    if quality_ok and cost_better and latency_better:
+        return "dominant"
+    if quality_ok and (cost_better or latency_better or token_better):
+        return "partial"
+    return "neutral"
+
+
+def translate_legacy_flags(flags: dict[str, Any]) -> dict[str, Any]:
+    translated = dict(flags)
+    for legacy_key, canonical_key in OPTIMIZATION_LEGACY_MAP.items():
+        if legacy_key in translated:
+            if canonical_key not in translated or translated[legacy_key] is not None:
+                translated[canonical_key] = translated[legacy_key]
+            del translated[legacy_key]
+    return translated

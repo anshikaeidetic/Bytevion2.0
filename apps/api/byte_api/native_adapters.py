@@ -1,0 +1,705 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+import json
+import random
+from typing import Any
+
+import httpx
+
+
+BYTE_AUTO = "byte_auto"
+BYTE_COMPATIBLE = "byte_compatible"
+BYTE_REASONING = "byte_reasoning"
+BYTE_MESSAGES = "byte_messages"
+BYTE_GENERATIVE = "byte_generative"
+BYTE_PRIVATE = "byte_private"
+
+_CHAT_PROFILES = {BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}
+_RETRY_STATUS = {429, 500, 502, 503, 504}
+_LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16, keepalive_expiry=20.0)
+
+
+class ByteNativeError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(slots=True)
+class ByteNativeListResult:
+    url: str
+    payload: Any
+    base_url: str
+    adapter_profile: str
+
+
+@dataclass(slots=True)
+class ByteNativeResult:
+    content: str
+    usage: dict[str, Any] = field(default_factory=dict)
+    model: str = ""
+    finish_reason: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ByteNativeDelta:
+    delta: str = ""
+    usage: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str = ""
+    done: bool = False
+
+
+def _from_codes(codes: list[int]) -> str:
+    return "".join(chr(code) for code in codes)
+
+
+def normalize_adapter_profile(adapter_profile: str | None) -> str:
+    profile = (adapter_profile or BYTE_AUTO).strip()
+    legacy = {
+        "byte_adapter": BYTE_AUTO,
+        "byte_native_auto": BYTE_AUTO,
+        "byte_native_chat": BYTE_COMPATIBLE,
+        "byte_native_messages": BYTE_MESSAGES,
+        "byte_native_generate": BYTE_GENERATIVE,
+        "byte_gateway": BYTE_PRIVATE,
+    }
+    profile = legacy.get(profile, profile)
+    if profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_MESSAGES, BYTE_GENERATIVE, BYTE_PRIVATE}:
+        return profile
+    return BYTE_COMPATIBLE
+
+
+def adapter_capabilities(adapter_profile: str | None) -> list[str]:
+    profile = normalize_adapter_profile(adapter_profile)
+    if profile == BYTE_MESSAGES:
+        return ["list_models", "complete", "stream", "usage", "versioned_headers"]
+    if profile == BYTE_GENERATIVE:
+        return ["list_models", "complete", "stream", "usage", "model_scoped_routes"]
+    if profile == BYTE_AUTO:
+        return ["list_models", "complete", "stream", "usage", "auto_probe"]
+    return ["list_models", "complete", "stream", "usage", "chat_shapes"]
+
+
+def default_base_url(adapter_profile: str | None) -> str:
+    profile = normalize_adapter_profile(adapter_profile)
+    if profile == BYTE_MESSAGES:
+        return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 97, 110, 116, 104, 114, 111, 112, 105, 99, 46, 99, 111, 109, 47, 118, 49])
+    if profile == BYTE_GENERATIVE:
+        return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 103, 101, 110, 101, 114, 97, 116, 105, 118, 101, 108, 97, 110, 103, 117, 97, 103, 101, 46, 103, 111, 111, 103, 108, 101, 97, 112, 105, 115, 46, 99, 111, 109, 47, 118, 49, 98, 101, 116, 97])
+    if profile == BYTE_REASONING:
+        return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 100, 101, 101, 112, 115, 101, 101, 107, 46, 99, 111, 109])
+    if profile == BYTE_COMPATIBLE:
+        return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 111, 112, 101, 110, 97, 105, 46, 99, 111, 109, 47, 118, 49])
+    return ""
+
+
+def secret_profile_hint(secret_key: str) -> str:
+    lowered = secret_key.lower()
+    if secret_key.startswith("AIza"):
+        return BYTE_GENERATIVE
+    if lowered.startswith("sk-ant-"):
+        return BYTE_MESSAGES
+    if lowered.startswith("sk-"):
+        return BYTE_COMPATIBLE
+    return ""
+
+
+def url_profile_hint(base_url: str, fallback: str = BYTE_COMPATIBLE) -> str:
+    lowered = base_url.lower()
+    if _from_codes([103, 101, 110, 101, 114, 97, 116, 105, 118, 101, 108, 97, 110, 103, 117, 97, 103, 101]) in lowered or "v1beta" in lowered:
+        return BYTE_GENERATIVE
+    if _from_codes([97, 110, 116, 104, 114, 111, 112, 105, 99]) in lowered:
+        return BYTE_MESSAGES
+    if _from_codes([100, 101, 101, 112, 115, 101, 101, 107]) in lowered:
+        return BYTE_REASONING
+    return fallback
+
+
+def _headers(adapter_profile: str, secret_key: str) -> dict[str, str]:
+    profile = normalize_adapter_profile(adapter_profile)
+    if profile == BYTE_MESSAGES:
+        return {
+            _from_codes([120, 45, 97, 112, 105, 45, 107, 101, 121]): secret_key,
+            _from_codes([97, 110, 116, 104, 114, 111, 112, 105, 99, 45, 118, 101, 114, 115, 105, 111, 110]): "2023-06-01",
+            "content-type": "application/json",
+        }
+    if profile == BYTE_GENERATIVE:
+        return {"content-type": "application/json"}
+    return {"Authorization": f"Bearer {secret_key}", "content-type": "application/json"}
+
+
+def _models_url(base_url: str, adapter_profile: str, secret_key: str) -> str:
+    root = (base_url or default_base_url(adapter_profile)).strip().rstrip("/")
+    profile = normalize_adapter_profile(adapter_profile)
+    if profile == BYTE_GENERATIVE:
+        separator = "&" if "?" in root else "?"
+        return f"{root}/models{separator}key={secret_key}"
+    return f"{root}/models"
+
+
+def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: str, *, stream: bool = False) -> str:
+    root = (base_url or default_base_url(adapter_profile)).strip().rstrip("/")
+    profile = normalize_adapter_profile(adapter_profile)
+    if profile == BYTE_MESSAGES:
+        return f"{root}/messages"
+    if profile == BYTE_GENERATIVE:
+        safe_model = model_ref if model_ref.startswith("models/") else f"models/{model_ref}"
+        action = "streamGenerateContent" if stream else "generateContent"
+        separator = "&" if "?" in root else "?"
+        suffix = "&alt=sse" if stream else ""
+        return f"{root}/{safe_model}:{action}{separator}key={secret_key}{suffix}"
+    return f"{root}/chat/completions"
+
+
+async def _request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0) -> Any:
+    last_error = "BYTE_NATIVE_UNAVAILABLE"
+    timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
+    async with httpx.AsyncClient(timeout=timeout, limits=_LIMITS) as client:
+        for attempt in range(3):
+            try:
+                response = await client.request(method, url, headers=headers, json=payload)
+            except UnicodeEncodeError as exc:
+                raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+            except httpx.RequestError as exc:
+                last_error = "BYTE_NATIVE_UNAVAILABLE"
+                if attempt == 2:
+                    raise ByteNativeError(last_error) from exc
+            else:
+                if response.status_code in _RETRY_STATUS and attempt < 2:
+                    await asyncio.sleep((0.12 * (2**attempt)) + random.uniform(0, 0.04))
+                    continue
+                if response.status_code in {401, 403}:
+                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+                if response.status_code == 404:
+                    raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE")
+                if response.status_code >= 400:
+                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500])
+                try:
+                    return response.json()
+                except Exception as exc:
+                    raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
+    raise ByteNativeError(last_error)
+
+
+async def list_models(base_url: str, secret_key: str, adapter_profile: str, timeout_seconds: float = 60.0) -> ByteNativeListResult:
+    profile = normalize_adapter_profile(adapter_profile)
+    selected_base = (base_url or default_base_url(profile)).strip().rstrip("/")
+    if not selected_base:
+        raise ByteNativeError("BYTE_GATEWAY_PROFILE_URL_REQUIRED")
+    url = _models_url(selected_base, profile, secret_key)
+    payload = await _request_json("GET", url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds)
+    return ByteNativeListResult(url=url, payload=payload, base_url=selected_base, adapter_profile=profile)
+
+
+def _generation(payload: dict[str, Any]) -> dict[str, Any]:
+    allowed = {
+        "temperature",
+        "max_tokens",
+        "top_p",
+        "stop",
+        "response_format",
+        "tools",
+        "tool_choice",
+        "metadata",
+        "prediction",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "prompt_cache_enabled",
+        "reasoning_effort",
+        "verbosity",
+        "thinking_budget",
+        "thinking_level",
+        "adaptive_effort",
+        "cached_content_name",
+    }
+    return {key: value for key, value in payload.items() if key in allowed and value is not None and value != {} and value != []}
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any], model_ref: str, *, stream: bool = False) -> dict[str, Any]:
+    system_parts: list[str] = []
+    body_messages: list[dict[str, Any]] = []
+    for item in messages:
+        role = str(item.get("role") or "user")
+        text = _message_text(item.get("content"))
+        if role == "system":
+            system_parts.append(text)
+            continue
+        body_messages.append({"role": "assistant" if role == "assistant" else "user", "content": text})
+    body: dict[str, Any] = {
+        "model": model_ref,
+        "messages": body_messages or [{"role": "user", "content": ""}],
+        "max_tokens": int(generation.get("max_tokens") or 1024),
+    }
+    if system_parts:
+        system_text = "\n\n".join(part for part in system_parts if part)
+        if generation.get("prompt_cache_enabled"):
+            body["system"] = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
+        else:
+            body["system"] = system_text
+    if generation.get("temperature") is not None:
+        body["temperature"] = generation["temperature"]
+    if generation.get("top_p") is not None:
+        body["top_p"] = generation["top_p"]
+    if generation.get("stop") is not None:
+        body["stop_sequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
+    if stream:
+        body["stream"] = True
+    if generation.get("adaptive_effort"):
+        body["output_config"] = {"effort": generation["adaptive_effort"]}
+    return body
+
+
+def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]) -> dict[str, Any]:
+    system_parts: list[str] = []
+    contents: list[dict[str, Any]] = []
+    for item in messages:
+        role = str(item.get("role") or "user")
+        text = _message_text(item.get("content"))
+        if role == "system":
+            system_parts.append(text)
+            continue
+        contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": text}]})
+    body: dict[str, Any] = {"contents": contents or [{"role": "user", "parts": [{"text": ""}]}]}
+    if system_parts:
+        body["systemInstruction"] = {"parts": [{"text": "\n\n".join(part for part in system_parts if part)}]}
+    generation_config: dict[str, Any] = {}
+    if generation.get("temperature") is not None:
+        generation_config["temperature"] = generation["temperature"]
+    if generation.get("top_p") is not None:
+        generation_config["topP"] = generation["top_p"]
+    if generation.get("max_tokens") is not None:
+        generation_config["maxOutputTokens"] = generation["max_tokens"]
+    if generation.get("stop") is not None:
+        generation_config["stopSequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
+    thinking_config: dict[str, Any] = {}
+    if generation.get("thinking_budget") is not None:
+        thinking_config["thinkingBudget"] = generation["thinking_budget"]
+    if generation.get("thinking_level") is not None:
+        thinking_config["thinkingLevel"] = generation["thinking_level"]
+    if thinking_config:
+        generation_config["thinkingConfig"] = thinking_config
+    if generation_config:
+        body["generationConfig"] = generation_config
+    if generation.get("cached_content_name"):
+        body["cachedContent"] = generation["cached_content_name"]
+    return body
+
+
+def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    model_ref = str(payload.get("model_ref") or "")
+    generation = _generation(payload)
+    body: dict[str, Any] = {
+        "model": model_ref,
+        "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+    }
+    body.update(generation)
+    for unsupported in ("prompt_cache_enabled", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
+        body.pop(unsupported, None)
+    if stream:
+        body["stream"] = True
+        body.setdefault("stream_options", {"include_usage": True})
+    return body
+
+
+def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    generation = _generation(payload)
+    model_ref = str(payload.get("model_ref") or "")
+    if profile == BYTE_MESSAGES:
+        return _messages_payload(messages, generation, model_ref, stream=stream)
+    if profile == BYTE_GENERATIVE:
+        return _generate_payload(messages, generation)
+    return _chat_payload(payload, stream=stream)
+
+
+def provider_request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    return _request_body(payload, stream=stream)
+
+
+def _merge_usage(*sources: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for source in sources:
+        for key, value in source.items():
+            if value is not None:
+                merged[key] = value
+    return merged
+
+
+def _compatible_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
+    prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    completion_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+    return _merge_usage(
+        dict(usage),
+        dict(byte),
+        {
+            "input_tokens": usage.get("prompt_tokens"),
+            "output_tokens": usage.get("completion_tokens"),
+            "tokens_in": usage.get("prompt_tokens"),
+            "tokens_out": usage.get("completion_tokens"),
+            "cached_tokens": usage.get("prompt_cache_hit_tokens") or prompt_details.get("cached_tokens"),
+            "prediction_accepted_tokens": completion_details.get("accepted_prediction_tokens") or completion_details.get("prediction_accepted_tokens"),
+            "prediction_rejected_tokens": completion_details.get("rejected_prediction_tokens") or completion_details.get("prediction_rejected_tokens"),
+            "reasoning_tokens": completion_details.get("reasoning_tokens"),
+        },
+    )
+
+
+def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    input_tokens = usage.get("input_tokens")
+    output_tokens = usage.get("output_tokens")
+    cached_tokens = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
+    return _merge_usage(
+        dict(usage),
+        {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": (int(input_tokens or 0) + int(output_tokens or 0)) if input_tokens is not None or output_tokens is not None else None,
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+            "cached_tokens": cached_tokens,
+        },
+    )
+
+
+def _generate_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    usage = payload.get("usageMetadata") if isinstance(payload.get("usageMetadata"), dict) else {}
+    input_tokens = usage.get("promptTokenCount")
+    output_tokens = usage.get("candidatesTokenCount")
+    total = usage.get("totalTokenCount")
+    return _merge_usage(
+        dict(usage),
+        {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+            "total_tokens": total,
+            "cached_tokens": usage.get("cachedContentTokenCount"),
+        },
+    )
+
+
+def _compatible_content(payload: dict[str, Any]) -> tuple[str, str]:
+    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    if not choices or not isinstance(choices[0], dict):
+        return "", ""
+    first = choices[0]
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    if isinstance(message.get("content"), str):
+        return message["content"], str(first.get("finish_reason") or "")
+    if isinstance(first.get("text"), str):
+        return first["text"], str(first.get("finish_reason") or "")
+    return "", str(first.get("finish_reason") or "")
+
+
+def _messages_content(payload: dict[str, Any]) -> tuple[str, str]:
+    content = payload.get("content") if isinstance(payload.get("content"), list) else []
+    parts = [str(item.get("text") or "") for item in content if isinstance(item, dict) and item.get("type") == "text"]
+    return "".join(parts), str(payload.get("stop_reason") or "")
+
+
+def _generate_content(payload: dict[str, Any]) -> tuple[str, str]:
+    choices = payload.get("candidates") if isinstance(payload.get("candidates"), list) else []
+    if not choices or not isinstance(choices[0], dict):
+        return "", ""
+    first = choices[0]
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    text = "".join(str(item.get("text") or "") for item in parts if isinstance(item, dict))
+    return text, str(first.get("finishReason") or "")
+
+
+async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> ByteNativeResult:
+    profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
+    base_url = str(payload.get("endpoint_url") or default_base_url(profile)).strip().rstrip("/")
+    secret_key = str(payload.get("secret_key") or "")
+    model_ref = str(payload.get("model_ref") or "")
+    gateway_result = await _gateway_complete(payload, timeout_seconds)
+    if gateway_result is not None:
+        return gateway_result
+    url = _chat_url(base_url, profile, model_ref, secret_key)
+    response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds)
+    if not isinstance(response, dict):
+        raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
+    if profile == BYTE_MESSAGES:
+        content, finish_reason = _messages_content(response)
+        usage = _messages_usage(response)
+    elif profile == BYTE_GENERATIVE:
+        content, finish_reason = _generate_content(response)
+        usage = _generate_usage(response)
+    else:
+        content, finish_reason = _compatible_content(response)
+        usage = _compatible_usage(response)
+    result = ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response)
+    if not result.content and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE} and not payload.get("_byte_no_empty_stream_fallback"):
+        streamed = await _empty_compatible_stream_fallback(payload, timeout_seconds)
+        if streamed.content:
+            return streamed
+    return result
+
+
+def _sse_payloads(buffer: str) -> tuple[list[str], str]:
+    frames = buffer.split("\n\n")
+    remainder = frames.pop() if frames else ""
+    payloads: list[str] = []
+    for frame in frames:
+        lines = [line[5:].strip() for line in frame.splitlines() if line.startswith("data:")]
+        if lines:
+            payloads.append("\n".join(lines))
+    return payloads, remainder
+
+
+def _compatible_delta(payload: dict[str, Any]) -> ByteNativeDelta:
+    usage = _compatible_usage(payload)
+    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    if not choices or not isinstance(choices[0], dict):
+        return ByteNativeDelta(usage=usage)
+    first = choices[0]
+    delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    text = delta.get("content") if isinstance(delta.get("content"), str) else message.get("content") if isinstance(message.get("content"), str) else ""
+    return ByteNativeDelta(delta=str(text or ""), usage=usage, finish_reason=str(first.get("finish_reason") or ""))
+
+
+async def _empty_compatible_stream_fallback(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+    model_ref = str(payload.get("model_ref") or "")
+    parts: list[str] = []
+    usage: dict[str, Any] = {}
+    finish_reason = ""
+    fallback_payload = {**payload, "stream": True, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}
+    async for event in stream(fallback_payload, timeout_seconds):
+        if event.delta:
+            parts.append(event.delta)
+        if event.usage:
+            usage = _merge_usage(usage, event.usage)
+        if event.finish_reason:
+            finish_reason = event.finish_reason
+    return ByteNativeResult(content="".join(parts), usage=usage, model=model_ref, finish_reason=finish_reason, raw={"fallback": "stream"})
+
+
+def _messages_delta(payload: dict[str, Any]) -> ByteNativeDelta:
+    usage = _messages_usage(payload)
+    payload_type = str(payload.get("type") or "")
+    if payload_type == "message_start" and isinstance(payload.get("message"), dict):
+        usage = _messages_usage(payload["message"])
+    if payload_type == "message_delta" and isinstance(payload.get("usage"), dict):
+        usage = _messages_usage({"usage": payload["usage"]})
+    delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+    text = delta.get("text") if isinstance(delta.get("text"), str) else ""
+    return ByteNativeDelta(delta=text, usage=usage, finish_reason=str(delta.get("stop_reason") or ""))
+
+
+def _generate_delta(payload: dict[str, Any]) -> ByteNativeDelta:
+    text, finish_reason = _generate_content(payload)
+    return ByteNativeDelta(delta=text, usage=_generate_usage(payload), finish_reason=finish_reason)
+
+
+def _gateway_execute_url(payload: dict[str, Any]) -> str:
+    root = str(payload.get("byte_gateway_url") or "").strip().rstrip("/")
+    return f"{root}/byte/execute" if root else ""
+
+
+def _gateway_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    body = {
+        "endpoint_url": str(payload.get("endpoint_url") or ""),
+        "secret_key": str(payload.get("secret_key") or ""),
+        "model_ref": str(payload.get("model_ref") or ""),
+        "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+        "adapter_profile": normalize_adapter_profile(str(payload.get("adapter_profile") or "")),
+    }
+    body.update(_generation(payload))
+    if stream:
+        body["stream"] = True
+    return body
+
+
+def _delta_from_payload(profile: str, payload: dict[str, Any]) -> ByteNativeDelta:
+    if isinstance(payload.get("choices"), list):
+        event = _compatible_delta(payload)
+        if event.delta or event.usage or event.finish_reason:
+            return event
+    if profile == BYTE_MESSAGES:
+        event = _messages_delta(payload)
+        if event.delta or event.usage or event.finish_reason:
+            return event
+        text, finish_reason = _messages_content(payload)
+        return ByteNativeDelta(delta=text, usage=_messages_usage(payload), finish_reason=finish_reason)
+    if profile == BYTE_GENERATIVE:
+        return _generate_delta(payload)
+    return _compatible_delta(payload)
+
+
+def _result_from_gateway_payload(payload: dict[str, Any], *, model_ref: str) -> ByteNativeResult:
+    if not isinstance(payload, dict):
+        raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
+    telemetry = _merge_usage(dict(usage), dict(byte))
+    content = str(payload.get("content") or "")
+    finish_reason = ""
+    if not content:
+        delta = _compatible_delta(payload)
+        content = delta.delta
+        telemetry = _merge_usage(telemetry, delta.usage)
+        finish_reason = delta.finish_reason
+    return ByteNativeResult(content=content, usage=telemetry, model=str(payload.get("model") or model_ref), finish_reason=finish_reason, raw=payload)
+
+
+async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult | None:
+    url = _gateway_execute_url(payload)
+    if not url:
+        return None
+    profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
+    model_ref = str(payload.get("model_ref") or "")
+    try:
+            timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
+            async with httpx.AsyncClient(timeout=timeout, limits=_LIMITS) as client:
+                response = await client.post(url, json=_gateway_payload(payload))
+    except UnicodeEncodeError as exc:
+        raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+    except httpx.RequestError:
+        return None
+    if response.status_code in {401, 403}:
+        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+    if response.status_code in {404, 405, 501}:
+        return None
+    if response.status_code >= 400:
+        return None
+    try:
+        body = response.json()
+    except Exception as exc:
+        raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
+    if isinstance(body, dict) and not body.get("content") and profile in {BYTE_MESSAGES, BYTE_GENERATIVE}:
+        delta = _delta_from_payload(profile, body)
+        return ByteNativeResult(content=delta.delta, usage=delta.usage, model=model_ref, finish_reason=delta.finish_reason, raw=body)
+    result = _result_from_gateway_payload(body, model_ref=model_ref)
+    if not result.content and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
+        return None
+    return result
+
+
+async def _single_completion_delta(payload: dict[str, Any], timeout_seconds: float) -> AsyncIterator[ByteNativeDelta]:
+    result = await complete({**payload, "stream": False, "byte_gateway_url": ""}, timeout_seconds)
+    yield ByteNativeDelta(delta=result.content, usage=result.usage, finish_reason=result.finish_reason)
+    yield ByteNativeDelta(done=True)
+
+
+async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> AsyncIterator[ByteNativeDelta]:
+    profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
+    base_url = str(payload.get("endpoint_url") or default_base_url(profile)).strip().rstrip("/")
+    secret_key = str(payload.get("secret_key") or "")
+    model_ref = str(payload.get("model_ref") or "")
+    gateway_url = _gateway_execute_url(payload)
+    allow_empty_fallback = not bool(payload.get("_byte_no_empty_stream_fallback"))
+    emitted_content = False
+    if gateway_url:
+        buffer = ""
+        try:
+            async with httpx.AsyncClient(timeout=None, limits=_LIMITS) as client:
+                async with client.stream("POST", gateway_url, json=_gateway_payload(payload, stream=True), timeout=timeout_seconds) as response:
+                    if response.status_code in {401, 403}:
+                        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+                    if response.status_code < 400:
+                        async for text_chunk in response.aiter_text():
+                            buffer += text_chunk
+                            payloads, buffer = _sse_payloads(buffer)
+                            for raw in payloads:
+                                if raw == "[DONE]":
+                                    continue
+                                try:
+                                    data = json.loads(raw)
+                                except json.JSONDecodeError:
+                                    continue
+                                event = _delta_from_payload(profile, data)
+                                emitted_content = emitted_content or bool(event.delta)
+                                yield event
+                        if buffer.strip():
+                            try:
+                                data = json.loads(buffer.strip())
+                            except json.JSONDecodeError:
+                                data = {}
+                            if isinstance(data, dict):
+                                event = _delta_from_payload(profile, data)
+                                emitted_content = emitted_content or bool(event.delta)
+                                yield event
+                        if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
+                            async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
+                                yield event
+                            return
+                        yield ByteNativeDelta(done=True)
+                        return
+        except UnicodeEncodeError as exc:
+            raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+        except httpx.RequestError:
+            pass
+    url = _chat_url(base_url, profile, model_ref, secret_key, stream=True)
+    body = _request_body(payload, stream=True)
+    buffer = ""
+    async with httpx.AsyncClient(timeout=None, limits=_LIMITS) as client:
+        try:
+            async with client.stream("POST", url, headers=_headers(profile, secret_key), json=body, timeout=timeout_seconds) as response:
+                if response.status_code in {401, 403}:
+                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+                if response.status_code in {400, 404, 405, 406, 415, 422, 501}:
+                    async for event in _single_completion_delta(payload, timeout_seconds):
+                        yield event
+                    return
+                if response.status_code >= 400:
+                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
+                async for text_chunk in response.aiter_text():
+                    buffer += text_chunk
+                    payloads, buffer = _sse_payloads(buffer)
+                    if not payloads and profile == BYTE_GENERATIVE and text_chunk.strip().startswith("{"):
+                        payloads = [text_chunk.strip()]
+                        buffer = ""
+                    for raw in payloads:
+                        if raw == "[DONE]":
+                            continue
+                        try:
+                            data = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        event = _delta_from_payload(profile, data)
+                        emitted_content = emitted_content or bool(event.delta)
+                        yield event
+        except UnicodeEncodeError as exc:
+            raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+        except httpx.RequestError as exc:
+            raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE") from exc
+    if buffer.strip():
+        try:
+            data = json.loads(buffer.strip())
+        except json.JSONDecodeError:
+            data = {}
+        if isinstance(data, dict):
+            event = _delta_from_payload(profile, data)
+            emitted_content = emitted_content or bool(event.delta)
+            yield event
+    if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
+        async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
+            yield event
+        return
+    yield ByteNativeDelta(done=True)

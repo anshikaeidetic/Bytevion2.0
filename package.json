@@ -1,0 +1,23 @@
+{
+  "name": "byte-inference-engine",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix apps/web run dev",
+    "dev:web": "npm --prefix apps/web run dev",
+    "dev:api": "python -m uvicorn main:app --app-dir apps/api --host 127.0.0.1 --port 8010",
+    "build": "npm --prefix apps/web run build",
+    "build:web": "npm --prefix apps/web run build",
+    "build:gateway": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_gateway.ps1",
+    "start": "npm --prefix apps/web run start",
+    "deploy:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy_local.ps1",
+    "stop:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop_local_deploy.ps1",
+    "check": "npm run check:api && npm run check:web && npm run quality:gate",
+    "check:web": "npm --prefix apps/web run check",
+    "check:api": "python scripts/check_api_syntax.py",
+    "test:api": "python -B -m pytest apps/api/tests",
+    "quality:audit": "python -B scripts/code_quality_audit.py",
+    "quality:gate": "python -B scripts/code_quality_audit.py --gate",
+    "validate:native-outcomes": "python -B scripts/byte_native_outcomes_validate.py",
+    "brand:scan": "python -B scripts/brand_scan.py"
+  }
+}

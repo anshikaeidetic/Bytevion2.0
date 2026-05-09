@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from byte_api.native_adapters import provider_request_body
+from byte_api.single_model_governor import (
+    apply_prompt_hints,
+    build_evidence_sketch,
+    compile_prompt_module,
+    govern_output_payload,
+    govern_reasoning_payload,
+    model_capability_profile,
+    verifier_receipts_v3,
+)
+
+
+def test_single_model_governor_compiles_prompt_cache_and_minimal_reasoning() -> None:
+    system_text = "\n".join(["Byte runtime policy: preserve accuracy, source IDs, and schema contracts."] * 220)
+    messages = [
+        {"role": "system", "content": system_text},
+        {"role": "system", "content": system_text},
+        {"role": "user", "content": "Summarize the incident handoff.\n" + ("status repeated\n" * 8)},
+    ]
+    capability = model_capability_profile("byte_compatible", "gpt-5-mini")
+
+    compiled = compile_prompt_module(messages, adapter_profile="byte_compatible", model_ref="gpt-5-mini", metadata={"session_id": "s-1"})
+    payload = {"model_ref": "gpt-5-mini", "adapter_profile": "byte_compatible", "messages": compiled.messages}
+    payload = apply_prompt_hints(payload, capability, compiled.metrics, compiled.hints, {"cache_retention": "24h"})
+    payload, reasoning = govern_reasoning_payload(
+        payload,
+        capability=capability,
+        messages=compiled.messages,
+        intent_class="short_answer",
+        preset="max_savings",
+    )
+    body = provider_request_body(payload)
+
+    assert len([item for item in compiled.messages if item["role"] == "system"]) == 1
+    assert compiled.metrics["cacheable_prefix_tokens"] >= 1024
+    assert payload["prompt_cache_key"].startswith("byte_")
+    assert payload["prompt_cache_retention"] == "24h"
+    assert reasoning["applied"] == "reasoning_effort:minimal"
+    assert body["prompt_cache_key"] == payload["prompt_cache_key"]
+    assert body["reasoning_effort"] == "minimal"
+
+
+def test_gateway_native_payload_shapes_preserve_provider_specific_controls() -> None:
+    messages = [
+        {"role": "system", "content": "Stable workspace instructions."},
+        {"role": "user", "content": "Answer from the retained evidence."},
+    ]
+    messages_body = provider_request_body(
+        {
+            "model_ref": "native-messages-model",
+            "adapter_profile": "byte_messages",
+            "messages": messages,
+            "prompt_cache_enabled": True,
+            "adaptive_effort": "low",
+            "max_tokens": 256,
+        }
+    )
+    generate_body = provider_request_body(
+        {
+            "model_ref": "models/native-generate-model",
+            "adapter_profile": "byte_generative",
+            "messages": messages,
+            "thinking_budget": 0,
+            "thinking_level": "minimal",
+            "cached_content_name": "cachedContents/workspace-1",
+        }
+    )
+
+    assert isinstance(messages_body["system"], list)
+    assert messages_body["system"][0]["cache_control"]["type"] == "ephemeral"
+    assert messages_body["output_config"] == {"effort": "low"}
+    assert generate_body["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0, "thinkingLevel": "minimal"}
+    assert generate_body["cachedContent"] == "cachedContents/workspace-1"
+
+
+def test_evidence_sketch_output_guard_and_verifier_receipts_v3() -> None:
+    chunks = [
+        {"id": "a", "source": "runbook", "text": "Queue latency increases when duplicate requests are not coalesced. TTFT rises under burst load."},
+        {"id": "b", "source": "billing", "text": "Invoice metadata explains account renewal terms and contact routing."},
+    ]
+    selected, metrics, sketch_text = build_evidence_sketch(
+        chunks,
+        "How does request coalescing reduce queue latency and TTFT?",
+        max_chunks=1,
+        max_tokens=80,
+    )
+    payload, output_metrics = govern_output_payload(
+        {"max_tokens": 64},
+        prompt="Return the complete file, do not shorten it.",
+        intent_class="full_generation",
+        preset="max_savings",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+    )
+    receipts = verifier_receipts_v3(
+        "Return code with citations.",
+        "```python\nprint('ok')\n```\n[source: runbook]",
+        intent_class="code_example",
+        required_terms_preserved=True,
+        base_receipts=[],
+    )
+
+    assert selected[0]["id"] == "a"
+    assert metrics["tokens_saved"] > 0
+    assert "[1] id=a" in sketch_text
+    assert payload["max_tokens"] == 64
+    assert output_metrics["status"] == "preserved_artifact"
+    assert all(receipt["passed"] for receipt in receipts)

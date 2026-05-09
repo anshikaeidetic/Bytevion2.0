@@ -1,0 +1,1035 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import json
+from typing import Any
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from byte_router import ROUTER_KIND_LABELS, router_runtime_status
+from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout, ByteSandboxUnavailable
+
+from .config import get_settings
+from .db import SessionLocal, get_session, init_db
+from .models import ByteAlias, ByteCalibrationRun, ByteClientKey, ByteCompressorProfile, ByteEndpoint, ByteEngineProfile, ByteEvaluationRun, ByteKVCacheEvent, ByteKVCachePolicy, ByteRequest, ByteRouterProfile, ByteSandboxProfile, ByteSandboxRun, ByteWorkflowRun
+from .auth import CurrentUser, optional_user
+from byte_api.byte_utils import native_kv_tier
+from .product import register_product_routes
+from .schemas import (
+    AliasCreate,
+    AliasOut,
+    CalibrationCreate,
+    CalibrationOut,
+    ChatCompleteOut,
+    ChatRequest,
+    CompressorPreviewCreate,
+    CompressorPreviewOut,
+    CompressorProfileCreate,
+    CompressorProfileOut,
+    EndpointCreate,
+    EndpointOut,
+    EngineLaunchPlanOut,
+    EngineProfileCreate,
+    EngineProfileOut,
+    EngineRunOut,
+    EvaluationCreate,
+    EvaluationOut,
+    KeyCreate,
+    KeyCreateOut,
+    KeyOut,
+    KVCacheEventOut,
+    KVCachePlanCreate,
+    KVCachePlanOut,
+    KVCachePolicyCreate,
+    KVCachePolicyOut,
+    RequestOut,
+    RouterDecisionOut,
+    RouterDecisionRequest,
+    RouterProfileCreate,
+    RouterProfileOut,
+    SandboxExecuteCreate,
+    SandboxExecuteOut,
+    SandboxProfileCreate,
+    SandboxProfileOut,
+    SandboxRunOut,
+    SandboxRuntimeOut,
+    WorkflowRunOut,
+)
+from .services import (
+    brand_scan_summary,
+    compressor_health,
+    compress_messages,
+    create_alias,
+    create_client_key,
+    create_compressor_profile,
+    create_engine_profile,
+    create_kv_cache_policy,
+    create_endpoint,
+    create_router_profile,
+    create_sandbox_profile,
+    decide_route,
+    engine_runtime_status,
+    engine_profile_launch_plan,
+    engine_profile_public,
+    ensure_default_compressor_profile,
+    ensure_default_engine_profile,
+    ensure_default_sandbox_profile,
+    ensure_engine_alias,
+    execute_chat,
+    execute_chat_stream,
+    execute_kv_cache_plan,
+    execute_sandbox,
+    kv_cache_health,
+    list_calibration_runs,
+    list_compressor_profiles,
+    list_engine_profiles,
+    list_kv_cache_events,
+    list_kv_cache_policies,
+    list_evaluation_runs,
+    metrics_summary,
+    list_router_profiles,
+    list_sandbox_profiles,
+    list_sandbox_runs,
+    list_workflow_runs,
+    run_calibration,
+    run_evaluation,
+    serialize_dt,
+    sidecar_health,
+    sandbox_health,
+    sandbox_runtime_catalog,
+    start_engine_profile,
+    start_engine_runtime,
+    start_engine_runtime_if_configured,
+    start_sidecar_if_needed,
+    stop_engine_runtime,
+    stop_engine_profile,
+    stop_sidecar,
+    resolve_client_key,
+    validate_client_key,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    async with SessionLocal() as session:
+        await ensure_engine_alias(session)
+        await ensure_default_engine_profile(session)
+        await ensure_default_compressor_profile(session)
+        await ensure_default_sandbox_profile(session)
+        await start_engine_runtime_if_configured(session)
+    await start_sidecar_if_needed()
+    yield
+    await stop_sidecar()
+    async with SessionLocal() as session:
+        await stop_engine_runtime(session)
+
+
+def endpoint_out(item: ByteEndpoint) -> EndpointOut:
+    return EndpointOut(
+        id=item.id,
+        label=item.label,
+        adapter_profile=item.adapter_profile,
+        status=item.status,
+        secret_last4=item.secret_last4,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def alias_out(item: ByteAlias) -> AliasOut:
+    return AliasOut(
+        id=item.id,
+        endpoint_id=item.endpoint_id,
+        alias=item.alias,
+        enabled=item.enabled,
+        input_price_per_million=item.input_price_per_million,
+        output_price_per_million=item.output_price_per_million,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+async def engine_profile_out(item: ByteEngineProfile) -> EngineProfileOut:
+    return EngineProfileOut(**await engine_profile_public(item))
+
+
+def key_out(item: ByteClientKey) -> KeyOut:
+    return KeyOut(
+        id=item.id,
+        name=item.name,
+        key_prefix=item.key_prefix,
+        active=item.active,
+        last_used_at=serialize_dt(item.last_used_at) if item.last_used_at else None,
+        expires_at=serialize_dt(item.expires_at) if item.expires_at else None,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def _json_value(raw: str, fallback: Any) -> Any:
+    try:
+        return json.loads(raw or "")
+    except Exception:
+        return fallback
+
+
+def request_out(item: ByteRequest) -> RequestOut:
+    return RequestOut(
+        id=item.id,
+        surface=item.surface,
+        alias=item.alias,
+        status=item.status,
+        latency_ms=item.latency_ms,
+        tokens_in=item.tokens_in,
+        tokens_out=item.tokens_out,
+        cost_usd=item.cost_usd,
+        raw_cost_usd=item.raw_cost_usd,
+        byte_cost_usd=item.byte_cost_usd,
+        savings_usd=item.savings_usd,
+        routing_savings_usd=item.routing_savings_usd,
+        compression_savings_usd=item.compression_savings_usd,
+        cache_savings_usd=item.cache_savings_usd,
+        runtime_savings_usd=item.runtime_savings_usd,
+        unattributed_savings_usd=item.unattributed_savings_usd,
+        baseline_alias=item.baseline_alias,
+        byte_alias=item.byte_alias,
+        ttft_ms=item.ttft_ms,
+        latency_saved_ms=item.latency_saved_ms,
+        native_outcome_status=item.native_outcome_status,
+        context_reuse_state=item.context_reuse_state,
+        provider_cache_state=item.provider_cache_state,
+        cached_input_tokens=item.cached_input_tokens,
+        price_snapshot_id=item.price_snapshot_id,
+        pricing_status=item.pricing_status,
+        usage_source=item.usage_source,
+        input_price_per_million=item.input_price_per_million,
+        output_price_per_million=item.output_price_per_million,
+        billing_currency=item.billing_currency,
+        route_layer=item.route_layer,
+        cache_layer=item.cache_layer,
+        kv_policy=item.kv_policy,
+        kv_hit_tokens=item.kv_hit_tokens,
+        kv_miss_tokens=item.kv_miss_tokens,
+        kv_hit_rate=item.kv_hit_rate,
+        kv_saved_ttft_ms=item.kv_saved_ttft_ms,
+        kv_transfer_ms=item.kv_transfer_ms,
+        router_profile=item.router_profile,
+        router_kind=item.router_kind,
+        selected_alias=item.selected_alias,
+        decision_score=item.decision_score,
+        threshold=item.threshold,
+        compressor_profile=item.compressor_profile,
+        compression_status=item.compression_status,
+        original_tokens=item.original_tokens,
+        compressed_tokens=item.compressed_tokens,
+        compression_ratio=item.compression_ratio,
+        compressor_latency_ms=item.compressor_latency_ms,
+        fallback_attempts=item.fallback_attempts,
+        fallback_alias=item.fallback_alias,
+        fallback_reason=item.fallback_reason,
+        fallback_status=item.fallback_status,
+        action_router_state=getattr(item, "action_router_state", ""),
+        activated_actions=[str(value) for value in _json_value(getattr(item, "activated_actions_json", "[]"), []) if isinstance(value, str)],
+        skipped_actions=[value for value in _json_value(getattr(item, "skipped_actions_json", "[]"), []) if isinstance(value, dict)],
+        action_router_decision=_json_value(getattr(item, "action_router_decision_json", "{}"), {}),
+        shared_preflight_ms=getattr(item, "shared_preflight_ms", 0),
+        routed_action_overhead_ms=getattr(item, "routed_action_overhead_ms", 0),
+        fast_thought_state=getattr(item, "fast_thought_state", ""),
+        long_context_policy=getattr(item, "long_context_policy", ""),
+        activated_cost_delta=_json_value(getattr(item, "activated_cost_delta_json", "{}"), {}),
+        provider_call_skipped=bool(getattr(item, "provider_call_skipped", False)),
+        input_tokens_removed=getattr(item, "input_tokens_removed", 0),
+        schema_tokens_avoided=getattr(item, "schema_tokens_avoided", 0),
+        tool_contract_status=getattr(item, "tool_contract_status", ""),
+        tools_before=getattr(item, "tools_before", 0),
+        tools_after=getattr(item, "tools_after", 0),
+        rag_budget_status=getattr(item, "rag_budget_status", ""),
+        retrieval_chunks_before=getattr(item, "retrieval_chunks_before", 0),
+        retrieval_chunks_after=getattr(item, "retrieval_chunks_after", 0),
+        retrieval_tokens_before=getattr(item, "retrieval_tokens_before", 0),
+        retrieval_tokens_after=getattr(item, "retrieval_tokens_after", 0),
+        retrieval_tokens_saved=getattr(item, "retrieval_tokens_saved", 0),
+        repair_cost_usd=getattr(item, "repair_cost_usd", 0.0),
+        slo_class=getattr(item, "slo_class", ""),
+        queue_wait_ms=getattr(item, "queue_wait_ms", 0),
+        coalesced_requests=getattr(item, "coalesced_requests", 0),
+        batch_job_id=getattr(item, "batch_job_id", ""),
+        savings_ledger_state=getattr(item, "savings_ledger_state", ""),
+        no_opportunity_reason=getattr(item, "no_opportunity_reason", ""),
+        response_cache_status=getattr(item, "response_cache_status", ""),
+        code_delta_status=getattr(item, "code_delta_status", ""),
+        prediction_prepared_tokens=getattr(item, "prediction_prepared_tokens", 0),
+        triad_state=getattr(item, "triad_state", ""),
+        triad_mode=getattr(item, "triad_mode", ""),
+        triad_win=bool(getattr(item, "triad_win", False)),
+        triad_reason=getattr(item, "triad_reason", ""),
+        accuracy_state=getattr(item, "accuracy_state", ""),
+        cost_state=getattr(item, "cost_state", ""),
+        latency_state=getattr(item, "latency_state", ""),
+        projected_cost_delta_usd=getattr(item, "projected_cost_delta_usd", 0.0),
+        projected_latency_delta_ms=getattr(item, "projected_latency_delta_ms", 0),
+        projected_tokens_saved=getattr(item, "projected_tokens_saved", 0),
+        actual_cost_delta_usd=getattr(item, "actual_cost_delta_usd", 0.0),
+        actual_latency_delta_ms=getattr(item, "actual_latency_delta_ms", 0),
+        actual_tokens_saved=getattr(item, "actual_tokens_saved", 0),
+        byte_added_tokens=getattr(item, "byte_added_tokens", 0),
+        reused_output_tokens=getattr(item, "reused_output_tokens", 0),
+        generated_output_tokens=getattr(item, "generated_output_tokens", 0),
+        repair_attempts=getattr(item, "repair_attempts", 0),
+        repair_status=getattr(item, "repair_status", ""),
+        work_class_hash=getattr(item, "work_class_hash", ""),
+        triad_evidence=_json_value(getattr(item, "triad_evidence_json", "{}"), {}),
+        single_model_governor_status=getattr(item, "single_model_governor_status", ""),
+        model_capability_profile=_json_value(getattr(item, "model_capability_profile_json", "{}"), {}),
+        cacheable_prefix_tokens=getattr(item, "cacheable_prefix_tokens", 0),
+        reasoning_budget_state=getattr(item, "reasoning_budget_state", ""),
+        evidence_sketch_status=getattr(item, "evidence_sketch_status", ""),
+        evidence_sketch_coverage=getattr(item, "evidence_sketch_coverage", 0.0),
+        deterministic_prework_status=getattr(item, "deterministic_prework_status", ""),
+        output_governor_status=getattr(item, "output_governor_status", ""),
+        early_close_status=getattr(item, "early_close_status", ""),
+        cancelled_output_tokens=getattr(item, "cancelled_output_tokens", 0),
+        provider_payload_compiler_status=getattr(item, "provider_payload_compiler_status", ""),
+        payload_bytes_before=getattr(item, "payload_bytes_before", 0),
+        payload_bytes_after=getattr(item, "payload_bytes_after", 0),
+        payload_bytes_avoided=getattr(item, "payload_bytes_avoided", 0),
+        payload_tokens_avoided=getattr(item, "payload_tokens_avoided", 0),
+        session_memory_status=getattr(item, "session_memory_status", ""),
+        session_memory_tokens_saved=getattr(item, "session_memory_tokens_saved", 0),
+        memory_facts_used=getattr(item, "memory_facts_used", 0),
+        tool_result_cache_status=getattr(item, "tool_result_cache_status", ""),
+        tool_result_cache_hit=bool(getattr(item, "tool_result_cache_hit", False)),
+        tool_result_tokens_saved=getattr(item, "tool_result_tokens_saved", 0),
+        stream_coalesced_subscribers=getattr(item, "stream_coalesced_subscribers", 0),
+        capability_route_reason=getattr(item, "capability_route_reason", ""),
+        capability_score=getattr(item, "capability_score", 0.0),
+        calibration_policy_version=getattr(item, "calibration_policy_version", 1),
+        output_contract_tokens_saved=getattr(item, "output_contract_tokens_saved", 0),
+        verifier_receipt_status=getattr(item, "verifier_receipt_status", ""),
+        verifier_receipt_count=getattr(item, "verifier_receipt_count", 0),
+        decision_trace=_json_value(getattr(item, "decision_trace_json", "{}"), {}),
+        error_code=item.error_code,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def profile_out(item: ByteRouterProfile) -> RouterProfileOut:
+    return RouterProfileOut(
+        id=item.id,
+        slug=item.slug,
+        label=item.label,
+        router_kind=item.router_kind,
+        router_label=ROUTER_KIND_LABELS.get(item.router_kind, item.router_kind),
+        efficient_alias=item.efficient_alias,
+        strong_alias=item.strong_alias,
+        threshold=item.threshold,
+        artifact_ref=item.artifact_ref,
+        status=item.status,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def calibration_out(item: ByteCalibrationRun) -> CalibrationOut:
+    import json
+
+    return CalibrationOut(
+        id=item.id,
+        profile_slug=item.profile_slug,
+        target_strong_route_pct=item.target_strong_route_pct,
+        threshold=item.threshold,
+        sample_count=item.sample_count,
+        metrics=json.loads(item.metrics_json or "{}"),
+        status=item.status,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def evaluation_out(item: ByteEvaluationRun) -> EvaluationOut:
+    import json
+
+    return EvaluationOut(
+        id=item.id,
+        profile_slug=item.profile_slug,
+        benchmark_label=item.benchmark_label,
+        sample_count=item.sample_count,
+        metrics=json.loads(item.metrics_json or "{}"),
+        chart=json.loads(item.chart_json or "[]"),
+        status=item.status,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def workflow_out(item: ByteWorkflowRun) -> WorkflowRunOut:
+    import json
+
+    return WorkflowRunOut(
+        id=item.id,
+        workflow_key=item.workflow_key,
+        status=item.status,
+        summary=json.loads(item.summary_json or "{}"),
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def sandbox_profile_out(item: ByteSandboxProfile) -> SandboxProfileOut:
+    return SandboxProfileOut(
+        id=item.id,
+        slug=item.slug,
+        label=item.label,
+        enabled=item.enabled,
+        max_files=item.max_files,
+        max_file_bytes=item.max_file_bytes,
+        max_stdin_bytes=item.max_stdin_bytes,
+        max_args=item.max_args,
+        compile_timeout_ms=item.compile_timeout_ms,
+        run_timeout_ms=item.run_timeout_ms,
+        compile_cpu_time_ms=item.compile_cpu_time_ms,
+        run_cpu_time_ms=item.run_cpu_time_ms,
+        compile_memory_limit=item.compile_memory_limit,
+        run_memory_limit=item.run_memory_limit,
+        output_preview_chars=item.output_preview_chars,
+        status=item.status,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def sandbox_run_out(item: ByteSandboxRun) -> SandboxRunOut:
+    return SandboxRunOut(
+        id=item.id,
+        profile_slug=item.profile_slug,
+        language=item.language,
+        version=item.version,
+        status=item.status,
+        run_status=item.run_status,
+        compile_status=item.compile_status,
+        exit_code=item.exit_code,
+        signal=item.signal,
+        latency_ms=item.latency_ms,
+        file_count=item.file_count,
+        input_bytes=item.input_bytes,
+        stdout_bytes=item.stdout_bytes,
+        stderr_bytes=item.stderr_bytes,
+        output_bytes=item.output_bytes,
+        request_hash=item.request_hash,
+        error_code=item.error_code,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def compressor_profile_out(item: ByteCompressorProfile) -> CompressorProfileOut:
+    import json
+
+    return CompressorProfileOut(
+        id=item.id,
+        slug=item.slug,
+        label=item.label,
+        enabled=item.enabled,
+        target_rate=item.target_rate,
+        force_tokens=json.loads(item.force_tokens_json or "[]"),
+        status=item.status,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def kv_cache_policy_out(item: ByteKVCachePolicy) -> KVCachePolicyOut:
+    return KVCachePolicyOut(
+        id=item.id,
+        slug=item.slug,
+        label=item.label,
+        enabled=item.enabled,
+        chunk_tokens=item.chunk_tokens,
+        hot_context_tokens=item.hot_context_tokens,
+        warm_context_tokens=item.warm_context_tokens,
+        archive_context_tokens=item.archive_context_tokens,
+        provider_cache_tokens=item.provider_cache_tokens,
+        admission_min_tokens=item.admission_min_tokens,
+        ttl_seconds=item.ttl_seconds,
+        status=item.status,
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+def _native_kv_placement(raw: str) -> list[dict[str, object]]:
+    import json
+
+    placement = json.loads(raw or "[]")
+    if not isinstance(placement, list):
+        return []
+    normalized: list[dict[str, object]] = []
+    for item in placement:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        row["tier"] = native_kv_tier(str(row.get("tier") or ""))
+        normalized.append(row)
+    return normalized
+
+
+def kv_cache_event_out(item: ByteKVCacheEvent) -> KVCacheEventOut:
+    return KVCacheEventOut(
+        id=item.id,
+        policy_slug=item.policy_slug,
+        alias=item.alias,
+        surface=item.surface,
+        prompt_hash=item.prompt_hash,
+        chunk_count=item.chunk_count,
+        hit_chunks=item.hit_chunks,
+        miss_chunks=item.miss_chunks,
+        total_tokens=item.total_tokens,
+        hit_tokens=item.hit_tokens,
+        miss_tokens=item.miss_tokens,
+        hit_rate=item.hit_rate,
+        ttft_saved_ms=item.ttft_saved_ms,
+        transfer_ms=item.transfer_ms,
+        kv_footprint_mb=item.kv_footprint_mb,
+        context_reuse_state="warm" if item.hit_tokens else "cold",
+        provider_cache_state="not_reported",
+        cached_input_tokens=0,
+        cache_savings_source="latency_only",
+        placement=_native_kv_placement(item.placement_json or "[]"),
+        created_at=serialize_dt(item.created_at),
+    )
+
+
+async def require_key(
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    if not await validate_client_key(session, authorization):
+        raise HTTPException(status_code=401, detail="BYTE_KEY_REQUIRED")
+
+
+async def require_api_key(
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> ByteClientKey:
+    key = await resolve_client_key(session, authorization)
+    if key is None:
+        raise HTTPException(status_code=401, detail="BYTE_KEY_REQUIRED")
+    return key
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.cors_origin, "http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000", "http://127.0.0.1:3001"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/v1/health")
+    async def health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        db_status = "ready"
+        try:
+            await session.execute(select(ByteEndpoint).limit(1))
+        except Exception:
+            db_status = "unavailable"
+        gateway_status = await sidecar_health()
+        engine_status_value = await engine_runtime_status(session)
+        sandbox_status_value = await sandbox_health(session)
+        kv_status_value = await kv_cache_health(session)
+
+        def module_status(value: Any) -> str:
+            if isinstance(value, dict):
+                status = str(value.get("status") or "ready")
+                if status == "unconfigured" and value.get("execution_mode") == "local":
+                    return "ready"
+                return status
+            return str(value or "ready")
+
+        top_level = {
+            "database": db_status,
+            "gateway": str(gateway_status or "ready"),
+            "engine": module_status(engine_status_value),
+            "sandbox": module_status(sandbox_status_value),
+            "kv_cache": module_status(kv_status_value),
+        }
+        ready = all(value in {"ready", "ok", "running"} for value in top_level.values())
+        return {
+            "status": "ready" if ready else "degraded",
+            "database": db_status,
+            "gateway": str(gateway_status or "ready"),
+            "engine": engine_status_value,
+            "sandbox": sandbox_status_value,
+            "kv_cache": kv_status_value,
+            "engine_status": top_level["engine"],
+            "sandbox_status": top_level["sandbox"],
+            "kv_cache_status": top_level["kv_cache"],
+            "details": {
+                "engine": engine_status_value,
+                "sandbox": sandbox_status_value,
+                "kv_cache": kv_status_value,
+            },
+        }
+
+    @app.get("/api/v1/runtime")
+    async def runtime(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return {
+            "logo": ">b_",
+            "icon": ">b_",
+            "engine": await engine_runtime_status(session),
+            "sandbox": await sandbox_health(session),
+            "modules": [
+                "Byte Native Providers",
+                "Byte Native Action Set",
+                "Byte Verified Work Reuse",
+                "Byte Context Distill",
+                "Byte RAG Budget Controller",
+                "Byte Tool Contract Gate",
+                "Byte Output Bound",
+                "Byte Repair Not Retry",
+                "Byte Savings Ledger",
+                "Byte Gateway SLO Scheduler",
+                "Byte Batch Offline",
+                "Byte Runtime Evidence",
+                "Byte Local Code Runner",
+                "Byte Metrics",
+                "Byte Audit",
+            ],
+        }
+
+    @app.get("/api/v1/sandbox/health")
+    async def get_sandbox_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await sandbox_health(session)
+
+    @app.get("/api/v1/sandbox/runtimes", response_model=list[SandboxRuntimeOut])
+    async def get_sandbox_runtimes() -> list[SandboxRuntimeOut]:
+        try:
+            return [SandboxRuntimeOut(**item) for item in await sandbox_runtime_catalog()]
+        except (ByteSandboxTimeout, ByteSandboxUnavailable):
+            return []
+
+    @app.post("/api/v1/sandbox/profiles", response_model=SandboxProfileOut)
+    async def add_sandbox_profile(payload: SandboxProfileCreate, session: AsyncSession = Depends(get_session)) -> SandboxProfileOut:
+        item = await create_sandbox_profile(
+            session,
+            slug=payload.slug,
+            label=payload.label,
+            enabled=payload.enabled,
+            max_files=payload.max_files,
+            max_file_bytes=payload.max_file_bytes,
+            max_stdin_bytes=payload.max_stdin_bytes,
+            max_args=payload.max_args,
+            compile_timeout_ms=payload.compile_timeout_ms,
+            run_timeout_ms=payload.run_timeout_ms,
+            compile_cpu_time_ms=payload.compile_cpu_time_ms,
+            run_cpu_time_ms=payload.run_cpu_time_ms,
+            compile_memory_limit=payload.compile_memory_limit,
+            run_memory_limit=payload.run_memory_limit,
+            output_preview_chars=payload.output_preview_chars,
+        )
+        return sandbox_profile_out(item)
+
+    @app.get("/api/v1/sandbox/profiles", response_model=list[SandboxProfileOut])
+    async def get_sandbox_profiles(session: AsyncSession = Depends(get_session)) -> list[SandboxProfileOut]:
+        return [sandbox_profile_out(item) for item in await list_sandbox_profiles(session)]
+
+    @app.post("/api/v1/sandbox/execute", response_model=SandboxExecuteOut, dependencies=[Depends(require_key)])
+    async def run_sandbox(payload: SandboxExecuteCreate, session: AsyncSession = Depends(get_session)) -> SandboxExecuteOut:
+        try:
+            return SandboxExecuteOut(**await execute_sandbox(session, payload))
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_SANDBOX_PROFILE_NOT_FOUND")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except ByteSandboxTimeout as exc:
+            raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_TIMEOUT")
+        except ByteSandboxRemoteError as exc:
+            raise HTTPException(status_code=400, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_REMOTE_REJECTED")
+        except ByteSandboxUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_UNAVAILABLE")
+
+    @app.get("/api/v1/sandbox/runs", response_model=list[SandboxRunOut])
+    async def get_sandbox_runs(session: AsyncSession = Depends(get_session)) -> list[SandboxRunOut]:
+        return [sandbox_run_out(item) for item in await list_sandbox_runs(session)]
+
+    @app.get("/api/v1/engine/status")
+    async def get_engine_status(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await engine_runtime_status(session)
+
+    @app.post("/api/v1/engine/start")
+    async def start_engine_endpoint(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await start_engine_runtime(session)
+
+    @app.post("/api/v1/engine/stop")
+    async def stop_engine_endpoint(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await stop_engine_runtime(session)
+
+    @app.get("/api/v1/engine/profiles", response_model=list[EngineProfileOut])
+    async def get_engine_profiles(session: AsyncSession = Depends(get_session)) -> list[EngineProfileOut]:
+        return [await engine_profile_out(item) for item in await list_engine_profiles(session)]
+
+    @app.post("/api/v1/engine/profiles", response_model=EngineProfileOut)
+    async def add_engine_profile(payload: EngineProfileCreate, session: AsyncSession = Depends(get_session)) -> EngineProfileOut:
+        try:
+            item = await create_engine_profile(session, **payload.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return await engine_profile_out(item)
+
+    @app.post("/api/v1/engine/profiles/{slug}/launch-plan", response_model=EngineLaunchPlanOut)
+    async def create_engine_launch_plan(slug: str, session: AsyncSession = Depends(get_session)) -> EngineLaunchPlanOut:
+        try:
+            plan = await engine_profile_launch_plan(session, slug)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
+        return EngineLaunchPlanOut(**plan)
+
+    @app.post("/api/v1/engine/profiles/{slug}/start", response_model=EngineRunOut)
+    async def start_engine_profile_endpoint(slug: str, session: AsyncSession = Depends(get_session)) -> EngineRunOut:
+        try:
+            run = await start_engine_profile(session, slug)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
+        return EngineRunOut(**run)
+
+    @app.post("/api/v1/engine/profiles/{slug}/stop", response_model=EngineRunOut)
+    async def stop_engine_profile_endpoint(slug: str, session: AsyncSession = Depends(get_session)) -> EngineRunOut:
+        try:
+            run = await stop_engine_profile(session, slug)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
+        return EngineRunOut(**run)
+
+    @app.get("/api/v1/compressor/health")
+    async def get_compressor_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await compressor_health(session)
+
+    @app.post("/api/v1/compressor/profiles", response_model=CompressorProfileOut)
+    async def add_compressor_profile(payload: CompressorProfileCreate, session: AsyncSession = Depends(get_session)) -> CompressorProfileOut:
+        item = await create_compressor_profile(
+            session,
+            slug=payload.slug,
+            label=payload.label,
+            enabled=payload.enabled,
+            target_rate=payload.target_rate,
+            force_tokens=payload.force_tokens,
+        )
+        return compressor_profile_out(item)
+
+    @app.get("/api/v1/compressor/profiles", response_model=list[CompressorProfileOut])
+    async def get_compressor_profiles(session: AsyncSession = Depends(get_session)) -> list[CompressorProfileOut]:
+        return [compressor_profile_out(item) for item in await list_compressor_profiles(session)]
+
+    @app.post("/api/v1/compressor/preview", response_model=CompressorPreviewOut)
+    async def compressor_preview(payload: CompressorPreviewCreate, session: AsyncSession = Depends(get_session)) -> CompressorPreviewOut:
+        try:
+            compressed, metrics = await compress_messages(session, [message.model_dump() for message in payload.messages], "byte_preview", payload.profile_slug)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_COMPRESSOR_PROFILE_NOT_FOUND")
+        return CompressorPreviewOut(
+            profile_slug=str(metrics.get("profile_slug") or payload.profile_slug),
+            status=str(metrics.get("status") or ""),
+            original_tokens=int(metrics.get("original_tokens") or 0),
+            compressed_tokens=int(metrics.get("compressed_tokens") or 0),
+            compression_ratio=float(metrics.get("compression_ratio") or 1.0),
+            saved_tokens=int(metrics.get("saved_tokens") or 0),
+            latency_ms=int(metrics.get("latency_ms") or 0),
+            messages=compressed,
+        )
+
+    @app.get("/api/v1/kv-cache/health")
+    async def get_kv_cache_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
+        return await kv_cache_health(session, org_id=current.org_id if current else None)
+
+    @app.post("/api/v1/kv-cache/policies", response_model=KVCachePolicyOut)
+    async def add_kv_cache_policy(payload: KVCachePolicyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> KVCachePolicyOut:
+        item = await create_kv_cache_policy(
+            session,
+            slug=payload.slug,
+            label=payload.label,
+            enabled=payload.enabled,
+            chunk_tokens=payload.chunk_tokens,
+            hot_context_tokens=payload.hot_context_tokens,
+            warm_context_tokens=payload.warm_context_tokens,
+            archive_context_tokens=payload.archive_context_tokens,
+            provider_cache_tokens=payload.provider_cache_tokens,
+            admission_min_tokens=payload.admission_min_tokens,
+            ttl_seconds=payload.ttl_seconds,
+            org_id=current.org_id if current else None,
+        )
+        return kv_cache_policy_out(item)
+
+    @app.get("/api/v1/kv-cache/policies", response_model=list[KVCachePolicyOut])
+    async def get_kv_cache_policies(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[KVCachePolicyOut]:
+        return [kv_cache_policy_out(item) for item in await list_kv_cache_policies(session, org_id=current.org_id if current else None)]
+
+    @app.post("/api/v1/kv-cache/plan", response_model=KVCachePlanOut)
+    async def kv_cache_plan(payload: KVCachePlanCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> KVCachePlanOut:
+        try:
+            plan = await execute_kv_cache_plan(
+                session,
+                alias=payload.alias,
+                messages=[message.model_dump() for message in payload.messages],
+                surface="byte_kv_preview",
+                policy_slug=payload.policy_slug,
+                org_id=current.org_id if current else None,
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_KV_CACHE_POLICY_NOT_FOUND")
+        return KVCachePlanOut(**plan)
+
+    @app.get("/api/v1/kv-cache/events", response_model=list[KVCacheEventOut])
+    async def get_kv_cache_events(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[KVCacheEventOut]:
+        return [kv_cache_event_out(item) for item in await list_kv_cache_events(session, org_id=current.org_id if current else None)]
+
+    @app.post("/api/v1/endpoints", response_model=EndpointOut)
+    async def add_endpoint(payload: EndpointCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> EndpointOut:
+        try:
+            item = await create_endpoint(session, payload.label, payload.endpoint_url, payload.secret_key, payload.adapter_profile, org_id=current.org_id if current else None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return endpoint_out(item)
+
+    @app.get("/api/v1/endpoints", response_model=list[EndpointOut])
+    async def list_endpoints(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[EndpointOut]:
+        query = select(ByteEndpoint).order_by(ByteEndpoint.id.desc())
+        if current:
+            query = query.where(ByteEndpoint.org_id == current.org_id)
+        result = await session.execute(query)
+        return [endpoint_out(item) for item in result.scalars()]
+
+    @app.post("/api/v1/aliases", response_model=AliasOut)
+    async def add_alias(payload: AliasCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> AliasOut:
+        try:
+            item = await create_alias(session, payload.endpoint_id, payload.alias, payload.model_ref, payload.input_price_per_million, payload.output_price_per_million, org_id=current.org_id if current else None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return alias_out(item)
+
+    @app.get("/api/v1/aliases", response_model=list[AliasOut])
+    async def list_aliases(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[AliasOut]:
+        query = select(ByteAlias).order_by(ByteAlias.id.desc())
+        if current:
+            query = query.where(ByteAlias.org_id == current.org_id)
+        result = await session.execute(query)
+        return [alias_out(item) for item in result.scalars()]
+
+    @app.post("/api/v1/keys", response_model=KeyCreateOut)
+    async def add_key(payload: KeyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> KeyCreateOut:
+        raw, record = await create_client_key(session, payload.name, created_by=current.id if current else "", org_id=current.org_id if current else None)
+        return KeyCreateOut(key=raw, record=key_out(record))
+
+    @app.get("/api/v1/keys", response_model=list[KeyOut])
+    async def list_keys(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[KeyOut]:
+        query = select(ByteClientKey).order_by(ByteClientKey.id.desc())
+        if current:
+            query = query.where(ByteClientKey.org_id == current.org_id)
+        result = await session.execute(query)
+        return [key_out(item) for item in result.scalars()]
+
+    @app.get("/api/v1/router/health")
+    async def router_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        summary = await metrics_summary(session)
+        runtime = router_runtime_status()
+        return {
+            "status": "ready",
+            "profiles": summary["router_profiles"],
+            "decisions": summary["router_decisions"],
+            "runtime": runtime["status"],
+            "runtime_configured": runtime["configured"],
+            "source_ready": runtime["source_ready"],
+        }
+
+    @app.get("/api/v1/router/kinds")
+    async def router_kinds() -> list[dict[str, str]]:
+        return [{"kind": kind, "label": label} for kind, label in ROUTER_KIND_LABELS.items()]
+
+    @app.post("/api/v1/router/profiles", response_model=RouterProfileOut)
+    async def add_router_profile(payload: RouterProfileCreate, session: AsyncSession = Depends(get_session)) -> RouterProfileOut:
+        try:
+            item = await create_router_profile(
+                session,
+                slug=payload.slug,
+                label=payload.label,
+                router_kind=payload.router_kind,
+                efficient_alias=payload.efficient_alias,
+                strong_alias=payload.strong_alias,
+                threshold=payload.threshold,
+                artifact_ref=payload.artifact_ref,
+                artifact_config=payload.artifact_config,
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ALIAS_NOT_CONFIGURED")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return profile_out(item)
+
+    @app.get("/api/v1/router/profiles", response_model=list[RouterProfileOut])
+    async def get_router_profiles(session: AsyncSession = Depends(get_session)) -> list[RouterProfileOut]:
+        return [profile_out(item) for item in await list_router_profiles(session)]
+
+    @app.post("/api/v1/router/decide", response_model=RouterDecisionOut)
+    async def router_decide(payload: RouterDecisionRequest, session: AsyncSession = Depends(get_session)) -> RouterDecisionOut:
+        prompt = next((message.content for message in reversed(payload.messages) if message.role == "user"), payload.messages[-1].content)
+        try:
+            decision = await decide_route(session, payload.profile_slug, prompt, "byte_workbench")
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
+        return RouterDecisionOut(**decision.model_dump())
+
+    @app.post("/api/v1/router/calibrations", response_model=CalibrationOut)
+    async def create_calibration(payload: CalibrationCreate, session: AsyncSession = Depends(get_session)) -> CalibrationOut:
+        try:
+            item = await run_calibration(session, payload.profile_slug, payload.target_strong_route_pct, payload.samples)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return calibration_out(item)
+
+    @app.get("/api/v1/router/calibrations", response_model=list[CalibrationOut])
+    async def get_calibrations(session: AsyncSession = Depends(get_session)) -> list[CalibrationOut]:
+        return [calibration_out(item) for item in await list_calibration_runs(session)]
+
+    @app.post("/api/v1/router/evaluations", response_model=EvaluationOut)
+    async def create_evaluation(payload: EvaluationCreate, session: AsyncSession = Depends(get_session)) -> EvaluationOut:
+        try:
+            item = await run_evaluation(session, payload.profile_slug, payload.benchmark_label, payload.samples)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return evaluation_out(item)
+
+    @app.get("/api/v1/router/evaluations", response_model=list[EvaluationOut])
+    async def get_evaluations(session: AsyncSession = Depends(get_session)) -> list[EvaluationOut]:
+        return [evaluation_out(item) for item in await list_evaluation_runs(session)]
+
+    @app.get("/api/v1/router/workflow-runs", response_model=list[WorkflowRunOut])
+    async def workflow_runs(session: AsyncSession = Depends(get_session)) -> list[WorkflowRunOut]:
+        return [workflow_out(item) for item in await list_workflow_runs(session)]
+
+    @app.get("/api/v1/router/brand-scan")
+    async def brand_scan() -> dict[str, Any]:
+        return brand_scan_summary()
+
+    @app.post("/api/v1/chat/complete", response_model=ChatCompleteOut, dependencies=[Depends(require_key)])
+    async def chat_complete(payload: ChatRequest, session: AsyncSession = Depends(get_session)) -> ChatCompleteOut:
+        if payload.stream:
+            raise HTTPException(status_code=400, detail="BYTE_STREAM_REQUIRES_COMPATIBLE_ENDPOINT")
+        try:
+            content, metrics = await execute_chat(session, payload, "byte_compatible")
+        except LookupError:
+            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return ChatCompleteOut(content=content, byte={"metrics": metrics})
+
+    @app.post("/v1/chat/completions", response_model=None)
+    async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse:
+        if payload.stream:
+            return StreamingResponse(execute_chat_stream(session, payload, "byte_compatible", org_id=api_key.org_id), media_type="text/event-stream")
+        try:
+            content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=api_key.org_id)
+        except LookupError:
+            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "id": f"byte-{metrics['request_id']}",
+            "object": "chat.completion",
+            "model": payload.model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]},
+        }
+
+    @app.post("/v1/completions", response_model=None)
+    async def compatible_completion(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any]:
+        prompt = payload.get("prompt", "")
+        if isinstance(prompt, list):
+            prompt = "\n".join(str(item) for item in prompt)
+        request = ChatRequest(
+            model=str(payload.get("model") or "byte-default"),
+            messages=[{"role": "user", "content": str(prompt)}],
+            temperature=payload.get("temperature"),
+            max_tokens=payload.get("max_tokens"),
+            stream=False,
+        )
+        try:
+            content, metrics = await execute_chat(session, request, "byte_completion", org_id=api_key.org_id)
+        except LookupError:
+            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "id": f"byte-{metrics['request_id']}",
+            "object": "text_completion",
+            "model": request.model,
+            "choices": [{"index": 0, "text": content, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]},
+        }
+
+    @app.post("/v1/embeddings", response_model=None)
+    async def compatible_embeddings(_api_key: ByteClientKey = Depends(require_api_key)) -> None:
+        raise HTTPException(status_code=503, detail="BYTE_EMBEDDINGS_NOT_CONFIGURED")
+
+    @app.get("/api/v1/requests", response_model=None)
+    async def list_requests(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(optional_user),
+        page: int | None = None,
+        limit: int = 50,
+        status: str = "all",
+        cache_hit: str = "all",
+        model: str = "all",
+    ) -> list[RequestOut] | dict[str, Any]:
+        query = select(ByteRequest)
+        if current:
+            query = query.where(ByteRequest.org_id == current.org_id)
+        result = await session.execute(query.order_by(ByteRequest.id.desc()))
+        rows = list(result.scalars())
+        if status != "all":
+            expected = "ok" if status == "success" else status
+            rows = [row for row in rows if row.status == expected]
+        if cache_hit != "all":
+            want_hit = cache_hit == "true"
+            rows = [row for row in rows if (row.cache_layer == "hit") == want_hit]
+        if model != "all":
+            rows = [row for row in rows if row.alias == model or row.selected_alias == model]
+        if page is None:
+            return [request_out(item) for item in rows[:100]]
+        start = max(0, (page - 1) * limit)
+        selected = rows[start : start + limit]
+
+        def request_list_row(item: ByteRequest) -> dict[str, Any]:
+            row = request_out(item).model_dump()
+            status_value = "success" if item.status == "ok" else item.status
+            raw_cost = item.raw_cost_usd or item.cost_usd
+            return {
+                **row,
+                "status": status_value,
+                "received_at": serialize_dt(item.created_at),
+                "total_latency_ms": item.latency_ms,
+                "requested_model": item.alias,
+                "routed_model": item.selected_alias,
+                "model": item.selected_alias or item.alias,
+                "route_reason": item.router_kind or item.route_layer,
+                "route_confidence": item.decision_score,
+                "cache_hit": item.cache_layer == "hit" or bool(item.provider_call_skipped),
+                "cache_hit_type": "response" if bool(item.provider_call_skipped) else "semantic" if int(item.semantic_hit_tokens or 0) else "exact" if int(item.exact_hit_tokens or 0) else None,
+                "savings_pct": (item.savings_usd / raw_cost * 100.0) if raw_cost else 0.0,
+                "signed_cost_delta_usd": item.actual_cost_delta_usd or item.cost_delta_usd,
+                "signed_latency_delta_ms": item.actual_latency_delta_ms or item.latency_delta_ms,
+            }
+
+        return {
+            "total": len(rows),
+            "page": page,
+            "limit": limit,
+            "requests": [request_list_row(item) for item in selected],
+        }
+
+    @app.get("/api/v1/metrics/summary")
+    async def summary(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await metrics_summary(session)
+
+    register_product_routes(app)
+    return app
+
+
+app = create_app()

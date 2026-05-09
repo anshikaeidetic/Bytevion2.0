@@ -1,0 +1,255 @@
+"use client";
+
+import type { JsonRecord } from "@/lib/types";
+import { EmptyState, StatusPill } from "@/components/ui/primitives";
+import { compactNumber, currency, ms, stringify } from "@/lib/format";
+import { displayState, readNumber, readRecord, readString } from "./runtime-records";
+
+function usefulDetail(value: string): string | undefined {
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || normalized === "not measured" || normalized === "unknown") return undefined;
+  return displayState(value);
+}
+
+function proofActionLabels(record: JsonRecord | null | undefined, key: string): string[] {
+  const value = record?.[key];
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => {
+      if (typeof item === "string") return item;
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        const entry = item as JsonRecord;
+        return readString(entry, "label", readString(entry, "name", readString(entry, "key")));
+      }
+      return "";
+    })
+    .filter((item): item is string => item.length > 0);
+}
+
+export function proofStatusLabel(value: JsonRecord | null | undefined): string {
+  const state = readString(value, "triad_state", readString(value, "dominance_status", "not measured"));
+  if (readString(value, "triad_win") === "true" || state === "won" || state === "dominant") return "Won";
+  if (state === "no_opportunity") return "No opportunity";
+  if (state === "passthrough" || state === "baseline") return "Passthrough";
+  if (state === "fallback" || state === "regressed") return "Fallback";
+  if (state === "needs_setup") return "Needs setup";
+  if (state === "blocked" || state === "failed_verification" || state === "verification_blocked") return "Verification blocked";
+  if (state === "needs_calibration" || state === "needs-calibration") return "Needs calibration";
+  return state || "Not measured";
+}
+
+export function Diagnostics({ value, label = "Diagnostics" }: { value: unknown; label?: string }) {
+  return (
+    <details className="min-w-0 overflow-hidden border border-line bg-background/45 p-3">
+      <summary className="cursor-pointer break-words font-mono text-[0.66rem] uppercase tracking-[0.14em] text-muted">{label}</summary>
+      <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border border-line bg-panel p-3 font-mono text-xs leading-5 text-muted scrollbar-thin">
+        {stringify(value)}
+      </pre>
+    </details>
+  );
+}
+
+function EvidenceTile({
+  label,
+  value,
+  detail,
+  tone = "neutral",
+}: {
+  label: string;
+  value: string;
+  detail?: string;
+  tone?: "good" | "warn" | "neutral";
+}) {
+  const toneClass =
+    tone === "good"
+      ? "border-positive/30 bg-positive/5 text-positive"
+      : tone === "warn"
+        ? "border-caution/35 bg-caution/5 text-caution"
+        : "border-line bg-panel/72 text-foreground";
+  return (
+    <div className={`min-w-0 overflow-hidden border px-3 py-2.5 ${toneClass}`}>
+      <p className="truncate font-mono text-[0.62rem] uppercase tracking-[0.12em] text-muted">{label}</p>
+      <p className="mt-1 min-w-0 truncate font-mono text-lg font-semibold leading-6">{value}</p>
+      {detail ? <p className="mt-1 min-w-0 truncate text-xs leading-5 text-muted">{detail}</p> : null}
+    </div>
+  );
+}
+
+function EvidenceGroup({ title, rows }: { title: string; rows: { label: string; value: string; detail?: string }[] }) {
+  if (!rows.length) return null;
+  return (
+    <div className="min-w-0 border-t border-line/70 pt-3">
+      <p className="font-mono text-[0.62rem] uppercase tracking-[0.14em] text-muted">{title}</p>
+      <div className="mt-2 overflow-hidden border-y border-line/70">
+        {rows.map((row) => (
+          <div key={`${title}-${row.label}`} className="grid min-w-0 gap-x-3 gap-y-1 border-b border-line/60 py-2 last:border-b-0 md:grid-cols-[minmax(7.5rem,0.55fr)_minmax(0,1.45fr)] md:items-start">
+            <span className="min-w-0 truncate font-mono text-[0.68rem] uppercase tracking-[0.08em] text-muted">{row.label}</span>
+            <span className="min-w-0 break-words text-sm leading-5 text-foreground md:text-right">{row.value}</span>
+            {row.detail ? <span className="min-w-0 break-words text-xs leading-5 text-muted md:col-start-2 md:text-right">{row.detail}</span> : null}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | null | undefined; diagnostics?: unknown }) {
+  if (!proof) return null;
+  const status = proofStatusLabel(proof);
+  const costMovement = readNumber(proof, "actual_cost_delta_usd", readNumber(proof, "cost_movement_usd", readNumber(proof, "signed_cost_delta_usd")));
+  const latencyMovement = readNumber(proof, "actual_latency_delta_ms", readNumber(proof, "latency_movement_ms", readNumber(proof, "signed_latency_delta_ms")));
+  const tokensSaved = readNumber(proof, "actual_tokens_saved", readNumber(proof, "budget_reduced_tokens", readNumber(proof, "compare_tokens_avoided")));
+  const reason =
+    readString(proof, "no_opportunity_reason") ||
+    readString(proof, "triad_reason") ||
+    readString(proof, "decision_reason") ||
+    readString(proof, "dominance_status");
+  const activatedActions = proofActionLabels(proof, "activated_actions");
+  const activatedDelta = readRecord(proof, "activated_cost_delta");
+  const mode = displayState(readString(proof, "triad_mode", readString(proof, "compare_mode", "not measured")));
+  const ledgerState = displayState(readString(proof, "savings_ledger_state", readString(proof, "triad_state", "measured")));
+  const verifierState = usefulDetail(readString(proof, "verification_status", readString(proof, "quality_guard_state")));
+  const costState = readString(proof, "cost_state", costMovement < 0 ? "lower vs direct" : costMovement === 0 ? "same as direct" : "higher vs direct");
+  const latencyState = readString(proof, "latency_state", latencyMovement < 0 ? "lower vs direct" : latencyMovement === 0 ? "same as direct" : "higher vs direct");
+  const reusedWork = readNumber(proof, "reused_work", readNumber(proof, "claims_reused"));
+  const regeneratedWork = readNumber(proof, "regenerated_work", readNumber(proof, "claims_generated"));
+  const actionRouterState = displayState(readString(proof, "action_router_state", "active"));
+  const sharedPreflightMs = readNumber(proof, "shared_preflight_ms");
+  const longContextPolicy = displayState(readString(proof, "long_context_policy", "passthrough"));
+  const fastThoughtState = displayState(readString(proof, "fast_thought_state", "disabled"));
+  const projectedTokens = readNumber(activatedDelta, "projected_tokens_saved");
+  const projectedClaim = displayState(readString(activatedDelta, "claim_state", "no claim"));
+  const chunksBefore = readNumber(proof, "retrieval_chunks_before");
+  const chunksAfter = readNumber(proof, "retrieval_chunks_after");
+  const retrievalTokensSaved = readNumber(proof, "retrieval_tokens_saved");
+  const toolsBefore = readNumber(proof, "tools_before");
+  const toolsAfter = readNumber(proof, "tools_after");
+  const schemaTokensAvoided = readNumber(proof, "schema_tokens_avoided");
+  const repairStatus = displayState(readString(proof, "repair_status", "not needed"));
+  const repairAttempts = readNumber(proof, "repair_attempts");
+  const sloClass = displayState(readString(proof, "slo_class", "interactive"));
+  const queueWaitMs = readNumber(proof, "queue_wait_ms");
+  const coalescedRequests = readNumber(proof, "coalesced_requests");
+  const streamSubscribers = readNumber(proof, "stream_coalesced_subscribers");
+  const batchJobId = readString(proof, "batch_job_id");
+  const payloadStatusRaw = readString(proof, "provider_payload_compiler_status");
+  const payloadStatus = payloadStatusRaw ? displayState(payloadStatusRaw) : "";
+  const payloadBytesAvoided = readNumber(proof, "payload_bytes_avoided");
+  const payloadTokensAvoided = readNumber(proof, "payload_tokens_avoided");
+  const memoryStatusRaw = readString(proof, "session_memory_status");
+  const memoryStatus = memoryStatusRaw ? displayState(memoryStatusRaw) : "";
+  const memoryFacts = readNumber(proof, "memory_facts_used");
+  const memoryTokensSaved = readNumber(proof, "session_memory_tokens_saved");
+  const toolCacheStatusRaw = readString(proof, "tool_result_cache_status");
+  const toolCacheStatus = toolCacheStatusRaw ? displayState(toolCacheStatusRaw) : "";
+  const toolCacheTokens = readNumber(proof, "tool_result_tokens_saved");
+  const outputContractTokens = readNumber(proof, "output_contract_tokens_saved");
+  const verifierReceiptStatusRaw = readString(proof, "verifier_receipt_status");
+  const verifierReceiptStatus = verifierReceiptStatusRaw ? displayState(verifierReceiptStatusRaw) : "";
+  const verifierReceiptCount = readNumber(proof, "verifier_receipt_count");
+  const capabilityReasonRaw = readString(proof, "capability_route_reason");
+  const capabilityReason = capabilityReasonRaw ? displayState(capabilityReasonRaw) : "";
+  const capabilityScore = readNumber(proof, "capability_score");
+  const calibrationVersion = readNumber(proof, "calibration_policy_version", 1);
+  const governorStatusRaw = readString(proof, "single_model_governor_status");
+  const governorStatus = governorStatusRaw ? displayState(governorStatusRaw) : "";
+  const capabilityProfile = readRecord(proof, "model_capability_profile");
+  const capabilityFamily = displayState(readString(capabilityProfile, "family"));
+  const cacheablePrefixTokens = readNumber(proof, "cacheable_prefix_tokens");
+  const reasoningBudgetState = displayState(readString(proof, "reasoning_budget_state"));
+  const evidenceSketchStatusRaw = readString(proof, "evidence_sketch_status");
+  const evidenceSketchStatus = evidenceSketchStatusRaw ? displayState(evidenceSketchStatusRaw) : "";
+  const evidenceSketchCoverage = readNumber(proof, "evidence_sketch_coverage");
+  const deterministicPreworkStatusRaw = readString(proof, "deterministic_prework_status");
+  const deterministicPreworkStatus = deterministicPreworkStatusRaw ? displayState(deterministicPreworkStatusRaw) : "";
+  const outputGovernorStatusRaw = readString(proof, "output_governor_status");
+  const outputGovernorStatus = outputGovernorStatusRaw ? displayState(outputGovernorStatusRaw) : "";
+  const earlyCloseStatusRaw = readString(proof, "early_close_status");
+  const earlyCloseStatus = earlyCloseStatusRaw ? displayState(earlyCloseStatusRaw) : "";
+  const cancelledOutputTokens = readNumber(proof, "cancelled_output_tokens");
+  const workRows = [
+    { label: "Mode", value: mode },
+    { label: "Ledger", value: ledgerState },
+    { label: "Reused", value: compactNumber(reusedWork) },
+    { label: "Regenerated", value: compactNumber(regeneratedWork) },
+  ];
+  const runtimeRows = [
+    ...(governorStatus ? [{ label: "Single-model", value: governorStatus, detail: capabilityFamily ? `${capabilityFamily} capability map` : undefined }] : []),
+    ...(cacheablePrefixTokens ? [{ label: "Prefix cache", value: `${compactNumber(cacheablePrefixTokens)} tokens`, detail: "stable context prepared" }] : []),
+    { label: "SLO", value: sloClass, detail: `${ms(queueWaitMs)} queue wait${coalescedRequests ? `, ${compactNumber(coalescedRequests)} coalesced` : ""}` },
+    ...(streamSubscribers ? [{ label: "Stream", value: `${compactNumber(streamSubscribers)} subscriber${streamSubscribers === 1 ? "" : "s"}`, detail: "coalesced before first commit" }] : []),
+    ...(payloadStatus ? [{ label: "Payload", value: payloadStatus, detail: `${compactNumber(payloadBytesAvoided)} bytes, ${compactNumber(payloadTokensAvoided)} tokens avoided` }] : []),
+    ...(activatedActions.length || sharedPreflightMs ? [{ label: "Router", value: actionRouterState, detail: `${compactNumber(activatedActions.length)} actions, ${ms(sharedPreflightMs)} preflight` }] : []),
+    ...(batchJobId ? [{ label: "Batch", value: batchJobId }] : []),
+  ];
+  const controlRows = [
+    ...(memoryStatus ? [{ label: "Memory", value: memoryStatus, detail: `${compactNumber(memoryFacts)} facts, ${compactNumber(memoryTokensSaved)} tokens saved` }] : []),
+    ...(toolCacheStatus ? [{ label: "Tool results", value: toolCacheStatus, detail: `${compactNumber(toolCacheTokens)} tokens saved` }] : []),
+    ...(verifierReceiptStatus ? [{ label: "Verifier receipt", value: verifierReceiptStatus, detail: `${compactNumber(verifierReceiptCount)} check${verifierReceiptCount === 1 ? "" : "s"}` }] : []),
+    ...(outputContractTokens ? [{ label: "Output contract", value: `${compactNumber(outputContractTokens)} tokens`, detail: "bounded without clipping full artifacts" }] : []),
+    ...(capabilityReason ? [{ label: "Capability", value: capabilityReason, detail: capabilityScore ? `${Math.round(capabilityScore * 100)} score` : undefined }] : []),
+    ...(calibrationVersion > 1 ? [{ label: "Calibration", value: `v${compactNumber(calibrationVersion)}`, detail: "adaptive policy applied" }] : []),
+    ...(reasoningBudgetState ? [{ label: "Reasoning", value: reasoningBudgetState }] : []),
+    ...(evidenceSketchStatus ? [{ label: "Evidence sketch", value: evidenceSketchStatus, detail: evidenceSketchCoverage ? `${Math.round(evidenceSketchCoverage * 100)}% coverage` : undefined }] : []),
+    ...(deterministicPreworkStatus ? [{ label: "Prework", value: deterministicPreworkStatus }] : []),
+    ...(outputGovernorStatus ? [{ label: "Output governor", value: outputGovernorStatus }] : []),
+    ...(earlyCloseStatus ? [{ label: "Early close", value: earlyCloseStatus, detail: cancelledOutputTokens ? `${compactNumber(cancelledOutputTokens)} tokens cancelled` : undefined }] : []),
+    ...(longContextPolicy !== "passthrough" ? [{ label: "Context", value: longContextPolicy }] : []),
+    ...(fastThoughtState !== "disabled" && !reasoningBudgetState ? [{ label: "Reasoning", value: fastThoughtState }] : []),
+    ...(projectedTokens || projectedClaim !== "no claim" ? [{ label: "Budget", value: `${compactNumber(projectedTokens)} tokens`, detail: projectedClaim }] : []),
+    ...(chunksBefore || chunksAfter || retrievalTokensSaved ? [{ label: "RAG", value: `${compactNumber(chunksAfter)}/${compactNumber(chunksBefore)} chunks`, detail: `${compactNumber(retrievalTokensSaved)} tokens avoided` }] : []),
+    ...(toolsBefore || toolsAfter || schemaTokensAvoided ? [{ label: "Tools", value: `${compactNumber(toolsAfter)}/${compactNumber(toolsBefore)} tools`, detail: `${compactNumber(schemaTokensAvoided)} schema tokens avoided` }] : []),
+    ...(repairAttempts || repairStatus !== "not needed" ? [{ label: "Repair", value: repairStatus, detail: `${compactNumber(repairAttempts)} attempt${repairAttempts === 1 ? "" : "s"}` }] : []),
+  ];
+  return (
+    <div className="signal-scan grid min-w-0 gap-3 overflow-hidden border-t border-line/80 bg-background/20 pt-3">
+      <div className="grid min-w-0 gap-2 border-b border-line/70 pb-3">
+        <div className="min-w-0">
+          <p className="font-mono text-[0.66rem] uppercase tracking-[0.14em] text-muted">Outcome</p>
+          <p className="mt-1 max-w-[72ch] break-words text-xs leading-5 text-muted">{reason ? displayState(reason) : status}</p>
+        </div>
+      </div>
+      {activatedActions.length ? (
+        <div className="flex min-w-0 flex-wrap gap-2">
+          {activatedActions.slice(0, 8).map((action) => (
+            <span key={action} className="max-w-full rounded-sm border border-accent/25 bg-accent-soft px-2 py-1 font-mono text-[0.62rem] uppercase leading-4 tracking-[0.08em] text-accent">
+              {displayState(action)}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      <div className="grid min-w-0 gap-2 md:grid-cols-2 2xl:grid-cols-4">
+        <EvidenceTile label="Quality" value={displayState(readString(proof, "accuracy_state", readString(proof, "verifier_state", "not measured")))} detail={verifierState} />
+        <EvidenceTile label="Cost delta" value={currency(costMovement)} detail={displayState(costState)} tone={costMovement <= 0 ? "good" : "warn"} />
+        <EvidenceTile label="Latency delta" value={ms(latencyMovement)} detail={displayState(latencyState)} tone={latencyMovement <= 0 ? "good" : "warn"} />
+        <EvidenceTile label="Tokens" value={`${compactNumber(tokensSaved)} avoided`} detail={`${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} tone={tokensSaved >= 0 ? "good" : "warn"} />
+      </div>
+      <div className="grid min-w-0 gap-3 xl:grid-cols-3">
+        <EvidenceGroup title="Work" rows={workRows} />
+        <EvidenceGroup title="Runtime" rows={runtimeRows} />
+        <EvidenceGroup title="Controls" rows={controlRows.length ? controlRows : [{ label: "State", value: "No active control changes" }]} />
+      </div>
+      {diagnostics ? <Diagnostics value={diagnostics} label="Decision trace" /> : null}
+    </div>
+  );
+}
+
+export function RequestMetricsSection({
+  proof,
+  diagnostics,
+  emptyBody,
+}: {
+  proof: JsonRecord | null | undefined;
+  diagnostics?: unknown;
+  emptyBody: string;
+}) {
+  return (
+    <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
+        <p className="font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">Request metrics</p>
+        <StatusPill status={proof ? proofStatusLabel(proof) : "waiting"} />
+      </div>
+      {proof ? <ByteProofPanel proof={proof} diagnostics={diagnostics} /> : <EmptyState title="No request metrics" body={emptyBody} />}
+    </div>
+  );
+}

@@ -1,0 +1,293 @@
+export type JsonRecord = Record<string, unknown>;
+export type ChatRole = "system" | "user" | "assistant";
+
+export interface User {
+  id: string;
+  email: string;
+  role: string;
+  org_id?: number;
+}
+
+export interface Organization {
+  id: string | number;
+  name: string;
+  slug: string;
+  plan: string;
+  token_limit?: number;
+}
+
+export interface AuthResponse {
+  access_token: string;
+  refresh_token?: string;
+  token_type: string;
+  user: User;
+  org: Organization;
+}
+
+export interface DashboardSummary {
+  total_requests: number;
+  cache_hit_rate: number;
+  avg_latency_ms: number;
+  total_savings_usd: number;
+  total_cost_usd: number;
+  total_tokens_in: number;
+  total_tokens_out: number;
+  pricing_counts?: Record<string, number>;
+  error_rate: number;
+}
+
+export interface MetricsSummary extends DashboardSummary {
+  p50_latency_ms?: number;
+  p95_latency_ms?: number;
+  p99_latency_ms?: number;
+}
+
+export interface HealthResponse {
+  status: string;
+  database?: string;
+  gateway?: string;
+  engine?: string;
+  sandbox?: string;
+  kv_cache?: string;
+  [key: string]: unknown;
+}
+
+export interface RuntimeResponse {
+  logo?: string | null;
+  icon?: string | null;
+  engine?: string[];
+  sandbox?: string[];
+  modules?: string[];
+  [key: string]: unknown;
+}
+
+export interface ModelConnection {
+  id: string;
+  label: string;
+  gateway_mode: string;
+  gateway_label?: string;
+  status: string;
+  models_fetched?: number;
+  last_fetch_at?: string | null;
+  secret_last4?: string | null;
+  last_error?: string | null;
+  created_at?: string;
+}
+
+export interface ProviderModel {
+  id: string;
+  connection_id?: string;
+  model_id: string;
+  byte_alias?: string | null;
+  display_label: string;
+  enabled: boolean;
+  compare_enabled: boolean;
+  pricing_status?: string;
+  input_price_per_million?: number | null;
+  output_price_per_million?: number | null;
+  context_window?: number | null;
+  auto_pair_role?: string | null;
+  auto_pair_ready?: boolean;
+  updated_at?: string;
+}
+
+export interface ApiKeyRecord {
+  id: string;
+  name: string;
+  key_prefix?: string;
+  active: boolean;
+  last_used_at?: string | null;
+  expires_at?: string | null;
+  created_at?: string;
+}
+
+export interface ApiKeyCreateResponse {
+  key: string;
+  record: ApiKeyRecord;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  mode: "chat" | "compare" | "code";
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: ChatRole;
+  content: string;
+  panel?: "byte" | "direct";
+  model_used?: string | null;
+  latency_ms?: number | null;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  cost_usd?: number | null;
+  cache_hit?: boolean | null;
+  request_id?: number | null;
+  byte_metrics?: JsonRecord | null;
+  created_at?: string;
+}
+
+export interface RequestSummary {
+  id: string;
+  status: string;
+  model?: string;
+  cache_hit?: boolean;
+  latency_ms?: number;
+  tokens_in?: number;
+  tokens_out?: number;
+  cost_usd?: number;
+  triad_state?: string;
+  triad_mode?: string;
+  triad_win?: boolean;
+  triad_reason?: string;
+  accuracy_state?: string;
+  cost_state?: string;
+  latency_state?: string;
+  actual_cost_delta_usd?: number;
+  actual_latency_delta_ms?: number;
+  actual_tokens_saved?: number;
+  signed_cost_delta_usd?: number;
+  signed_latency_delta_ms?: number;
+  tool_contract_status?: string;
+  tools_before?: number;
+  tools_after?: number;
+  schema_tokens_avoided?: number;
+  rag_budget_status?: string;
+  retrieval_chunks_before?: number;
+  retrieval_chunks_after?: number;
+  retrieval_tokens_before?: number;
+  retrieval_tokens_after?: number;
+  retrieval_tokens_saved?: number;
+  repair_status?: string;
+  repair_attempts?: number;
+  repair_cost_usd?: number;
+  slo_class?: string;
+  queue_wait_ms?: number;
+  coalesced_requests?: number;
+  batch_job_id?: string;
+  savings_ledger_state?: string;
+  no_opportunity_reason?: string;
+  action_router_state?: string;
+  activated_actions?: string[];
+  skipped_actions?: JsonRecord[];
+  shared_preflight_ms?: number;
+  routed_action_overhead_ms?: number;
+  fast_thought_state?: string;
+  long_context_policy?: string;
+  activated_cost_delta?: JsonRecord;
+  single_model_governor_status?: string;
+  model_capability_profile?: JsonRecord;
+  cacheable_prefix_tokens?: number;
+  reasoning_budget_state?: string;
+  evidence_sketch_status?: string;
+  evidence_sketch_coverage?: number;
+  deterministic_prework_status?: string;
+  output_governor_status?: string;
+  early_close_status?: string;
+  cancelled_output_tokens?: number;
+  provider_payload_compiler_status?: string;
+  payload_bytes_before?: number;
+  payload_bytes_after?: number;
+  payload_bytes_avoided?: number;
+  payload_tokens_avoided?: number;
+  session_memory_status?: string;
+  session_memory_tokens_saved?: number;
+  memory_facts_used?: number;
+  tool_result_cache_status?: string;
+  tool_result_cache_hit?: boolean;
+  tool_result_tokens_saved?: number;
+  stream_coalesced_subscribers?: number;
+  capability_route_reason?: string;
+  capability_score?: number;
+  calibration_policy_version?: number;
+  output_contract_tokens_saved?: number;
+  verifier_receipt_status?: string;
+  verifier_receipt_count?: number;
+  decision_trace?: JsonRecord;
+  ttft_ms?: number;
+  total_latency_ms?: number;
+  created_at?: string;
+}
+
+export interface RequestListResponse {
+  total: number;
+  page: number;
+  limit: number;
+  requests: RequestSummary[];
+}
+
+export interface OptimizationLayer {
+  key: string;
+  title: string;
+  plain_label?: string;
+  help?: string;
+  enabled: boolean;
+  status: string;
+  reason?: string | null;
+  activation_condition?: string | null;
+  last_evidence?: JsonRecord | null;
+  last_used_at?: string | null;
+  measured?: JsonRecord;
+  setup?: JsonRecord;
+}
+
+export interface OptimizationsResponse {
+  settings: JsonRecord;
+  auto_pair?: JsonRecord;
+  summary?: JsonRecord;
+  cache_policy?: JsonRecord;
+  layers: OptimizationLayer[];
+  groups?: { key: string; title: string; layers: OptimizationLayer[] }[];
+}
+
+export interface BatchJob {
+  id: string;
+  status: string;
+  model: string;
+  surface?: string;
+  messages?: JsonRecord[];
+  metadata?: JsonRecord;
+  result_content?: string;
+  metrics?: JsonRecord;
+  error_code?: string;
+  request_id?: string | number | null;
+  created_at?: string;
+  updated_at?: string;
+  completed_at?: string | null;
+}
+
+export interface SandboxRuntime {
+  language: string;
+  version: string;
+  aliases?: string[];
+}
+
+export interface SandboxRun {
+  id: string;
+  profile_slug?: string | null;
+  language: string;
+  version: string;
+  status: string;
+  run_status?: string | null;
+  compile_status?: string | null;
+  exit_code?: number | null;
+  latency_ms?: number | null;
+  created_at?: string;
+}
+
+export interface CodeFile {
+  name: string;
+  content: string;
+  encoding?: string;
+}
+
+export interface LiveStats {
+  rps: number;
+  cache_hit_rate: number;
+  avg_latency_ms: number;
+  tokens_per_sec: number;
+  active_requests: number;
+}

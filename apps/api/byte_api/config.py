@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+import os
+
+
+class Settings:
+    def __init__(self) -> None:
+        self.database_url = os.getenv("BYTE_DATABASE_URL", "sqlite+aiosqlite:///./byte_runtime.db")
+        self.redis_url = os.getenv("BYTE_REDIS_URL", os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"))
+        self.secret = os.getenv("BYTE_SECRET", "byte-development-secret-change-me")
+        self.jwt_algorithm = os.getenv("BYTE_JWT_ALGORITHM", "HS256")
+        self.access_token_expire_minutes = int(os.getenv("BYTE_ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
+        self.refresh_token_expire_days = int(os.getenv("BYTE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+        self.cookie_secure = os.getenv("BYTE_COOKIE_SECURE", "0") == "1"
+        self.cookie_domain = os.getenv("BYTE_COOKIE_DOMAIN", "").strip() or None
+        self.margin_pct = float(os.getenv("BYTE_MARGIN_PCT", "0.20"))
+        self.api_url = os.getenv("BYTE_API_URL", os.getenv("NEXT_PUBLIC_BYTE_API_URL", "http://127.0.0.1:8010")).strip().rstrip("/")
+        self.gateway_url = os.getenv("BYTE_GATEWAY_URL", "http://127.0.0.1:8090")
+        self.model_gateway_override_enabled = bool(
+            os.getenv("BYTE_MODEL_GATEWAY_URL")
+            or os.getenv("BYTE_MODEL_GATEWAY_AUTO_URL")
+            or os.getenv("BYTE_MODEL_GATEWAY_COMPATIBLE_URL")
+            or os.getenv("BYTE_MODEL_GATEWAY_REASONING_URL")
+            or os.getenv("BYTE_MODEL_GATEWAY_MESSAGES_URL")
+            or os.getenv("BYTE_MODEL_GATEWAY_GENERATIVE_URL")
+        )
+        self.model_gateway_url = os.getenv("BYTE_MODEL_GATEWAY_URL", f"{self.api_url}/api/v1/model-gateway").strip().rstrip("/")
+        self.model_gateway_auto_url = os.getenv("BYTE_MODEL_GATEWAY_AUTO_URL", self.model_gateway_url).strip().rstrip("/")
+        self.model_gateway_compatible_url = os.getenv("BYTE_MODEL_GATEWAY_COMPATIBLE_URL", self.model_gateway_url).strip().rstrip("/")
+        self.model_gateway_reasoning_url = os.getenv("BYTE_MODEL_GATEWAY_REASONING_URL", "").strip().rstrip("/")
+        self.model_gateway_messages_url = os.getenv("BYTE_MODEL_GATEWAY_MESSAGES_URL", "").strip().rstrip("/")
+        self.model_gateway_generative_url = os.getenv("BYTE_MODEL_GATEWAY_GENERATIVE_URL", "").strip().rstrip("/")
+        self.model_gateway_private_url = os.getenv("BYTE_MODEL_GATEWAY_PRIVATE_URL", "").strip().rstrip("/")
+        self.model_gateway_public_probe_enabled = os.getenv("BYTE_MODEL_GATEWAY_PUBLIC_PROBE", "1") == "1"
+        self.model_gateway_public_bases = [value.strip().rstrip("/") for value in os.getenv("BYTE_MODEL_GATEWAY_PUBLIC_BASES", "").split(",") if value.strip()]
+        self.model_pricing_public_lookup_enabled = os.getenv("BYTE_MODEL_PRICING_PUBLIC_LOOKUP", "1") == "1"
+        self.model_pricing_source_urls = [value.strip() for value in os.getenv("BYTE_MODEL_PRICING_SOURCE_URLS", "").split(",") if value.strip()]
+        self.gateway_bin = os.getenv("BYTE_GATEWAY_BIN", str(Path("engines/byte-gateway/byte-gateway.exe")))
+        self.gateway_host = os.getenv("BYTE_GATEWAY_HOST", "127.0.0.1")
+        self.gateway_port = int(os.getenv("BYTE_GATEWAY_PORT", "8090"))
+        self.gateway_source_dir = os.getenv("BYTE_GATEWAY_SOURCE_DIR", ".tools/engine-source/byte-gateway-source").strip()
+        self.enable_sidecar_supervision = os.getenv("BYTE_SUPERVISE_GATEWAY", "1") == "1"
+        self.request_timeout_seconds = float(os.getenv("BYTE_REQUEST_TIMEOUT_SECONDS", "60"))
+        self.cors_origin = os.getenv("BYTE_WEB_ORIGIN", "http://127.0.0.1:3000")
+        self.router_cache_dir = os.getenv("BYTE_ROUTER_CACHE_DIR", ".byte-router-cache")
+        self.router_artifact_config = os.getenv("BYTE_ROUTER_ARTIFACT_CONFIG", "")
+        self.router_workflow_dir = os.getenv("BYTE_ROUTER_WORKFLOW_DIR", ".byte-router-workflows")
+        self.router_runtime_mode = os.getenv("BYTE_ROUTER_RUNTIME_MODE", "auto").strip().lower() or "auto"
+        self.router_source_dir = os.getenv("BYTE_ROUTER_SOURCE_DIR", ".tools/engine-source/byte-router-source").strip()
+        self.compressor_enabled = os.getenv("BYTE_COMPRESSOR_ENABLED", "1") == "1"
+        self.compressor_backend = os.getenv("BYTE_COMPRESSOR_BACKEND", "auto").strip().lower() or "auto"
+        self.compressor_model_ref = os.getenv("BYTE_COMPRESSOR_MODEL_REF", "").strip()
+        self.kv_cache_enabled = os.getenv("BYTE_KV_CACHE_ENABLED", "1") == "1"
+        self.kv_cache_default_policy = os.getenv("BYTE_KV_CACHE_DEFAULT_POLICY", "default").strip() or "default"
+        self.engine_host = os.getenv("BYTE_ENGINE_HOST", "127.0.0.1")
+        self.engine_port = int(os.getenv("BYTE_ENGINE_PORT", "30000"))
+        self.engine_backend = os.getenv("BYTE_ENGINE_BACKEND", "byte_provider").strip() or "byte_provider"
+        self.engine_command = os.getenv("BYTE_ENGINE_COMMAND", "").strip()
+        self.engine_model_path = os.getenv("BYTE_ENGINE_MODEL_PATH", "").strip()
+        self.engine_model_name = os.getenv("BYTE_ENGINE_MODEL_NAME", "").strip()
+        self.engine_api_key = os.getenv("BYTE_ENGINE_API_KEY", "").strip()
+        self.engine_auto_alias = os.getenv("BYTE_ENGINE_AUTO_ALIAS", "byte-default").strip()
+        self.engine_quant_artifact = os.getenv("BYTE_ENGINE_QUANT_ARTIFACT", "").strip()
+        self.engine_source_dir = os.getenv("BYTE_ENGINE_SOURCE_DIR", ".tools/engine-source/byte-engine-source").strip()
+        self.engine_allow_structured_launch = os.getenv("BYTE_ENGINE_ALLOW_STRUCTURED_LAUNCH", "0") == "1"
+        self.engine_start_timeout_seconds = float(os.getenv("BYTE_ENGINE_START_TIMEOUT_SECONDS", "90"))
+        self.engine_probe_timeout_seconds = float(os.getenv("BYTE_ENGINE_PROBE_TIMEOUT_SECONDS", "2"))
+        self.provider_fallback_slug = os.getenv("BYTE_PROVIDER_FALLBACK_SLUG", "byte-provider-fallback").strip()
+        self.provider_fallback_label = os.getenv("BYTE_PROVIDER_FALLBACK_LABEL", "Byte Provider Fallback").strip()
+        self.provider_fallback_alias = os.getenv("BYTE_PROVIDER_FALLBACK_ALIAS", "byte-provider-fallback").strip()
+        self.provider_fallback_base_url = os.getenv("BYTE_PROVIDER_FALLBACK_BASE_URL", "").strip().rstrip("/")
+        self.provider_fallback_adapter_profile = os.getenv("BYTE_PROVIDER_FALLBACK_ADAPTER", "byte_compatible").strip()
+        self.provider_fallback_model_ref = os.getenv("BYTE_PROVIDER_FALLBACK_MODEL_REF", "").strip()
+        self.provider_fallback_api_key = os.getenv("BYTE_PROVIDER_FALLBACK_API_KEY", "").strip()
+        self.provider_fallback_rank = int(os.getenv("BYTE_PROVIDER_FALLBACK_RANK", "100"))
+        self.provider_fallback_reason_policy = os.getenv("BYTE_PROVIDER_FALLBACK_REASON_POLICY", "retryable_native_error").strip()
+        self.provider_fallback_preview_token_cap = int(os.getenv("BYTE_PROVIDER_FALLBACK_PREVIEW_TOKEN_CAP", "8192"))
+        self.provider_fallback_concurrency_cap = int(os.getenv("BYTE_PROVIDER_FALLBACK_CONCURRENCY_CAP", "64"))
+        self.provider_fallback_probe_timeout_seconds = float(os.getenv("BYTE_PROVIDER_FALLBACK_PROBE_TIMEOUT_SECONDS", "2"))
+        self.sandbox_url = os.getenv("BYTE_SANDBOX_URL", "").strip().rstrip("/")
+        self.sandbox_request_timeout_seconds = float(os.getenv("BYTE_SANDBOX_REQUEST_TIMEOUT_SECONDS", "15"))
+        self.sandbox_default_profile = os.getenv("BYTE_SANDBOX_DEFAULT_PROFILE", "default").strip() or "default"
+        self.sandbox_max_files = int(os.getenv("BYTE_SANDBOX_MAX_FILES", "8"))
+        self.sandbox_max_file_bytes = int(os.getenv("BYTE_SANDBOX_MAX_FILE_BYTES", "65536"))
+        self.sandbox_max_stdin_bytes = int(os.getenv("BYTE_SANDBOX_MAX_STDIN_BYTES", "16384"))
+        self.sandbox_max_args = int(os.getenv("BYTE_SANDBOX_MAX_ARGS", "32"))
+        self.sandbox_compile_timeout_ms = int(os.getenv("BYTE_SANDBOX_COMPILE_TIMEOUT_MS", "10000"))
+        self.sandbox_run_timeout_ms = int(os.getenv("BYTE_SANDBOX_RUN_TIMEOUT_MS", "3000"))
+        self.sandbox_compile_cpu_time_ms = int(os.getenv("BYTE_SANDBOX_COMPILE_CPU_TIME_MS", "10000"))
+        self.sandbox_run_cpu_time_ms = int(os.getenv("BYTE_SANDBOX_RUN_CPU_TIME_MS", "3000"))
+        self.sandbox_compile_memory_limit = int(os.getenv("BYTE_SANDBOX_COMPILE_MEMORY_LIMIT", "536870912"))
+        self.sandbox_run_memory_limit = int(os.getenv("BYTE_SANDBOX_RUN_MEMORY_LIMIT", "268435456"))
+        self.sandbox_output_preview_chars = int(os.getenv("BYTE_SANDBOX_OUTPUT_PREVIEW_CHARS", "4096"))
+        self.code_context_optimizer_enabled = os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_ENABLED", "1") == "1"
+        self.code_context_optimizer_max_chars = int(os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_MAX_CHARS", "24000"))
+        self.code_context_optimizer_source_dir = os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_SOURCE_DIR", ".tools/engine-source/byte-code-context-source").strip()
+        self.code_context_optimizer_bin = os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_BIN", "").strip()
+        self.deep_context_enabled = os.getenv("BYTE_DEEP_CONTEXT_ENABLED", "1") == "1"
+        self.work_graph_enabled = os.getenv("BYTE_WORK_GRAPH_ENABLED", "0") == "1"
+        self.answer_change_detector_enabled = os.getenv("BYTE_ANSWER_CHANGE_DETECTOR_ENABLED", "0") == "1"
+        self.claim_level_cascade_enabled = os.getenv("BYTE_CLAIM_LEVEL_CASCADE_ENABLED", "0") == "1"
+        self.deterministic_verifier_enabled = os.getenv("BYTE_DETERMINISTIC_VERIFIER_ENABLED", "0") == "1"
+        self.reasoning_governor_enabled = os.getenv("BYTE_REASONING_GOVERNOR_ENABLED", "0") == "1"
+        self.typed_context_enabled = os.getenv("BYTE_TYPED_CONTEXT_ENABLED", "1") == "1"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

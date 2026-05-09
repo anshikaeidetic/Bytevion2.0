@@ -1,0 +1,67 @@
+export function compactNumber(value: number | null | undefined, digits = 1): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "0";
+  return Intl.NumberFormat("en", {
+    notation: "compact",
+    maximumFractionDigits: digits,
+  }).format(value);
+}
+
+export function currency(value: number | null | undefined, digits = 4): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "$0.0000";
+  return Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(value);
+}
+
+export function percent(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "0.0%";
+  const normalized = Math.abs(value) <= 1 ? value * 100 : value;
+  return `${normalized.toFixed(1)}%`;
+}
+
+export function ms(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "0 ms";
+  return `${Math.round(value).toLocaleString()} ms`;
+}
+
+export function dateTime(value: string | null | undefined): string {
+  if (!value) return "never";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+export function asText(error: unknown): string {
+  if (error && typeof error === "object" && "name" in error && (error as { name?: string }).name === "ByteAPIError") {
+    const typed = error as { code?: unknown; detail?: unknown; message?: string };
+    const code = typeof typed.code === "string" ? typed.code : "";
+    const detail = typeof typed.detail === "string" ? typed.detail : typed.message || "";
+    const friendly: Record<string, string> = {
+      BYTE_AUTH_REQUIRED: "Sign in to Byte before using this workspace.",
+      BYTE_AUTH_INVALID: "Your Byte session expired. Sign in again.",
+      BYTE_USER_MISSING: "This Byte session no longer matches a workspace user. Sign in again.",
+      BYTE_REFRESH_REQUIRED: "Sign in to Byte before continuing.",
+      BYTE_REFRESH_INVALID: "Your Byte session expired. Sign in again.",
+      BYTE_LOGIN_INVALID: "The email or password is incorrect.",
+      BYTE_KEY_REQUIRED: "Use a valid Byte client key for this API route.",
+      BYTE_API_OFFLINE: detail,
+    };
+    return friendly[code || detail] || detail || "Byte API request failed.";
+  }
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "Request failed. Check the API process and try again.";
+}
+
+export function stringify(value: unknown): string {
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2);
+}

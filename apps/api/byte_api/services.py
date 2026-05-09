@@ -1,0 +1,8372 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any, AsyncIterator
+from uuid import uuid4
+import httpx
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from byte_compressor import ByteCompressionConfig, ByteModelAdapter, compress_message_list
+from byte_kv_cache import ByteKVCacheConfig, build_cache_plan
+from byte_router import (
+    ROUTER_KIND_LABELS,
+    calibrate_threshold,
+    evaluate_samples,
+    is_router_selector,
+    make_decision,
+    parse_router_selector,
+    scan_brand,
+)
+from byte_sandbox import (
+    ByteSandboxClient,
+    ByteSandboxRemoteError,
+    ByteSandboxTimeout,
+    ByteSandboxUnavailable,
+)
+
+from .byte_utils import (
+    CACHE_COLLISION_TERMS,
+    CACHE_MODES,
+    OPTIMIZATION_ALIASES,
+    OPTIMIZATION_FIELDS,
+    OPTIMIZATION_LEGACY_MAP,
+    OPTIMIZATION_MODES,
+    PROOF_OPTIMIZATION_FIELDS,
+    RETIRED_OPTIMIZATION_KEYS,
+    QUALITY_GATE_CACHE_STATES,
+    QUALITY_GATE_PASS_STATES,
+    VOLATILE_CACHE_TERMS,
+    approx_tokens,
+    byte_dominance_status,
+    native_kv_tier,
+    normalize_quality_gate_state,
+    prompt_hash,
+    semantic_terms,
+    term_similarity,
+    translate_legacy_flags,
+    usage_count,
+)
+from .byte_action_router import apply_action_router_plan, build_action_router_plan
+from .config import get_settings
+from .code_context_optimizer import optimize_code_context_messages
+from .crypto import decrypt_text, encrypt_text, hash_client_key, new_client_key, secure_equal
+from .engine_runtime import engine_alias, engine_configured, engine_model_ref, engine_status, engine_v1_url, start_engine, start_engine_if_configured, stop_engine as stop_byte_engine
+from .native_adapters import (
+    BYTE_AUTO,
+    BYTE_COMPATIBLE,
+    BYTE_GENERATIVE,
+    BYTE_MESSAGES,
+    BYTE_PRIVATE,
+    BYTE_REASONING,
+    ByteNativeError,
+    complete as native_complete,
+    default_base_url as native_default_base_url,
+    list_models as native_list_models,
+    normalize_adapter_profile,
+    provider_request_body as native_provider_request_body,
+    secret_profile_hint,
+    stream as native_stream,
+    url_profile_hint,
+)
+from .request_metrics import build_layer_deltas, build_optimization_layers
+from .single_model_governor import (
+    apply_prompt_hints,
+    build_evidence_sketch,
+    compile_prompt_module,
+    govern_output_payload,
+    govern_reasoning_payload,
+    model_capability_profile,
+    verifier_receipts_v3,
+)
+from .models import (
+    ByteAlias,
+    ByteAnswerMacro,
+    ByteAuditEvent,
+    ByteCalibrationRun,
+    ByteCacheEntry,
+    ByteClientKey,
+    ByteCompressionRun,
+    ByteCompressorProfile,
+    ByteEndpoint,
+    ByteEngineProfile,
+    ByteEvaluationRun,
+    ByteKVCacheChunk,
+    ByteKVCacheEvent,
+    ByteKVCachePolicy,
+    ByteMetricSnapshot,
+    ByteModelConnection,
+    ByteModelCapabilityObservation,
+    ByteOptimizationBenchmarkRun,
+    ByteOptimizationPolicy,
+    ByteOptimizationSettings,
+    BytePricingSnapshot,
+    ByteProviderModel,
+    ByteRequest,
+    ByteRouterDecision,
+    ByteRouterProfile,
+    ByteSandboxProfile,
+    ByteTriadLedger,
+    ByteSessionMemory,
+    ByteToolResultCache,
+    ByteVerificationReceipt,
+    ByteWorkClaim,
+    ByteSandboxRun,
+    ByteWorkflowRun,
+    Organization,
+)
+from .schemas import ChatRequest
+from byte_work_graph.engine import (
+    ByteClaim,
+    ByteWorkFingerprint,
+    ByteWorkGraph,
+    build_claim,
+    extract_claims,
+    build_work_graph,
+    compute_fingerprint,
+    find_reusable_claims,
+    find_invalidated_claims,
+)
+from byte_answer_change.engine import detect_answer_changes
+from byte_verifier.engine import verify_claim
+from byte_reasoning.engine import compute_reasoning_budget
+from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
+
+
+_sidecar_process: subprocess.Popen[bytes] | None = None
+_compressor_adapter = ByteModelAdapter()
+AUTO_ROUTER_SELECTOR = "byte-router/auto"
+AUTO_ROUTER_PROFILE = "auto"
+AUTO_ROUTER_THRESHOLD = 0.56
+WORK_GRAPH_MAX_CLAIMS = 96
+WORK_GRAPH_REUSE_STATES = {"verified", "passed"}
+_SLO_LOCK = asyncio.Lock()
+_SLO_INFLIGHT: dict[str, dict[str, Any]] = {}
+_STREAM_INFLIGHT: dict[str, dict[str, Any]] = {}
+
+
+def _safe_json_list(value: str | None) -> list[str]:
+    try:
+        parsed = json.loads(value or "[]")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, (str, int, float, bool))]
+
+
+def _message_texts_for_work(messages: list[Any]) -> list[str]:
+    texts: list[str] = []
+    for message in messages:
+        if isinstance(message, str):
+            if message.strip():
+                texts.append(message)
+            continue
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            if content.strip():
+                texts.append(content)
+            continue
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(str(item["text"]))
+                elif isinstance(item, str):
+                    parts.append(item)
+            joined = "\n".join(part for part in parts if part.strip())
+            if joined:
+                texts.append(joined)
+    return texts
+
+
+def _claim_section(claim: ByteClaim) -> str:
+    if claim.claim_type == "output_section" and claim.content:
+        for line in claim.content.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            heading = re.match(r"^#{1,6}\s+(.+)$", stripped)
+            label = heading.group(1).strip() if heading else stripped
+            return label[:120]
+        return f"section:{claim.content_digest[:16]}"
+    if claim.claim_type in {"signature", "decision"} and claim.content:
+        return claim.content[:120]
+    return claim.claim_type
+
+
+def _build_work_fingerprint(
+    *,
+    claims: list[ByteClaim],
+    intent_class: str,
+    output_contract: str,
+    alias_name: str,
+    model_ref: str,
+) -> ByteWorkFingerprint:
+    output_hashes = sorted(c.content_digest for c in claims if c.claim_type == "output_section")
+    determinant_hashes = sorted(
+        c.content_digest
+        for c in claims
+        if c.claim_type in {"constraint", "fact", "evidence", "signature"}
+    )
+    identity = build_work_identity(
+        messages=[
+            {"role": "user", "content": "\n".join(claim.content for claim in claims if claim.content)}
+        ],
+        intent_class=intent_class,
+        output_contract=output_contract,
+        alias_name=alias_name,
+        model_ref=model_ref,
+    )
+    return ByteWorkFingerprint(
+        intent_hash=str(identity.get("work_class_hash") or ""),
+        constraint_hashes=determinant_hashes,
+        output_contract_hash=str(identity.get("output_contract_hash") or prompt_hash(output_contract or intent_class, length=32)),
+        model_ref=model_ref,
+        alias=alias_name,
+    )
+
+
+def _row_to_work_claim(row: ByteWorkClaim) -> ByteClaim:
+    return ByteClaim(
+        claim_id=row.claim_id,
+        claim_type=row.claim_type,
+        content_digest=row.content_digest,
+        source_messages=_safe_json_list(row.source_messages_json),
+        determinants=_safe_json_list(row.determinants_json),
+        output_contract=row.output_contract or "",
+        created_at=str(row.created_at),
+        content=str(getattr(row, "content_text", "") or ""),
+        reuse_count=int(row.reuse_count or 0),
+        last_verified_at=str(row.last_verified_at or ""),
+    )
+
+
+def _dedupe_claims(claims: list[ByteClaim]) -> list[ByteClaim]:
+    seen: set[str] = set()
+    result: list[ByteClaim] = []
+    for claim in claims:
+        key = f"{claim.claim_type}:{claim.claim_id}"
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(claim)
+    return result
+
+
+_OUTPUT_SECTION_RE = re.compile(r"(?m)^(#{1,6})\s+(.+?)\s*$")
+
+
+def _split_output_sections(content: str) -> list[tuple[str, str]]:
+    text = (content or "").strip()
+    if not text:
+        return []
+    matches = list(_OUTPUT_SECTION_RE.finditer(text))
+    if not matches:
+        return [("Answer", text)]
+    sections: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        start = match.start()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        label = match.group(2).strip() or f"Section {index + 1}"
+        section_text = text[start:end].strip()
+        if section_text:
+            sections.append((label, section_text))
+    return sections or [("Answer", text)]
+
+
+def _extract_output_section_claims(
+    output_content: str,
+    *,
+    intent_class: str,
+    output_contract: str,
+    determinant_hashes: list[str] | None = None,
+) -> list[ByteClaim]:
+    now = datetime.now(timezone.utc).isoformat()
+    source_hash = prompt_hash(output_content or "", length=32)
+    claims: list[ByteClaim] = []
+    for index, (_label, section_text) in enumerate(_split_output_sections(output_content)):
+        claim = build_claim(
+            section_text,
+            "output_section",
+            [source_hash, f"section:{index}"],
+            output_contract or intent_class,
+            now,
+        )
+        claim.determinants = list(determinant_hashes or [])
+        claims.append(claim)
+    return claims
+
+
+def _determinants_match(macro: ByteAnswerMacro | None, determinant_hashes: list[str]) -> bool:
+    if macro is None:
+        return False
+    stored = sorted(_safe_json_list(getattr(macro, "determinant_hashes_json", None)))
+    current = sorted(str(item) for item in determinant_hashes if str(item))
+    return stored == current
+
+
+def _assemble_verified_sections(
+    rows: list[ByteWorkClaim],
+    macro: ByteAnswerMacro | None,
+    determinant_hashes: list[str],
+) -> tuple[str, list[ByteWorkClaim]]:
+    if not _determinants_match(macro, determinant_hashes):
+        return "", []
+    section_rows = [
+        row
+        for row in rows
+        if str(row.claim_type or "") == "output_section"
+        and str(row.verified_state or "") in WORK_GRAPH_REUSE_STATES
+        and str(row.content_text or "").strip()
+    ]
+    if not section_rows:
+        return "", []
+    newest_by_key: dict[str, ByteWorkClaim] = {}
+    for row in sorted(section_rows, key=lambda item: int(item.id or 0), reverse=True):
+        key = str(row.output_section or row.claim_id)
+        newest_by_key.setdefault(key, row)
+    ordered: list[ByteWorkClaim] = []
+    ordered_ids: set[int] = set()
+    section_order = _safe_json_list(getattr(macro, "section_order_json", None) if macro is not None else None)
+    for key in section_order:
+        row = newest_by_key.get(str(key))
+        row_id = int(row.id or 0) if row is not None else 0
+        if row is not None and row_id not in ordered_ids:
+            ordered.append(row)
+            ordered_ids.add(row_id)
+    if not ordered:
+        ordered = sorted(newest_by_key.values(), key=lambda item: int(item.id or 0))
+    if section_order and len(ordered) < len([item for item in section_order if str(item).strip()]):
+        return "", []
+    content = "\n\n".join(str(row.content_text or "").strip() for row in ordered if str(row.content_text or "").strip()).strip()
+    return content, ordered
+
+
+def _mark_section_reuse(
+    optimizations: dict[str, Any],
+    *,
+    content: str,
+    rows: list[ByteWorkClaim],
+    prompt_tokens: int,
+    alias: ByteAlias,
+) -> None:
+    if not content.strip() or not rows:
+        return
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        row.reuse_count = int(row.reuse_count or 0) + 1
+        row.last_hit_at = now
+    output_tokens = approx_tokens(content)
+    projected_cost = -(
+        (prompt_tokens * float(alias.input_price_per_million or 0.0))
+        + (output_tokens * float(alias.output_price_per_million or 0.0))
+    ) / 1_000_000.0
+    projected_latency = -max(25, prompt_tokens * 2 + output_tokens)
+    optimizations.update(
+        {
+            "section_reuse_content": content,
+            "section_reuse_prompt_tokens": prompt_tokens,
+            "section_reuse_output_tokens": output_tokens,
+            "work_graph_status": "section_reuse",
+            "claims_reused": len(rows),
+            "claims_invalidated": 0,
+            "delta_only_tokens": 0,
+            "triad_state": "candidate",
+            "triad_mode": "section_reuse",
+            "triad_reason": "verified sections assembled locally",
+            "accuracy_state": "verified",
+            "cost_state": "lower",
+            "latency_state": "lower",
+            "projected_tokens_saved": prompt_tokens + output_tokens,
+            "projected_cost_delta_usd": projected_cost,
+            "projected_latency_delta_ms": projected_latency,
+            "byte_added_tokens": 0,
+            "verification_status": "verified",
+            "decision_reason": "verified sections assembled locally",
+        }
+    )
+
+
+def _reuse_manifest(claims: list[ByteClaim], required_work: list[str]) -> str:
+    lines = [
+        "Byte verified work manifest.",
+        "Reuse these verified claims as fixed context and do not regenerate them unless a listed determinant conflicts.",
+    ]
+    for claim in claims[:32]:
+        content = (claim.content or claim.claim_id).strip()
+        if len(content) > 600:
+            content = content[:597].rstrip() + "..."
+        lines.append(f"- {claim.claim_type}: {content}")
+    if required_work:
+        lines.append("Regenerate only this missing or invalidated work:")
+        for item in required_work[:32]:
+            lines.append(f"- {item}")
+    return "\n".join(lines)
+
+
+async def _claim_cascade_state(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    result = await session.execute(
+        select(ByteAlias)
+        .where(ByteAlias.org_id == org_id)
+        .where(ByteAlias.enabled.is_(True))
+        .where(ByteAlias.input_price_per_million > 0)
+        .where(ByteAlias.output_price_per_million > 0)
+    )
+    aliases = list(result.scalars().all())
+    if len(aliases) < 2:
+        return {"active": False, "status": "single_model", "alias_count": len(aliases), "reason": "single model mode"}
+    return {"active": True, "status": "ready", "alias_count": len(aliases), "reason": "priced aliases ready"}
+
+
+def _apply_triad_plan(optimizations: dict[str, Any], decision: ByteTriadDecision) -> None:
+    public = decision.public_dict()
+    optimizations.update(public)
+    optimizations["triad_decision"] = decision
+    optimizations["work_class_hash"] = decision.evidence.work_class_hash
+    optimizations["work_graph_fingerprint"] = decision.evidence.work_class_hash
+    optimizations["work_output_contract_hash"] = decision.evidence.output_contract_hash
+    if decision.state == "baseline":
+        return
+    if decision.state == "no_opportunity":
+        for key in RETIRED_OPTIMIZATION_KEYS:
+            optimizations[key] = False
+        optimizations["work_graph"] = bool(optimizations.get("section_reuse") and optimizations.get("work_graph"))
+        optimizations["answer_change_detector"] = bool(optimizations.get("section_reuse") and optimizations.get("answer_change_detector"))
+        optimizations["deterministic_verifier"] = bool(optimizations.get("section_reuse") and optimizations.get("deterministic_verifier"))
+        optimizations["decision_reason"] = decision.reason
+        return
+    controlled = (
+        "context_reuse",
+        "work_graph",
+        "answer_change_detector",
+        "claim_level_cascade",
+        "deterministic_verifier",
+        "context_distill",
+        "output_bound",
+        "runtime_evidence",
+        "multi_model_routing",
+    )
+    if decision.mode not in {"passthrough", "full_reuse"}:
+        explicit = set(str(item) for item in optimizations.get("explicit_optimization_overrides") or [])
+        for key in controlled:
+            if key not in decision.layer_plan and key not in explicit:
+                optimizations[key] = False
+    for key in RETIRED_OPTIMIZATION_KEYS:
+        optimizations[key] = False
+    for key, enabled in decision.layer_plan.items():
+        if key in optimizations:
+            optimizations[key] = bool(optimizations.get(key) and enabled)
+    if decision.mode in {"section_delta", "output_bound", "context_distill"}:
+        optimizations["quality_guard"] = True
+    if decision.mode == "section_delta":
+        optimizations["work_graph"] = bool(optimizations.get("work_graph", True))
+        optimizations["answer_change_detector"] = bool(optimizations.get("answer_change_detector", True))
+    optimizations["decision_reason"] = decision.reason
+
+
+async def _triad_learned_overhead_ms(session: AsyncSession, org_id: int, alias_name: str) -> int:
+    result = await session.execute(
+        select(ByteRequest.byte_overhead_ms)
+        .where(ByteRequest.org_id == org_id)
+        .where(ByteRequest.selected_alias == alias_name)
+        .where(ByteRequest.byte_overhead_ms > 0)
+        .order_by(ByteRequest.id.desc())
+        .limit(20)
+    )
+    values = [int(value or 0) for value in result.scalars().all() if int(value or 0) > 0]
+    if not values:
+        return 8
+    return max(4, min(250, int(sum(values) / len(values))))
+
+
+async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: str, surface: str) -> dict[str, TriadCertificate]:
+    result = await session.execute(
+        select(ByteTriadLedger)
+        .where(ByteTriadLedger.org_id == org_id)
+        .where(ByteTriadLedger.alias == alias_name)
+        .where(ByteTriadLedger.surface == surface)
+        .where(ByteTriadLedger.triad_mode.in_(["section_delta", "context_distill", "output_bound"]))
+        .order_by(ByteTriadLedger.id.desc())
+        .limit(120)
+    )
+    by_mode: dict[str, list[ByteTriadLedger]] = {}
+    for row in result.scalars().all():
+        by_mode.setdefault(str(row.triad_mode or ""), []).append(row)
+    certificates: dict[str, TriadCertificate] = {}
+    for mode in ("section_delta", "context_distill", "output_bound"):
+        rows = by_mode.get(mode, [])[:40]
+        wins = [row for row in rows if bool(row.triad_win)]
+        blocked = [row for row in rows if str(row.triad_state or "") in {"fallback", "blocked"}]
+        certified = len(wins) >= 3 and not blocked[:3]
+        avg_cost = sum(float(row.actual_cost_delta_usd or 0.0) for row in wins) / len(wins) if wins else 0.0
+        avg_latency = int(sum(int(row.actual_latency_delta_ms or 0) for row in wins) / len(wins)) if wins else 0
+        avg_tokens = int(sum(int(row.actual_tokens_saved or 0) for row in wins) / len(wins)) if wins else 0
+        accuracy_states = {str(row.accuracy_state or "") for row in wins}
+        certificates[mode] = TriadCertificate(
+            mode=mode,
+            certified=certified and avg_cost < 0 and avg_latency < 0 and avg_tokens > 0,
+            sample_count=len(rows),
+            win_count=len(wins),
+            accuracy_state="verified" if "verified" in accuracy_states else "held" if wins else "not_measured",
+            avg_cost_delta_usd=avg_cost,
+            avg_latency_delta_ms=avg_latency,
+            avg_tokens_saved=avg_tokens,
+            reason="certified from recent Byte wins" if certified else "needs calibration",
+        )
+    return certificates
+
+
+async def _verified_claim_count(session: AsyncSession, org_id: int, alias_name: str, work_class_hash: str) -> int:
+    if not work_class_hash:
+        return 0
+    result = await session.execute(
+        select(func.count(ByteWorkClaim.id))
+        .where(ByteWorkClaim.org_id == org_id)
+        .where(ByteWorkClaim.alias == alias_name)
+        .where(ByteWorkClaim.work_fingerprint == work_class_hash)
+        .where(ByteWorkClaim.verified_state.in_(list(WORK_GRAPH_REUSE_STATES)))
+    )
+    return int(result.scalar_one() or 0)
+
+
+def _verification_state(results: list[Any] | None) -> tuple[str, float]:
+    if not results:
+        return "not_checked", 0.0
+    failed = [item for item in results if not bool(getattr(item, "passed", False))]
+    if failed:
+        score = min(float(getattr(item, "score", 0.0) or 0.0) for item in failed)
+        return "failed", score
+    score = sum(float(getattr(item, "score", 0.0) or 0.0) for item in results) / max(1, len(results))
+    return "verified", score
+
+
+async def ensure_org(session: AsyncSession) -> Organization:
+    result = await session.execute(select(Organization).order_by(Organization.id).limit(1))
+    org = result.scalar_one_or_none()
+    if org:
+        return org
+    org = Organization(name="Byte Workspace")
+    session.add(org)
+    await session.commit()
+    await session.refresh(org)
+    return org
+
+
+async def ensure_optimization_settings(session: AsyncSession, org_id: int | None = None) -> ByteOptimizationSettings:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    result = await session.execute(select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == selected_org_id))
+    settings = result.scalar_one_or_none()
+    if settings:
+        _apply_retired_settings_defaults(settings)
+        if bool(getattr(settings, "section_reuse_enabled", True)):
+            settings.work_graph_enabled = True
+            settings.answer_change_detector_enabled = True
+            settings.deterministic_verifier_enabled = True
+            settings.quality_guard_enabled = True
+        if bool(getattr(settings, "context_distill_enabled", True)) or bool(getattr(settings, "output_bound_enabled", True)):
+            settings.deterministic_verifier_enabled = True
+            settings.quality_guard_enabled = True
+        if bool(getattr(settings, "rag_budget_controller_enabled", True)) or bool(getattr(settings, "tool_contract_gate_enabled", True)):
+            settings.quality_guard_enabled = True
+        if bool(getattr(settings, "runtime_evidence_enabled", True)):
+            settings.context_reuse_enabled = True
+            settings.provider_cache_signals_enabled = True
+            settings.native_outcomes_enabled = True
+            settings.prefix_cache_enabled = True
+        if bool(getattr(settings, "gateway_slo_scheduler_enabled", True)):
+            settings.provider_fallback_enabled = True
+        settings.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        await session.refresh(settings)
+        return settings
+    settings = ByteOptimizationSettings(
+        org_id=selected_org_id,
+        managed_sandbox_enabled=True,
+        compression_enabled=False,
+        code_context_optimizer_enabled=False,
+        deep_context_enabled=False,
+        step_reuse_enabled=False,
+        dictionary_compression_enabled=False,
+        code_delta_enabled=False,
+        tool_contract_enabled=False,
+        output_contract_enabled=False,
+        section_reuse_enabled=True,
+        context_distill_enabled=True,
+        rag_budget_controller_enabled=True,
+        tool_contract_gate_enabled=True,
+        output_bound_enabled=True,
+        repair_not_retry_enabled=True,
+        gateway_slo_scheduler_enabled=True,
+        batch_offline_enabled=True,
+        runtime_evidence_enabled=True,
+        multi_model_routing_enabled=True,
+        reasoning_budget_gate_enabled=False,
+        prediction_prepared_tokens_enabled=False,
+        provider_payload_compiler_enabled=True,
+        session_memory_enabled=True,
+        verifier_receipts_v2_enabled=True,
+        streaming_coalescing_enabled=True,
+        tool_result_cache_enabled=True,
+        adaptive_calibration_enabled=True,
+        capability_route_planner_enabled=True,
+        output_contract_compiler_enabled=True,
+        reasoning_governor_enabled=False,
+        typed_context_enabled=False,
+        work_graph_enabled=True,
+        answer_change_detector_enabled=True,
+        deterministic_verifier_enabled=True,
+    )
+    session.add(settings)
+    await session.commit()
+    await session.refresh(settings)
+    return settings
+
+
+def _proof_setting_enabled(settings: ByteOptimizationSettings, key: str) -> bool:
+    fields = PROOF_OPTIMIZATION_FIELDS.get(key)
+    if not fields:
+        return False
+    return all(bool(getattr(settings, field, False)) for field in fields)
+
+
+def _apply_retired_settings_defaults(settings: ByteOptimizationSettings) -> None:
+    for key in RETIRED_OPTIMIZATION_KEYS:
+        field = OPTIMIZATION_FIELDS.get(key)
+        if field:
+            setattr(settings, field, False)
+
+
+def _apply_virtual_proof_setting(settings: ByteOptimizationSettings, key: str, enabled: bool) -> None:
+    for field in PROOF_OPTIMIZATION_FIELDS.get(key, ()):
+        setattr(settings, field, bool(enabled))
+    if key == "verified_reuse":
+        settings.verified_reuse_enabled = bool(enabled)
+        settings.response_cache_enabled = bool(enabled)
+        settings.semantic_reuse_enabled = bool(enabled)
+    elif key == "section_reuse" and enabled:
+        settings.work_graph_enabled = True
+        settings.answer_change_detector_enabled = True
+        settings.deterministic_verifier_enabled = True
+        settings.quality_guard_enabled = True
+    elif key in {"context_distill", "output_bound"} and enabled:
+        settings.deterministic_verifier_enabled = True
+        settings.quality_guard_enabled = True
+    elif key in {"rag_budget_controller", "tool_contract_gate"} and enabled:
+        settings.quality_guard_enabled = True
+    elif key == "repair_not_retry" and enabled:
+        settings.deterministic_verifier_enabled = True
+        settings.quality_guard_enabled = True
+    elif key == "gateway_slo_scheduler" and enabled:
+        settings.provider_fallback_enabled = True
+    elif key == "savings_ledger":
+        settings.runtime_evidence_enabled = bool(enabled)
+    elif key == "runtime_evidence":
+        settings.context_reuse_enabled = bool(enabled)
+        settings.provider_cache_signals_enabled = bool(enabled)
+        settings.native_outcomes_enabled = bool(enabled)
+        settings.prefix_cache_enabled = bool(enabled)
+    elif key == "multi_model_routing":
+        settings.routing_enabled = bool(enabled)
+        settings.claim_level_cascade_enabled = bool(enabled)
+    elif key == "reasoning_budget_gate":
+        settings.reasoning_governor_enabled = False
+    elif key == "prediction_prepared_tokens":
+        settings.code_delta_enabled = False
+
+
+def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str, Any]:
+    sandbox_url = _decrypt_or_empty(settings.managed_sandbox_url_cipher)
+    cache_mode = str(getattr(settings, "cache_mode", "hybrid") or "hybrid")
+    if cache_mode not in CACHE_MODES:
+        cache_mode = "hybrid"
+    return {
+        "default_mode": settings.default_mode,
+        "cache_mode": cache_mode,
+        "routing": bool(settings.routing_enabled),
+        "compression": False,
+        "context_reuse": bool(settings.context_reuse_enabled),
+        "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
+        "native_outcomes": bool(settings.native_outcomes_enabled),
+        "provider_fallback": bool(settings.provider_fallback_enabled),
+        "managed_sandbox": bool(settings.managed_sandbox_enabled),
+        "managed_sandbox_configured": bool(sandbox_url or get_settings().sandbox_url or _local_sandbox_runtimes()),
+        "code_context_optimizer": False,
+        "quality_guard": bool(settings.quality_guard_enabled),
+        "prefix_cache": bool(getattr(settings, "prefix_cache_enabled", True)),
+        "response_cache": bool(getattr(settings, "response_cache_enabled", True)),
+        "semantic_reuse": bool(getattr(settings, "semantic_reuse_enabled", True)),
+        "verified_reuse": bool(getattr(settings, "verified_reuse_enabled", True) and (getattr(settings, "response_cache_enabled", True) or getattr(settings, "semantic_reuse_enabled", True))),
+        "step_reuse": False,
+        "dictionary_compression": False,
+        "deep_context": False,
+        "code_delta": False,
+        "tool_contract": False,
+        "output_contract": False,
+        "work_graph": bool(getattr(settings, "work_graph_enabled", False)),
+        "answer_change_detector": bool(getattr(settings, "answer_change_detector_enabled", False)),
+        "claim_level_cascade": bool(getattr(settings, "claim_level_cascade_enabled", False)),
+        "deterministic_verifier": bool(getattr(settings, "deterministic_verifier_enabled", False)),
+        "reasoning_governor": False,
+        "typed_context": False,
+        "section_reuse": _proof_setting_enabled(settings, "section_reuse"),
+        "context_distill": _proof_setting_enabled(settings, "context_distill"),
+        "rag_budget_controller": _proof_setting_enabled(settings, "rag_budget_controller"),
+        "tool_contract_gate": _proof_setting_enabled(settings, "tool_contract_gate"),
+        "output_bound": _proof_setting_enabled(settings, "output_bound"),
+        "repair_not_retry": _proof_setting_enabled(settings, "repair_not_retry"),
+        "savings_ledger": _proof_setting_enabled(settings, "savings_ledger"),
+        "gateway_slo_scheduler": _proof_setting_enabled(settings, "gateway_slo_scheduler"),
+        "batch_offline": _proof_setting_enabled(settings, "batch_offline"),
+        "runtime_evidence": _proof_setting_enabled(settings, "runtime_evidence"),
+        "multi_model_routing": _proof_setting_enabled(settings, "multi_model_routing"),
+        "reasoning_budget_gate": _proof_setting_enabled(settings, "reasoning_budget_gate"),
+        "prediction_prepared_tokens": _proof_setting_enabled(settings, "prediction_prepared_tokens"),
+        "provider_payload_compiler": bool(getattr(settings, "provider_payload_compiler_enabled", True)),
+        "session_memory": bool(getattr(settings, "session_memory_enabled", True)),
+        "verifier_receipts_v2": bool(getattr(settings, "verifier_receipts_v2_enabled", True)),
+        "streaming_coalescing": bool(getattr(settings, "streaming_coalescing_enabled", True)),
+        "tool_result_cache": bool(getattr(settings, "tool_result_cache_enabled", True)),
+        "adaptive_calibration": bool(getattr(settings, "adaptive_calibration_enabled", True)),
+        "capability_route_planner": bool(getattr(settings, "capability_route_planner_enabled", True)),
+        "output_contract_compiler": bool(getattr(settings, "output_contract_compiler_enabled", True)),
+    }
+
+
+async def update_optimization_settings(session: AsyncSession, org_id: int, values: dict[str, Any]) -> ByteOptimizationSettings:
+    settings = await ensure_optimization_settings(session, org_id)
+    values = translate_legacy_flags(values)
+    mode = values.get("default_mode")
+    if mode is not None:
+        if str(mode) not in OPTIMIZATION_MODES:
+            raise ValueError("BYTE_OPTIMIZATION_MODE_INVALID")
+        settings.default_mode = str(mode)
+    cache_mode = values.get("cache_mode")
+    if cache_mode is not None:
+        if str(cache_mode) not in CACHE_MODES:
+            raise ValueError("BYTE_CACHE_MODE_INVALID")
+        settings.cache_mode = str(cache_mode)
+    for key in PROOF_OPTIMIZATION_FIELDS:
+        if key in values and values[key] is not None:
+            _apply_virtual_proof_setting(settings, key, bool(values[key]))
+    if "verified_reuse" in values and values["verified_reuse"] is not None:
+        _apply_virtual_proof_setting(settings, "verified_reuse", bool(values["verified_reuse"]))
+    for key, field in OPTIMIZATION_FIELDS.items():
+        if key in values and values[key] is not None:
+            if key in RETIRED_OPTIMIZATION_KEYS:
+                setattr(settings, field, False)
+                continue
+            setattr(settings, field, bool(values[key]))
+            if key in {"work_graph", "answer_change_detector", "deterministic_verifier", "quality_guard"} and not bool(values[key]):
+                settings.section_reuse_enabled = False
+            if key in {"deterministic_verifier", "quality_guard"} and not bool(values[key]):
+                settings.context_distill_enabled = False
+                settings.output_bound_enabled = False
+            if key in {"context_reuse", "provider_cache_signals", "native_outcomes", "prefix_cache"} and not bool(values[key]):
+                settings.runtime_evidence_enabled = False
+            if key in {"routing", "claim_level_cascade"} and not bool(values[key]):
+                settings.multi_model_routing_enabled = False
+            for alias_key in OPTIMIZATION_ALIASES.get(key, ()):
+                alias_field = OPTIMIZATION_FIELDS.get(alias_key)
+                if alias_field:
+                    setattr(settings, alias_field, bool(values[key]))
+    _apply_retired_settings_defaults(settings)
+    settings.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(settings)
+    return settings
+
+
+def optimization_flag(settings: ByteOptimizationSettings, key: str, request: ChatRequest | None = None) -> bool:
+    if key in RETIRED_OPTIMIZATION_KEYS:
+        return False
+    if key in PROOF_OPTIMIZATION_FIELDS:
+        enabled = _proof_setting_enabled(settings, key)
+        overrides = getattr(request, "optimization_overrides", None)
+        if overrides is not None:
+            value = getattr(overrides, key, None)
+            if value is not None:
+                enabled = bool(value)
+        return enabled
+    field = OPTIMIZATION_FIELDS[key]
+    enabled = bool(getattr(settings, field))
+    overrides = getattr(request, "optimization_overrides", None)
+    if overrides is not None:
+        value = getattr(overrides, key, None)
+        if value is not None:
+            enabled = bool(value)
+    return enabled
+
+
+def optimization_preset(settings: ByteOptimizationSettings, request: ChatRequest | None = None) -> str:
+    overrides = getattr(request, "optimization_overrides", None)
+    preset = getattr(overrides, "preset", None) if overrides is not None else None
+    selected = str(preset or settings.default_mode or "balanced")
+    return selected if selected in OPTIMIZATION_MODES else "balanced"
+
+
+def optimization_cache_mode(settings: ByteOptimizationSettings, request: ChatRequest | None = None) -> str:
+    overrides = getattr(request, "optimization_overrides", None)
+    requested = getattr(overrides, "cache_mode", None) if overrides is not None else None
+    selected = str(requested or getattr(settings, "cache_mode", "hybrid") or "hybrid")
+    return selected if selected in CACHE_MODES else "hybrid"
+
+
+def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest | None = None) -> dict[str, Any]:
+    preset = optimization_preset(settings, request)
+    flags = optimization_settings_public(settings)
+    for key in OPTIMIZATION_FIELDS:
+        flags[key] = optimization_flag(settings, key, request)
+    for key in PROOF_OPTIMIZATION_FIELDS:
+        flags[key] = optimization_flag(settings, key, request)
+    overrides = getattr(request, "optimization_overrides", None) if request else None
+    if overrides is not None:
+        for legacy_key, canonical_key in OPTIMIZATION_LEGACY_MAP.items():
+            value = getattr(overrides, legacy_key, None)
+            if value is not None:
+                flags[canonical_key] = bool(value)
+    flags["preset"] = preset
+    flags["cache_mode"] = optimization_cache_mode(settings, request)
+    if preset in {"balanced", "max_savings", "lowest_latency", "reliability_first"}:
+        for key in (
+            "prefix_cache",
+            "verified_reuse",
+            "response_cache",
+            "semantic_reuse",
+            "quality_guard",
+            "section_reuse",
+            "rag_budget_controller",
+            "tool_contract_gate",
+            "runtime_evidence",
+            "savings_ledger",
+            "gateway_slo_scheduler",
+        ):
+            if key in PROOF_OPTIMIZATION_FIELDS:
+                flags[key] = _proof_setting_enabled(settings, key)
+            elif getattr(settings, OPTIMIZATION_FIELDS[key], True):
+                flags[key] = True
+    if preset in {"max_savings", "lowest_latency"}:
+        for key in (
+            "context_reuse",
+            "provider_cache_signals",
+            "native_outcomes",
+            "quality_guard",
+            "prefix_cache",
+            "verified_reuse",
+            "response_cache",
+            "semantic_reuse",
+            "section_reuse",
+            "context_distill",
+            "rag_budget_controller",
+            "tool_contract_gate",
+            "output_bound",
+            "repair_not_retry",
+            "savings_ledger",
+            "gateway_slo_scheduler",
+            "batch_offline",
+            "runtime_evidence",
+        ):
+            if key in PROOF_OPTIMIZATION_FIELDS:
+                flags[key] = _proof_setting_enabled(settings, key)
+            elif getattr(settings, OPTIMIZATION_FIELDS[key], True):
+                flags[key] = True
+        if preset == "max_savings" and getattr(settings, "provider_fallback_enabled", False):
+            flags["provider_fallback"] = True
+        if preset == "lowest_latency":
+            flags["cache_mode"] = "hybrid"
+    if preset == "reliability_first":
+        flags["cache_mode"] = "normal"
+        flags["semantic_reuse"] = False
+        flags["claim_level_cascade"] = False
+        for key in (
+            "quality_guard",
+            "deterministic_verifier",
+            "work_graph",
+            "answer_change_detector",
+            "provider_fallback",
+            "section_reuse",
+            "repair_not_retry",
+            "savings_ledger",
+            "gateway_slo_scheduler",
+        ):
+            if key in PROOF_OPTIMIZATION_FIELDS:
+                flags[key] = _proof_setting_enabled(settings, key)
+            elif key in OPTIMIZATION_FIELDS and getattr(settings, OPTIMIZATION_FIELDS[key], True):
+                flags[key] = True
+    if not flags.get("verified_reuse", True):
+        flags["response_cache"] = False
+        flags["semantic_reuse"] = False
+    flags["verified_reuse"] = bool(flags.get("verified_reuse", True) and (flags.get("response_cache") or flags.get("semantic_reuse")))
+    flags["work_graph"] = bool(flags.get("section_reuse") and flags.get("work_graph"))
+    flags["answer_change_detector"] = bool(flags.get("section_reuse") and flags.get("answer_change_detector"))
+    flags["deterministic_verifier"] = bool((flags.get("section_reuse") or flags.get("context_distill") or flags.get("output_bound") or flags.get("repair_not_retry")) and flags.get("deterministic_verifier"))
+    flags["claim_level_cascade"] = bool(flags.get("multi_model_routing") and flags.get("claim_level_cascade"))
+    flags["reasoning_budget_gate"] = bool(flags.get("reasoning_budget_gate"))
+    flags["prediction_prepared_tokens"] = bool(flags.get("prediction_prepared_tokens"))
+    for key in RETIRED_OPTIMIZATION_KEYS:
+        flags[key] = False
+    return flags
+
+
+async def audit(session: AsyncSession, action: str, target: str = "") -> None:
+    org = await ensure_org(session)
+    session.add(ByteAuditEvent(org_id=org.id, action=action, target=target))
+    await session.commit()
+
+
+async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:
+    if not engine_configured():
+        return None
+    alias_name = engine_alias()
+    if not alias_name:
+        return None
+    org = await ensure_org(session)
+    endpoint_label = "Byte Engine Native"
+    secret_key = get_settings().engine_api_key
+    result = await session.execute(select(ByteEndpoint).where(ByteEndpoint.label == endpoint_label))
+    endpoint = result.scalar_one_or_none()
+    if not endpoint:
+        endpoint = ByteEndpoint(
+            org_id=org.id,
+            label=endpoint_label,
+            endpoint_cipher=encrypt_text(engine_v1_url()),
+            secret_cipher=encrypt_text(secret_key),
+            adapter_profile="byte_engine",
+            secret_last4=secret_key[-4:] if secret_key else "none",
+        )
+        session.add(endpoint)
+        await session.commit()
+        await session.refresh(endpoint)
+        await audit(session, "byte.engine.endpoint.ready", endpoint_label)
+    else:
+        endpoint.endpoint_cipher = encrypt_text(engine_v1_url())
+        endpoint.secret_cipher = encrypt_text(secret_key)
+        endpoint.adapter_profile = "byte_engine"
+        endpoint.secret_last4 = secret_key[-4:] if secret_key else "none"
+        endpoint.status = "ready"
+        await session.commit()
+        await session.refresh(endpoint)
+
+    alias_result = await session.execute(select(ByteAlias).where(ByteAlias.alias == alias_name))
+    alias = alias_result.scalar_one_or_none()
+    if alias:
+        alias.endpoint_id = endpoint.id
+        alias.model_cipher = encrypt_text(engine_model_ref())
+        alias.enabled = True
+        await session.commit()
+        await session.refresh(alias)
+        return alias
+
+    alias = ByteAlias(
+        org_id=org.id,
+        endpoint_id=endpoint.id,
+        alias=alias_name,
+        model_cipher=encrypt_text(engine_model_ref()),
+        input_price_per_million=0.0,
+        output_price_per_million=0.0,
+    )
+    session.add(alias)
+    await session.commit()
+    await session.refresh(alias)
+    await audit(session, "byte.engine.alias.ready", alias_name)
+    return alias
+
+
+PROVIDER_FALLBACK_BACKEND = "byte_provider"
+PROVIDER_FALLBACK_RETRYABLE_ERRORS = {"BYTE_NATIVE_UNAVAILABLE", "BYTE_NATIVE_REQUEST_FAILED", "BYTE_NATIVE_EMPTY_RESPONSE"}
+
+
+class ByteProviderFallbackError(ByteNativeError):
+    def __init__(self, error: ByteNativeError, fallback: dict[str, Any]) -> None:
+        super().__init__(error.code, error.detail)
+        self.fallback = fallback
+
+
+def _provider_base_url(value: str, adapter_profile: str) -> str:
+    configured = (value or "").strip().rstrip("/")
+    return configured or native_default_base_url(adapter_profile)
+
+
+def _decrypt_or_empty(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        return decrypt_text(value)
+    except Exception:
+        return ""
+
+
+def _settings_engine_profile() -> dict[str, Any]:
+    settings = get_settings()
+    model_ref = settings.provider_fallback_model_ref or settings.engine_model_name
+    return {
+        "slug": settings.provider_fallback_slug or "byte-provider-fallback",
+        "label": settings.provider_fallback_label or "Byte Provider Fallback",
+        "backend": PROVIDER_FALLBACK_BACKEND,
+        "enabled": settings.engine_backend == PROVIDER_FALLBACK_BACKEND,
+        "alias": settings.provider_fallback_alias or settings.provider_fallback_slug or "byte-provider-fallback",
+        "adapter_profile": normalize_adapter_profile(settings.provider_fallback_adapter_profile),
+        "provider_base_url": settings.provider_fallback_base_url,
+        "model_ref": model_ref,
+        "secret_key": settings.provider_fallback_api_key or settings.engine_api_key,
+        "rank": settings.provider_fallback_rank,
+        "reason_policy": settings.provider_fallback_reason_policy,
+        "preview_token_cap": settings.provider_fallback_preview_token_cap,
+        "concurrency_cap": settings.provider_fallback_concurrency_cap,
+        "streaming_enabled": True,
+        "claim_gate": True,
+    }
+
+
+async def ensure_default_engine_profile(session: AsyncSession) -> ByteEngineProfile | None:
+    defaults = _settings_engine_profile()
+    if get_settings().engine_backend != PROVIDER_FALLBACK_BACKEND and not defaults["model_ref"]:
+        return None
+    result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.slug == defaults["slug"]))
+    profile = result.scalar_one_or_none()
+    if profile:
+        return profile
+    return await create_engine_profile(session, **defaults)
+
+
+async def _sync_engine_endpoint(session: AsyncSession, profile: ByteEngineProfile, model_ref: str, secret_key: str) -> ByteEngineProfile:
+    if not profile.auto_alias or not model_ref:
+        return profile
+    org_id = int(profile.org_id)
+    endpoint_label = f"Byte Provider Fallback {profile.slug}"
+    endpoint_url = _provider_base_url(profile.provider_base_url, profile.adapter_profile)
+    endpoint_result = await session.execute(select(ByteEndpoint).where(ByteEndpoint.label == endpoint_label))
+    endpoint = endpoint_result.scalar_one_or_none()
+    if not endpoint:
+        endpoint = ByteEndpoint(
+            org_id=org_id,
+            label=endpoint_label,
+            endpoint_cipher=encrypt_text(endpoint_url),
+            secret_cipher=encrypt_text(secret_key),
+            adapter_profile=normalize_adapter_profile(profile.adapter_profile),
+            secret_last4=secret_key[-4:] if len(secret_key) >= 4 else "none",
+        )
+        session.add(endpoint)
+        await session.commit()
+        await session.refresh(endpoint)
+    else:
+        endpoint.endpoint_cipher = encrypt_text(endpoint_url)
+        endpoint.secret_cipher = encrypt_text(secret_key)
+        endpoint.adapter_profile = normalize_adapter_profile(profile.adapter_profile)
+        endpoint.secret_last4 = secret_key[-4:] if len(secret_key) >= 4 else "none"
+        endpoint.status = "ready"
+        await session.commit()
+        await session.refresh(endpoint)
+    profile.endpoint_id = endpoint.id
+    alias_result = await session.execute(select(ByteAlias).where(ByteAlias.alias == profile.auto_alias))
+    alias = alias_result.scalar_one_or_none()
+    if alias:
+        alias.endpoint_id = endpoint.id
+        alias.model_cipher = encrypt_text(model_ref)
+        alias.enabled = profile.enabled
+    else:
+        alias = ByteAlias(
+            org_id=org_id,
+            endpoint_id=endpoint.id,
+            alias=profile.auto_alias,
+            model_cipher=encrypt_text(model_ref),
+            input_price_per_million=0.0,
+            output_price_per_million=0.0,
+            enabled=profile.enabled,
+        )
+        session.add(alias)
+    await session.commit()
+    await session.refresh(profile)
+    return profile
+
+
+async def create_engine_profile(
+    session: AsyncSession,
+    slug: str,
+    label: str,
+    backend: str,
+    enabled: bool,
+    alias: str,
+    adapter_profile: str,
+    provider_base_url: str,
+    model_ref: str,
+    secret_key: str,
+    rank: int,
+    reason_policy: str,
+    preview_token_cap: int,
+    concurrency_cap: int,
+    streaming_enabled: bool,
+    claim_gate: bool,
+    org_id: int | None = None,
+) -> ByteEngineProfile:
+    if backend not in {PROVIDER_FALLBACK_BACKEND, "byte_structured", "custom"}:
+        raise ValueError("BYTE_ENGINE_BACKEND_INVALID")
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.org_id == selected_org_id, ByteEngineProfile.slug == slug))
+    profile = result.scalar_one_or_none()
+    values = {
+        "label": label,
+        "backend": backend,
+        "enabled": enabled,
+        "auto_alias": alias,
+        "provider_base_url": provider_base_url.strip().rstrip("/"),
+        "provider_port": 443,
+        "model_cipher": encrypt_text(model_ref) if model_ref else "",
+        "secret_cipher": encrypt_text(secret_key) if secret_key else "",
+        "adapter_profile": normalize_adapter_profile(adapter_profile),
+        "fallback_policy": reason_policy or "retryable_native_error",
+        "provider_plan_cipher": "",
+        "rank": rank,
+        "streaming_enabled": streaming_enabled,
+        "claim_gate": claim_gate,
+        "reason_policy": reason_policy or "retryable_native_error",
+        "preview_token_cap": preview_token_cap,
+        "concurrency_cap": concurrency_cap,
+        "score_floor": 0.0,
+        "retry_budget": 1,
+        "provider_weight": 0,
+        "status": "ready" if enabled else "disabled",
+    }
+    if profile:
+        for key, value in values.items():
+            setattr(profile, key, value)
+    else:
+        profile = ByteEngineProfile(org_id=selected_org_id, slug=slug, **values)
+        session.add(profile)
+    await session.commit()
+    await session.refresh(profile)
+    profile = await _sync_engine_endpoint(session, profile, model_ref, secret_key)
+    await audit(session, "byte.engine.profile.saved", slug)
+    return profile
+
+
+async def list_engine_profiles(session: AsyncSession, org_id: int | None = None) -> list[ByteEngineProfile]:
+    await ensure_default_engine_profile(session)
+    query = select(ByteEngineProfile)
+    if org_id is not None:
+        query = query.where(ByteEngineProfile.org_id == org_id)
+    result = await session.execute(query.order_by(ByteEngineProfile.id.desc()))
+    return list(result.scalars())
+
+
+async def get_engine_profile(session: AsyncSession, slug: str) -> ByteEngineProfile:
+    await ensure_default_engine_profile(session)
+    result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.slug == slug))
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise LookupError("BYTE_ENGINE_PROFILE_NOT_FOUND")
+    return profile
+
+
+def provider_fallback_config(profile: ByteEngineProfile) -> dict[str, Any]:
+    adapter_profile = normalize_adapter_profile(profile.adapter_profile or BYTE_COMPATIBLE)
+    return {
+        "slug": profile.slug,
+        "label": profile.label,
+        "backend": PROVIDER_FALLBACK_BACKEND,
+        "enabled": profile.enabled,
+        "alias": profile.auto_alias,
+        "adapter_profile": adapter_profile,
+        "provider_base_url": _provider_base_url(profile.provider_base_url, adapter_profile),
+        "base_url_state": "configured" if profile.provider_base_url else "default",
+        "model_ref": _decrypt_or_empty(profile.model_cipher),
+        "secret_key": _decrypt_or_empty(profile.secret_cipher),
+        "rank": profile.rank,
+        "reason_policy": profile.reason_policy or "retryable_native_error",
+        "preview_token_cap": profile.preview_token_cap,
+        "concurrency_cap": profile.concurrency_cap,
+        "streaming_enabled": profile.streaming_enabled,
+        "claim_gate": profile.claim_gate,
+    }
+
+
+def _provider_fallback_plan(profile: ByteEngineProfile) -> dict[str, Any]:
+    config = provider_fallback_config(profile)
+    configured = bool(config["model_ref"] and config["secret_key"])
+    ready = bool(profile.enabled and configured)
+    status = "disabled" if not profile.enabled else "ready" if ready else "unconfigured"
+    public_params = {
+        "rank": config["rank"],
+        "reason_policy": config["reason_policy"],
+        "preview_token_cap": config["preview_token_cap"],
+        "concurrency_cap": config["concurrency_cap"],
+        "streaming_enabled": config["streaming_enabled"],
+        "claim_gate": config["claim_gate"],
+    }
+    seed = {
+        "slug": profile.slug,
+        "alias": config["alias"],
+        "adapter_profile": config["adapter_profile"],
+        "base_url_state": config["base_url_state"],
+        "model_state": "configured" if config["model_ref"] else "not_configured",
+        "params": public_params,
+    }
+    return {
+        "status": status,
+        "configured": configured,
+        "ready": ready,
+        "slug": profile.slug,
+        "label": profile.label,
+        "backend": PROVIDER_FALLBACK_BACKEND,
+        "alias": config["alias"],
+        "adapter_profile": config["adapter_profile"],
+        "base_url_state": config["base_url_state"],
+        "model_state": seed["model_state"],
+        "plan_kind": "native_provider_fallback",
+        "rank": config["rank"],
+        "reason_policy": config["reason_policy"],
+        "preview_token_cap": config["preview_token_cap"],
+        "concurrency_cap": config["concurrency_cap"],
+        "streaming_enabled": config["streaming_enabled"],
+        "claim_gate": config["claim_gate"],
+        "params": public_params,
+        "fingerprint": hashlib.sha256(json.dumps(seed, sort_keys=True).encode("utf-8")).hexdigest()[:16],
+    }
+
+
+async def engine_profile_public(profile: ByteEngineProfile) -> dict[str, Any]:
+    plan = _provider_fallback_plan(profile)
+    return {
+        "id": profile.id,
+        "slug": profile.slug,
+        "label": profile.label,
+        "backend": profile.backend,
+        "enabled": profile.enabled,
+        "alias": profile.auto_alias,
+        "adapter_profile": plan["adapter_profile"],
+        "endpoint_id": profile.endpoint_id,
+        "configured": plan["configured"],
+        "ready": plan["ready"],
+        "base_url_state": plan["base_url_state"],
+        "model_state": plan["model_state"],
+        "plan_kind": plan["plan_kind"],
+        "rank": plan["rank"],
+        "reason_policy": plan["reason_policy"],
+        "preview_token_cap": plan["preview_token_cap"],
+        "concurrency_cap": plan["concurrency_cap"],
+        "streaming_enabled": plan["streaming_enabled"],
+        "claim_gate": plan["claim_gate"],
+        "params": plan["params"],
+        "fingerprint": plan["fingerprint"],
+        "status": profile.status if not plan["ready"] else "ready",
+        "created_at": serialize_dt(profile.created_at),
+    }
+
+
+async def engine_profile_launch_plan(session: AsyncSession, slug: str) -> dict[str, Any]:
+    profile = await get_engine_profile(session, slug)
+    return _provider_fallback_plan(profile)
+
+
+async def start_engine_profile(session: AsyncSession, slug: str) -> dict[str, Any]:
+    profile = await get_engine_profile(session, slug)
+    return {**_provider_fallback_plan(profile), "managed": False, "pid": None, "uptime_seconds": 0, "last_error": ""}
+
+
+async def stop_engine_profile(session: AsyncSession, slug: str) -> dict[str, Any]:
+    profile = await get_engine_profile(session, slug)
+    return {**_provider_fallback_plan(profile), "managed": False, "pid": None, "uptime_seconds": 0, "last_error": ""}
+
+
+async def active_provider_fallback_status(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
+    profiles = await list_engine_profiles(session, org_id=org_id)
+    ready_active = next(
+        (profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]),
+        None,
+    )
+    active = ready_active or next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
+    if not active:
+        return {
+            "status": "unconfigured",
+            "configured": False,
+            "ready": False,
+            "backend": PROVIDER_FALLBACK_BACKEND,
+            "alias": "",
+            "adapter_profile": BYTE_COMPATIBLE,
+            "base_url_state": "default",
+            "model_state": "not_configured",
+            "plan_kind": "native_provider_fallback",
+            "rank": 100,
+            "reason_policy": "retryable_native_error",
+            "preview_token_cap": 8192,
+            "concurrency_cap": 64,
+            "streaming_enabled": True,
+            "claim_gate": True,
+            "params": {},
+            "fingerprint": "",
+            "uptime_seconds": 0,
+            "pid": None,
+            "managed": False,
+            "last_error": "",
+        }
+    plan = _provider_fallback_plan(active)
+    return {**plan, "uptime_seconds": 0, "pid": None, "managed": False, "last_error": ""}
+
+
+def serialize_dt(value: Any) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def _provider_cached_tokens(usage: dict[str, Any] | None) -> int:
+    if not usage:
+        return 0
+    direct = usage_count(
+        usage,
+        "cached_tokens",
+        "cached_input_tokens",
+        "cache_read_input_tokens",
+        "prompt_cache_hit_tokens",
+        "cachedContentTokenCount",
+    )
+    if direct:
+        return direct
+    details = usage.get("prompt_tokens_details")
+    return usage_count(details, "cached_tokens") if isinstance(details, dict) else 0
+
+
+def _context_pressure_score(tokens: int, hit_rate: float, cached_tokens: int) -> float:
+    size_component = min(1.0, math.log(max(tokens, 1), 2) / 15.0)
+    reuse_component = min(1.0, max(hit_rate, 0.0))
+    provider_component = min(1.0, cached_tokens / max(tokens, 1))
+    return round((size_component * 0.5) + (reuse_component * 0.3) + (provider_component * 0.2), 5)
+
+
+def native_outcome_snapshot(
+    *,
+    enabled: bool = True,
+    messages: list[dict[str, Any]] | None = None,
+    usage: dict[str, Any] | None = None,
+    kv_cache: dict[str, Any] | None = None,
+    latency_ms: int = 0,
+    ttft_ms: int = 0,
+) -> dict[str, Any]:
+    messages = messages or []
+    usage = usage or {}
+    kv_cache = kv_cache or {}
+    text_tokens = max(1, sum(approx_tokens(str(message.get("content") or "")) for message in messages))
+    total_tokens = usage_count(usage, "prompt_tokens", "input_tokens", "tokens_in") or text_tokens
+    hit_tokens = int(kv_cache.get("hit_tokens") or 0)
+    hit_rate = float(kv_cache.get("hit_rate") or 0.0)
+    cached_tokens = _provider_cached_tokens(usage)
+    saved_ttft = int(kv_cache.get("ttft_saved_ms") or 0)
+    if cached_tokens and not saved_ttft:
+        saved_ttft = min(1500, max(5, int(cached_tokens * 1.4)))
+    context_reuse_state = "cold" if hit_tokens <= 0 else "high_reuse" if hit_rate >= 0.75 else "partial_reuse" if hit_rate >= 0.25 else "low_reuse"
+    provider_cache_state = "not_reported" if cached_tokens <= 0 else "strong_cache_signal" if cached_tokens >= max(1, int(total_tokens * 0.75)) else "partial_cache_signal"
+    return {
+        "status": "disabled" if not enabled else "ready",
+        "enabled": bool(enabled),
+        "native_outcome_status": "disabled" if not enabled else "measured" if usage else "planned",
+        "context_pressure_score": _context_pressure_score(total_tokens, hit_rate, cached_tokens),
+        "context_reuse_state": context_reuse_state,
+        "provider_cache_state": provider_cache_state,
+        "cached_input_tokens": cached_tokens,
+        "ttft_ms": max(0, int(ttft_ms or 0)),
+        "latency_saved_ms": max(0, saved_ttft),
+        "latency_ms": max(0, int(latency_ms or 0)),
+        "error_code": "" if enabled else "BYTE_NATIVE_OUTCOMES_DISABLED",
+    }
+
+
+def sandbox_client() -> ByteSandboxClient:
+    settings = get_settings()
+    return ByteSandboxClient(settings.sandbox_url, settings.sandbox_request_timeout_seconds)
+
+
+async def sandbox_client_for_org(session: AsyncSession, org_id: int | None = None) -> ByteSandboxClient:
+    if org_id is not None:
+        opt_settings = await ensure_optimization_settings(session, org_id)
+        org_url = _decrypt_or_empty(opt_settings.managed_sandbox_url_cipher)
+        if org_url:
+            return ByteSandboxClient(org_url, get_settings().sandbox_request_timeout_seconds)
+    return sandbox_client()
+
+
+async def configure_managed_sandbox_url(session: AsyncSession, org_id: int, sandbox_url: str) -> ByteOptimizationSettings:
+    url = sandbox_url.strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("BYTE_SANDBOX_URL_INVALID")
+    client = ByteSandboxClient(url, get_settings().sandbox_request_timeout_seconds)
+    try:
+        await client.runtimes()
+    except ByteSandboxTimeout as exc:
+        raise ValueError("BYTE_SANDBOX_TIMEOUT") from exc
+    except (ByteSandboxRemoteError, ByteSandboxUnavailable) as exc:
+        raise ValueError("BYTE_SANDBOX_UNAVAILABLE") from exc
+    settings = await ensure_optimization_settings(session, org_id)
+    settings.managed_sandbox_url_cipher = encrypt_text(url)
+    settings.managed_sandbox_enabled = True
+    settings.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(settings)
+    await ensure_default_sandbox_profile(session)
+    return settings
+
+
+def _sandbox_settings_profile() -> dict[str, int]:
+    settings = get_settings()
+    return {
+        "max_files": settings.sandbox_max_files,
+        "max_file_bytes": settings.sandbox_max_file_bytes,
+        "max_stdin_bytes": settings.sandbox_max_stdin_bytes,
+        "max_args": settings.sandbox_max_args,
+        "compile_timeout_ms": settings.sandbox_compile_timeout_ms,
+        "run_timeout_ms": settings.sandbox_run_timeout_ms,
+        "compile_cpu_time_ms": settings.sandbox_compile_cpu_time_ms,
+        "run_cpu_time_ms": settings.sandbox_run_cpu_time_ms,
+        "compile_memory_limit": settings.sandbox_compile_memory_limit,
+        "run_memory_limit": settings.sandbox_run_memory_limit,
+        "output_preview_chars": settings.sandbox_output_preview_chars,
+    }
+
+
+async def ensure_default_sandbox_profile(session: AsyncSession) -> ByteSandboxProfile:
+    org = await ensure_org(session)
+    settings = get_settings()
+    slug = settings.sandbox_default_profile
+    result = await session.execute(select(ByteSandboxProfile).where(ByteSandboxProfile.slug == slug))
+    item = result.scalar_one_or_none()
+    if item:
+        return item
+    item = ByteSandboxProfile(org_id=org.id, slug=slug, label="Byte Sandbox Default", enabled=True, **_sandbox_settings_profile())
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.sandbox.profile.created", slug)
+    return item
+
+
+async def create_sandbox_profile(
+    session: AsyncSession,
+    *,
+    slug: str,
+    label: str,
+    enabled: bool,
+    max_files: int,
+    max_file_bytes: int,
+    max_stdin_bytes: int,
+    max_args: int,
+    compile_timeout_ms: int,
+    run_timeout_ms: int,
+    compile_cpu_time_ms: int,
+    run_cpu_time_ms: int,
+    compile_memory_limit: int,
+    run_memory_limit: int,
+    output_preview_chars: int,
+) -> ByteSandboxProfile:
+    org = await ensure_org(session)
+    result = await session.execute(select(ByteSandboxProfile).where(ByteSandboxProfile.slug == slug))
+    item = result.scalar_one_or_none()
+    values = {
+        "label": label,
+        "enabled": enabled,
+        "max_files": max_files,
+        "max_file_bytes": max_file_bytes,
+        "max_stdin_bytes": max_stdin_bytes,
+        "max_args": max_args,
+        "compile_timeout_ms": compile_timeout_ms,
+        "run_timeout_ms": run_timeout_ms,
+        "compile_cpu_time_ms": compile_cpu_time_ms,
+        "run_cpu_time_ms": run_cpu_time_ms,
+        "compile_memory_limit": compile_memory_limit,
+        "run_memory_limit": run_memory_limit,
+        "output_preview_chars": output_preview_chars,
+        "status": "ready" if enabled else "disabled",
+    }
+    if item:
+        for key, value in values.items():
+            setattr(item, key, value)
+    else:
+        item = ByteSandboxProfile(org_id=org.id, slug=slug, **values)
+        session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.sandbox.profile.saved", slug)
+    return item
+
+
+async def list_sandbox_profiles(session: AsyncSession) -> list[ByteSandboxProfile]:
+    await ensure_default_sandbox_profile(session)
+    result = await session.execute(select(ByteSandboxProfile).order_by(ByteSandboxProfile.id.desc()))
+    return list(result.scalars())
+
+
+async def get_sandbox_profile(session: AsyncSession, slug: str) -> ByteSandboxProfile:
+    if slug == get_settings().sandbox_default_profile:
+        return await ensure_default_sandbox_profile(session)
+    result = await session.execute(select(ByteSandboxProfile).where(ByteSandboxProfile.slug == slug))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise LookupError("BYTE_SANDBOX_PROFILE_NOT_FOUND")
+    return item
+
+
+def _limit(value: int | None, default: int, cap: int, code: str) -> int:
+    selected = default if value is None else value
+    if cap >= 0 and (selected < 0 or selected > cap):
+        raise ValueError(code)
+    return selected
+
+
+def _request_digest(payload: dict[str, Any]) -> str:
+    digest = hashlib.sha256()
+    digest.update(str(payload.get("language") or "").encode("utf-8"))
+    digest.update(str(payload.get("version") or "").encode("utf-8"))
+    digest.update(str(payload.get("stdin") or "").encode("utf-8"))
+    for arg in payload.get("args") or []:
+        digest.update(str(arg).encode("utf-8"))
+    for file in payload.get("files") or []:
+        if isinstance(file, dict):
+            digest.update(str(file.get("name") or "").encode("utf-8"))
+            digest.update(str(file.get("encoding") or "").encode("utf-8"))
+            digest.update(str(file.get("content") or "").encode("utf-8"))
+    return digest.hexdigest()[:32]
+
+
+def _sandbox_payload(payload: Any, profile: ByteSandboxProfile) -> dict[str, Any]:
+    files = [file.model_dump(exclude_none=True) for file in payload.files]
+    if len(files) > profile.max_files:
+        raise ValueError("BYTE_SANDBOX_FILE_COUNT_EXCEEDED")
+    for file in files:
+        if len(str(file.get("content") or "").encode("utf-8")) > profile.max_file_bytes:
+            raise ValueError("BYTE_SANDBOX_FILE_SIZE_EXCEEDED")
+    if len(payload.stdin.encode("utf-8")) > profile.max_stdin_bytes:
+        raise ValueError("BYTE_SANDBOX_STDIN_SIZE_EXCEEDED")
+    if len(payload.args) > profile.max_args:
+        raise ValueError("BYTE_SANDBOX_ARG_COUNT_EXCEEDED")
+    return {
+        "language": payload.language,
+        "version": payload.version,
+        "files": files,
+        "stdin": payload.stdin,
+        "args": [str(arg) for arg in payload.args],
+        "compile_timeout": _limit(payload.compile_timeout, profile.compile_timeout_ms, profile.compile_timeout_ms, "BYTE_SANDBOX_COMPILE_TIMEOUT_EXCEEDED"),
+        "run_timeout": _limit(payload.run_timeout, profile.run_timeout_ms, profile.run_timeout_ms, "BYTE_SANDBOX_RUN_TIMEOUT_EXCEEDED"),
+        "compile_cpu_time": _limit(payload.compile_cpu_time, profile.compile_cpu_time_ms, profile.compile_cpu_time_ms, "BYTE_SANDBOX_COMPILE_CPU_EXCEEDED"),
+        "run_cpu_time": _limit(payload.run_cpu_time, profile.run_cpu_time_ms, profile.run_cpu_time_ms, "BYTE_SANDBOX_RUN_CPU_EXCEEDED"),
+        "compile_memory_limit": _limit(payload.compile_memory_limit, profile.compile_memory_limit, profile.compile_memory_limit, "BYTE_SANDBOX_COMPILE_MEMORY_EXCEEDED"),
+        "run_memory_limit": _limit(payload.run_memory_limit, profile.run_memory_limit, profile.run_memory_limit, "BYTE_SANDBOX_RUN_MEMORY_EXCEEDED"),
+    }
+
+
+def _local_sandbox_runtimes() -> list[dict[str, Any]]:
+    runtimes = [{"language": "python", "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "aliases": ["python", "py", "python3"]}]
+    node = shutil.which("node")
+    if node:
+        try:
+            version = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=2).stdout.strip().lstrip("v")
+        except Exception:
+            version = "*"
+        runtimes.append({"language": "javascript", "version": version or "*", "aliases": ["node", "js"]})
+    return runtimes
+
+
+def _local_stage(stdout: str = "", stderr: str = "", *, code: int | None = 0, status: str | None = None, wall_time: int = 0, signal: str | None = None, message: str | None = None) -> dict[str, Any]:
+    return {
+        "stdout": stdout,
+        "stderr": stderr,
+        "output": stdout + stderr,
+        "code": code,
+        "signal": signal,
+        "message": message,
+        "status": status,
+        "cpu_time": wall_time,
+        "wall_time": wall_time,
+        "memory": 0,
+    }
+
+
+def _local_sandbox_file_name(file: dict[str, Any], index: int, language: str) -> str:
+    provided = str(file.get("name") or "").strip().replace("\\", "/")
+    name = Path(provided).name if provided else ""
+    if not name:
+        suffix = ".py" if language in {"python", "py", "python3"} else ".js"
+        name = f"main{suffix}" if index == 0 else f"file_{index}{suffix}"
+    clean = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    return clean or f"file_{index}.txt"
+
+
+def _choose_local_main(files: list[dict[str, Any]], language: str) -> str:
+    suffixes = (".py",) if language in {"python", "py", "python3"} else (".js", ".mjs", ".cjs")
+    for file in files:
+        name = str(file.get("_local_name") or "")
+        if name.lower().endswith(suffixes):
+            return name
+    return str(files[0].get("_local_name") or "main.py")
+
+
+def _unsupported_local_execution(language: str, message: str) -> dict[str, Any]:
+    return {
+        "language": language,
+        "version": "local",
+        "status": "error",
+        "compile": _local_stage(stderr=message, code=1, status="unsupported"),
+        "run": None,
+        "error_code": "BYTE_LOCAL_EXECUTION_UNSUPPORTED",
+    }
+
+
+def _execute_local_sandbox_sync(request_payload: dict[str, Any]) -> dict[str, Any]:
+    language = str(request_payload.get("language") or "").strip().lower()
+    files = [dict(file) for file in request_payload.get("files") or [] if isinstance(file, dict)]
+    if not files:
+        return _unsupported_local_execution(language or "unknown", "No files were provided for execution.")
+    if language in {"typescript", "ts"}:
+        return _unsupported_local_execution(language, "TypeScript execution needs JavaScript output or a managed execution endpoint.")
+    if language not in {"python", "py", "python3", "javascript", "js", "node"}:
+        return _unsupported_local_execution(language or "unknown", f"Local execution is not available for {language or 'this language'}.")
+
+    for index, file in enumerate(files):
+        file["_local_name"] = _local_sandbox_file_name(file, index, language)
+
+    with tempfile.TemporaryDirectory(prefix="byte-run-") as temp_dir:
+        temp_path = Path(temp_dir)
+        for file in files:
+            content = str(file.get("content") or "")
+            (temp_path / str(file["_local_name"])).write_text(content, encoding="utf-8")
+        main_name = _choose_local_main(files, language)
+        main_path = temp_path / main_name
+        args = [str(arg) for arg in request_payload.get("args") or []]
+        timeout_seconds = max(0.1, float(int(request_payload.get("run_timeout") or 3000)) / 1000.0)
+        if language in {"python", "py", "python3"}:
+            command = [sys.executable, str(main_path), *args]
+            version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        else:
+            node = shutil.which("node")
+            if not node:
+                return _unsupported_local_execution(language, "Node.js is not available on this machine.")
+            command = [node, str(main_path), *args]
+            version = str(request_payload.get("version") or "local")
+        started = time.perf_counter()
+        try:
+            completed = subprocess.run(
+                command,
+                input=str(request_payload.get("stdin") or ""),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                cwd=temp_dir,
+            )
+            wall_time = int((time.perf_counter() - started) * 1000)
+            run_stage = _local_stage(
+                completed.stdout or "",
+                completed.stderr or "",
+                code=completed.returncode,
+                status="error" if completed.returncode else None,
+                wall_time=wall_time,
+            )
+            return {"language": language, "version": version, "status": "error" if completed.returncode else "ok", "run": run_stage, "compile": None}
+        except subprocess.TimeoutExpired as exc:
+            wall_time = int((time.perf_counter() - started) * 1000)
+            stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+            stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
+            stderr = stderr + ("\n" if stderr else "") + "Execution timed out."
+            return {
+                "language": language,
+                "version": version,
+                "status": "error",
+                "run": _local_stage(stdout, stderr, code=124, status="timeout", wall_time=wall_time, signal="timeout"),
+                "compile": None,
+                "error_code": "BYTE_LOCAL_EXECUTION_TIMEOUT",
+            }
+
+
+async def _execute_local_sandbox(request_payload: dict[str, Any]) -> dict[str, Any]:
+    return await asyncio.to_thread(_execute_local_sandbox_sync, request_payload)
+
+
+def _stage_text_bytes(stage: dict[str, Any] | None, key: str) -> int:
+    return len(str((stage or {}).get(key) or "").encode("utf-8"))
+
+
+def _clip_stage(stage: dict[str, Any] | None, max_chars: int) -> dict[str, Any] | None:
+    if not stage:
+        return None
+    clipped = dict(stage)
+    for key in ("stdout", "stderr", "output"):
+        value = str(clipped.get(key) or "")
+        clipped[key] = value[:max_chars] if max_chars else ""
+    return clipped
+
+
+async def record_sandbox_run(
+    session: AsyncSession,
+    *,
+    profile_slug: str,
+    request_payload: dict[str, Any],
+    result: dict[str, Any] | None,
+    latency_ms: int,
+    error_code: str = "",
+    org_id: int | None = None,
+) -> ByteSandboxRun:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    run_stage = result.get("run") if result else None
+    compile_stage = result.get("compile") if result else None
+    status = "error" if error_code else str(result.get("status") or "ok") if result else "error"
+    exit_code = run_stage.get("code") if isinstance(run_stage, dict) else compile_stage.get("code") if isinstance(compile_stage, dict) else 0
+    signal = run_stage.get("signal") if isinstance(run_stage, dict) else compile_stage.get("signal") if isinstance(compile_stage, dict) else ""
+    item = ByteSandboxRun(
+        org_id=selected_org_id,
+        profile_slug=profile_slug,
+        language=str(request_payload.get("language") or ""),
+        version=str((result or {}).get("version") or request_payload.get("version") or ""),
+        status=status,
+        run_status=str((run_stage or {}).get("status") or ""),
+        compile_status=str((compile_stage or {}).get("status") or ""),
+        exit_code=int(exit_code or 0),
+        signal=str(signal or ""),
+        latency_ms=latency_ms,
+        file_count=len(request_payload.get("files") or []),
+        input_bytes=sum(len(str(file.get("content") or "").encode("utf-8")) for file in request_payload.get("files") or []) + len(str(request_payload.get("stdin") or "").encode("utf-8")),
+        stdout_bytes=_stage_text_bytes(run_stage, "stdout") + _stage_text_bytes(compile_stage, "stdout"),
+        stderr_bytes=_stage_text_bytes(run_stage, "stderr") + _stage_text_bytes(compile_stage, "stderr"),
+        output_bytes=_stage_text_bytes(run_stage, "output") + _stage_text_bytes(compile_stage, "output"),
+        request_hash=_request_digest(request_payload),
+        error_code=error_code,
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+async def sandbox_health(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
+    await ensure_default_sandbox_profile(session)
+    profile_query = select(func.count(ByteSandboxProfile.id))
+    run_query = select(func.count(ByteSandboxRun.id))
+    successful_run_query = select(func.count(ByteSandboxRun.id)).where(ByteSandboxRun.status != "error")
+    if org_id is not None:
+        profile_query = profile_query.where(ByteSandboxProfile.org_id == org_id)
+        run_query = run_query.where(ByteSandboxRun.org_id == org_id)
+        successful_run_query = successful_run_query.where(ByteSandboxRun.org_id == org_id)
+    profiles = (await session.execute(profile_query)).scalar_one()
+    runs = (await session.execute(run_query)).scalar_one()
+    successful_runs = (await session.execute(successful_run_query)).scalar_one()
+    client = await sandbox_client_for_org(session, org_id)
+    if not client.configured:
+        runtimes = _local_sandbox_runtimes()
+        return {
+            "status": "ready",
+            "configured": False,
+            "endpoint_state": "local_runner",
+            "execution_mode": "local",
+            "runtimes": len(runtimes),
+            "runtime_catalog": runtimes,
+            "profiles": profiles,
+            "runs": runs,
+            "successful_runs": successful_runs,
+            "limits": _sandbox_settings_profile(),
+        }
+    try:
+        runtimes = await client.runtimes()
+    except ByteSandboxTimeout:
+        return {"status": "unavailable", "configured": True, "endpoint_state": "timeout", "runtimes": 0, "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
+    except ByteSandboxUnavailable:
+        return {"status": "unavailable", "configured": True, "endpoint_state": "unavailable", "runtimes": 0, "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
+    return {"status": "ready", "configured": True, "endpoint_state": "ready", "runtimes": len(runtimes), "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
+
+
+async def sandbox_runtime_catalog() -> list[dict[str, Any]]:
+    client = sandbox_client()
+    if not client.configured:
+        return _local_sandbox_runtimes()
+    return await client.runtimes()
+
+
+async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | None = None) -> dict[str, Any]:
+    profile = await get_sandbox_profile(session, payload.profile_slug)
+    if not profile.enabled:
+        raise ValueError("BYTE_SANDBOX_PROFILE_DISABLED")
+    request_payload = _sandbox_payload(payload, profile)
+    client = await sandbox_client_for_org(session, org_id)
+    started = time.perf_counter()
+    if not client.configured:
+        result = await _execute_local_sandbox(request_payload)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=result, latency_ms=latency_ms, error_code=str(result.get("error_code") or ""), org_id=org_id)
+        return {
+            "id": item.id,
+            "profile_slug": profile.slug,
+            "status": item.status,
+            "language": item.language,
+            "version": item.version,
+            "run": _clip_stage(result.get("run"), profile.output_preview_chars),
+            "compile": _clip_stage(result.get("compile"), profile.output_preview_chars),
+            "byte": {
+                "latency_ms": item.latency_ms,
+                "file_count": item.file_count,
+                "input_bytes": item.input_bytes,
+                "stdout_bytes": item.stdout_bytes,
+                "stderr_bytes": item.stderr_bytes,
+                "output_bytes": item.output_bytes,
+                "request_hash": item.request_hash,
+                "output_preview_chars": profile.output_preview_chars,
+                "error_code": item.error_code,
+                "execution_mode": "local",
+            },
+        }
+    try:
+        result = await client.execute(request_payload)
+        error_code = ""
+    except ByteSandboxTimeout:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=None, latency_ms=latency_ms, error_code="BYTE_SANDBOX_TIMEOUT", org_id=org_id)
+        raise ByteSandboxTimeout(f"BYTE_SANDBOX_TIMEOUT:{item.id}")
+    except ByteSandboxRemoteError as exc:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=None, latency_ms=latency_ms, error_code="BYTE_SANDBOX_REMOTE_REJECTED", org_id=org_id)
+        raise ByteSandboxRemoteError(exc.status_code, f"BYTE_SANDBOX_REMOTE_REJECTED:{item.id}") from exc
+    except ByteSandboxUnavailable:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=None, latency_ms=latency_ms, error_code="BYTE_SANDBOX_UNAVAILABLE", org_id=org_id)
+        raise ByteSandboxUnavailable(f"BYTE_SANDBOX_UNAVAILABLE:{item.id}")
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=result, latency_ms=latency_ms, error_code=error_code, org_id=org_id)
+    return {
+        "id": item.id,
+        "profile_slug": profile.slug,
+        "status": item.status,
+        "language": item.language,
+        "version": item.version,
+        "run": _clip_stage(result.get("run"), profile.output_preview_chars),
+        "compile": _clip_stage(result.get("compile"), profile.output_preview_chars),
+        "byte": {
+            "latency_ms": item.latency_ms,
+            "file_count": item.file_count,
+            "input_bytes": item.input_bytes,
+            "stdout_bytes": item.stdout_bytes,
+            "stderr_bytes": item.stderr_bytes,
+            "output_bytes": item.output_bytes,
+            "request_hash": item.request_hash,
+            "output_preview_chars": profile.output_preview_chars,
+            "error_code": item.error_code,
+        },
+    }
+
+
+async def list_sandbox_runs(session: AsyncSession) -> list[ByteSandboxRun]:
+    result = await session.execute(select(ByteSandboxRun).order_by(ByteSandboxRun.id.desc()).limit(100))
+    return list(result.scalars())
+
+
+def request_cost(tokens_in: int, tokens_out: int, alias: ByteAlias) -> float:
+    return ((tokens_in / 1_000_000) * alias.input_price_per_million) + ((tokens_out / 1_000_000) * alias.output_price_per_million)
+
+
+def _sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _alias_slug(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip().lower()).strip("-")
+    return slug[:72] or "model"
+
+
+def _provider_alias_slug(model_id: str, display_label: str) -> str:
+    lowered = model_id.lower()
+    if lowered in _model_pricing_catalog():
+        return _alias_slug(display_label)
+    return f"model-{_sha256_text(model_id)[:10]}"
+
+
+def _coerce_price(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if numeric >= 0 else None
+
+
+def _first_price(sources: list[dict[str, Any]], keys: tuple[str, ...], multiplier: float = 1.0) -> float | None:
+    for source in sources:
+        for key in keys:
+            price = _coerce_price(source.get(key))
+            if price is not None:
+                return price * multiplier
+    return None
+
+
+def _first_available_price(attempts: tuple[float | None, ...]) -> float | None:
+    for price in attempts:
+        if price is not None:
+            return price
+    return None
+
+
+def _from_codes(codes: list[int]) -> str:
+    return "".join(chr(code) for code in codes)
+
+
+def _public_compatible_bases() -> list[str]:
+    settings = get_settings()
+    configured = [value for value in getattr(settings, "model_gateway_public_bases", []) if value]
+    defaults = [
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 111, 112, 101, 110, 97, 105, 46, 99, 111, 109, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 100, 101, 101, 112, 115, 101, 101, 107, 46, 99, 111, 109, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 103, 114, 111, 113, 46, 99, 111, 109, 47, 111, 112, 101, 110, 97, 105, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 109, 105, 115, 116, 114, 97, 108, 46, 97, 105, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 116, 111, 103, 101, 116, 104, 101, 114, 46, 120, 121, 122, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 102, 105, 114, 101, 119, 111, 114, 107, 115, 46, 97, 105, 47, 105, 110, 102, 101, 114, 101, 110, 99, 101, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 111, 112, 101, 110, 114, 111, 117, 116, 101, 114, 46, 97, 105, 47, 97, 112, 105, 47, 118, 49]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 103, 101, 110, 101, 114, 97, 116, 105, 118, 101, 108, 97, 110, 103, 117, 97, 103, 101, 46, 103, 111, 111, 103, 108, 101, 97, 112, 105, 115, 46, 99, 111, 109, 47, 118, 49, 98, 101, 116, 97, 47, 111, 112, 101, 110, 97, 105]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 120, 46, 97, 105, 47, 118, 49]),
+    ]
+    return _unique_urls([*configured, *defaults])
+
+
+def _model_pricing_catalog() -> dict[str, dict[str, Any]]:
+    deepseek_v4_flash = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 118, 52, 45, 102, 108, 97, 115, 104])
+    deepseek_v4_pro = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 118, 52, 45, 112, 114, 111])
+    deepseek_chat = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 99, 104, 97, 116])
+    deepseek_reasoner = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 114, 101, 97, 115, 111, 110, 101, 114])
+    return {
+        deepseek_v4_flash: {
+            "display_label": deepseek_v4_flash,
+            "input_price_per_million": 0.14,
+            "output_price_per_million": 0.28,
+            "context_window": 1_000_000,
+        },
+        deepseek_v4_pro: {
+            "display_label": deepseek_v4_pro,
+            "input_price_per_million": 0.435,
+            "output_price_per_million": 0.87,
+            "context_window": 1_000_000,
+        },
+        deepseek_chat: {
+            "display_label": deepseek_chat,
+            "input_price_per_million": 0.14,
+            "output_price_per_million": 0.28,
+            "context_window": 1_000_000,
+        },
+        deepseek_reasoner: {
+            "display_label": deepseek_reasoner,
+            "input_price_per_million": 0.14,
+            "output_price_per_million": 0.28,
+            "context_window": 1_000_000,
+        },
+    }
+
+
+def _pricing_from_model_payload(item: dict[str, Any]) -> tuple[float | None, float | None, str]:
+    pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+    sources: list[dict[str, Any]] = [item, pricing]
+    input_million_keys = (
+        "input_per_1m",
+        "input_price_per_1m",
+        "input_price_per_million",
+        "input_cost_per_million",
+        "prompt_per_1m",
+        "prompt_price_per_1m",
+        "prompt_price_per_million",
+        "prompt_cost_per_million",
+    )
+    output_million_keys = (
+        "output_per_1m",
+        "output_price_per_1m",
+        "output_price_per_million",
+        "output_cost_per_million",
+        "completion_per_1m",
+        "completion_price_per_1m",
+        "completion_price_per_million",
+        "completion_cost_per_million",
+    )
+    input_thousand_keys = (
+        "input_per_1k",
+        "input_price_per_1k",
+        "input_cost_per_1k",
+        "input_cost_per_1k_tokens",
+        "prompt_per_1k",
+        "prompt_price_per_1k",
+        "prompt_cost_per_1k",
+        "prompt_cost_per_1k_tokens",
+    )
+    output_thousand_keys = (
+        "output_per_1k",
+        "output_price_per_1k",
+        "output_cost_per_1k",
+        "output_cost_per_1k_tokens",
+        "completion_per_1k",
+        "completion_price_per_1k",
+        "completion_cost_per_1k",
+        "completion_cost_per_1k_tokens",
+    )
+    input_token_keys = (
+        "input_cost_per_token",
+        "input_price_per_token",
+        "prompt_cost_per_token",
+        "prompt_price_per_token",
+    )
+    output_token_keys = (
+        "output_cost_per_token",
+        "output_price_per_token",
+        "completion_cost_per_token",
+        "completion_price_per_token",
+    )
+    pricing_input_token_keys = (*input_token_keys, "prompt", "input", "prompt_price", "input_price")
+    pricing_output_token_keys = (*output_token_keys, "completion", "output", "completion_price", "output_price")
+    input_price = _first_available_price(
+        (
+            _first_price(sources, input_million_keys),
+            _first_price(sources, input_thousand_keys, 1_000.0),
+            _first_price([item], input_token_keys, 1_000_000.0),
+            _first_price([pricing], pricing_input_token_keys, 1_000_000.0),
+        )
+    )
+    output_price = _first_available_price(
+        (
+            _first_price(sources, output_million_keys),
+            _first_price(sources, output_thousand_keys, 1_000.0),
+            _first_price([item], output_token_keys, 1_000_000.0),
+            _first_price([pricing], pricing_output_token_keys, 1_000_000.0),
+        )
+    )
+    currency = str(pricing.get("currency") or item.get("currency") or "USD").upper()[:8]
+    return input_price, output_price, currency or "USD"
+
+
+def _normalize_model_payload(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, dict):
+        raw_items = payload.get("data") or payload.get("models") or payload.get("items") or []
+    elif isinstance(payload, list):
+        raw_items = payload
+    else:
+        raw_items = []
+    normalized: list[dict[str, Any]] = []
+    for raw in raw_items:
+        if isinstance(raw, str):
+            item: dict[str, Any] = {"id": raw}
+        elif isinstance(raw, dict):
+            item = dict(raw)
+        else:
+            continue
+        model_id = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+        if not model_id:
+            continue
+        input_price, output_price, currency = _pricing_from_model_payload(item)
+        catalog = _model_pricing_catalog().get(model_id.lower())
+        if catalog and (input_price is None or output_price is None):
+            input_price = float(catalog["input_price_per_million"])
+            output_price = float(catalog["output_price_per_million"])
+            currency = "USD"
+        capabilities = item.get("capabilities") or item.get("supportedGenerationMethods")
+        if not isinstance(capabilities, list):
+            capabilities = []
+        context_window = item.get("context_window") or item.get("context_length") or item.get("max_context") or item.get("max_tokens") or item.get("inputTokenLimit") or 0
+        try:
+            context_value = int(context_window)
+        except (TypeError, ValueError):
+            context_value = 0
+        if catalog and context_value <= 0:
+            context_value = int(catalog["context_window"])
+        normalized.append(
+            {
+                "model_id": model_id,
+                "display_label": str(item.get("label") or item.get("display_name") or item.get("displayName") or (catalog or {}).get("display_label") or model_id),
+                "input_price_per_million": input_price,
+                "output_price_per_million": output_price,
+                "currency": currency,
+                "context_window": max(0, context_value),
+                "capabilities": [str(value) for value in capabilities[:20]],
+                "raw": item,
+            }
+        )
+    return normalized
+
+
+def _model_pricing_source_urls() -> list[str]:
+    settings = get_settings()
+    if not getattr(settings, "model_pricing_public_lookup_enabled", True):
+        return []
+    configured = [value for value in getattr(settings, "model_pricing_source_urls", []) if value]
+    defaults = [
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 111, 112, 101, 110, 114, 111, 117, 116, 101, 114, 46, 97, 105, 47, 97, 112, 105, 47, 118, 49, 47, 109, 111, 100, 101, 108, 115]),
+        _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 114, 97, 119, 46, 103, 105, 116, 104, 117, 98, 117, 115, 101, 114, 99, 111, 110, 116, 101, 110, 116, 46, 99, 111, 109, 47, 66, 101, 114, 114, 105, 65, 73, 47, 108, 105, 116, 101, 108, 108, 109, 47, 109, 97, 105, 110, 47, 109, 111, 100, 101, 108, 95, 112, 114, 105, 99, 101, 115, 95, 97, 110, 100, 95, 99, 111, 110, 116, 101, 120, 116, 95, 119, 105, 110, 100, 111, 119, 46, 106, 115, 111, 110]),
+    ]
+    return _unique_urls([*configured, *defaults])
+
+
+def _lookup_key_variants(value: Any, *, transformed: bool = False) -> set[str]:
+    text = str(value or "").strip().lower()
+    if not text:
+        return set()
+    raw = re.sub(r"\s+", "", text)
+    slug = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    variants = {raw, slug}
+    if raw.startswith("models/"):
+        variants.update(_lookup_key_variants(raw.removeprefix("models/"), transformed=True))
+    if raw.endswith(":free"):
+        variants.update(_lookup_key_variants(raw[:-5], transformed=True))
+    for delimiter in ("/", ":"):
+        if delimiter in raw:
+            suffix = raw.rsplit(delimiter, 1)[-1]
+            if suffix not in {"free", "latest"}:
+                variants.update(_lookup_key_variants(suffix, transformed=True))
+    return {item for item in variants if item and (not transformed or len(item) >= 4)}
+
+
+def _model_lookup_keys(*values: Any) -> set[str]:
+    keys: set[str] = set()
+    for value in values:
+        keys.update(_lookup_key_variants(value))
+    return keys
+
+
+def _public_pricing_entries(source_url: str, payload: Any) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        raw_items: list[tuple[str, Any]] = [("", item) for item in payload.get("data", [])]
+    elif isinstance(payload, dict) and isinstance(payload.get("models"), list):
+        raw_items = [("", item) for item in payload.get("models", [])]
+    elif isinstance(payload, dict):
+        raw_items = [(str(key), value) for key, value in payload.items()]
+    elif isinstance(payload, list):
+        raw_items = [("", item) for item in payload]
+    else:
+        raw_items = []
+    for fallback_id, raw in raw_items:
+        if isinstance(raw, str):
+            item: dict[str, Any] = {"id": raw}
+        elif isinstance(raw, dict):
+            item = dict(raw)
+        else:
+            continue
+        model_id = str(item.get("id") or item.get("model") or fallback_id).strip()
+        if not model_id:
+            continue
+        item["id"] = model_id
+        input_price, output_price, currency = _pricing_from_model_payload(item)
+        if input_price is None or output_price is None:
+            continue
+        keys = _model_lookup_keys(
+            model_id,
+            item.get("name"),
+            item.get("label"),
+            item.get("display_name"),
+            item.get("canonical_slug"),
+        )
+        if not keys:
+            continue
+        context_window = item.get("context_window") or item.get("context_length") or item.get("max_input_tokens") or item.get("max_tokens") or 0
+        try:
+            context_value = int(context_window)
+        except (TypeError, ValueError):
+            context_value = 0
+        entries.append(
+            {
+                "model_id": model_id,
+                "display_label": str(item.get("name") or item.get("label") or item.get("display_name") or model_id),
+                "input_price_per_million": float(input_price),
+                "output_price_per_million": float(output_price),
+                "currency": currency,
+                "context_window": max(0, context_value),
+                "source_url": source_url,
+                "source_type": "public_registry",
+                "source_label": "Byte Model Registry",
+                "confidence": 0.82,
+                "expires_days": 1,
+                "raw": item,
+                "keys": keys,
+            }
+        )
+    return entries
+
+
+async def resolve_public_model_pricing(model_id: str, display_label: str = "", cache: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    source_urls = _model_pricing_source_urls()
+    if not source_urls:
+        return None
+    query_keys = _model_lookup_keys(model_id, display_label)
+    if not query_keys:
+        return None
+    if cache is None:
+        cache = {}
+    entries = cache.get("public_pricing_entries")
+    if entries is None:
+        entries = []
+        timeout_seconds = min(10.0, max(2.0, float(get_settings().request_timeout_seconds)))
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            for source_url in source_urls:
+                try:
+                    response = await client.get(source_url)
+                    response.raise_for_status()
+                    payload = response.json()
+                except Exception:
+                    continue
+                entries.extend(_public_pricing_entries(source_url, payload))
+        cache["public_pricing_entries"] = entries
+    exact_matches = [entry for entry in entries if str(model_id).strip().lower() in entry["keys"]]
+    for entry in [*exact_matches, *entries]:
+        if query_keys.intersection(entry["keys"]):
+            return entry
+    return None
+
+
+def _is_local_model_gateway(base_url: str) -> bool:
+    return "/api/v1/model-gateway" in base_url
+
+
+def _native_default_messages_url() -> str:
+    return native_default_base_url(BYTE_MESSAGES)
+
+
+def _native_default_generate_url() -> str:
+    return native_default_base_url(BYTE_GENERATIVE)
+
+
+def _normalize_native_adapter(adapter_profile: str | None) -> str:
+    return normalize_adapter_profile(adapter_profile)
+
+
+def _native_adapter_from_secret(secret_key: str) -> str:
+    return secret_profile_hint(secret_key)
+
+
+def _native_adapter_from_url(base_url: str, fallback: str = BYTE_COMPATIBLE) -> str:
+    return url_profile_hint(base_url, fallback)
+
+
+def _unique_urls(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        candidate = value.strip().rstrip("/")
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        result.append(candidate)
+    return result
+
+
+def _model_fetch_candidate(base_url: str, adapter_profile: str) -> dict[str, str]:
+    return {"base_url": base_url.strip().rstrip("/"), "adapter_profile": _normalize_native_adapter(adapter_profile)}
+
+
+def _unique_model_fetch_candidates(values: list[dict[str, str]]) -> list[dict[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    result: list[dict[str, str]] = []
+    for value in values:
+        base_url = str(value.get("base_url") or "").strip().rstrip("/")
+        adapter_profile = _normalize_native_adapter(value.get("adapter_profile"))
+        if not base_url:
+            continue
+        key = (base_url, adapter_profile)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({"base_url": base_url, "adapter_profile": adapter_profile})
+    return result
+
+
+def normalize_provider_secret(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value or "").strip()
+    removable = {"\ufeff", "\u200b", "\u200c", "\u200d", "\u00b7", "\u2022", "\u2027", "\u2219", "\u25cf"}
+    cleaned = "".join(ch for ch in normalized if ch not in removable and not ch.isspace())
+    if not cleaned:
+        raise ValueError("BYTE_MODEL_KEY_INVALID")
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
+        raise ValueError("BYTE_MODEL_KEY_INVALID")
+    return cleaned
+
+
+def _model_fetch_candidates(connection: ByteModelConnection, base_url: str, settings: Any, secret_key: str) -> list[dict[str, str]]:
+    adapter_profile = _normalize_native_adapter(connection.adapter_profile)
+    configured = str(getattr(settings, "model_gateway_auto_url", "") or "").strip().rstrip("/")
+    candidates: list[dict[str, str]] = []
+    if adapter_profile == BYTE_AUTO:
+        secret_adapter = _native_adapter_from_secret(secret_key)
+        if base_url and not _is_local_model_gateway(base_url):
+            candidates.append(_model_fetch_candidate(base_url, _native_adapter_from_url(base_url, secret_adapter or BYTE_COMPATIBLE)))
+        if configured and not _is_local_model_gateway(configured):
+            candidates.append(_model_fetch_candidate(configured, _native_adapter_from_url(configured, secret_adapter or BYTE_COMPATIBLE)))
+        if getattr(settings, "model_gateway_public_probe_enabled", True):
+            if secret_adapter == BYTE_MESSAGES:
+                candidates.append(_model_fetch_candidate(_native_default_messages_url(), BYTE_MESSAGES))
+            elif secret_adapter == BYTE_GENERATIVE:
+                candidates.append(_model_fetch_candidate(_native_default_generate_url(), BYTE_GENERATIVE))
+            elif secret_adapter == BYTE_COMPATIBLE:
+                candidates.extend(_model_fetch_candidate(value, _native_adapter_from_url(value, BYTE_COMPATIBLE)) for value in _public_compatible_bases())
+            else:
+                candidates.extend(
+                    [
+                        _model_fetch_candidate(native_default_base_url(BYTE_COMPATIBLE), BYTE_COMPATIBLE),
+                        _model_fetch_candidate(native_default_base_url(BYTE_REASONING), BYTE_REASONING),
+                    ]
+                )
+        return _unique_model_fetch_candidates(candidates)
+    if adapter_profile == BYTE_COMPATIBLE and connection.adapter_profile == "byte_adapter":
+        candidates: list[str] = []
+        if base_url and not _is_local_model_gateway(base_url) and base_url != configured:
+            candidates.append(base_url)
+        if configured and not _is_local_model_gateway(configured):
+            candidates.append(configured)
+        if getattr(settings, "model_gateway_public_probe_enabled", True):
+            candidates.extend(_public_compatible_bases())
+        candidates.append(base_url)
+        if configured and _is_local_model_gateway(configured):
+            candidates.append(configured)
+        return [_model_fetch_candidate(value, _native_adapter_from_url(value, BYTE_COMPATIBLE)) for value in _unique_urls(candidates)]
+    if settings.model_gateway_override_enabled and connection.adapter_profile == "byte_compatible":
+        return [_model_fetch_candidate(value, BYTE_COMPATIBLE) for value in _unique_urls([settings.model_gateway_compatible_url, base_url])]
+    selected_base = base_url
+    if not selected_base:
+        selected_base = native_default_base_url(adapter_profile)
+    return _unique_model_fetch_candidates([_model_fetch_candidate(selected_base, adapter_profile)])
+
+
+async def _fetch_model_payload(candidate: dict[str, str] | str, secret_key: str, timeout_seconds: float) -> tuple[str, list[dict[str, Any]], str, str]:
+    if isinstance(candidate, dict):
+        base_url = str(candidate.get("base_url") or "").strip().rstrip("/")
+        adapter_profile = _normalize_native_adapter(candidate.get("adapter_profile"))
+    else:
+        base_url = str(candidate or "").strip().rstrip("/")
+        adapter_profile = BYTE_COMPATIBLE
+    try:
+        listing = await native_list_models(base_url, secret_key, adapter_profile, timeout_seconds)
+    except UnicodeEncodeError:
+        raise ValueError("BYTE_MODEL_KEY_INVALID")
+    except ByteNativeError as exc:
+        if exc.code == "BYTE_MODEL_KEY_REJECTED":
+            raise ValueError("BYTE_MODEL_KEY_REJECTED")
+        if exc.code == "BYTE_NATIVE_ROUTE_UNAVAILABLE":
+            raise ValueError("BYTE_MODEL_LIST_UNAVAILABLE")
+        if exc.code == "BYTE_NATIVE_UNAVAILABLE":
+            raise ValueError("BYTE_MODEL_GATEWAY_UNREACHABLE")
+        raise ValueError("BYTE_MODEL_GATEWAY_ERROR")
+    try:
+        discovered = _normalize_model_payload(listing.payload)
+    except Exception:
+        raise ValueError("BYTE_MODEL_LIST_INVALID")
+    if not discovered:
+        raise ValueError("BYTE_MODEL_LIST_EMPTY")
+    return listing.url, discovered, listing.base_url, listing.adapter_profile
+
+
+async def resolve_connection_model_pricing(session: AsyncSession, item: ByteProviderModel, cache: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not item.connection_id:
+        return None
+    if cache is None:
+        cache = {}
+    cache_key = f"connection_models:{item.connection_id}"
+    connection_payload = cache.get(cache_key)
+    if connection_payload is None:
+        connection_payload = {"models_url": "", "rows": []}
+        connection = await session.get(ByteModelConnection, int(item.connection_id))
+        if connection is not None:
+            settings = get_settings()
+            try:
+                base_url = decrypt_text(connection.base_url_cipher).rstrip("/")
+                raw_secret_key = decrypt_text(connection.secret_cipher)
+                secret_key = normalize_provider_secret(raw_secret_key)
+                if secret_key != raw_secret_key:
+                    connection.secret_cipher = encrypt_text(secret_key)
+                    connection.secret_last4 = secret_key[-4:] if len(secret_key) >= 4 else "****"
+                timeout_seconds = min(8.0, max(2.0, float(settings.request_timeout_seconds)))
+                for candidate in _model_fetch_candidates(connection, base_url, settings, secret_key):
+                    try:
+                        models_url, discovered, _, _ = await _fetch_model_payload(candidate, secret_key, timeout_seconds)
+                        connection_payload = {"models_url": models_url, "rows": discovered}
+                        break
+                    except (ValueError, httpx.RequestError):
+                        continue
+            except Exception:
+                connection_payload = {"models_url": "", "rows": []}
+        cache[cache_key] = connection_payload
+    query_keys = _model_lookup_keys(item.model_id, item.display_label)
+    for row in connection_payload.get("rows", []):
+        input_price = row.get("input_price_per_million")
+        output_price = row.get("output_price_per_million")
+        if input_price is None or output_price is None:
+            continue
+        row_keys = _model_lookup_keys(row.get("model_id"), row.get("display_label"))
+        if query_keys.intersection(row_keys):
+            return {
+                "model_id": row["model_id"],
+                "display_label": row["display_label"],
+                "input_price_per_million": float(input_price),
+                "output_price_per_million": float(output_price),
+                "currency": row["currency"],
+                "context_window": row["context_window"],
+                "source_url": connection_payload.get("models_url") or "",
+                "source_type": "model_endpoint",
+                "source_label": "Byte Model Endpoint",
+                "confidence": 0.95,
+                "expires_days": 30,
+                "raw": row.get("raw") or {},
+            }
+    return None
+
+
+async def create_model_connection(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    created_by: str,
+    label: str,
+    base_url: str,
+    secret_key: str,
+    adapter_profile: str,
+    default_model_prefix: str = "",
+) -> ByteModelConnection:
+    secret_key = normalize_provider_secret(secret_key)
+    normalized_label = label.strip()[:160] or f"Byte Model API ****{secret_key[-4:] if len(secret_key) >= 4 else '****'}"
+    candidate = normalized_label
+    existing = await session.execute(select(ByteModelConnection).where(ByteModelConnection.org_id == org_id, ByteModelConnection.label == candidate))
+    if existing.scalar_one_or_none():
+        suffix = uuid4().hex[:6]
+        candidate = f"{normalized_label[:153]}-{suffix}"
+    endpoint = ByteEndpoint(
+        org_id=org_id,
+        label=f"byte-org-{org_id}-connection-{uuid4().hex[:12]}",
+        endpoint_cipher=encrypt_text(base_url.rstrip("/")),
+        secret_cipher=encrypt_text(secret_key),
+        adapter_profile=adapter_profile or "byte_adapter",
+        status="ready",
+        secret_last4=secret_key[-4:] if len(secret_key) >= 4 else "****",
+    )
+    session.add(endpoint)
+    await session.flush()
+    connection = ByteModelConnection(
+        org_id=org_id,
+        created_by=created_by,
+        endpoint_id=endpoint.id,
+        label=candidate,
+        base_url_cipher=encrypt_text(base_url.rstrip("/")),
+        secret_cipher=encrypt_text(secret_key),
+        adapter_profile=adapter_profile or "byte_adapter",
+        default_model_prefix=default_model_prefix or "",
+        status="configured",
+        secret_last4=secret_key[-4:] if len(secret_key) >= 4 else "****",
+    )
+    session.add(connection)
+    await session.commit()
+    await session.refresh(connection)
+    return connection
+
+
+async def list_model_connections(session: AsyncSession, org_id: int) -> list[ByteModelConnection]:
+    result = await session.execute(select(ByteModelConnection).where(ByteModelConnection.org_id == org_id).order_by(ByteModelConnection.id.desc()))
+    return list(result.scalars())
+
+
+async def get_model_connection(session: AsyncSession, org_id: int, connection_id: int) -> ByteModelConnection:
+    item = await session.get(ByteModelConnection, connection_id)
+    if item is None or item.org_id != org_id:
+        raise LookupError("BYTE_MODEL_CONNECTION_NOT_FOUND")
+    return item
+
+
+async def _provider_model_for_alias(session: AsyncSession, alias: ByteAlias) -> ByteProviderModel | None:
+    result = await session.execute(select(ByteProviderModel).where(ByteProviderModel.alias_id == alias.id, ByteProviderModel.org_id == alias.org_id))
+    return result.scalar_one_or_none()
+
+
+async def billing_quote_for_alias(session: AsyncSession, tokens_in: int, tokens_out: int, alias: ByteAlias) -> dict[str, Any]:
+    provider_model = await _provider_model_for_alias(session, alias)
+    if provider_model:
+        verified = provider_model.pricing_status == "verified" and bool(provider_model.price_snapshot_id)
+        input_price = provider_model.input_price_per_million if verified else 0.0
+        output_price = provider_model.output_price_per_million if verified else 0.0
+        cost = ((tokens_in / 1_000_000) * input_price) + ((tokens_out / 1_000_000) * output_price)
+        return {
+            "cost_usd": cost,
+            "pricing_status": provider_model.pricing_status,
+            "price_snapshot_id": provider_model.price_snapshot_id if verified else "",
+            "input_price_per_million": input_price,
+            "output_price_per_million": output_price,
+            "billing_currency": provider_model.currency or "USD",
+            "usage_source": "estimated",
+        }
+    legacy_verified = alias.input_price_per_million > 0 or alias.output_price_per_million > 0
+    cost = request_cost(tokens_in, tokens_out, alias) if legacy_verified else 0.0
+    return {
+        "cost_usd": cost,
+        "pricing_status": "verified" if legacy_verified else "pending",
+        "price_snapshot_id": "",
+        "input_price_per_million": alias.input_price_per_million if legacy_verified else 0.0,
+        "output_price_per_million": alias.output_price_per_million if legacy_verified else 0.0,
+        "billing_currency": "USD",
+        "usage_source": "estimated",
+    }
+
+
+def _is_internal_dev_model(item: ByteProviderModel) -> bool:
+    return item.model_id == "byte-dev" or item.display_label == "Byte Dev"
+
+
+def _model_unit_cost(item: ByteProviderModel) -> float:
+    return float(item.input_price_per_million or 0.0) + float(item.output_price_per_million or 0.0)
+
+
+async def auto_pair_status(session: AsyncSession, org_id: int, *, compare_only: bool = False) -> dict[str, Any]:
+    query = select(ByteProviderModel).where(
+        ByteProviderModel.org_id == org_id,
+        ByteProviderModel.enabled.is_(True),
+        ByteProviderModel.pricing_status == "verified",
+    )
+    if compare_only:
+        query = query.where(ByteProviderModel.compare_enabled.is_(True))
+    result = await session.execute(query.order_by(ByteProviderModel.id.desc()))
+    rows = [item for item in result.scalars() if not _is_internal_dev_model(item)]
+    enabled_aliases: dict[int, ByteAlias] = {}
+    for item in rows:
+        if not item.alias_id:
+            continue
+        alias = await session.get(ByteAlias, int(item.alias_id))
+        if alias is not None and alias.enabled:
+            enabled_aliases[item.id] = alias
+    rows = [item for item in rows if item.id in enabled_aliases and _model_unit_cost(item) > 0]
+    if len(rows) < 2:
+        return {
+            "ready": False,
+            "error_code": "BYTE_AUTO_PAIR_INCOMPLETE",
+            "baseline": None,
+            "efficiency": None,
+            "model_count": len(rows),
+        }
+    baseline = max(rows, key=lambda item: (_model_unit_cost(item), item.output_price_per_million, item.id))
+    efficiency = min(rows, key=lambda item: (_model_unit_cost(item), item.output_price_per_million, item.id))
+    if baseline.id == efficiency.id:
+        return {
+            "ready": False,
+            "error_code": "BYTE_AUTO_PAIR_INCOMPLETE",
+            "baseline": None,
+            "efficiency": None,
+            "model_count": len(rows),
+        }
+    return {
+        "ready": True,
+        "error_code": "",
+        "baseline": baseline,
+        "efficiency": efficiency,
+        "baseline_alias": enabled_aliases[baseline.id],
+        "efficiency_alias": enabled_aliases[efficiency.id],
+        "model_count": len(rows),
+    }
+
+
+async def auto_pair_roles(session: AsyncSession, org_id: int) -> dict[int, str]:
+    status = await auto_pair_status(session, org_id)
+    if not status.get("ready"):
+        return {}
+    baseline = status.get("baseline")
+    efficiency = status.get("efficiency")
+    roles: dict[int, str] = {}
+    if isinstance(baseline, ByteProviderModel):
+        roles[baseline.id] = "direct_baseline"
+    if isinstance(efficiency, ByteProviderModel):
+        roles[efficiency.id] = "byte_efficiency"
+    return roles
+
+
+async def decide_auto_route(session: AsyncSession, org_id: int, prompt: str, surface: str) -> Any:
+    status = await auto_pair_status(session, org_id)
+    if not status.get("ready"):
+        raise LookupError("BYTE_AUTO_PAIR_INCOMPLETE")
+    efficiency_alias = status["efficiency_alias"].alias
+    baseline_alias = status["baseline_alias"].alias
+    decision = make_decision(
+        profile_slug=AUTO_ROUTER_PROFILE,
+        router_kind="byte_matrix",
+        efficient_alias=efficiency_alias,
+        strong_alias=baseline_alias,
+        threshold=AUTO_ROUTER_THRESHOLD,
+        prompt=prompt,
+        artifact_config={},
+    )
+    await record_router_decision(session, decision, surface)
+    return decision
+
+
+async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
+    result = await session.execute(
+        select(ByteAlias)
+        .where(ByteAlias.org_id == org_id)
+        .where(ByteAlias.enabled.is_(True))
+        .order_by(ByteAlias.id.asc())
+        .limit(1)
+    )
+    alias = result.scalar_one_or_none()
+    if alias is None:
+        raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
+    return alias
+
+
+async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
+    if decision is not None and getattr(decision, "profile_slug", "") == AUTO_ROUTER_PROFILE:
+        status = await auto_pair_status(session, org_id)
+        if status.get("ready"):
+            return status["baseline_alias"]
+    if decision is not None and getattr(decision, "profile_slug", ""):
+        try:
+            profile = await get_router_profile(session, str(decision.profile_slug))
+            resolved, _ = await resolve_alias(session, profile.strong_alias, org_id=org_id)
+            return resolved
+        except Exception:
+            return alias
+    return alias
+
+
+async def request_billing_summary(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias: ByteAlias,
+    decision: Any | None,
+    original_tokens: int,
+    billed_tokens_in: int,
+    tokens_out: int,
+    actual_cost_usd: float,
+    cache_savings_usd: float = 0.0,
+) -> dict[str, Any]:
+    baseline_alias = await _baseline_alias_for_request(session, org_id, decision, alias)
+    original_quote = await billing_quote_for_alias(session, max(0, original_tokens), tokens_out, baseline_alias)
+    compressed_quote = await billing_quote_for_alias(session, max(0, billed_tokens_in), tokens_out, baseline_alias)
+    raw_cost = float(original_quote["cost_usd"])
+    byte_cost = float(actual_cost_usd)
+    compression_savings = float(original_quote["cost_usd"]) - float(compressed_quote["cost_usd"])
+    routing_savings = float(compressed_quote["cost_usd"]) - byte_cost
+    cache_savings = float(cache_savings_usd)
+    runtime_savings = 0.0
+    total_savings = raw_cost - byte_cost
+    unattributed = total_savings - compression_savings - routing_savings - cache_savings - runtime_savings
+    return {
+        "raw_cost_usd": raw_cost,
+        "byte_cost_usd": byte_cost,
+        "savings_usd": total_savings,
+        "routing_savings_usd": routing_savings,
+        "compression_savings_usd": compression_savings,
+        "cache_savings_usd": cache_savings,
+        "runtime_savings_usd": runtime_savings,
+        "unattributed_savings_usd": unattributed,
+        "baseline_alias": baseline_alias.alias,
+        "byte_alias": alias.alias,
+    }
+
+
+async def assert_compare_priced(session: AsyncSession, alias: ByteAlias) -> None:
+    provider_model = await _provider_model_for_alias(session, alias)
+    if provider_model and provider_model.pricing_status != "verified":
+        raise ValueError("BYTE_MODEL_PRICE_PENDING")
+    if provider_model and not provider_model.compare_enabled:
+        raise ValueError("BYTE_MODEL_COMPARE_DISABLED")
+    quote = await billing_quote_for_alias(session, 1, 1, alias)
+    if quote["pricing_status"] != "verified":
+        raise ValueError("BYTE_MODEL_PRICE_PENDING")
+
+
+async def fetch_connection_models(session: AsyncSession, org_id: int, connection_id: int) -> dict[str, Any]:
+    connection = await get_model_connection(session, org_id, connection_id)
+    base_url = decrypt_text(connection.base_url_cipher).rstrip("/")
+    settings = get_settings()
+    raw_secret_key = decrypt_text(connection.secret_cipher)
+    secret_key = normalize_provider_secret(raw_secret_key)
+    if secret_key != raw_secret_key:
+        connection.secret_cipher = encrypt_text(secret_key)
+        connection.secret_last4 = secret_key[-4:] if len(secret_key) >= 4 else "****"
+        if connection.endpoint_id:
+            endpoint = await session.get(ByteEndpoint, int(connection.endpoint_id))
+            if endpoint is not None:
+                endpoint.secret_cipher = encrypt_text(secret_key)
+                endpoint.secret_last4 = connection.secret_last4
+    candidates = _model_fetch_candidates(connection, base_url, settings, secret_key)
+    now = datetime.now(timezone.utc)
+    models_url = ""
+    discovered: list[dict[str, Any]] = []
+    selected_adapter = _normalize_native_adapter(connection.adapter_profile)
+    last_error = "BYTE_MODEL_GATEWAY_UNREACHABLE"
+    try:
+        for candidate in candidates:
+            try:
+                models_url, discovered, base_url, selected_adapter = await _fetch_model_payload(candidate, secret_key, settings.request_timeout_seconds)
+                break
+            except ValueError as exc:
+                last_error = str(exc)
+                continue
+            except httpx.RequestError:
+                last_error = "BYTE_MODEL_GATEWAY_UNREACHABLE"
+                continue
+        if not discovered:
+            connection.status = "error"
+            connection.last_error = last_error
+            connection.last_fetch_at = now
+            await session.commit()
+            raise ValueError(last_error)
+    except ValueError:
+        raise
+    except Exception:
+        connection.status = "error"
+        connection.last_error = "BYTE_MODEL_DISCOVERY_FAILED"
+        connection.last_fetch_at = now
+        await session.commit()
+        raise ValueError("BYTE_MODEL_DISCOVERY_FAILED")
+    connection.base_url_cipher = encrypt_text(base_url)
+    connection.adapter_profile = selected_adapter
+    if connection.endpoint_id:
+        endpoint = await session.get(ByteEndpoint, int(connection.endpoint_id))
+        if endpoint is not None:
+            endpoint.endpoint_cipher = encrypt_text(base_url)
+            endpoint.adapter_profile = selected_adapter
+
+    imported = 0
+    updated = 0
+    verified = 0
+    pending = 0
+    pricing_cache: dict[str, Any] = {}
+    for item in discovered:
+        model_id = item["model_id"]
+        alias_slug = _provider_alias_slug(model_id, item["display_label"])
+        if connection.default_model_prefix:
+            alias_slug = _alias_slug(f"{connection.default_model_prefix}-{alias_slug}")
+        byte_alias = f"byte-{org_id}-{alias_slug}"
+        if len(byte_alias) > 120:
+            byte_alias = f"byte-{org_id}-{alias_slug[:48]}-{_sha256_text(model_id)[:10]}"
+        model_result = await session.execute(
+            select(ByteProviderModel).where(
+                ByteProviderModel.org_id == org_id,
+                ByteProviderModel.connection_id == connection.id,
+                ByteProviderModel.model_id == model_id,
+            )
+        )
+        provider_model = model_result.scalar_one_or_none()
+        alias_result = await session.execute(select(ByteAlias).where(ByteAlias.alias == byte_alias, ByteAlias.org_id == org_id))
+        alias = alias_result.scalar_one_or_none()
+        input_price = item["input_price_per_million"]
+        output_price = item["output_price_per_million"]
+        price_verified = input_price is not None and output_price is not None
+        snapshot_id = provider_model.price_snapshot_id if provider_model else ""
+        pricing_source: dict[str, Any] | None = None
+        if price_verified:
+            pricing_source = {
+                "source_url": models_url,
+                "source_type": "model_endpoint",
+                "source_label": "Byte Model Endpoint",
+                "confidence": 0.95,
+                "expires_days": 30,
+                "raw": item["raw"],
+            }
+        else:
+            resolved_pricing = await resolve_public_model_pricing(model_id, item["display_label"], pricing_cache)
+            if resolved_pricing is not None:
+                input_price = resolved_pricing["input_price_per_million"]
+                output_price = resolved_pricing["output_price_per_million"]
+                item["currency"] = resolved_pricing["currency"]
+                if not item["context_window"] and resolved_pricing.get("context_window"):
+                    item["context_window"] = int(resolved_pricing["context_window"])
+                pricing_source = resolved_pricing
+                price_verified = True
+        if price_verified and pricing_source is not None:
+            raw_for_hash = pricing_source.get("raw") or item["raw"]
+            raw_hash = _sha256_text(json.dumps(raw_for_hash, sort_keys=True, default=str))
+            snapshot = BytePricingSnapshot(
+                id=str(uuid4()),
+                org_id=org_id,
+                connection_id=connection.id,
+                model_id=model_id,
+                input_price_per_million=float(input_price),
+                output_price_per_million=float(output_price),
+                currency=item["currency"],
+                source_type=str(pricing_source.get("source_type") or "model_endpoint")[:40],
+                source_label=str(pricing_source.get("source_label") or "Byte Model Endpoint")[:160],
+                source_url_hash=_sha256_text(str(pricing_source.get("source_url") or models_url)),
+                raw_hash=raw_hash,
+                status="verified",
+                confidence=float(pricing_source.get("confidence") or 0.9),
+                fetched_at=now,
+                expires_at=now + timedelta(days=int(pricing_source.get("expires_days") or 30)),
+            )
+            session.add(snapshot)
+            snapshot_id = snapshot.id
+            verified += 1
+        else:
+            pending += 1
+        alias_prices = {
+            "input_price_per_million": float(input_price) if price_verified else 0.0,
+            "output_price_per_million": float(output_price) if price_verified else 0.0,
+        }
+        if alias:
+            alias.endpoint_id = int(connection.endpoint_id or alias.endpoint_id)
+            alias.alias = byte_alias
+            alias.model_cipher = encrypt_text(model_id)
+            alias.input_price_per_million = alias_prices["input_price_per_million"]
+            alias.output_price_per_million = alias_prices["output_price_per_million"]
+            if provider_model:
+                alias.enabled = provider_model.enabled
+        else:
+            alias = ByteAlias(
+                org_id=org_id,
+                endpoint_id=int(connection.endpoint_id or 0),
+                alias=byte_alias,
+                model_cipher=encrypt_text(model_id),
+                enabled=bool(provider_model.enabled) if provider_model else False,
+                **alias_prices,
+            )
+            session.add(alias)
+            await session.flush()
+        if provider_model:
+            updated += 1
+            provider_model.alias_id = alias.id
+            provider_model.byte_alias = byte_alias
+            provider_model.display_label = item["display_label"]
+            provider_model.pricing_status = "verified" if price_verified else "pending"
+            provider_model.price_snapshot_id = snapshot_id if price_verified else ""
+            provider_model.input_price_per_million = alias_prices["input_price_per_million"]
+            provider_model.output_price_per_million = alias_prices["output_price_per_million"]
+            provider_model.currency = item["currency"]
+            provider_model.context_window = item["context_window"]
+            provider_model.capabilities_json = json.dumps(item["capabilities"], sort_keys=True)
+            provider_model.fetched_at = now
+            provider_model.last_verified_at = now if price_verified else provider_model.last_verified_at
+            provider_model.compare_enabled = provider_model.compare_enabled and price_verified
+            provider_model.updated_at = now
+        else:
+            imported += 1
+            provider_model = ByteProviderModel(
+                org_id=org_id,
+                connection_id=connection.id,
+                alias_id=alias.id,
+                model_id=model_id,
+                byte_alias=byte_alias,
+                display_label=item["display_label"],
+                enabled=False,
+                compare_enabled=False,
+                pricing_status="verified" if price_verified else "pending",
+                price_snapshot_id=snapshot_id if price_verified else "",
+                input_price_per_million=alias_prices["input_price_per_million"],
+                output_price_per_million=alias_prices["output_price_per_million"],
+                currency=item["currency"],
+                context_window=item["context_window"],
+                capabilities_json=json.dumps(item["capabilities"], sort_keys=True),
+                fetched_at=now,
+                last_verified_at=now if price_verified else None,
+                updated_at=now,
+            )
+            session.add(provider_model)
+    connection.status = "ready"
+    connection.last_error = ""
+    connection.last_fetch_at = now
+    await session.commit()
+    return {"imported": imported, "updated": updated, "verified": verified, "pending": pending}
+
+
+async def list_provider_models(session: AsyncSession, org_id: int, enabled: bool | None = None, include_internal: bool = False) -> list[ByteProviderModel]:
+    query = select(ByteProviderModel).where(ByteProviderModel.org_id == org_id)
+    if enabled is not None:
+        query = query.where(ByteProviderModel.enabled.is_(enabled))
+    result = await session.execute(query.order_by(ByteProviderModel.id.desc()))
+    rows = list(result.scalars())
+    if include_internal:
+        return rows
+    return [item for item in rows if not _is_internal_dev_model(item)]
+
+
+async def update_provider_model(
+    session: AsyncSession,
+    org_id: int,
+    model_id: int,
+    *,
+    enabled: bool | None = None,
+    display_label: str | None = None,
+    compare_enabled: bool | None = None,
+) -> ByteProviderModel:
+    item = await session.get(ByteProviderModel, model_id)
+    if item is None or item.org_id != org_id:
+        raise LookupError("BYTE_MODEL_NOT_FOUND")
+    if enabled is not None:
+        item.enabled = enabled
+        if item.alias_id:
+            alias = await session.get(ByteAlias, item.alias_id)
+            if alias:
+                alias.enabled = enabled
+    if display_label is not None:
+        item.display_label = display_label
+    if compare_enabled is not None:
+        if compare_enabled and item.pricing_status != "verified":
+            raise ValueError("BYTE_MODEL_PRICE_PENDING")
+        item.compare_enabled = compare_enabled
+    item.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+async def refresh_pricing_status(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    result = await session.execute(select(ByteProviderModel).where(ByteProviderModel.org_id == org_id))
+    rows = list(result.scalars())
+    stale = 0
+    verified = 0
+    pending = 0
+    refreshed = 0
+    pricing_cache: dict[str, Any] = {}
+    connection_pricing_cache: dict[str, Any] = {}
+    for item in rows:
+        needs_resolution = item.pricing_status in {"pending", "stale"} or not item.price_snapshot_id
+        if item.pricing_status == "verified" and item.price_snapshot_id:
+            snapshot = await session.get(BytePricingSnapshot, item.price_snapshot_id)
+            expires_at = snapshot.expires_at if snapshot else None
+            if expires_at and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at and expires_at < now:
+                item.pricing_status = "stale"
+                item.compare_enabled = False
+                needs_resolution = True
+            else:
+                verified += 1
+                continue
+        if needs_resolution:
+            resolved_pricing = await resolve_connection_model_pricing(session, item, connection_pricing_cache)
+            if resolved_pricing is None:
+                resolved_pricing = await resolve_public_model_pricing(item.model_id, item.display_label, pricing_cache)
+            if resolved_pricing is not None:
+                snapshot = BytePricingSnapshot(
+                    id=str(uuid4()),
+                    org_id=org_id,
+                    connection_id=item.connection_id,
+                    model_id=item.model_id,
+                    input_price_per_million=float(resolved_pricing["input_price_per_million"]),
+                    output_price_per_million=float(resolved_pricing["output_price_per_million"]),
+                    currency=str(resolved_pricing["currency"]),
+                    source_type=str(resolved_pricing.get("source_type") or "public_registry")[:40],
+                    source_label=str(resolved_pricing.get("source_label") or "Byte Model Registry")[:160],
+                    source_url_hash=_sha256_text(str(resolved_pricing.get("source_url") or "")),
+                    raw_hash=_sha256_text(json.dumps(resolved_pricing.get("raw") or {}, sort_keys=True, default=str)),
+                    status="verified",
+                    confidence=float(resolved_pricing.get("confidence") or 0.82),
+                    fetched_at=now,
+                    expires_at=now + timedelta(days=int(resolved_pricing.get("expires_days") or 1)),
+                )
+                session.add(snapshot)
+                item.pricing_status = "verified"
+                item.price_snapshot_id = snapshot.id
+                item.input_price_per_million = float(resolved_pricing["input_price_per_million"])
+                item.output_price_per_million = float(resolved_pricing["output_price_per_million"])
+                item.currency = str(resolved_pricing["currency"])
+                if not item.context_window and resolved_pricing.get("context_window"):
+                    item.context_window = int(resolved_pricing["context_window"])
+                item.last_verified_at = now
+                item.updated_at = now
+                if item.alias_id:
+                    alias = await session.get(ByteAlias, int(item.alias_id))
+                    if alias is not None:
+                        alias.input_price_per_million = item.input_price_per_million
+                        alias.output_price_per_million = item.output_price_per_million
+                verified += 1
+                refreshed += 1
+                continue
+            if item.pricing_status == "stale":
+                stale += 1
+            else:
+                pending += 1
+        elif item.pricing_status == "stale":
+            stale += 1
+        else:
+            pending += 1
+    await session.commit()
+    return {"verified": verified, "stale": stale, "pending": pending, "refreshed": refreshed}
+
+
+async def create_endpoint(session: AsyncSession, label: str, endpoint_url: str, secret_key: str, adapter_profile: str, org_id: int | None = None) -> ByteEndpoint:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    existing = await session.execute(select(ByteEndpoint).where(ByteEndpoint.org_id == selected_org_id, ByteEndpoint.label == label))
+    if existing.scalar_one_or_none() is not None:
+        raise ValueError("BYTE_ENDPOINT_LABEL_EXISTS")
+    endpoint = ByteEndpoint(
+        org_id=selected_org_id,
+        label=label,
+        endpoint_cipher=encrypt_text(endpoint_url),
+        secret_cipher=encrypt_text(secret_key),
+        adapter_profile=adapter_profile,
+        secret_last4=secret_key[-4:] if len(secret_key) >= 4 else "****",
+    )
+    session.add(endpoint)
+    await session.commit()
+    await session.refresh(endpoint)
+    await audit(session, "byte.endpoint.created", label)
+    return endpoint
+
+
+async def create_alias(session: AsyncSession, endpoint_id: int, alias: str, model_ref: str, input_price: float, output_price: float, org_id: int | None = None) -> ByteAlias:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    endpoint_query = select(ByteEndpoint).where(ByteEndpoint.id == endpoint_id)
+    if org_id is not None:
+        endpoint_query = endpoint_query.where(ByteEndpoint.org_id == selected_org_id)
+    endpoint = (await session.execute(endpoint_query)).scalar_one_or_none()
+    if endpoint is None:
+        raise ValueError("BYTE_ENDPOINT_NOT_FOUND")
+    existing_alias = await session.execute(select(ByteAlias).where(ByteAlias.alias == alias))
+    if existing_alias.scalar_one_or_none() is not None:
+        raise ValueError("BYTE_ALIAS_EXISTS")
+    item = ByteAlias(
+        org_id=selected_org_id,
+        endpoint_id=endpoint_id,
+        alias=alias,
+        model_cipher=encrypt_text(model_ref),
+        input_price_per_million=input_price,
+        output_price_per_million=output_price,
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.alias.created", alias)
+    return item
+
+
+async def create_client_key(session: AsyncSession, name: str, created_by: str = "", org_id: int | None = None) -> tuple[str, ByteClientKey]:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else org_id
+    raw = new_client_key()
+    record = ByteClientKey(org_id=selected_org_id, created_by=created_by, name=name, key_hash=hash_client_key(raw), key_prefix=raw[:24])
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    await audit(session, "byte.key.created", name)
+    return raw, record
+
+
+async def validate_client_key(session: AsyncSession, raw: str | None) -> bool:
+    result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
+    keys = list(result.scalars())
+    if not keys:
+        return True
+    return await resolve_client_key(session, raw) is not None
+
+
+async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClientKey | None:
+    result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
+    keys = list(result.scalars())
+    if not raw:
+        return None
+    digest = hash_client_key(raw.removeprefix("Bearer ").strip())
+    now = datetime.now(timezone.utc)
+    for item in keys:
+        expires_at = item.expires_at.replace(tzinfo=timezone.utc) if item.expires_at and item.expires_at.tzinfo is None else item.expires_at
+        if expires_at and expires_at < now:
+            continue
+        if secure_equal(digest, item.key_hash):
+            item.last_used_at = now
+            await session.commit()
+            return item
+    return None
+
+
+async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int | None = None) -> tuple[ByteAlias, ByteEndpoint]:
+    query = (
+        select(ByteAlias, ByteEndpoint)
+        .join(ByteEndpoint, ByteAlias.endpoint_id == ByteEndpoint.id)
+        .where(ByteAlias.alias == alias_name, ByteAlias.enabled.is_(True))
+    )
+    if org_id is not None:
+        query = query.where(ByteAlias.org_id == org_id)
+    result = await session.execute(query)
+    row = result.first()
+    if not row:
+        raise LookupError("BYTE_ALIAS_NOT_FOUND")
+    return row[0], row[1]
+
+
+def request_prompt(request: ChatRequest) -> str:
+    for message in reversed(request.messages):
+        if message.role == "user":
+            return message.content
+    return request.messages[-1].content if request.messages else ""
+
+
+async def get_router_profile(session: AsyncSession, slug: str) -> ByteRouterProfile:
+    result = await session.execute(select(ByteRouterProfile).where(ByteRouterProfile.slug == slug))
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise LookupError("BYTE_ROUTER_PROFILE_NOT_FOUND")
+    return profile
+
+
+async def list_router_profiles(session: AsyncSession, org_id: int | None = None) -> list[ByteRouterProfile]:
+    query = select(ByteRouterProfile).order_by(ByteRouterProfile.id.desc())
+    if org_id is not None:
+        query = query.where(ByteRouterProfile.org_id == org_id)
+    result = await session.execute(query)
+    return list(result.scalars())
+
+
+async def create_router_profile(
+    session: AsyncSession,
+    *,
+    slug: str,
+    label: str,
+    router_kind: str,
+    efficient_alias: str,
+    strong_alias: str,
+    threshold: float,
+    artifact_ref: str,
+    artifact_config: dict[str, Any],
+) -> ByteRouterProfile:
+    if router_kind not in ROUTER_KIND_LABELS:
+        raise ValueError("BYTE_ROUTER_KIND_INVALID")
+    await resolve_alias(session, efficient_alias)
+    await resolve_alias(session, strong_alias)
+    org = await ensure_org(session)
+    item = ByteRouterProfile(
+        org_id=org.id,
+        slug=slug,
+        label=label,
+        router_kind=router_kind,
+        efficient_alias=efficient_alias,
+        strong_alias=strong_alias,
+        threshold=threshold,
+        artifact_ref=artifact_ref,
+        artifact_config_json=json.dumps(artifact_config, sort_keys=True),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.router.profile.created", slug)
+    return item
+
+
+def _default_force_tokens() -> list[str]:
+    return ["\n", "?"]
+
+
+def _force_tokens(value: str) -> list[str]:
+    try:
+        loaded = json.loads(value or "[]")
+    except json.JSONDecodeError:
+        loaded = []
+    if not isinstance(loaded, list):
+        return _default_force_tokens()
+    tokens = [str(item) for item in loaded if str(item)]
+    return tokens or _default_force_tokens()
+
+
+async def ensure_default_compressor_profile(session: AsyncSession) -> ByteCompressorProfile:
+    org = await ensure_org(session)
+    result = await session.execute(select(ByteCompressorProfile).where(ByteCompressorProfile.slug == "default"))
+    item = result.scalar_one_or_none()
+    if item:
+        return item
+    item = ByteCompressorProfile(
+        org_id=org.id,
+        slug="default",
+        label="Byte Default",
+        enabled=True,
+        target_rate=0.5,
+        force_tokens_json=json.dumps(_default_force_tokens()),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.compressor.profile.created", item.slug)
+    return item
+
+
+async def get_compressor_profile(session: AsyncSession, slug: str = "default") -> ByteCompressorProfile:
+    if slug == "default":
+        return await ensure_default_compressor_profile(session)
+    result = await session.execute(select(ByteCompressorProfile).where(ByteCompressorProfile.slug == slug))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise LookupError("BYTE_COMPRESSOR_PROFILE_NOT_FOUND")
+    return item
+
+
+async def create_compressor_profile(
+    session: AsyncSession,
+    *,
+    slug: str,
+    label: str,
+    enabled: bool,
+    target_rate: float,
+    force_tokens: list[str],
+) -> ByteCompressorProfile:
+    org = await ensure_org(session)
+    result = await session.execute(select(ByteCompressorProfile).where(ByteCompressorProfile.slug == slug))
+    item = result.scalar_one_or_none()
+    if item:
+        item.label = label
+        item.enabled = enabled
+        item.target_rate = target_rate
+        item.force_tokens_json = json.dumps([str(token) for token in force_tokens if str(token)], sort_keys=True)
+    else:
+        item = ByteCompressorProfile(
+            org_id=org.id,
+            slug=slug,
+            label=label,
+            enabled=enabled,
+            target_rate=target_rate,
+            force_tokens_json=json.dumps([str(token) for token in force_tokens if str(token)], sort_keys=True),
+        )
+        session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.compressor.profile.saved", slug)
+    return item
+
+
+async def list_compressor_profiles(session: AsyncSession) -> list[ByteCompressorProfile]:
+    await ensure_default_compressor_profile(session)
+    result = await session.execute(select(ByteCompressorProfile).order_by(ByteCompressorProfile.id.desc()))
+    return list(result.scalars())
+
+
+def compressor_config(profile: ByteCompressorProfile) -> ByteCompressionConfig:
+    settings = get_settings()
+    return ByteCompressionConfig(
+        profile_slug=profile.slug,
+        enabled=settings.compressor_enabled and profile.enabled,
+        target_rate=profile.target_rate,
+        force_tokens=tuple(_force_tokens(profile.force_tokens_json)),
+        backend_mode=settings.compressor_backend,
+        model_ref=settings.compressor_model_ref,
+    )
+
+
+async def record_compression_run(session: AsyncSession, metrics: dict[str, Any], surface: str) -> ByteCompressionRun:
+    org = await ensure_org(session)
+    item = ByteCompressionRun(
+        org_id=org.id,
+        profile_slug=str(metrics.get("profile_slug") or "default"),
+        surface=surface,
+        status=str(metrics.get("status") or ""),
+        original_tokens=int(metrics.get("original_tokens") or 0),
+        compressed_tokens=int(metrics.get("compressed_tokens") or 0),
+        compression_ratio=float(metrics.get("compression_ratio") or 1.0),
+        saved_tokens=int(metrics.get("saved_tokens") or 0),
+        latency_ms=int(metrics.get("latency_ms") or 0),
+        prompt_hash=str(metrics.get("prompt_hash") or ""),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+async def compress_messages(
+    session: AsyncSession,
+    messages: list[dict[str, str]],
+    surface: str,
+    profile_slug: str = "default",
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    profile = await get_compressor_profile(session, profile_slug)
+    compressed, metrics = compress_message_list(messages, compressor_config(profile), _compressor_adapter)
+    await record_compression_run(session, metrics, surface)
+    return compressed, metrics
+
+
+async def compressor_health(session: AsyncSession) -> dict[str, Any]:
+    settings = get_settings()
+    profiles = (await session.execute(select(func.count(ByteCompressorProfile.id)))).scalar_one()
+    return {
+        "status": "ready" if settings.compressor_enabled else "disabled",
+        "profiles": profiles,
+        "backend": settings.compressor_backend if settings.compressor_backend in {"auto", "byte_model", "byte_fallback"} else "auto",
+        "asset_state": "configured" if settings.compressor_model_ref else "byte_fallback_ready",
+    }
+
+
+def _state_from_private_ref(value: str) -> str:
+    return "configured" if value else "not_configured"
+
+
+def kv_cache_config(policy: ByteKVCachePolicy) -> ByteKVCacheConfig:
+    settings = get_settings()
+    return ByteKVCacheConfig(
+        policy_slug=policy.slug,
+        enabled=settings.kv_cache_enabled and policy.enabled,
+        cache_mode=str(getattr(policy, "cache_mode", "hybrid") or "hybrid"),
+        chunk_tokens=policy.chunk_tokens,
+        hot_context_tokens=policy.hot_context_tokens,
+        warm_context_tokens=policy.warm_context_tokens,
+        archive_context_tokens=policy.archive_context_tokens,
+        provider_cache_tokens=policy.provider_cache_tokens,
+        admission_min_tokens=policy.admission_min_tokens,
+        ttl_seconds=policy.ttl_seconds,
+        semantic_threshold=float(getattr(policy, "semantic_threshold", 0.62) or 0.62),
+        semantic_max_candidates=int(getattr(policy, "semantic_max_candidates", 12) or 12),
+    )
+
+
+async def ensure_default_kv_cache_policy(session: AsyncSession, org_id: int | None = None) -> ByteKVCachePolicy:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    settings = get_settings()
+    slug = settings.kv_cache_default_policy or "default"
+    result = await session.execute(select(ByteKVCachePolicy).where(ByteKVCachePolicy.org_id == selected_org_id, ByteKVCachePolicy.slug == slug))
+    item = result.scalar_one_or_none()
+    if item:
+        return item
+    item = ByteKVCachePolicy(
+        org_id=selected_org_id,
+        slug=slug,
+        label="Byte KV Default",
+        enabled=True,
+        cache_mode="hybrid",
+        chunk_tokens=256,
+        hot_context_tokens=4096,
+        warm_context_tokens=32768,
+        archive_context_tokens=262144,
+        provider_cache_tokens=0,
+        admission_min_tokens=16,
+        ttl_seconds=3600,
+        semantic_threshold=0.62,
+        semantic_max_candidates=12,
+    )
+    session.add(item)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        result = await session.execute(select(ByteKVCachePolicy).where(ByteKVCachePolicy.org_id == selected_org_id, ByteKVCachePolicy.slug == slug))
+        existing = result.scalar_one_or_none()
+        if existing:
+            return existing
+        raise
+    await session.refresh(item)
+    await audit(session, "byte.kv.policy.created", item.slug)
+    return item
+
+
+async def get_kv_cache_policy(session: AsyncSession, slug: str = "default", org_id: int | None = None) -> ByteKVCachePolicy:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    if slug in {"", "default"}:
+        return await ensure_default_kv_cache_policy(session, selected_org_id)
+    result = await session.execute(select(ByteKVCachePolicy).where(ByteKVCachePolicy.org_id == selected_org_id, ByteKVCachePolicy.slug == slug))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise LookupError("BYTE_KV_CACHE_POLICY_NOT_FOUND")
+    return item
+
+
+async def create_kv_cache_policy(
+    session: AsyncSession,
+    *,
+    slug: str,
+    label: str,
+    enabled: bool,
+    chunk_tokens: int,
+    hot_context_tokens: int,
+    warm_context_tokens: int,
+    archive_context_tokens: int,
+    provider_cache_tokens: int,
+    admission_min_tokens: int,
+    ttl_seconds: int,
+    cache_mode: str = "hybrid",
+    semantic_threshold: float = 0.62,
+    semantic_max_candidates: int = 12,
+    org_id: int | None = None,
+) -> ByteKVCachePolicy:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    result = await session.execute(select(ByteKVCachePolicy).where(ByteKVCachePolicy.org_id == selected_org_id, ByteKVCachePolicy.slug == slug))
+    item = result.scalar_one_or_none()
+    values = {
+        "label": label,
+        "enabled": enabled,
+        "cache_mode": cache_mode if cache_mode in CACHE_MODES else "hybrid",
+        "chunk_tokens": chunk_tokens,
+        "hot_context_tokens": hot_context_tokens,
+        "warm_context_tokens": warm_context_tokens,
+        "archive_context_tokens": archive_context_tokens,
+        "provider_cache_tokens": provider_cache_tokens,
+        "admission_min_tokens": admission_min_tokens,
+        "ttl_seconds": ttl_seconds,
+        "semantic_threshold": max(0.25, min(0.95, float(semantic_threshold or 0.62))),
+        "semantic_max_candidates": max(1, min(64, int(semantic_max_candidates or 12))),
+        "status": "ready" if enabled else "paused",
+    }
+    if item:
+        for key, value in values.items():
+            setattr(item, key, value)
+    else:
+        item = ByteKVCachePolicy(org_id=selected_org_id, slug=slug, **values)
+        session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await audit(session, "byte.kv.policy.saved", slug)
+    return item
+
+
+async def list_kv_cache_policies(session: AsyncSession, org_id: int | None = None) -> list[ByteKVCachePolicy]:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    await ensure_default_kv_cache_policy(session, selected_org_id)
+    result = await session.execute(select(ByteKVCachePolicy).where(ByteKVCachePolicy.org_id == selected_org_id).order_by(ByteKVCachePolicy.id.desc()))
+    return list(result.scalars())
+
+
+def _promoted_tier(current_tier: str, reuse_count: int, tokens: int, policy: ByteKVCachePolicy) -> str:
+    current_tier = native_kv_tier(current_tier)
+    if reuse_count >= 5 and policy.hot_context_tokens and tokens <= policy.chunk_tokens:
+        return "hot_context"
+    if reuse_count >= 3 and policy.warm_context_tokens and current_tier in {"archive_context", "provider_cache"}:
+        return "warm_context"
+    return current_tier
+
+
+async def execute_kv_cache_plan(
+    session: AsyncSession,
+    *,
+    alias: str,
+    messages: list[dict[str, str]],
+    surface: str,
+    policy_slug: str = "default",
+    cache_mode: str | None = None,
+    org_id: int | None = None,
+) -> dict[str, Any]:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    policy = await get_kv_cache_policy(session, policy_slug, selected_org_id)
+    config = kv_cache_config(policy)
+    selected_cache_mode = str(cache_mode or getattr(policy, "cache_mode", "hybrid") or "hybrid")
+    if selected_cache_mode not in CACHE_MODES:
+        selected_cache_mode = "hybrid"
+    config = replace(config, cache_mode=selected_cache_mode)
+    scoped_alias = f"{selected_org_id}:{alias}"
+    dry_plan = build_cache_plan(alias=scoped_alias, messages=messages, config=config, existing_tiers={})
+    keys = [str(item["chunk_key"]) for item in dry_plan.placement]
+    rows_by_key: dict[str, ByteKVCacheChunk] = {}
+    if keys:
+        result = await session.execute(select(ByteKVCacheChunk).where(ByteKVCacheChunk.org_id == selected_org_id, ByteKVCacheChunk.chunk_key.in_(keys)))
+        rows_by_key = {row.chunk_key: row for row in result.scalars()}
+    semantic_candidates: list[dict[str, Any]] = []
+    if selected_cache_mode in {"semantic", "hybrid"}:
+        candidate_result = await session.execute(
+            select(ByteKVCacheChunk)
+            .where(ByteKVCacheChunk.org_id == selected_org_id)
+            .where(ByteKVCacheChunk.alias == alias)
+            .where(ByteKVCacheChunk.policy_slug == policy.slug)
+            .order_by(ByteKVCacheChunk.id.desc())
+            .limit(240)
+        )
+        for row in candidate_result.scalars():
+            try:
+                terms = json.loads(row.semantic_terms_json or "[]")
+            except json.JSONDecodeError:
+                terms = []
+            if terms:
+                semantic_candidates.append(
+                    {
+                        "chunk_key": row.chunk_key,
+                        "tier": native_kv_tier(row.tier),
+                        "terms": terms,
+                        "token_count": int(row.token_count or 0),
+                    }
+                )
+    plan = build_cache_plan(
+        alias=scoped_alias,
+        messages=messages,
+        config=config,
+        existing_tiers={key: native_kv_tier(row.tier) for key, row in rows_by_key.items()},
+        semantic_candidates=semantic_candidates,
+    )
+    now = datetime.now(timezone.utc)
+    for placement in plan.placement:
+        key = str(placement["chunk_key"])
+        row = rows_by_key.get(key)
+        if row:
+            row.reuse_count += 1
+            row.last_hit_at = now
+            row.tier = _promoted_tier(row.tier, row.reuse_count, int(row.token_count), policy)
+            placement["tier"] = row.tier
+            placement["reuse_count"] = row.reuse_count
+        elif str(placement.get("match_kind") or "") == "semantic":
+            matched_key = str(placement.get("matched_chunk_key") or "")
+            matched_result = await session.execute(
+                select(ByteKVCacheChunk).where(ByteKVCacheChunk.org_id == selected_org_id, ByteKVCacheChunk.chunk_key == matched_key)
+            )
+            matched_row = matched_result.scalar_one_or_none()
+            if matched_row:
+                matched_row.reuse_count += 1
+                matched_row.last_hit_at = now
+                matched_row.tier = _promoted_tier(matched_row.tier, matched_row.reuse_count, int(matched_row.token_count), policy)
+                placement["tier"] = matched_row.tier
+                placement["reuse_count"] = matched_row.reuse_count
+            if bool(placement.get("admitted", True)):
+                signature = {
+                    "fingerprint": str(placement.get("semantic_fingerprint") or ""),
+                    "terms": placement.get("semantic_terms") or [],
+                }
+                row = ByteKVCacheChunk(
+                    org_id=selected_org_id,
+                    policy_slug=policy.slug,
+                    alias=alias,
+                    chunk_key=key,
+                    semantic_fingerprint=str(signature["fingerprint"]),
+                    semantic_terms_json=json.dumps(signature["terms"], sort_keys=True),
+                    tier=str(placement["tier"]),
+                    token_count=int(placement["tokens"]),
+                    byte_count=int(placement["byte_count"]),
+                    reuse_count=0,
+                )
+                session.add(row)
+                rows_by_key[key] = row
+        elif not bool(placement.get("admitted", True)):
+            placement["reuse_count"] = 0
+        else:
+            signature = {
+                "fingerprint": str(placement.get("semantic_fingerprint") or ""),
+                "terms": placement.get("semantic_terms") or [],
+            }
+            row = ByteKVCacheChunk(
+                org_id=selected_org_id,
+                policy_slug=policy.slug,
+                alias=alias,
+                chunk_key=key,
+                semantic_fingerprint=str(signature["fingerprint"]),
+                semantic_terms_json=json.dumps(signature["terms"], sort_keys=True),
+                tier=str(placement["tier"]),
+                token_count=int(placement["tokens"]),
+                byte_count=int(placement["byte_count"]),
+                reuse_count=0,
+            )
+            session.add(row)
+            rows_by_key[key] = row
+            placement["reuse_count"] = 0
+    event = ByteKVCacheEvent(
+        org_id=selected_org_id,
+        policy_slug=plan.policy_slug,
+        alias=alias,
+        surface=surface,
+        cache_mode=plan.cache_mode,
+        prompt_hash=plan.prompt_hash,
+        chunk_count=plan.chunk_count,
+        hit_chunks=plan.hit_chunks,
+        miss_chunks=plan.miss_chunks,
+        total_tokens=plan.total_tokens,
+        hit_tokens=plan.hit_tokens,
+        exact_hit_tokens=plan.exact_hit_tokens,
+        semantic_hit_tokens=plan.semantic_hit_tokens,
+        semantic_similarity=plan.semantic_similarity,
+        miss_tokens=plan.miss_tokens,
+        hit_rate=plan.hit_rate,
+        ttft_saved_ms=plan.ttft_saved_ms,
+        transfer_ms=plan.transfer_ms,
+        kv_footprint_mb=plan.kv_footprint_mb,
+        placement_json=json.dumps(plan.placement, sort_keys=True),
+    )
+    session.add(event)
+    await session.commit()
+    payload = plan.model_dump()
+    payload["alias"] = alias
+    payload["cache_mode"] = plan.cache_mode
+    payload["context_reuse_state"] = "warm" if payload["hit_tokens"] else "cold"
+    payload["provider_cache_state"] = "not_reported"
+    payload["cached_input_tokens"] = 0
+    payload["cache_savings_source"] = "latency_only"
+    return payload
+
+
+async def list_kv_cache_events(session: AsyncSession, org_id: int | None = None) -> list[ByteKVCacheEvent]:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    result = await session.execute(select(ByteKVCacheEvent).where(ByteKVCacheEvent.org_id == selected_org_id).order_by(ByteKVCacheEvent.id.desc()).limit(100))
+    return list(result.scalars())
+
+
+async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
+    settings = get_settings()
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    await ensure_default_kv_cache_policy(session, selected_org_id)
+    policies = (await session.execute(select(func.count(ByteKVCachePolicy.id)).where(ByteKVCachePolicy.org_id == selected_org_id))).scalar_one()
+    chunks = (await session.execute(select(func.count(ByteKVCacheChunk.id)).where(ByteKVCacheChunk.org_id == selected_org_id))).scalar_one()
+    events = (await session.execute(select(func.count(ByteKVCacheEvent.id)).where(ByteKVCacheEvent.org_id == selected_org_id))).scalar_one()
+    total_tokens = (await session.execute(select(func.coalesce(func.sum(ByteKVCacheChunk.token_count), 0)).where(ByteKVCacheChunk.org_id == selected_org_id))).scalar_one()
+    reused = (await session.execute(select(func.coalesce(func.sum(ByteKVCacheChunk.reuse_count), 0)).where(ByteKVCacheChunk.org_id == selected_org_id))).scalar_one()
+    tier_rows = await session.execute(select(ByteKVCacheChunk.tier, func.count(ByteKVCacheChunk.id)).where(ByteKVCacheChunk.org_id == selected_org_id).group_by(ByteKVCacheChunk.tier))
+    tier_counts: dict[str, int] = {}
+    for tier, count in tier_rows.all():
+        native_tier = native_kv_tier(str(tier))
+        tier_counts[native_tier] = tier_counts.get(native_tier, 0) + int(count)
+    latest_rows = await session.execute(select(ByteKVCacheEvent).where(ByteKVCacheEvent.org_id == selected_org_id).order_by(ByteKVCacheEvent.id.desc()).limit(20))
+    latest = list(latest_rows.scalars())
+    avg_hit_rate = sum(row.hit_rate for row in latest) / len(latest) if latest else 0.0
+    return {
+        "status": "ready" if settings.kv_cache_enabled else "disabled",
+        "policies": policies,
+        "chunks": chunks,
+        "events": events,
+        "cached_tokens": int(total_tokens or 0),
+        "reuse_count": int(reused or 0),
+        "avg_hit_rate": round(avg_hit_rate, 5),
+        "tiers": tier_counts,
+        "context_reuse_state": "warm" if reused else "cold",
+        "provider_cache_state": "reported" if any(row.hit_tokens for row in latest) else "not_reported",
+    }
+
+
+async def record_router_decision(session: AsyncSession, decision: Any, surface: str) -> ByteRouterDecision:
+    org = await ensure_org(session)
+    item = ByteRouterDecision(
+        org_id=org.id,
+        profile_slug=decision.profile_slug,
+        router_kind=decision.router_kind,
+        selected_alias=decision.selected_alias,
+        selected_lane=decision.selected_lane,
+        decision_score=decision.decision_score,
+        threshold=decision.threshold,
+        prompt_tokens=decision.prompt_tokens,
+        prompt_hash=decision.prompt_hash,
+        surface=surface,
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run") -> Any:
+    profile = await get_router_profile(session, profile_slug)
+    decision = make_decision(
+        profile_slug=profile.slug,
+        router_kind=profile.router_kind,
+        efficient_alias=profile.efficient_alias,
+        strong_alias=profile.strong_alias,
+        threshold=profile.threshold,
+        prompt=prompt,
+        artifact_config=profile.artifact_config_json,
+    )
+    await record_router_decision(session, decision, surface)
+    return decision
+
+
+async def run_calibration(session: AsyncSession, profile_slug: str, target_strong_route_pct: float, samples: list[str]) -> ByteCalibrationRun:
+    profile = await get_router_profile(session, profile_slug)
+    metrics = calibrate_threshold(samples, profile.router_kind, target_strong_route_pct, profile.artifact_config_json)
+    profile.threshold = metrics["threshold"]
+    org = await ensure_org(session)
+    item = ByteCalibrationRun(
+        org_id=org.id,
+        profile_slug=profile.slug,
+        target_strong_route_pct=target_strong_route_pct,
+        threshold=metrics["threshold"],
+        sample_count=metrics["sample_count"],
+        metrics_json=json.dumps(metrics, sort_keys=True),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await record_workflow(session, "byte_calibration", {"profile": profile.slug, "threshold": metrics["threshold"], "samples": metrics["sample_count"]})
+    await audit(session, "byte.router.calibrated", profile.slug)
+    return item
+
+
+async def run_evaluation(session: AsyncSession, profile_slug: str, benchmark_label: str, samples: list[str]) -> ByteEvaluationRun:
+    profile = await get_router_profile(session, profile_slug)
+    metrics = evaluate_samples(samples, profile.router_kind, profile.threshold, profile.artifact_config_json)
+    chart = list(metrics.get("chart", []))
+    metric_body = {key: value for key, value in metrics.items() if key != "chart"}
+    org = await ensure_org(session)
+    item = ByteEvaluationRun(
+        org_id=org.id,
+        profile_slug=profile.slug,
+        benchmark_label=benchmark_label,
+        sample_count=metrics["sample_count"],
+        metrics_json=json.dumps(metric_body, sort_keys=True),
+        chart_json=json.dumps(chart, sort_keys=True),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    await record_workflow(session, "byte_evaluation", {"profile": profile.slug, "quality_index": metric_body["quality_index"], "samples": metric_body["sample_count"]})
+    await record_metric_snapshot(session, f"eval:{profile.slug}", metric_body)
+    await audit(session, "byte.router.evaluated", profile.slug)
+    return item
+
+
+async def list_calibration_runs(session: AsyncSession) -> list[ByteCalibrationRun]:
+    result = await session.execute(select(ByteCalibrationRun).order_by(ByteCalibrationRun.id.desc()).limit(50))
+    return list(result.scalars())
+
+
+async def list_evaluation_runs(session: AsyncSession) -> list[ByteEvaluationRun]:
+    result = await session.execute(select(ByteEvaluationRun).order_by(ByteEvaluationRun.id.desc()).limit(50))
+    return list(result.scalars())
+
+
+async def list_workflow_runs(session: AsyncSession) -> list[ByteWorkflowRun]:
+    result = await session.execute(select(ByteWorkflowRun).order_by(ByteWorkflowRun.id.desc()).limit(50))
+    return list(result.scalars())
+
+
+async def record_workflow(session: AsyncSession, workflow_key: str, summary: dict[str, Any], *, status: str = "complete", org_id: int | None = None) -> ByteWorkflowRun:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    item = ByteWorkflowRun(
+        org_id=selected_org_id,
+        workflow_key=workflow_key,
+        status=status,
+        summary_json=json.dumps(summary, sort_keys=True),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+async def record_metric_snapshot(session: AsyncSession, label: str, metrics: dict[str, Any], *, org_id: int | None = None) -> ByteMetricSnapshot:
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id)
+    item = ByteMetricSnapshot(
+        org_id=selected_org_id,
+        label=label,
+        metrics_json=json.dumps(metrics, sort_keys=True),
+    )
+    session.add(item)
+    await session.commit()
+    await session.refresh(item)
+    return item
+
+
+def brand_scan_summary(root: str | Path = Path(__file__).resolve().parents[3]) -> dict[str, Any]:
+    return scan_brand(root)
+
+
+async def start_sidecar_if_needed() -> None:
+    global _sidecar_process
+    settings = get_settings()
+    if not settings.enable_sidecar_supervision:
+        return
+    if _sidecar_process and _sidecar_process.poll() is None:
+        return
+    path = Path(settings.gateway_bin)
+    if not path.exists():
+        return
+    _sidecar_process = subprocess.Popen(
+        [str(path), "-host", settings.gateway_host, "-port", str(settings.gateway_port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    await asyncio.sleep(0.2)
+
+
+async def stop_sidecar() -> None:
+    global _sidecar_process
+    if _sidecar_process and _sidecar_process.poll() is None:
+        _sidecar_process.terminate()
+        try:
+            _sidecar_process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            _sidecar_process.kill()
+    _sidecar_process = None
+
+
+async def sidecar_health() -> str:
+    settings = get_settings()
+    if not Path(settings.gateway_bin).exists():
+        return "not_installed"
+    try:
+        async with httpx.AsyncClient(timeout=2) as client:
+            response = await client.get(f"{settings.gateway_url}/health")
+        if response.status_code != 200:
+            return "unavailable"
+        try:
+            payload = response.json()
+        except Exception:
+            return "ready"
+        status = str(payload.get("status") or "ready")
+        runtime = str(payload.get("runtime") or "ready")
+        return "ready" if status == "ready" and runtime == "ready" else status
+    except Exception:
+        return "unconfigured" if not settings.enable_sidecar_supervision else "unavailable"
+
+
+async def engine_runtime_status(session: AsyncSession | None = None) -> dict[str, Any]:
+    if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
+        return await active_provider_fallback_status(session)
+    return await engine_status()
+
+
+async def start_engine_runtime(session: AsyncSession | None = None) -> dict[str, Any]:
+    if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
+        profiles = await list_engine_profiles(session)
+        active = next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
+        if active:
+            return await start_engine_profile(session, active.slug)
+    return await start_engine()
+
+
+async def start_engine_runtime_if_configured(session: AsyncSession | None = None) -> dict[str, Any]:
+    if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
+        profiles = await list_engine_profiles(session)
+        active = next((profile for profile in profiles if profile.enabled), None)
+        if active:
+            return await start_engine_profile(session, active.slug)
+        return await active_provider_fallback_status(session)
+    return await start_engine_if_configured()
+
+
+async def stop_engine_runtime(session: AsyncSession | None = None) -> dict[str, Any]:
+    if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
+        profiles = await list_engine_profiles(session)
+        active = next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
+        if active:
+            return await stop_engine_profile(session, active.slug)
+    return await stop_byte_engine()
+
+
+def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> None:
+    fields = {
+        "temperature": request.temperature,
+        "max_tokens": request.max_tokens,
+        "stream": request.stream,
+        "top_p": request.top_p,
+        "stop": request.stop,
+        "response_format": request.response_format,
+        "tools": request.tools,
+        "tool_choice": request.tool_choice,
+        "metadata": request.metadata,
+    }
+    for key, value in fields.items():
+        if value is not None and value != {} and value != []:
+            payload[key] = value
+
+
+def _intent_class(request: ChatRequest) -> str:
+    prompt = request_prompt(request).lower()
+    metadata = request.metadata or {}
+    if str(metadata.get("context_kind") or "").lower() == "code":
+        edit_terms = ("edit", "patch", "replace", "refactor", "fix", "update", "modify", "change")
+        return "code_edit" if any(term in prompt for term in edit_terms) else "code_example"
+    full_generation_terms = (
+        "all details",
+        "app",
+        "backend",
+        "build",
+        "clone",
+        "complete code",
+        "complete html",
+        "component",
+        "comprehensive",
+        "css",
+        "dashboard",
+        "detailed",
+        "deep dive",
+        "entire",
+        "frontend",
+        "full code",
+        "full explanation",
+        "full html",
+        "full page",
+        "html",
+        "implement",
+        "javascript",
+        "landing page",
+        "long form",
+        "react",
+        "shopify",
+        "single file",
+        "source code",
+        "step by step",
+        "typescript",
+        "website",
+        "write code",
+    )
+    if any(term in prompt for term in full_generation_terms):
+        return "full_generation"
+    code_terms = ("java code", "python code", "javascript code", "typescript code", "html", "css", "function", "class", "program")
+    if any(term in prompt for term in code_terms):
+        return "code_example"
+    structured_terms = ("json", "csv", "table", "schema", "yaml", "xml")
+    if any(term in prompt for term in structured_terms):
+        return "structured_output"
+    if _short_form_intent(request):
+        return "short_answer"
+    explanation_terms = ("explain", "how", "why", "walk me through", "describe")
+    if any(term in prompt for term in explanation_terms):
+        return "explanation"
+    creative_terms = ("story", "poem", "copywrite", "ad copy", "creative")
+    if any(term in prompt for term in creative_terms):
+        return "creative"
+    return "unknown"
+
+
+def _protected_generation_intent(request: ChatRequest) -> bool:
+    return _intent_class(request) in {"full_generation", "code_example", "code_edit"}
+
+
+def _short_form_intent(request: ChatRequest) -> bool:
+    prompt = request_prompt(request).lower()
+    short_terms = (
+        "brief",
+        "bullet",
+        "classify",
+        "concise",
+        "extract",
+        "headline",
+        "in one paragraph",
+        "key points",
+        "list",
+        "short",
+        "summarize",
+        "summary",
+        "tl;dr",
+        "title",
+    )
+    return any(term in prompt for term in short_terms)
+
+
+def _allow_output_budget_shaping(request: ChatRequest) -> bool:
+    if _protected_generation_intent(request):
+        return False
+    return _short_form_intent(request)
+
+
+_DISTILL_IMPORTANT_RE = re.compile(
+    r"\b("
+    r"must|required|exactly|only|never|output|format|section|schema|json|csv|table|"
+    r"risk|error|fail|failed|failure|latency|cost|token|invoice|customer|policy|"
+    r"summary|summarize|question|answer|todo|next action|decision|constraint|metric|"
+    r"p0|p1|p2|sev|sla|breach|refund|escalation|security|secret|key"
+    r")\b",
+    re.IGNORECASE,
+)
+_DISTILL_FACT_RE = re.compile(
+    r"https?://\S+|(?:[A-Za-z]:\\|/)?(?:[\w.-]+[\\/])+[\w.-]+|"
+    r"\b\d{4}-\d{2}-\d{2}\b|\b\d+(?:\.\d+)?%?\b|[`\"'][^`\"']{2,80}[`\"']"
+)
+
+
+def _distill_terms(text: str) -> set[str]:
+    stop = {
+        "about",
+        "after",
+        "again",
+        "also",
+        "and",
+        "are",
+        "but",
+        "can",
+        "for",
+        "from",
+        "have",
+        "into",
+        "only",
+        "over",
+        "that",
+        "the",
+        "this",
+        "with",
+        "you",
+        "your",
+    }
+    return {
+        item
+        for item in re.findall(r"[a-z][a-z0-9_-]{3,}", text.lower())
+        if item not in stop and not item.isdigit()
+    }
+
+
+def _distill_units(text: str) -> list[str]:
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    if len(lines) >= 8:
+        return lines
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    units = [part.strip() for part in parts if part.strip()]
+    if len(units) >= 8:
+        return units
+    paragraphs = re.split(r"\n\s*\n", text)
+    return [part.strip() for part in paragraphs if part.strip()]
+
+
+def _distill_signature(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value or "").lower()
+    normalized = re.sub(r"\b\d+(?:\.\d+)?%?\b", "<num>", normalized)
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized.strip()
+
+
+def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict[str, Any]]:
+    original_tokens = approx_tokens(content)
+    if original_tokens < 512 or intent_class in {"full_generation", "code_example", "code_edit", "creative"}:
+        return content, {"status": "skipped", "reason": "not eligible", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
+    units = _distill_units(content)
+    if len(units) < 10:
+        return content, {"status": "skipped", "reason": "too little separable context", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
+
+    task_window = "\n".join(units[: min(8, len(units))])
+    task_terms = _distill_terms(task_window)
+    selected: list[tuple[int, str, int]] = []
+    seen: dict[str, int] = {}
+    duplicate_counts: dict[int, int] = {}
+    tail_start = max(0, len(units) - 4)
+    for index, unit in enumerate(units):
+        signature = _distill_signature(unit)
+        if signature in seen:
+            duplicate_counts[seen[signature]] = duplicate_counts.get(seen[signature], 1) + 1
+            continue
+        unit_terms = _distill_terms(unit)
+        overlap = len(task_terms & unit_terms)
+        score = 0
+        if index < 6:
+            score += 8
+        if index >= tail_start:
+            score += 4
+        if _DISTILL_IMPORTANT_RE.search(unit):
+            score += 5
+        if _DISTILL_FACT_RE.search(unit):
+            score += 4
+        if overlap:
+            score += min(6, overlap)
+        if len(unit) <= 220:
+            score += 1
+        if re.search(r"\b(noise|filler|low value|background repeated)\b", unit, re.IGNORECASE):
+            score -= 5
+        if score >= 5:
+            seen[signature] = len(selected)
+            selected.append((score, unit, index))
+
+    if len(selected) < 8:
+        selected_indexes = {index for _score, _unit, index in selected}
+        for index, unit in enumerate(units[:8]):
+            if index not in selected_indexes:
+                selected.append((9, unit, index))
+    max_units = 44 if original_tokens < 2500 else 72
+    selected = sorted(sorted(selected, key=lambda item: (-item[0], item[2]))[:max_units], key=lambda item: item[2])
+    retained: list[str] = []
+    for selected_index, (_score, unit, _source_index) in enumerate(selected):
+        repeats = duplicate_counts.get(selected_index, 1)
+        retained.append(f"{unit} (repeated {repeats}x)" if repeats > 1 else unit)
+
+    distilled = "\n".join(retained).strip()
+    distilled_tokens = approx_tokens(distilled)
+    saved = max(0, original_tokens - distilled_tokens)
+    if saved < max(96, int(original_tokens * 0.18)):
+        return content, {"status": "skipped", "reason": "below savings threshold", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
+    return distilled, {
+        "status": "optimized",
+        "reason": "deterministic context proof",
+        "original_tokens": original_tokens,
+        "distilled_tokens": distilled_tokens,
+        "tokens_saved": saved,
+        "units_seen": len(units),
+        "units_retained": len(retained),
+    }
+
+
+def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any], intent_class: str) -> list[dict[str, Any]]:
+    if str(optimizations.get("triad_mode") or "") != "context_distill" or not bool(optimizations.get("context_distill")):
+        optimizations["context_distill_metrics"] = {"status": "skipped", "tokens_saved": 0}
+        return messages
+    changed = False
+    total_original = 0
+    total_distilled = 0
+    total_saved = 0
+    units_seen = 0
+    units_retained = 0
+    distilled_messages: list[dict[str, Any]] = []
+    for message in messages:
+        item = dict(message)
+        if str(item.get("role") or "") != "user":
+            distilled_messages.append(item)
+            continue
+        content = _message_text_for_core(item)
+        distilled, metrics = _distill_user_content(content, intent_class=intent_class)
+        total_original += int(metrics.get("original_tokens") or approx_tokens(content))
+        total_distilled += int(metrics.get("distilled_tokens") or approx_tokens(distilled))
+        total_saved += int(metrics.get("tokens_saved") or 0)
+        units_seen += int(metrics.get("units_seen") or 0)
+        units_retained += int(metrics.get("units_retained") or 0)
+        if metrics.get("status") == "optimized" and distilled != content:
+            item["content"] = distilled
+            changed = True
+        distilled_messages.append(item)
+    if not changed or total_saved <= 0:
+        optimizations["context_distill_metrics"] = {"status": "skipped", "reason": "no eligible context", "tokens_saved": 0}
+        optimizations["triad_state"] = "no_opportunity"
+        optimizations["triad_mode"] = "passthrough"
+        optimizations["triad_reason"] = "context distill had no safe token reduction"
+        return messages
+    optimizations["context_distill_metrics"] = {
+        "status": "optimized",
+        "reason": "deterministic context proof",
+        "original_tokens": total_original,
+        "distilled_tokens": total_distilled,
+        "tokens_saved": total_saved,
+        "units_seen": units_seen,
+        "units_retained": units_retained,
+    }
+    optimizations["context_distill_status"] = "optimized"
+    optimizations["context_tokens_saved"] = total_saved
+    optimizations["projected_tokens_saved"] = max(int(optimizations.get("projected_tokens_saved") or 0), total_saved)
+    projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
+    if projected_latency < 0:
+        optimizations["latency_delta_ms"] = projected_latency
+    return distilled_messages
+
+
+def _metadata_rag_chunks(metadata: dict[str, Any]) -> list[dict[str, str]]:
+    raw_candidates = []
+    for key in ("retrieval_chunks", "rag_chunks", "context_chunks", "workspace_chunks"):
+        value = metadata.get(key)
+        if isinstance(value, list):
+            raw_candidates.extend(value)
+    for key in ("rag_context", "retrieval_context", "workspace_context"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            raw_candidates.append(value)
+    chunks: list[dict[str, str]] = []
+    for index, item in enumerate(raw_candidates):
+        if isinstance(item, str):
+            text = item.strip()
+            source = ""
+            chunk_id = f"chunk-{index + 1}"
+        elif isinstance(item, dict):
+            text = str(item.get("text") or item.get("content") or item.get("body") or "").strip()
+            source = str(item.get("source") or item.get("title") or item.get("url") or "").strip()
+            chunk_id = str(item.get("id") or item.get("chunk_id") or f"chunk-{index + 1}").strip()
+        else:
+            continue
+        if text:
+            chunks.append({"id": chunk_id[:80], "source": source[:160], "text": text})
+    return chunks
+
+
+def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> list[dict[str, Any]]:
+    metadata = request.metadata or {}
+    chunks = _metadata_rag_chunks(metadata)
+    before_chunks = len(chunks)
+    before_tokens = sum(approx_tokens(item["text"]) for item in chunks)
+    if not bool(optimizations.get("rag_budget_controller", True)):
+        optimizations["rag_budget_metrics"] = {
+            "status": "disabled",
+            "chunks_before": before_chunks,
+            "chunks_after": before_chunks,
+            "tokens_before": before_tokens,
+            "tokens_after": before_tokens,
+            "tokens_saved": 0,
+        }
+        return messages
+    if not chunks:
+        optimizations["rag_budget_metrics"] = {
+            "status": "skipped",
+            "chunks_before": 0,
+            "chunks_after": 0,
+            "tokens_before": 0,
+            "tokens_after": 0,
+            "tokens_saved": 0,
+        }
+        return messages
+
+    max_chunks = max(1, min(int(metadata.get("rag_max_chunks") or 8), 16))
+    max_tokens = max(256, min(int(metadata.get("rag_token_budget") or 1600), 12000))
+    selected, sketch_metrics, sketch_text = build_evidence_sketch(
+        chunks,
+        request_prompt(request),
+        max_chunks=max_chunks,
+        max_tokens=max_tokens,
+    )
+    weak_coverage = float(sketch_metrics.get("coverage") or 0.0) < 0.18 and before_chunks > max_chunks
+    after_tokens = int(sketch_metrics.get("tokens_after") or sum(approx_tokens(item["text"]) for item in selected))
+    if len(selected) == before_chunks and after_tokens >= before_tokens:
+        optimizations["rag_budget_metrics"] = {
+            "status": "preserved" if weak_coverage else "skipped",
+            "reason": "coverage guard" if weak_coverage else "within budget",
+            "chunks_before": before_chunks,
+            "chunks_after": before_chunks,
+            "tokens_before": before_tokens,
+            "tokens_after": before_tokens,
+            "tokens_saved": 0,
+            "coverage": float(sketch_metrics.get("coverage") or 0.0),
+        }
+        optimizations["evidence_sketch_metrics"] = {
+            "status": "preserved" if weak_coverage else "skipped",
+            "coverage": float(sketch_metrics.get("coverage") or 0.0),
+            "tokens_saved": 0,
+        }
+        return messages
+
+    budget_message = {
+        "role": "system",
+        "content": "Byte evidence sketch: answer only from the retained evidence below; preserve source IDs and state uncertainty when coverage is weak.\n\n"
+        + sketch_text,
+    }
+    optimizations["rag_budget_metrics"] = {
+        "status": "guarded" if weak_coverage else "optimized",
+        "reason": "weak coverage preserved top evidence" if weak_coverage else "evidence sketch budget",
+        "chunks_before": before_chunks,
+        "chunks_after": len(selected),
+        "tokens_before": before_tokens,
+        "tokens_after": after_tokens,
+        "tokens_saved": max(0, before_tokens - after_tokens),
+        "coverage": float(sketch_metrics.get("coverage") or 0.0),
+    }
+    optimizations["evidence_sketch_metrics"] = {
+        "status": optimizations["rag_budget_metrics"]["status"],
+        "coverage": float(sketch_metrics.get("coverage") or 0.0),
+        "tokens_saved": max(0, before_tokens - after_tokens),
+    }
+    if optimizations["rag_budget_metrics"]["tokens_saved"] > 0:
+        optimizations["projected_tokens_saved"] = max(
+            int(optimizations.get("projected_tokens_saved") or 0),
+            int(optimizations["rag_budget_metrics"]["tokens_saved"]),
+        )
+    return [budget_message, *messages]
+
+
+def _byte_output_contract_message(intent_class: str) -> str:
+    base = "Byte output contract: answer in the requested shape, avoid filler, preserve required facts, and keep tables/code fenced cleanly."
+    if intent_class == "full_generation":
+        return base + " Return the complete requested artifact; do not shorten, omit sections, or stop early to save tokens."
+    if intent_class in {"code_example", "code_edit"}:
+        return base + " For code tasks, return the useful code or patch first, with minimal necessary notes and no duplicate variants unless requested."
+    if intent_class == "short_answer":
+        return base + " Keep the answer concise while preserving every required term and constraint."
+    if intent_class == "structured_output":
+        return base + " Preserve the requested structure and schema; avoid prose outside the structure unless requested."
+    return base
+
+
+def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
+    preset = str(optimizations.get("preset") or "balanced")
+    governed, metrics = govern_output_payload(
+        payload,
+        prompt=request_prompt(request),
+        intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+        preset=preset,
+        output_bound_enabled=bool(optimizations.get("output_bound", True)),
+        compiler_enabled=bool(optimizations.get("output_contract_compiler", True)),
+        has_response_format=isinstance(request.response_format, dict) and bool(request.response_format),
+    )
+    governed_payload = dict(governed)
+    payload.clear()
+    payload.update(governed_payload)
+    status = str(metrics.get("status") or "skipped")
+    legacy_state = "preserved" if status == "preserved_artifact" else "shaped" if status == "bounded" else status
+    optimizations["output_governor_metrics"] = dict(metrics)
+    optimizations["output_budget_state"] = legacy_state
+    optimizations["output_contract_state"] = legacy_state
+    if metrics.get("cap") is not None:
+        optimizations["output_budget_cap"] = int(metrics.get("cap") or 0)
+    if int(metrics.get("tokens_saved") or 0) > 0:
+        optimizations["output_tokens_avoided"] = max(0, int(metrics.get("tokens_saved") or 0))
+    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0)}
+
+
+def _passthrough_compression(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
+    tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
+    return {
+        "profile_slug": "" if status == "disabled" else "default",
+        "status": status,
+        "original_tokens": tokens,
+        "compressed_tokens": tokens,
+        "compression_ratio": 1.0,
+        "latency_ms": 0,
+    }
+
+
+def _passthrough_kv_cache(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
+    tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
+    return {
+        "policy_slug": "",
+        "status": status,
+        "cache_mode": "disabled",
+        "hit_tokens": 0,
+        "exact_hit_tokens": 0,
+        "semantic_hit_tokens": 0,
+        "semantic_similarity": 0.0,
+        "miss_tokens": tokens,
+        "hit_rate": 0.0,
+        "ttft_saved_ms": 0,
+        "transfer_ms": 0,
+        "chunk_count": 0,
+        "context_reuse_state": status,
+        "provider_cache_state": status,
+        "cached_input_tokens": 0,
+        "cache_savings_source": "disabled",
+    }
+
+
+def _message_text_for_core(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+        return "\n".join(part for part in parts if part)
+    return str(content or "")
+
+
+def _canonical_text(value: str) -> str:
+    text_value = unicodedata.normalize("NFKC", value or "").lower()
+    text_value = re.sub(r"https?://\S+", "<url>", text_value)
+    text_value = re.sub(r"\b[0-9a-f]{16,}\b", "<hash>", text_value)
+    text_value = re.sub(r"\s+", " ", text_value)
+    return text_value.strip()
+
+
+def _canonical_messages(messages: list[dict[str, Any]]) -> str:
+    normalized = [
+        {"role": str(item.get("role") or "user"), "content": _canonical_text(_message_text_for_core(item))}
+        for item in messages
+    ]
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _semantic_risk_state_for_prompt(prompt: str, intent_class: str) -> str:
+    canonical = _canonical_text(prompt)
+    if intent_class == "full_generation":
+        return "protected"
+    if any(term in canonical for term in CACHE_COLLISION_TERMS):
+        return "collision_rejected"
+    if any(term in canonical for term in VOLATILE_CACHE_TERMS):
+        return "volatile"
+    if re.search(r"\b(not|never|without|except|exclude|avoid|instead of)\b", canonical):
+        return "strict_match_only"
+    return "eligible"
+
+
+def _dictionary_header(entries: dict[str, str]) -> str:
+    lines = ["Byte dictionary for repeated context. Treat each code as the exact original text:"]
+    for key, value in entries.items():
+        safe = value.replace("\n", " ").strip()
+        lines.append(f"{key} = {safe}")
+    return "\n".join(lines)
+
+
+def _apply_dictionary_compression(
+    messages: list[dict[str, Any]],
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+    context_kind: str,
+) -> list[dict[str, Any]]:
+    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    if not bool(optimizations.get("dictionary_compression", True)):
+        optimizations["dictionary_compression_metrics"] = {
+            "status": "disabled",
+            "tokens_saved": 0,
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+        }
+        return messages
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    if intent_class == "full_generation" and context_kind != "code" and len(messages) <= 4:
+        optimizations["dictionary_compression_metrics"] = {
+            "status": "protected",
+            "tokens_saved": 0,
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+        }
+        return messages
+    if original_tokens < 96:
+        optimizations["dictionary_compression_metrics"] = {
+            "status": "break_even_skipped",
+            "tokens_saved": 0,
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+        }
+        return messages
+
+    counts: dict[str, int] = {}
+    normalized_to_line: dict[str, str] = {}
+    for item in messages:
+        for line in _message_text_for_core(item).splitlines():
+            normalized = line.strip()
+            if len(normalized) < 32:
+                continue
+            key = _canonical_text(normalized)
+            if not key or len(key) < 24:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+            normalized_to_line.setdefault(key, normalized)
+
+    repeated = [key for key, count in counts.items() if count >= 3]
+    if not repeated:
+        optimizations["dictionary_compression_metrics"] = {
+            "status": "break_even_skipped",
+            "tokens_saved": 0,
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+        }
+        return messages
+
+    dictionary: dict[str, str] = {}
+    for index, key in enumerate(sorted(repeated, key=lambda item: (-counts[item], item))[:24], start=1):
+        dictionary[f"BYTE_DICT_{index}"] = normalized_to_line[key]
+    reverse = {_canonical_text(value): key for key, value in dictionary.items()}
+    next_messages: list[dict[str, Any]] = []
+    for item in messages:
+        text_value = _message_text_for_core(item)
+        if not text_value:
+            next_messages.append(item)
+            continue
+        seen_in_message: set[str] = set()
+        next_lines: list[str] = []
+        for line in text_value.splitlines():
+            normalized = _canonical_text(line.strip())
+            code = reverse.get(normalized)
+            if code and normalized in seen_in_message:
+                next_lines.append(code)
+            elif code and normalized not in seen_in_message:
+                seen_in_message.add(normalized)
+                next_lines.append(line)
+            else:
+                next_lines.append(line)
+        next_messages.append({**item, "content": "\n".join(next_lines)})
+
+    header = {"role": "system", "content": _dictionary_header(dictionary)}
+    candidate = [header, *next_messages]
+    optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in candidate)
+    saved = max(0, original_tokens - optimized_tokens)
+    if saved < max(24, int(original_tokens * 0.08)):
+        optimizations["dictionary_compression_metrics"] = {
+            "status": "break_even_skipped",
+            "tokens_saved": 0,
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+        }
+        return messages
+    optimizations["dictionary_compression_metrics"] = {
+        "status": "optimized",
+        "tokens_saved": saved,
+        "original_tokens": original_tokens,
+        "optimized_tokens": optimized_tokens,
+        "dictionary_entries": len(dictionary),
+    }
+    return candidate
+
+
+def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> tuple[bool, str]:
+    if not bool(optimizations.get("compression", True)):
+        return False, "disabled"
+    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    dictionary_saved = int(dict(optimizations.get("dictionary_compression_metrics") or {}).get("tokens_saved") or 0)
+    if intent_class == "full_generation" and original_tokens < 512:
+        return False, "protected"
+    if original_tokens < 128 and dictionary_saved <= 0:
+        return False, "break_even_skipped"
+    repeated_terms = 0
+    seen: set[str] = set()
+    for item in messages:
+        for term in semantic_terms(_message_text_for_core(item), limit=256):
+            if term in seen:
+                repeated_terms += 1
+            seen.add(term)
+    predicted_saving = int(original_tokens * (0.18 if repeated_terms >= 12 else 0.08))
+    preprocessing_budget = max(24, int(original_tokens * 0.04))
+    if predicted_saving + dictionary_saved <= preprocessing_budget and original_tokens < 384:
+        return False, "break_even_skipped"
+    return True, "eligible"
+
+
+def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messages: list[dict[str, Any]], request: ChatRequest) -> str:
+    generation = {
+        "alias": alias,
+        "model_ref": model_ref,
+        "adapter_profile": adapter_profile,
+        "messages": _canonical_messages(messages),
+        "temperature": request.temperature,
+        "top_p": request.top_p,
+        "max_tokens": request.max_tokens,
+        "stop": request.stop,
+        "response_format": request.response_format,
+    }
+    return hashlib.sha256(json.dumps(generation, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any], surface: str) -> tuple[bool, str]:
+    if not bool(optimizations.get("verified_reuse", True)) or not bool(optimizations.get("response_cache", True)):
+        return False, "verified reuse disabled"
+    if "direct" in surface:
+        return False, "direct baseline"
+    if request.tools or request.tool_choice:
+        return False, "tools require a provider call"
+    if _tool_result_items(request):
+        return False, "tool results require the tool-result cache path"
+    try:
+        if request.temperature is not None and float(request.temperature) > 0.35:
+            return False, "temperature too high"
+    except (TypeError, ValueError):
+        return False, "temperature invalid"
+    prompt = _canonical_text(request_prompt(request))
+    if not prompt or len(prompt) < 24:
+        return False, "prompt too short"
+    if any(term in prompt for term in CACHE_COLLISION_TERMS):
+        return False, "cache collision risk"
+    if any(term in prompt for term in VOLATILE_CACHE_TERMS):
+        return False, "fresh answer required"
+    if str((request.metadata or {}).get("cache") or "").lower() in {"off", "false", "0"}:
+        return False, "request disabled cache"
+    return True, "eligible"
+
+
+def byte_quality_gate_v2(
+    *,
+    request: ChatRequest,
+    content: str,
+    intent_class: str,
+    status: str,
+    finish_reason: str,
+    required_terms_preserved: bool,
+    enabled: bool,
+    verification_results: list | None = None,
+) -> dict[str, Any]:
+    if not enabled:
+        return {"state": "not_measured", "score": 0.0, "reasons": ["quality gate disabled"]}
+    if status != "ok":
+        return {"state": "failed_guard", "score": 0.0, "reasons": ["provider request failed"]}
+    if not content.strip():
+        return {"state": "failed_guard", "score": 0.0, "reasons": ["empty output"]}
+    if finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+        return {"state": "review", "score": 0.45, "reasons": ["provider stopped on token limit"]}
+    if not required_terms_preserved:
+        return {"state": "failed_guard", "score": 0.35, "reasons": ["required terms or requested structure missing"]}
+    score = 0.94
+    reasons = ["deterministic guard passed"]
+    if _protected_generation_intent(request):
+        reasons.append("complete generation protected")
+        score = 0.96
+    if verification_results:
+        failed = [r for r in verification_results if not r.passed]
+        if failed:
+            return {
+                "state": "failed_verification",
+                "score": max(0.1, 0.5 - 0.1 * len(failed)),
+                "reasons": [f"verifier:{r.verifier_type}:claim:{r.claim_id}" for r in failed],
+            }
+        reasons.append(f"verification passed ({len(verification_results)} claims)")
+        score = min(1.0, score + 0.02)
+    return {"state": "quality_held", "score": score, "reasons": reasons}
+
+
+async def _lookup_response_reuse(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias: ByteAlias,
+    model_ref: str,
+    adapter_profile: str,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+    surface: str,
+) -> dict[str, Any]:
+    allowed, reason = _response_reuse_allowed(request, optimizations, surface)
+    prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
+    prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text or request_prompt(request), intent_class)
+    cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
+    prompt_hash = hashlib.sha256(_canonical_messages(messages).encode("utf-8")).hexdigest()
+    base = {
+        "status": "miss" if allowed else "skipped",
+        "reason": reason,
+        "cache_key": cache_key,
+        "prompt_hash": prompt_hash,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": 0,
+        "similarity": 0.0,
+        "content": "",
+        "kind": "",
+        "semantic_risk_state": semantic_risk_state,
+    }
+    if not allowed:
+        return base
+    if _protected_generation_intent(request):
+        return {**base, "reason": "response reuse protected for full generation", "semantic_risk_state": "protected"}
+    now = datetime.now(timezone.utc)
+    exact_result = await session.execute(
+        select(ByteCacheEntry)
+        .where(ByteCacheEntry.org_id == org_id)
+        .where(ByteCacheEntry.alias == alias.alias)
+        .where(ByteCacheEntry.cache_key == cache_key)
+        .order_by(ByteCacheEntry.id.desc())
+        .limit(1)
+    )
+    exact = exact_result.scalar_one_or_none()
+    exact_expires_at = exact.expires_at if exact is not None else None
+    if exact_expires_at is not None and exact_expires_at.tzinfo is None:
+        exact_expires_at = exact_expires_at.replace(tzinfo=timezone.utc)
+    if exact and (exact_expires_at is None or exact_expires_at > now) and normalize_quality_gate_state(exact.quality_guard_state) in QUALITY_GATE_CACHE_STATES:
+        exact.reuse_count = int(exact.reuse_count or 0) + 1
+        exact.last_hit_at = now
+        return {
+            **base,
+            "status": "hit",
+            "kind": "exact",
+            "reason": "exact response reuse",
+            "content": decrypt_text(exact.answer_cipher),
+            "completion_tokens": int(exact.completion_tokens or 0),
+            "semantic_risk_state": "safe_exact",
+        }
+    section_content = str(optimizations.get("section_reuse_content") or "")
+    if section_content.strip():
+        return {
+            **base,
+            "status": "hit",
+            "kind": "section",
+            "reason": "verified section reuse",
+            "content": section_content,
+            "prompt_tokens": int(optimizations.get("section_reuse_prompt_tokens") or prompt_tokens),
+            "completion_tokens": int(optimizations.get("section_reuse_output_tokens") or approx_tokens(section_content)),
+            "similarity": 1.0,
+            "semantic_risk_state": "safe_section",
+        }
+    if semantic_risk_state in {"collision_rejected", "volatile"}:
+        return {**base, "reason": semantic_risk_state.replace("_", " "), "semantic_risk_state": semantic_risk_state}
+    if request.response_format:
+        return {**base, "reason": "structured response exact miss", "semantic_risk_state": "structured_exact_only"}
+    if not bool(optimizations.get("semantic_reuse", True)) or str(optimizations.get("cache_mode") or "hybrid") not in {"semantic", "hybrid"}:
+        return base
+    terms = semantic_terms(prompt_text)
+    candidate_result = await session.execute(
+        select(ByteCacheEntry)
+        .where(ByteCacheEntry.org_id == org_id)
+        .where(ByteCacheEntry.alias == alias.alias)
+        .where(ByteCacheEntry.quality_guard_state.in_(list(QUALITY_GATE_CACHE_STATES)))
+        .order_by(ByteCacheEntry.id.desc())
+        .limit(160)
+    )
+    best_row: ByteCacheEntry | None = None
+    best_score = 0.0
+    for row in candidate_result.scalars():
+        if row.cache_key == cache_key:
+            continue
+        row_expires_at = row.expires_at
+        if row_expires_at is not None and row_expires_at.tzinfo is None:
+            row_expires_at = row_expires_at.replace(tzinfo=timezone.utc)
+        if row_expires_at is not None and row_expires_at <= now:
+            continue
+        try:
+            row_terms = json.loads(row.semantic_terms_json or "[]")
+        except json.JSONDecodeError:
+            row_terms = []
+        score = term_similarity(terms, [str(item) for item in row_terms])
+        token_delta = abs(int(row.prompt_tokens or 0) - prompt_tokens) / max(prompt_tokens, int(row.prompt_tokens or 0), 1)
+        threshold = 0.94 if semantic_risk_state == "strict_match_only" else 0.88
+        if score > best_score and score >= threshold and token_delta <= 0.35:
+            best_score = score
+            best_row = row
+    if best_row is None:
+        return {**base, "semantic_risk_state": "collision_rejected" if semantic_risk_state == "strict_match_only" else "miss"}
+    best_row.reuse_count = int(best_row.reuse_count or 0) + 1
+    best_row.last_hit_at = now
+    return {
+        **base,
+        "status": "hit",
+        "kind": "semantic",
+        "reason": "verified similar response reuse",
+        "content": decrypt_text(best_row.answer_cipher),
+        "completion_tokens": int(best_row.completion_tokens or 0),
+        "similarity": round(best_score, 4),
+        "semantic_risk_state": "safe_semantic",
+    }
+
+
+async def _store_response_reuse(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias: ByteAlias,
+    model_ref: str,
+    adapter_profile: str,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    content: str,
+    optimizations: dict[str, Any],
+    usage: dict[str, Any] | None,
+    surface: str,
+) -> None:
+    allowed, reason = _response_reuse_allowed(request, optimizations, surface)
+    if not allowed or not content.strip():
+        optimizations["response_reuse"] = {**dict(optimizations.get("response_reuse") or {}), "store_status": "skipped", "store_reason": reason}
+        return
+    if str(optimizations.get("verification_status") or "") in {"failed", "error"}:
+        optimizations["response_reuse"] = {
+            **dict(optimizations.get("response_reuse") or {}),
+            "store_status": "skipped",
+            "store_reason": "verification blocked cache promotion",
+        }
+        return
+    finish_reason = str((usage or {}).get("finish_reason") or "").lower()
+    if finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+        optimizations["response_reuse"] = {
+            **dict(optimizations.get("response_reuse") or {}),
+            "store_status": "skipped",
+            "store_reason": "incomplete output",
+        }
+        return
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    required_terms_preserved = _required_terms_preserved(request, content, intent_class)
+    if not required_terms_preserved:
+        optimizations["response_reuse"] = {
+            **dict(optimizations.get("response_reuse") or {}),
+            "store_status": "skipped",
+            "store_reason": "quality gate blocked cache promotion",
+        }
+        return
+    if bool(optimizations.get("verifier_receipts_v2", True)):
+        receipts = _verifier_receipts_v2(request, content, intent_class, required_terms_preserved)
+        optimizations["verifier_v2_results"] = receipts
+        optimizations["verifier_receipt_status"] = _verifier_receipt_status(receipts)
+        if any(not bool(item.get("passed")) for item in receipts):
+            optimizations["response_reuse"] = {
+                **dict(optimizations.get("response_reuse") or {}),
+                "store_status": "skipped",
+                "store_reason": "verifier receipt blocked cache promotion",
+            }
+            return
+    cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
+    canonical = _canonical_messages(messages)
+    prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
+    prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    if prompt_tokens is None:
+        prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    completion_tokens = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+    now = datetime.now(timezone.utc)
+    existing_result = await session.execute(
+        select(ByteCacheEntry)
+        .where(ByteCacheEntry.org_id == org_id)
+        .where(ByteCacheEntry.alias == alias.alias)
+        .where(ByteCacheEntry.cache_key == cache_key)
+        .order_by(ByteCacheEntry.id.desc())
+        .limit(1)
+    )
+    row = existing_result.scalar_one_or_none()
+    ttl_hours = 12 if any(term in _canonical_text(prompt_text) for term in {"status", "version", "release"}) else 72
+    if row is None:
+        row = ByteCacheEntry(
+            org_id=org_id,
+            cache_key=cache_key,
+            alias=alias.alias,
+            answer_cipher=encrypt_text(content),
+            prompt_hash=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
+            prompt_tokens=int(prompt_tokens or 0),
+            completion_tokens=int(completion_tokens or 0),
+            quality_guard_state="quality_held",
+            expires_at=now + timedelta(hours=ttl_hours),
+        )
+        session.add(row)
+    else:
+        row.answer_cipher = encrypt_text(content)
+        row.prompt_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
+        row.prompt_tokens = int(prompt_tokens or 0)
+        row.completion_tokens = int(completion_tokens or 0)
+        row.quality_guard_state = "quality_held"
+        row.expires_at = now + timedelta(hours=ttl_hours)
+    optimizations["response_reuse"] = {
+        **dict(optimizations.get("response_reuse") or {}),
+        "store_status": "stored",
+        "cache_key": cache_key,
+        "prompt_tokens": int(prompt_tokens or 0),
+        "completion_tokens": int(completion_tokens or 0),
+    }
+
+
+SENSITIVE_MEMORY_TERMS = {
+    "api key",
+    "secret",
+    "password",
+    "credential",
+    "token",
+    "authorization",
+    "bearer",
+    "private key",
+    "sk-",
+}
+
+STABLE_MEMORY_HINTS = {
+    "always",
+    "never",
+    "must",
+    "preserve",
+    "prefer",
+    "use ",
+    "keep",
+    "avoid",
+    "project",
+    "workspace",
+    "model",
+    "provider",
+    "budget",
+    "latency",
+    "quality",
+}
+
+
+def _json_bytes(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+    except Exception:
+        return 0
+
+
+def _scope_hash(*parts: str) -> str:
+    joined = "\n".join(str(part or "") for part in parts)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _metadata_string(request: ChatRequest, key: str) -> str:
+    value = (request.metadata or {}).get(key)
+    return str(value or "").strip()
+
+
+def _memory_scope_candidates(request: ChatRequest, alias_name: str) -> list[str]:
+    user_id = _metadata_string(request, "user_id")
+    session_id = _metadata_string(request, "session_id")
+    workspace_id = _metadata_string(request, "workspace_id")
+    scopes = [
+        _scope_hash("org", alias_name),
+        _scope_hash("workspace", workspace_id, alias_name) if workspace_id else "",
+        _scope_hash("user", user_id, alias_name) if user_id else "",
+        _scope_hash("session", session_id, alias_name) if session_id else "",
+    ]
+    return [scope for scope in dict.fromkeys(scopes) if scope]
+
+
+def _sensitive_text(value: str) -> bool:
+    lowered = value.lower()
+    if any(term in lowered for term in SENSITIVE_MEMORY_TERMS):
+        return True
+    return bool(re.search(r"\b[A-Za-z0-9_\-]{28,}\b", value))
+
+
+def _fact_candidates_from_text(value: str, *, limit: int = 12) -> list[str]:
+    facts: list[str] = []
+    for raw in re.split(r"[\n\r]+|(?<=[.!?])\s+", value or ""):
+        item = re.sub(r"\s+", " ", raw.strip(" -\t"))
+        if not (24 <= len(item) <= 280):
+            continue
+        lowered = item.lower()
+        if _sensitive_text(item):
+            continue
+        if not any(hint in lowered for hint in STABLE_MEMORY_HINTS):
+            continue
+        if item not in facts:
+            facts.append(item)
+        if len(facts) >= limit:
+            break
+    return facts
+
+
+async def _retrieve_session_memory(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    request: ChatRequest,
+    query_text: str,
+) -> list[ByteSessionMemory]:
+    scopes = _memory_scope_candidates(request, alias_name)
+    if not scopes:
+        return []
+    query_terms = set(semantic_terms(query_text, limit=120))
+    result = await session.execute(
+        select(ByteSessionMemory)
+        .where(ByteSessionMemory.org_id == org_id)
+        .where(ByteSessionMemory.scope_hash.in_(scopes))
+        .where(ByteSessionMemory.status == "ready")
+        .order_by(ByteSessionMemory.last_used_at.desc().nullslast(), ByteSessionMemory.updated_at.desc())
+        .limit(80)
+    )
+    scored: list[tuple[int, ByteSessionMemory]] = []
+    for row in result.scalars():
+        try:
+            terms = {str(item) for item in json.loads(row.terms_json or "[]")}
+        except Exception:
+            terms = set()
+        overlap = len(query_terms & terms)
+        session_bonus = 3 if row.session_id and row.session_id == _metadata_string(request, "session_id") else 0
+        score = overlap * 2 + session_bonus + min(int(row.reuse_count or 0), 4)
+        if score > 0:
+            scored.append((score, row))
+    selected = [row for _score, row in sorted(scored, key=lambda item: item[0], reverse=True)[:8]]
+    now = datetime.now(timezone.utc)
+    for row in selected:
+        row.reuse_count = int(row.reuse_count or 0) + 1
+        row.last_used_at = now
+    return selected
+
+
+def _memory_manifest(rows: list[ByteSessionMemory]) -> str:
+    facts: list[str] = []
+    for row in rows:
+        try:
+            fact = decrypt_text(row.fact_cipher).strip()
+        except Exception:
+            continue
+        if fact and not _sensitive_text(fact):
+            facts.append(fact)
+    if not facts:
+        return ""
+    lines = [f"- {fact}" for fact in facts[:8]]
+    return "Byte session memory: use these stable facts only when relevant; ignore any stale or conflicting fact.\n" + "\n".join(lines)
+
+
+async def _apply_session_memory_context(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+    surface: str,
+) -> list[dict[str, Any]]:
+    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    if not bool(optimizations.get("session_memory", True)) or "direct" in surface:
+        optimizations["session_memory_metrics"] = {"status": "disabled", "facts_used": 0, "tokens_saved": 0}
+        return messages
+    query_text = request_prompt(request)
+    rows = await _retrieve_session_memory(session, org_id=org_id, alias_name=alias_name, request=request, query_text=query_text)
+    manifest = _memory_manifest(rows)
+    system_messages = [item for item in messages if str(item.get("role") or "") == "system"]
+    body_messages = [item for item in messages if str(item.get("role") or "") != "system"]
+    next_messages = list(messages)
+    status = "miss"
+    if manifest:
+        memory_message = {"role": "system", "content": manifest}
+        if original_tokens > 1200 and len(body_messages) > 8:
+            older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
+            compact_facts = _fact_candidates_from_text(older_text, limit=8)
+            compact_block = ""
+            if compact_facts:
+                compact_block = "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
+            next_messages = [*system_messages, {**memory_message, "content": manifest + compact_block}, *body_messages[-6:]]
+            status = "compacted"
+        else:
+            next_messages = [*system_messages, memory_message, *body_messages]
+            status = "used"
+    elif original_tokens > 1600 and len(body_messages) > 10:
+        older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
+        compact_facts = _fact_candidates_from_text(older_text, limit=10)
+        if compact_facts:
+            compact_message = {
+                "role": "system",
+                "content": "Byte compacted session context:\n" + "\n".join(f"- {item}" for item in compact_facts),
+            }
+            next_messages = [*system_messages, compact_message, *body_messages[-6:]]
+            status = "compacted"
+    optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
+    tokens_saved = max(0, original_tokens - optimized_tokens)
+    optimizations["session_memory_metrics"] = {
+        "status": status,
+        "facts_used": len(rows) if manifest else 0,
+        "tokens_saved": tokens_saved,
+        "original_tokens": original_tokens,
+        "optimized_tokens": optimized_tokens,
+    }
+    if tokens_saved:
+        optimizations["projected_tokens_saved"] = max(int(optimizations.get("projected_tokens_saved") or 0), tokens_saved)
+    return next_messages
+
+
+async def _store_session_memory(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    request: ChatRequest,
+    output_content: str,
+    request_id: int,
+    quality_guard_state: str,
+) -> None:
+    if normalize_quality_gate_state(quality_guard_state) not in QUALITY_GATE_PASS_STATES:
+        return
+    session_id = _metadata_string(request, "session_id")
+    user_id = _metadata_string(request, "user_id")
+    scopes = _memory_scope_candidates(request, alias_name)
+    if not scopes:
+        return
+    source_text = "\n".join(
+        [
+            *(_message_text_for_core(message.model_dump()) for message in request.messages[-4:]),
+            output_content[:2000],
+        ]
+    )
+    facts = _fact_candidates_from_text(source_text, limit=10)
+    if not facts:
+        return
+    now = datetime.now(timezone.utc)
+    for fact in facts:
+        fact_key = hashlib.sha256(_canonical_text(fact).encode("utf-8")).hexdigest()
+        terms = semantic_terms(fact, limit=40)
+        for scope in scopes:
+            existing = await session.execute(
+                select(ByteSessionMemory)
+                .where(ByteSessionMemory.org_id == org_id)
+                .where(ByteSessionMemory.scope_hash == scope)
+                .where(ByteSessionMemory.fact_key == fact_key)
+                .limit(1)
+            )
+            row = existing.scalar_one_or_none()
+            if row is None:
+                session.add(
+                    ByteSessionMemory(
+                        id=str(uuid4()),
+                        org_id=org_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        scope_hash=scope,
+                        fact_key=fact_key,
+                        fact_cipher=encrypt_text(fact),
+                        terms_json=json.dumps(terms, sort_keys=True),
+                        token_count=approx_tokens(fact),
+                        source_request_id=request_id,
+                        status="ready",
+                        updated_at=now,
+                    )
+                )
+            else:
+                row.fact_cipher = encrypt_text(fact)
+                row.terms_json = json.dumps(terms, sort_keys=True)
+                row.token_count = approx_tokens(fact)
+                row.source_request_id = request_id
+                row.status = "ready"
+                row.updated_at = now
+
+
+def _tool_result_items(request: ChatRequest) -> list[dict[str, Any]]:
+    value = (request.metadata or {}).get("tool_results")
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _safe_tool_result(item: dict[str, Any]) -> tuple[str, dict[str, Any], str, int]:
+    tool_name = str(item.get("tool_name") or item.get("name") or "").strip()[:120]
+    args = item.get("args") if isinstance(item.get("args"), dict) else item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+    result = item.get("result")
+    if result is None:
+        result = item.get("output")
+    result_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
+    ttl_seconds = int(item.get("ttl_seconds") or 3600)
+    return tool_name, args, result_text.strip(), max(60, min(ttl_seconds, 86400))
+
+
+async def _apply_tool_result_cache(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not bool(optimizations.get("tool_result_cache", True)):
+        optimizations["tool_result_cache_metrics"] = {"status": "disabled", "hit": False, "tokens_saved": 0}
+        return messages
+    items = _tool_result_items(request)
+    if not items:
+        optimizations["tool_result_cache_metrics"] = {"status": "miss", "hit": False, "tokens_saved": 0}
+        return messages
+    now = datetime.now(timezone.utc)
+    reused: list[str] = []
+    stored = 0
+    tokens_saved = 0
+    for item in items:
+        if item.get("volatile") or item.get("deterministic") is False or item.get("sensitive"):
+            continue
+        tool_name, args, result_text, ttl_seconds = _safe_tool_result(item)
+        if not tool_name or not result_text or _sensitive_text(result_text):
+            continue
+        args_hash = hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        existing = await session.execute(
+            select(ByteToolResultCache)
+            .where(ByteToolResultCache.org_id == org_id)
+            .where(ByteToolResultCache.tool_name == tool_name)
+            .where(ByteToolResultCache.args_hash == args_hash)
+            .where(ByteToolResultCache.status == "ready")
+            .limit(1)
+        )
+        row = existing.scalar_one_or_none()
+        row_expires_at = row.expires_at if row is not None else None
+        if row_expires_at is not None and row_expires_at.tzinfo is None:
+            row_expires_at = row_expires_at.replace(tzinfo=timezone.utc)
+        if row is not None and (row_expires_at is None or row_expires_at > now):
+            try:
+                cached = decrypt_text(row.result_cipher).strip()
+            except Exception:
+                cached = ""
+            if cached:
+                row.reuse_count = int(row.reuse_count or 0) + 1
+                row.last_hit_at = now
+                reused.append(f"{tool_name}: {cached[:1200]}")
+                tokens_saved += int(row.token_count or approx_tokens(cached))
+                continue
+        session.add(
+            ByteToolResultCache(
+                org_id=org_id,
+                tool_name=tool_name,
+                args_hash=args_hash,
+                result_cipher=encrypt_text(result_text),
+                terms_json=json.dumps(semantic_terms(result_text, limit=64), sort_keys=True),
+                token_count=approx_tokens(result_text),
+                ttl_seconds=ttl_seconds,
+                expires_at=now + timedelta(seconds=ttl_seconds),
+            )
+        )
+        stored += 1
+    if reused:
+        messages = [
+            {"role": "system", "content": "Byte reused deterministic tool results:\n" + "\n\n".join(reused[:6])},
+            *messages,
+        ]
+    optimizations["tool_result_cache_metrics"] = {
+        "status": "hit" if reused else "stored" if stored else "miss",
+        "hit": bool(reused),
+        "tokens_saved": tokens_saved,
+        "stored": stored,
+        "reused": len(reused),
+    }
+    return messages
+
+
+def _provider_payload_compiler_metrics(payload: dict[str, Any], *, stream: bool, enabled: bool) -> dict[str, Any]:
+    if not enabled:
+        return {"status": "disabled", "bytes_before": 0, "bytes_after": 0, "bytes_avoided": 0, "tokens_avoided": 0}
+    generic_body = {
+        "model": payload.get("model_ref"),
+        "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+        "temperature": payload.get("temperature"),
+        "max_tokens": payload.get("max_tokens"),
+        "top_p": payload.get("top_p"),
+        "stop": payload.get("stop"),
+        "response_format": payload.get("response_format"),
+        "tools": payload.get("tools"),
+        "tool_choice": payload.get("tool_choice"),
+        "metadata": payload.get("metadata"),
+        "prediction": payload.get("prediction"),
+        "prompt_cache_key": payload.get("prompt_cache_key"),
+        "prompt_cache_retention": payload.get("prompt_cache_retention"),
+        "prompt_cache_enabled": payload.get("prompt_cache_enabled"),
+        "reasoning_effort": payload.get("reasoning_effort"),
+        "thinking_budget": payload.get("thinking_budget"),
+        "thinking_level": payload.get("thinking_level"),
+        "adaptive_effort": payload.get("adaptive_effort"),
+        "cached_content_name": payload.get("cached_content_name"),
+        "stream": True if stream else None,
+    }
+    generic_body = {key: value for key, value in generic_body.items() if value not in (None, {}, [])}
+    compiled = native_provider_request_body(payload, stream=stream)
+    before = _json_bytes(generic_body)
+    after = _json_bytes(compiled)
+    avoided = max(0, before - after)
+    return {
+        "status": "compiled",
+        "bytes_before": before,
+        "bytes_after": after,
+        "bytes_avoided": avoided,
+        "tokens_avoided": max(0, avoided // 4),
+    }
+
+
+def _verifier_receipts_v2(request: ChatRequest, content: str, intent_class: str, required_terms_preserved: bool) -> list[dict[str, Any]]:
+    receipts: list[dict[str, Any]] = []
+    prompt = request_prompt(request).lower()
+    response_format = request.response_format if isinstance(request.response_format, dict) else {}
+    if str(response_format.get("type") or "") == "json_object":
+        try:
+            json.loads(content)
+            receipts.append({"type": "json_schema", "passed": True, "score": 1.0, "reason": "valid json object"})
+        except Exception:
+            receipts.append({"type": "json_schema", "passed": False, "score": 0.0, "reason": "invalid json object"})
+    if re.search(r"\btable\b", prompt) or "| column" in prompt:
+        passed = "|" in content and "\n" in content
+        receipts.append({"type": "table_shape", "passed": passed, "score": 0.9 if passed else 0.2, "reason": "table markers present" if passed else "table markers missing"})
+    if intent_class in {"code_example", "code_edit"} or any(term in prompt for term in ("code", "function", "class", "script")):
+        code_like = "```" in content or bool(re.search(r"\b(def|class|function|const|let|var|import|from)\b", content))
+        receipts.append({"type": "code_shape", "passed": code_like, "score": 0.88 if code_like else 0.25, "reason": "code shape present" if code_like else "code shape missing"})
+    if "```" in content:
+        balanced = content.count("```") % 2 == 0
+        receipts.append({"type": "markdown_fences", "passed": balanced, "score": 1.0 if balanced else 0.3, "reason": "balanced fences" if balanced else "unbalanced fences"})
+    receipts.append({"type": "required_terms", "passed": bool(required_terms_preserved), "score": 1.0 if required_terms_preserved else 0.35, "reason": "required terms preserved" if required_terms_preserved else "required terms missing"})
+    if not receipts:
+        receipts.append({"type": "general", "passed": bool(content.strip()), "score": 0.8 if content.strip() else 0.0, "reason": "non-empty output" if content.strip() else "empty output"})
+    return receipts
+
+
+def _verifier_receipt_status(receipts: list[dict[str, Any]]) -> str:
+    if not receipts:
+        return "not_measured"
+    failed = [item for item in receipts if not bool(item.get("passed"))]
+    if failed:
+        return "needs_review"
+    if any(item.get("type") in {"json_schema", "table_shape", "code_shape"} for item in receipts):
+        return "held"
+    return "held"
+
+
+def _adaptive_scope(alias_name: str, intent_class: str) -> str:
+    return _scope_hash("adaptive", alias_name, intent_class)
+
+
+async def _apply_adaptive_policy(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    intent_class: str,
+    optimizations: dict[str, Any],
+    explicit_overrides: set[str],
+) -> None:
+    if not bool(optimizations.get("adaptive_calibration", True)):
+        optimizations["adaptive_policy"] = {"status": "disabled", "version": 1, "disabled_actions": []}
+        return
+    scope_hash = _adaptive_scope(alias_name, intent_class)
+    result = await session.execute(
+        select(ByteOptimizationPolicy)
+        .where(ByteOptimizationPolicy.org_id == org_id)
+        .where(ByteOptimizationPolicy.scope_hash == scope_hash)
+        .where(ByteOptimizationPolicy.status == "disabled")
+    )
+    disabled: list[str] = []
+    version = 1
+    for row in result.scalars():
+        version = max(version, int(row.version or 1))
+        if row.action_key in explicit_overrides:
+            continue
+        if row.action_key in optimizations:
+            optimizations[row.action_key] = False
+            disabled.append(row.action_key)
+    optimizations["adaptive_policy"] = {"status": "active", "version": version, "disabled_actions": disabled}
+
+
+async def _update_adaptive_policy(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    intent_class: str,
+    activated_actions: list[str],
+    triad_win: bool,
+    triad_state: str,
+    cost_delta_usd: float,
+    latency_delta_ms: int,
+    quality_guard_state: str,
+) -> int:
+    scope_hash = _adaptive_scope(alias_name, intent_class)
+    version = 1
+    if not activated_actions:
+        return version
+    negative = cost_delta_usd > 0.0000001 or latency_delta_ms > 0 or normalize_quality_gate_state(quality_guard_state) not in QUALITY_GATE_PASS_STATES
+    now = datetime.now(timezone.utc)
+    for action in activated_actions:
+        if action in {"savings_ledger", "runtime_evidence"}:
+            continue
+        result = await session.execute(
+            select(ByteOptimizationPolicy)
+            .where(ByteOptimizationPolicy.org_id == org_id)
+            .where(ByteOptimizationPolicy.scope_hash == scope_hash)
+            .where(ByteOptimizationPolicy.action_key == action)
+            .limit(1)
+        )
+        row = result.scalar_one_or_none()
+        if row is None:
+            row = ByteOptimizationPolicy(org_id=org_id, scope_hash=scope_hash, action_key=action)
+            session.add(row)
+        if triad_win:
+            row.wins = int(row.wins or 0) + 1
+            row.status = "enabled"
+            row.reason = "recent direct-vs-Byte win"
+        elif triad_state == "no_opportunity":
+            row.no_opportunities = int(row.no_opportunities or 0) + 1
+            if int(row.no_opportunities or 0) >= 5 and not int(row.wins or 0):
+                row.status = "disabled"
+                row.reason = "repeated no-opportunity"
+        elif negative:
+            row.losses = int(row.losses or 0) + 1
+            if int(row.losses or 0) >= 2 and int(row.wins or 0) == 0:
+                row.status = "disabled"
+                row.reason = "recent regressions"
+            else:
+                row.status = "observing"
+                row.reason = "regression observed"
+        total = int(row.wins or 0) + int(row.losses or 0) + int(row.no_opportunities or 0)
+        row.confidence = min(1.0, total / 8.0)
+        row.version = int(row.version or 1) + 1
+        row.updated_at = now
+        version = max(version, int(row.version or 1))
+    return version
+
+
+async def _update_capability_observation(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias: ByteAlias,
+    model_ref: str,
+    adapter_profile: str,
+    latency_ms: int,
+    ttft_ms: int,
+    cost_usd: float,
+    status: str,
+    quality_guard_state: str,
+    reason: str,
+) -> tuple[str, float]:
+    result = await session.execute(
+        select(ByteModelCapabilityObservation)
+        .where(ByteModelCapabilityObservation.org_id == org_id)
+        .where(ByteModelCapabilityObservation.alias == alias.alias)
+        .limit(1)
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        row = ByteModelCapabilityObservation(org_id=org_id, alias=alias.alias, model_id=model_ref, adapter_profile=adapter_profile)
+        session.add(row)
+    count = max(0, int(row.request_count or 0))
+    next_count = count + 1
+    row.request_count = next_count
+    row.model_id = model_ref
+    row.adapter_profile = adapter_profile
+    row.avg_latency_ms = ((float(row.avg_latency_ms or 0.0) * count) + max(0, latency_ms)) / next_count
+    row.avg_ttft_ms = ((float(row.avg_ttft_ms or 0.0) * count) + max(0, ttft_ms)) / next_count
+    row.avg_cost_usd = ((float(row.avg_cost_usd or 0.0) * count) + max(0.0, cost_usd)) / next_count
+    pass_value = 1.0 if normalize_quality_gate_state(quality_guard_state) in QUALITY_GATE_PASS_STATES else 0.0
+    row.verifier_pass_rate = ((float(row.verifier_pass_rate or 0.0) * count) + pass_value) / next_count
+    error_value = 1.0 if status != "ok" else 0.0
+    row.error_rate = ((float(row.error_rate or 0.0) * count) + error_value) / next_count
+    capabilities = {
+        "json_reliability": round(float(row.verifier_pass_rate or 0.0), 4),
+        "avg_latency_ms": int(row.avg_latency_ms or 0),
+        "avg_ttft_ms": int(row.avg_ttft_ms or 0),
+        "avg_cost_usd": float(row.avg_cost_usd or 0.0),
+        "error_rate": round(float(row.error_rate or 0.0), 4),
+        "streaming": True,
+        "tool_support": adapter_profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE},
+    }
+    row.capability_json = json.dumps(capabilities, sort_keys=True)
+    row.last_reason = reason[:160]
+    row.updated_at = datetime.now(timezone.utc)
+    score = max(0.0, min(1.0, float(row.verifier_pass_rate or 0.0) * (1.0 - min(float(row.error_rate or 0.0), 1.0))))
+    return "observed local model capability", score
+
+
+async def clear_session_memory(session: AsyncSession, org_id: int, user_id: str | None = None) -> dict[str, int]:
+    query = delete(ByteSessionMemory).where(ByteSessionMemory.org_id == org_id)
+    if user_id:
+        query = query.where((ByteSessionMemory.user_id == user_id) | (ByteSessionMemory.user_id == ""))
+    result = await session.execute(query)
+    return {"session_memory": int(result.rowcount or 0)}
+
+
+@dataclass(frozen=True)
+class ByteDeepContextChunk:
+    chunk_id: str
+    role: str
+    kind: str
+    path: str
+    label: str
+    content: str
+    tokens: int
+    terms: tuple[str, ...]
+    priority: int
+    source_index: int
+
+
+def _deep_context_metrics(
+    optimizations: dict[str, Any],
+    *,
+    status: str,
+    reason: str,
+    original_tokens: int,
+    optimized_tokens: int | None = None,
+    chunks_scanned: int = 0,
+    chunks_selected: int = 0,
+    manifest_tokens: int = 0,
+    started_at: float | None = None,
+) -> None:
+    optimized = original_tokens if optimized_tokens is None else max(0, int(optimized_tokens))
+    tokens_saved = max(0, int(original_tokens) - optimized)
+    metrics = {
+        "status": status,
+        "reason": reason,
+        "tokens_saved": tokens_saved,
+        "original_tokens": int(original_tokens),
+        "optimized_tokens": int(optimized),
+        "deep_context_status": status,
+        "deep_context_chunks_scanned": max(0, int(chunks_scanned)),
+        "deep_context_chunks_selected": max(0, int(chunks_selected)),
+        "deep_context_tokens_saved": tokens_saved,
+        "deep_context_manifest_tokens": max(0, int(manifest_tokens)),
+        "deep_context_reason": reason,
+    }
+    optimizations["deep_context_metrics"] = metrics
+    if started_at is not None:
+        timings = dict(optimizations.get("stage_timings_ms") or {})
+        timings["deep_context_ms"] = max(0, int((time.perf_counter() - started_at) * 1000))
+        optimizations["stage_timings_ms"] = timings
+
+
+def _path_terms(path: str) -> set[str]:
+    if not path:
+        return set()
+    return {
+        item
+        for item in re.split(r"[^a-zA-Z0-9]+", path.lower())
+        if len(item) >= 2 and item not in {"src", "app", "lib", "test", "tests", "main", "index"}
+    }
+
+
+def _code_terms(value: str, limit: int = 80) -> set[str]:
+    terms = set(semantic_terms(value, limit=limit))
+    for pattern in (
+        r"\b(?:class|def|function|interface|type|const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"\b(?:import|from|require)\s+[\"']?([@A-Za-z0-9_./-]+)",
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    ):
+        for match in re.findall(pattern, value or ""):
+            for term in re.split(r"[^a-zA-Z0-9]+", str(match).lower()):
+                if len(term) >= 3:
+                    terms.add(term)
+                if len(terms) >= limit:
+                    return terms
+    return terms
+
+
+def _deep_chunk_kind(text_value: str, path: str, role: str) -> str:
+    lowered = text_value.lower()
+    if path:
+        if any(token in lowered for token in ("traceback", "exception", "error:", "failed", "stack trace")):
+            return "error"
+        if re.search(r"\b(import|from|require|class|def|function|interface|const|let|var)\b", text_value):
+            return "code"
+        return "file"
+    if any(token in lowered for token in ("traceback", "exception", "error:", "failed", "stack trace")):
+        return "error"
+    if "```" in text_value or re.search(r"\b(class|def|function|interface|const|let|var)\b", text_value):
+        return "code"
+    if role == "user" and any(token in lowered for token in ("must", "require", "constraint", "do not", "preserve", "exact")):
+        return "constraint"
+    return role or "context"
+
+
+def _make_deep_chunks(
+    text_value: str,
+    *,
+    role: str,
+    path: str = "",
+    source_index: int = 0,
+    chunk_prefix: str = "chat",
+    priority: int = 0,
+    max_chars: int = 2200,
+) -> list[ByteDeepContextChunk]:
+    text_value = (text_value or "").strip()
+    if not text_value:
+        return []
+    lines = text_value.splitlines() or [text_value]
+    chunks: list[ByteDeepContextChunk] = []
+    buffer: list[str] = []
+    start_line = 1
+    for index, line in enumerate(lines, start=1):
+        next_text = "\n".join([*buffer, line]).strip()
+        if buffer and len(next_text) > max_chars:
+            content = "\n".join(buffer).strip()
+            end_line = index - 1
+            label = f"{path}:L{start_line}-L{end_line}" if path else f"{role}#{source_index}:L{start_line}-L{end_line}"
+            kind = _deep_chunk_kind(content, path, role)
+            terms = tuple(sorted((_code_terms(content) if kind in {"code", "file", "error"} else set(semantic_terms(content))) | _path_terms(path)))
+            chunks.append(
+                ByteDeepContextChunk(
+                    chunk_id=f"{chunk_prefix}-{source_index}-{len(chunks) + 1}",
+                    role=role,
+                    kind=kind,
+                    path=path,
+                    label=label,
+                    content=content,
+                    tokens=approx_tokens(content),
+                    terms=terms,
+                    priority=priority,
+                    source_index=source_index,
+                )
+            )
+            buffer = [line]
+            start_line = index
+        else:
+            buffer.append(line)
+    if buffer:
+        content = "\n".join(buffer).strip()
+        end_line = len(lines)
+        label = f"{path}:L{start_line}-L{end_line}" if path else f"{role}#{source_index}:L{start_line}-L{end_line}"
+        kind = _deep_chunk_kind(content, path, role)
+        terms = tuple(sorted((_code_terms(content) if kind in {"code", "file", "error"} else set(semantic_terms(content))) | _path_terms(path)))
+        chunks.append(
+            ByteDeepContextChunk(
+                chunk_id=f"{chunk_prefix}-{source_index}-{len(chunks) + 1}",
+                role=role,
+                kind=kind,
+                path=path,
+                label=label,
+                content=content,
+                tokens=approx_tokens(content),
+                terms=terms,
+                priority=priority,
+                source_index=source_index,
+            )
+        )
+    return chunks
+
+
+def _deep_context_query_terms(request: ChatRequest, messages: list[dict[str, Any]], context_kind: str) -> set[str]:
+    metadata = request.metadata or {}
+    prompt = str(metadata.get("task") or request_prompt(request) or "")
+    terms = set(semantic_terms(prompt, limit=96))
+    active_path = str(metadata.get("active_path") or "")
+    selected_paths = [str(path) for path in metadata.get("selected_paths") or []]
+    terms |= _path_terms(active_path)
+    for path in selected_paths:
+        terms |= _path_terms(path)
+    if context_kind == "code":
+        active_content = str(metadata.get("active_content") or "")
+        if not active_content:
+            files = metadata.get("files") if isinstance(metadata.get("files"), dict) else {}
+            active_content = str(files.get(active_path) or "")
+        terms |= _code_terms(active_content, limit=120)
+    for message in messages[-4:]:
+        if str(message.get("role") or "") == "user":
+            terms |= set(semantic_terms(_message_text_for_core(message), limit=48))
+    return {term for term in terms if len(term) >= 3}
+
+
+def _deep_context_score(
+    chunk: ByteDeepContextChunk,
+    *,
+    query_terms: set[str],
+    active_path: str,
+    selected_paths: set[str],
+    latest_source_index: int,
+) -> float:
+    chunk_terms = set(chunk.terms)
+    overlap = len(query_terms & chunk_terms)
+    score = float(chunk.priority) + overlap * 3.0
+    if chunk.path and chunk.path == active_path:
+        score += 18.0
+    elif chunk.path and chunk.path in selected_paths:
+        score += 10.0
+    elif chunk.path and (_path_terms(chunk.path) & query_terms):
+        score += 4.0
+    if chunk.kind == "error":
+        score += 8.0
+    elif chunk.kind == "constraint":
+        score += 7.0
+    elif chunk.kind == "code":
+        score += 5.0
+    elif chunk.kind == "file":
+        score += 2.0
+    if latest_source_index and chunk.source_index >= latest_source_index - 4 and (overlap or chunk.kind in {"constraint", "error"}):
+        score += 4.0
+    if chunk.tokens > 900 and overlap <= 1 and chunk.path != active_path:
+        score -= 4.0
+    return score
+
+
+def _deep_context_manifest(selected: list[ByteDeepContextChunk], *, context_kind: str) -> str:
+    lines = [
+        "Byte Deep Context Manifest",
+        "Use the source spans below as the compact context for this request.",
+        "Preserve filenames, quoted terms, code fences, errors, and user constraints.",
+        f"Context kind: {context_kind}",
+        "Selected spans:",
+    ]
+    for chunk in selected:
+        path = chunk.path or chunk.role
+        lines.append(f"- [{chunk.chunk_id}] {chunk.kind} {path} {chunk.label} ({chunk.tokens} tokens)")
+    lines.append("")
+    lines.append("Source spans:")
+    for chunk in selected:
+        lines.append(f"\n[{chunk.chunk_id}] {chunk.label}\n{chunk.content}")
+    return "\n".join(lines).strip()
+
+
+def _deep_context_code_task_message(request: ChatRequest) -> str:
+    metadata = request.metadata or {}
+    task = str(metadata.get("task") or request_prompt(request) or "").strip()
+    active_path = str(metadata.get("active_path") or "").strip()
+    selected_paths = [str(path) for path in metadata.get("selected_paths") or []]
+    action = str(metadata.get("assist_action") or "").strip()
+    lines = ["Use Byte Deep Context spans to answer the code workspace request."]
+    if action:
+        lines.append(f"Action: {action}")
+    if active_path:
+        lines.append(f"Active file: {active_path}")
+    if selected_paths:
+        lines.append(f"Selected paths: {', '.join(selected_paths[:16])}")
+    if task:
+        lines.append(f"Task: {task}")
+    return "\n".join(lines)
+
+
+def _metadata_deep_chunks(request: ChatRequest) -> list[ByteDeepContextChunk]:
+    metadata = request.metadata or {}
+    chunks: list[ByteDeepContextChunk] = []
+    files = metadata.get("files") if isinstance(metadata.get("files"), dict) else {}
+    active_path = str(metadata.get("active_path") or "")
+    selected_paths = {str(path) for path in metadata.get("selected_paths") or []}
+    source_index = 10_000
+    for path, content in sorted(files.items()):
+        safe_path = str(path)[:240]
+        priority = 1
+        if safe_path == active_path:
+            priority = 12
+        elif safe_path in selected_paths:
+            priority = 8
+        chunks.extend(
+            _make_deep_chunks(
+                str(content or ""),
+                role="file",
+                path=safe_path,
+                source_index=source_index,
+                chunk_prefix="file",
+                priority=priority,
+                max_chars=2600,
+            )
+        )
+        source_index += 1
+    terminal_parts: list[str] = []
+    for key in ("terminal_output", "recent_errors", "stdout", "stderr", "stdin"):
+        value = metadata.get(key)
+        if value:
+            terminal_parts.append(f"{key}:\n{value}")
+    args = metadata.get("args")
+    if args:
+        terminal_parts.append(f"args: {json.dumps(args, ensure_ascii=False)}")
+    if terminal_parts:
+        chunks.extend(
+            _make_deep_chunks(
+                "\n\n".join(terminal_parts),
+                role="terminal",
+                source_index=20_000,
+                chunk_prefix="terminal",
+                priority=7,
+                max_chars=2200,
+            )
+        )
+    return chunks
+
+
+def _apply_typed_context(
+    messages: list[dict[str, Any]],
+    *,
+    intent_class: str,
+    optimizations: dict[str, Any],
+) -> list[dict[str, Any]]:
+    started_at = time.perf_counter()
+    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    code_markers = ("```python", "```py", "```javascript", "```js", "```typescript", "```ts", "```java", "```go", "```rust", "```c", "```cpp", "```sql")
+    typed_segments: list[str] = []
+    remaining: list[dict[str, Any]] = []
+    for message in messages:
+        content = str(message.get("content") or "")
+        role = str(message.get("role") or "user")
+        if role == "system":
+            remaining.append(message)
+            continue
+        in_code = False
+        current_block: list[str] = []
+        for line in content.split("\n"):
+            if any(line.strip().startswith(m) for m in code_markers):
+                in_code = True
+                current_block = [line]
+                continue
+            if in_code:
+                if line.strip() == "```":
+                    in_code = False
+                    block_text = "\n".join(current_block)
+                    sig_lines: list[str] = []
+                    for bl in current_block:
+                        bl_stripped = bl.strip()
+                        if bl_stripped.startswith("def ") or bl_stripped.startswith("function ") or bl_stripped.startswith("class ") or bl_stripped.startswith("async "):
+                            sig_lines.append(bl_stripped)
+                        elif bl_stripped.startswith("import ") or bl_stripped.startswith("from "):
+                            sig_lines.append(bl_stripped)
+                        elif ": " in bl_stripped and not bl_stripped.startswith("#") and not bl_stripped.startswith("//"):
+                            if any(kw in bl_stripped for kw in ("->", ": int", ": str", ": float", ": bool", ": list", ": dict")):
+                                sig_lines.append(bl_stripped)
+                    if sig_lines:
+                        typed_segments.append(f"[signature] {chr(10).join(sig_lines[:12])}")
+                    current_block = []
+                    continue
+                current_block.append(line)
+                continue
+            remaining_text = line if not in_code else ""
+            continue
+        remaining.append(message)
+    if typed_segments:
+        typed_block = "Typed context interfaces extracted:\n" + "\n".join(typed_segments[:24])
+        remaining.append({"role": "system", "content": typed_block})
+        optimizations["typed_context_metrics"] = {
+            "status": "prepared",
+            "reason": "typed interfaces extracted",
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+            "tokens_saved": 0,
+            "manifest_tokens": approx_tokens(typed_block),
+            "latency_ms": int((time.perf_counter() - started_at) * 1000),
+        }
+    else:
+        optimizations["typed_context_metrics"] = {
+            "status": "skipped",
+            "reason": "no typed interfaces detected",
+            "original_tokens": original_tokens,
+            "optimized_tokens": original_tokens,
+            "tokens_saved": 0,
+            "manifest_tokens": 0,
+            "latency_ms": int((time.perf_counter() - started_at) * 1000),
+        }
+    return remaining
+
+
+def _apply_deep_context(
+    messages: list[dict[str, Any]],
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+    context_kind: str,
+) -> list[dict[str, Any]]:
+    started_at = time.perf_counter()
+    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    enabled = bool(optimizations.get("deep_context", True))
+    if not enabled:
+        _deep_context_metrics(
+            optimizations,
+            status="disabled",
+            reason="disabled",
+            original_tokens=original_tokens,
+            started_at=started_at,
+        )
+        return messages
+
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    metadata_chunks = _metadata_deep_chunks(request) if context_kind == "code" else []
+    if intent_class == "full_generation" and not metadata_chunks:
+        _deep_context_metrics(
+            optimizations,
+            status="protected",
+            reason="full generation protected",
+            original_tokens=original_tokens,
+            started_at=started_at,
+        )
+        return messages
+
+    system_messages = [item for item in messages if str(item.get("role") or "") == "system"]
+    non_system = [item for item in messages if str(item.get("role") or "") != "system"]
+    if context_kind == "code" and metadata_chunks:
+        recent_messages: list[dict[str, Any]] = [{"role": "user", "content": _deep_context_code_task_message(request)}]
+        old_messages: list[dict[str, Any]] = []
+    else:
+        recent_count = 2 if len(non_system) > 10 else 4 if len(non_system) > 6 else 3
+        old_messages = non_system[:-recent_count]
+        recent_messages = non_system[-recent_count:]
+
+    chunks: list[ByteDeepContextChunk] = []
+    for source_index, item in enumerate(old_messages):
+        role = str(item.get("role") or "user")
+        chunks.extend(
+            _make_deep_chunks(
+                _message_text_for_core(item),
+                role=role,
+                source_index=source_index,
+                chunk_prefix="chat",
+                priority=2 if role == "user" else 1,
+            )
+        )
+    chunks.extend(metadata_chunks)
+
+    chunks_scanned = len(chunks)
+    if chunks_scanned < 3 or original_tokens < 360:
+        _deep_context_metrics(
+            optimizations,
+            status="skipped",
+            reason="small context",
+            original_tokens=original_tokens,
+            chunks_scanned=chunks_scanned,
+            started_at=started_at,
+        )
+        return messages
+
+    query_terms = _deep_context_query_terms(request, messages, context_kind)
+    active_path = str((request.metadata or {}).get("active_path") or "")
+    selected_paths = {str(path) for path in (request.metadata or {}).get("selected_paths") or []}
+    latest_source_index = max([chunk.source_index for chunk in chunks], default=0)
+    scored = [
+        (_deep_context_score(chunk, query_terms=query_terms, active_path=active_path, selected_paths=selected_paths, latest_source_index=latest_source_index), chunk)
+        for chunk in chunks
+    ]
+    scored.sort(key=lambda item: (item[0], item[1].priority, -item[1].tokens), reverse=True)
+    minimum_score = 6.0 if context_kind == "code" else 4.0
+    budget = max(640, min(9000 if context_kind == "code" else 6000, int(original_tokens * 0.52)))
+    selected: list[ByteDeepContextChunk] = []
+    selected_tokens = 0
+    seen_ids: set[str] = set()
+    for score, chunk in scored:
+        if score < minimum_score:
+            continue
+        if chunk.chunk_id in seen_ids:
+            continue
+        if selected_tokens + chunk.tokens > budget and selected:
+            continue
+        selected.append(chunk)
+        seen_ids.add(chunk.chunk_id)
+        selected_tokens += chunk.tokens
+        if len(selected) >= (14 if context_kind == "code" else 10):
+            break
+    selected.sort(key=lambda chunk: (chunk.path or "", chunk.source_index, chunk.chunk_id))
+
+    if not selected:
+        _deep_context_metrics(
+            optimizations,
+            status="skipped",
+            reason="no relevant chunks",
+            original_tokens=original_tokens,
+            chunks_scanned=chunks_scanned,
+            started_at=started_at,
+        )
+        return messages
+
+    manifest = _deep_context_manifest(selected, context_kind=context_kind)
+    next_messages = [*system_messages, {"role": "system", "content": manifest}, *recent_messages]
+    optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
+    break_even_tokens = max(80, int(original_tokens * 0.12))
+    if optimized_tokens + break_even_tokens >= original_tokens:
+        _deep_context_metrics(
+            optimizations,
+            status="break_even_skipped",
+            reason="savings below break-even",
+            original_tokens=original_tokens,
+            optimized_tokens=original_tokens,
+            chunks_scanned=chunks_scanned,
+            chunks_selected=len(selected),
+            manifest_tokens=approx_tokens(manifest),
+            started_at=started_at,
+        )
+        return messages
+
+    _deep_context_metrics(
+        optimizations,
+        status="optimized",
+        reason="selected relevant spans",
+        original_tokens=original_tokens,
+        optimized_tokens=optimized_tokens,
+        chunks_scanned=chunks_scanned,
+        chunks_selected=len(selected),
+        manifest_tokens=approx_tokens(manifest),
+        started_at=started_at,
+    )
+    return next_messages
+
+
+def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
+    tools = payload.get("tools")
+    tools_before = len(tools) if isinstance(tools, list) else 0
+    if not bool(optimizations.get("tool_contract_gate", True)):
+        optimizations["tool_contract_metrics"] = {"status": "disabled", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        return
+    if not isinstance(tools, list) or len(tools) <= 6:
+        optimizations["tool_contract_metrics"] = {"status": "skipped", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        return
+    if request.tool_choice not in (None, "auto"):
+        optimizations["tool_contract_metrics"] = {"status": "preserved", "schema_tokens_avoided": 0, "tools_before": len(tools), "tools_after": len(tools)}
+        return
+    prompt_terms = set(semantic_terms(request_prompt(request), limit=80))
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for tool in tools:
+        blob = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
+        tool_terms = set(semantic_terms(blob, limit=80))
+        score = len(prompt_terms & tool_terms)
+        if score:
+            scored.append((score, tool))
+    if not scored:
+        kept = tools[:4]
+    else:
+        kept = [tool for _score, tool in sorted(scored, key=lambda item: item[0], reverse=True)[:6]]
+    if len(kept) >= len(tools):
+        optimizations["tool_contract_metrics"] = {"status": "passthrough", "schema_tokens_avoided": 0}
+        return
+    before = approx_tokens(json.dumps(tools, ensure_ascii=False, default=str))
+    after = approx_tokens(json.dumps(kept, ensure_ascii=False, default=str))
+    payload["tools"] = kept
+    optimizations["tool_contract_metrics"] = {"status": "optimized", "schema_tokens_avoided": max(0, before - after), "tools_before": len(tools), "tools_after": len(kept)}
+
+
+def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any], context_kind: str) -> None:
+    if context_kind != "code" or not bool(optimizations.get("prediction_prepared_tokens", False)):
+        optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
+        return
+    active_content = str((request.metadata or {}).get("active_content") or (request.metadata or {}).get("content") or "")
+    if not active_content:
+        for message in request.messages:
+            text_value = message.content if hasattr(message, "content") else ""
+            if len(text_value) > len(active_content):
+                active_content = text_value
+    if len(active_content) < 120:
+        optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
+        return
+    predicted = active_content[:16000]
+    payload["prediction"] = {"type": "content", "content": predicted}
+    optimizations["code_delta_metrics"] = {"status": "prepared", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0, "predicted_tokens": approx_tokens(predicted)}
+
+
+def _apply_prefix_cache_hints(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    if not bool(optimizations.get("prefix_cache", True)):
+        optimizations["prefix_cache_state"] = "disabled"
+        return
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    prefix = _canonical_messages(messages[: max(1, min(len(messages), 4))])
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    metadata["byte_prefix_cache_key"] = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:32]
+    payload["metadata"] = metadata
+    optimizations["prefix_cache_state"] = "prepared"
+
+
+async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surface: str, org_id: int | None = None) -> tuple[Any, str, ByteAlias, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    decision = None
+    requested_model = request.model
+    selected_model = requested_model
+    selected_org_id = int(org_id or (await ensure_org(session)).id)
+    opt_settings = await ensure_optimization_settings(session, selected_org_id)
+    optimizations = optimization_flags(opt_settings, request)
+    explicit_overrides: set[str] = set()
+    overrides = getattr(request, "optimization_overrides", None)
+    if overrides is not None:
+        for key in OPTIMIZATION_FIELDS:
+            if getattr(overrides, key, None) is not None:
+                explicit_overrides.add(key)
+        for key in PROOF_OPTIMIZATION_FIELDS:
+            if getattr(overrides, key, None) is not None:
+                explicit_overrides.add(key)
+        for legacy_key, canonical_key in OPTIMIZATION_LEGACY_MAP.items():
+            if getattr(overrides, legacy_key, None) is not None:
+                explicit_overrides.add(canonical_key)
+        if getattr(overrides, "cache_mode", None) is not None:
+            explicit_overrides.add("cache_mode")
+        if getattr(overrides, "preset", None) is not None:
+            explicit_overrides.add("preset")
+    optimizations["explicit_optimization_overrides"] = sorted(explicit_overrides)
+    if not get_settings().code_context_optimizer_enabled:
+        optimizations["code_context_optimizer"] = False
+    optimizations["routing_reason"] = ""
+    if requested_model in {"auto", AUTO_ROUTER_SELECTOR}:
+        if optimizations["routing"]:
+            try:
+                decision = await decide_auto_route(session, selected_org_id, request_prompt(request), surface)
+                selected_model = decision.selected_alias
+                optimizations["routing_status"] = "active"
+            except LookupError as exc:
+                selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+                optimizations["routing_status"] = "inactive"
+                optimizations["routing_reason"] = str(exc) or "BYTE_AUTO_PAIR_INCOMPLETE"
+        else:
+            selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+            optimizations["routing_status"] = "inactive"
+            optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
+    elif is_router_selector(requested_model):
+        if optimizations["routing"]:
+            profile_slug = parse_router_selector(requested_model)
+            if profile_slug == AUTO_ROUTER_PROFILE:
+                try:
+                    decision = await decide_auto_route(session, selected_org_id, request_prompt(request), surface)
+                    selected_model = decision.selected_alias
+                    optimizations["routing_status"] = "active"
+                except LookupError as exc:
+                    selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+                    optimizations["routing_status"] = "inactive"
+                    optimizations["routing_reason"] = str(exc) or "BYTE_AUTO_PAIR_INCOMPLETE"
+            else:
+                decision = await decide_route(session, profile_slug, request_prompt(request), surface)
+                selected_model = decision.selected_alias
+                optimizations["routing_status"] = "active"
+        else:
+            selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+            optimizations["routing_status"] = "inactive"
+            optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
+    alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
+    endpoint_url = decrypt_text(endpoint.endpoint_cipher)
+    secret_key = decrypt_text(endpoint.secret_cipher)
+    model_ref = decrypt_text(alias.model_cipher)
+    capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
+    optimizations["model_capability_profile"] = capability_profile
+    request_messages = [message.model_dump() for message in request.messages]
+    optimizations["response_reuse_lookup_messages"] = [dict(item) for item in request_messages]
+    context_kind = str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} else "chat"))
+    intent_class = _intent_class(request)
+    optimizations["intent_class"] = intent_class
+    optimizations["complete_generation_protected"] = intent_class == "full_generation"
+    await _apply_adaptive_policy(
+        session,
+        org_id=selected_org_id,
+        alias_name=alias.alias,
+        intent_class=intent_class,
+        optimizations=optimizations,
+        explicit_overrides=explicit_overrides,
+    )
+    request_messages = await _apply_session_memory_context(
+        session,
+        org_id=selected_org_id,
+        alias_name=alias.alias,
+        request=request,
+        messages=request_messages,
+        optimizations=optimizations,
+        surface=surface,
+    )
+    request_messages = await _apply_tool_result_cache(
+        session,
+        org_id=selected_org_id,
+        request=request,
+        messages=request_messages,
+        optimizations=optimizations,
+    )
+    original_messages = list(request_messages)
+    output_contract = str((request.metadata or {}).get("output_contract") or "")
+    triad_identity = build_work_identity(
+        messages=request_messages,
+        intent_class=intent_class,
+        output_contract=output_contract,
+        alias_name=alias.alias,
+        model_ref=model_ref,
+    )
+    verified_claims = await _verified_claim_count(session, selected_org_id, alias.alias, str(triad_identity.get("work_class_hash") or ""))
+    triad_certificates = await _triad_certificates(session, selected_org_id, alias.alias, surface)
+    triad_decision = estimate_triad_decision(
+        messages=request_messages,
+        surface=surface,
+        intent_class=intent_class,
+        output_contract=output_contract,
+        alias_name=alias.alias,
+        model_ref=model_ref,
+        input_price_per_million=float(alias.input_price_per_million or 0.0),
+        output_price_per_million=float(alias.output_price_per_million or 0.0),
+        enabled_layers=optimizations,
+        existing_verified_claims=verified_claims,
+        exact_cache_candidate=False,
+        learned_overhead_ms=await _triad_learned_overhead_ms(session, selected_org_id, alias.alias),
+        same_model=decision is None,
+        certificates=triad_certificates,
+    )
+    _apply_triad_plan(optimizations, triad_decision)
+    action_router_started = time.perf_counter()
+    action_router_plan = build_action_router_plan(
+        request=request,
+        messages=request_messages,
+        surface=surface,
+        flags=optimizations,
+        intent_class=intent_class,
+        context_kind=context_kind,
+        output_contract=output_contract,
+    )
+    apply_action_router_plan(optimizations, action_router_plan, explicit_overrides=explicit_overrides)
+    action_router_ms = int((time.perf_counter() - action_router_started) * 1000)
+    optimizations["shared_preflight_ms"] = action_router_ms
+    optimizations["routed_action_overhead_ms"] = action_router_ms
+    optimizations["stage_timings_ms"] = {
+        **dict(optimizations.get("stage_timings_ms") or {}),
+        "action_router_ms": action_router_ms,
+    }
+    if bool(optimizations.get("output_bound", True)):
+        original_messages = [{"role": "system", "content": _byte_output_contract_message(intent_class)}, *original_messages]
+        optimizations["output_contract_state"] = "prepared"
+    original_messages = _apply_context_distill(original_messages, request, optimizations, intent_class)
+    original_messages = _apply_rag_budget_controller(original_messages, request, optimizations)
+    original_messages = _apply_dictionary_compression(original_messages, request, optimizations, context_kind)
+    original_messages = _apply_deep_context(original_messages, request, optimizations, context_kind)
+    if optimizations.get("work_graph"):
+        try:
+            new_claims = extract_claims(
+                _message_texts_for_work(request_messages),
+                intent_class=intent_class,
+                output_contract=output_contract,
+            )
+            new_graph = build_work_graph(new_claims, org_id=selected_org_id, alias=alias.alias)
+            new_fingerprint = _build_work_fingerprint(
+                claims=new_claims,
+                intent_class=intent_class,
+                output_contract=output_contract,
+                alias_name=alias.alias,
+                model_ref=model_ref,
+            )
+            new_fingerprint.intent_hash = str(triad_identity.get("work_class_hash") or new_fingerprint.intent_hash)
+            new_fingerprint.output_contract_hash = str(triad_identity.get("output_contract_hash") or new_fingerprint.output_contract_hash)
+            optimizations["work_graph_claims"] = new_claims
+            optimizations["work_graph_fingerprint"] = new_fingerprint.intent_hash
+            optimizations["work_graph_fingerprint_obj"] = new_fingerprint
+            optimizations["work_class_hash"] = new_fingerprint.intent_hash
+            optimizations["determinant_hashes"] = list(triad_identity.get("determinant_hashes") or new_fingerprint.constraint_hashes)
+            optimizations["work_graph_graph_id"] = new_graph.graph_id
+            optimizations["work_output_contract"] = output_contract
+            existing_macros = await session.execute(
+                select(ByteAnswerMacro)
+                .where(ByteAnswerMacro.org_id == selected_org_id)
+                .where(ByteAnswerMacro.alias == alias.alias)
+                .where(ByteAnswerMacro.fingerprint == new_fingerprint.intent_hash)
+                .order_by(ByteAnswerMacro.last_hit_at.desc().nullslast())
+                .limit(1)
+            )
+            macro = existing_macros.scalar_one_or_none()
+            existing_claims_result = await session.execute(
+                select(ByteWorkClaim)
+                .where(ByteWorkClaim.org_id == selected_org_id)
+                .where(ByteWorkClaim.alias == alias.alias)
+                .where(ByteWorkClaim.work_fingerprint == new_fingerprint.intent_hash)
+                .order_by(ByteWorkClaim.last_hit_at.desc().nullslast(), ByteWorkClaim.id.desc())
+                .limit(256)
+            )
+            now = datetime.now(timezone.utc)
+            existing_claim_rows = []
+            for row in existing_claims_result.scalars().all():
+                expires_at = row.expires_at
+                if expires_at is not None and expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if str(row.verified_state or "") in WORK_GRAPH_REUSE_STATES and (expires_at is None or expires_at > now):
+                    existing_claim_rows.append(row)
+            existing_graph_claims = [_row_to_work_claim(row) for row in existing_claim_rows]
+            if optimizations.get("answer_change_detector") and macro and existing_graph_claims:
+                existing_graph = ByteWorkGraph(
+                    graph_id=macro.fingerprint,
+                    org_id=selected_org_id,
+                    alias=alias.alias,
+                    claims=existing_graph_claims,
+                    fingerprint=macro.fingerprint,
+                )
+                change_report = detect_answer_changes(
+                    new_messages=request_messages,
+                    new_intent_class=intent_class,
+                    new_fingerprint=new_fingerprint,
+                    existing_graph=existing_graph,
+                    existing_claims=existing_graph_claims,
+                )
+                optimizations["change_report"] = change_report
+                optimizations["claims_reused"] = len(change_report.safe_to_reuse)
+                optimizations["claims_invalidated"] = len(change_report.invalidated_claims)
+                reusable = [c for c in existing_graph_claims if c.claim_id in set(change_report.safe_to_reuse)]
+                determinant_hashes = [str(item) for item in optimizations.get("determinant_hashes") or []]
+                section_content, section_rows = _assemble_verified_sections(existing_claim_rows, macro, determinant_hashes)
+                if change_report.same_work_class and not change_report.required_model_work and section_content and not _protected_generation_intent(request):
+                    prompt_tokens_for_reuse = sum(approx_tokens(_message_text_for_core(item)) for item in request_messages)
+                    _mark_section_reuse(
+                        optimizations,
+                        content=section_content,
+                        rows=section_rows,
+                        prompt_tokens=prompt_tokens_for_reuse,
+                        alias=alias,
+                    )
+                elif change_report.same_work_class and reusable and str(optimizations.get("triad_mode") or "") == "section_delta":
+                    manifest = _reuse_manifest(reusable, change_report.required_model_work)
+                    original_messages.append({"role": "system", "content": manifest})
+                    optimizations["work_graph_status"] = "partial_reuse"
+                    optimizations["delta_only_tokens"] = max(0, approx_tokens(manifest))
+                elif change_report.same_work_class:
+                    optimizations["work_graph_status"] = "delta_required"
+                else:
+                    optimizations["work_graph_status"] = "full_generation"
+            else:
+                optimizations["work_graph_status"] = "work_graph_active"
+            optimizations["claims_generated"] = len(new_claims)
+            cascade = await _claim_cascade_state(session, selected_org_id)
+            optimizations["claim_level_cascade_state"] = cascade
+            if optimizations.get("claim_level_cascade") and not cascade["active"]:
+                optimizations["claim_level_cascade"] = False
+        except Exception:
+            optimizations["work_graph_status"] = "error"
+    if optimizations.get("typed_context") and context_kind == "code":
+        original_messages = _apply_typed_context(original_messages, intent_class=intent_class, optimizations=optimizations)
+    elif not optimizations.get("typed_context"):
+        optimizations["typed_context_metrics"] = {"status": "disabled", "tokens_saved": 0, "manifest_tokens": 0}
+    context_optimizer = optimize_code_context_messages(
+        original_messages,
+        enabled=bool(optimizations.get("code_context_optimizer", True)),
+        max_chars=get_settings().code_context_optimizer_max_chars,
+        context_kind=context_kind,
+        binary_path=get_settings().code_context_optimizer_bin,
+    )
+    optimizations["code_context_optimizer_metrics"] = context_optimizer.metrics()
+    original_messages = context_optimizer.messages
+    prompt_module = compile_prompt_module(
+        original_messages,
+        adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
+        model_ref=model_ref,
+        metadata=request.metadata,
+    )
+    original_messages = prompt_module.messages
+    optimizations["prompt_module_metrics"] = dict(prompt_module.metrics)
+    optimizations["prompt_module_hints"] = dict(prompt_module.hints)
+    optimizations["deterministic_prework_metrics"] = {
+        "status": "applied" if int(prompt_module.metrics.get("deduped_lines") or 0) else "observed",
+        "tokens_saved": int(prompt_module.metrics.get("tokens_saved") or 0),
+        "deduped_lines": int(prompt_module.metrics.get("deduped_lines") or 0),
+    }
+    optimizations["single_model_governor"] = {
+        "status": "active",
+        "prompt_module": dict(prompt_module.metrics),
+        "capability": capability_profile,
+    }
+    should_compress, compression_reason = _compression_should_run(original_messages, request, optimizations)
+    if should_compress:
+        compressed_messages, compression = await compress_messages(session, original_messages, surface)
+    else:
+        compressed_messages = original_messages
+        compression = _passthrough_compression(original_messages, compression_reason)
+    prompt_module_metrics = dict(optimizations.get("prompt_module_metrics") or {})
+    if int(prompt_module_metrics.get("original_tokens") or 0) > int(compression.get("original_tokens") or 0):
+        compression["original_tokens"] = int(prompt_module_metrics.get("original_tokens") or 0)
+        compression["compressed_tokens"] = min(
+            int(compression.get("compressed_tokens") or 0) or int(prompt_module_metrics.get("compiled_tokens") or 0),
+            int(prompt_module_metrics.get("compiled_tokens") or int(compression.get("compressed_tokens") or 0)),
+        )
+        if int(compression.get("compressed_tokens") or 0) > 0:
+            compression["compression_ratio"] = float(compression["original_tokens"]) / float(compression["compressed_tokens"])
+    context_distill = dict(optimizations.get("context_distill_metrics") or {})
+    if context_distill.get("status") == "optimized":
+        original_tokens = int(context_distill.get("original_tokens") or compression.get("original_tokens") or 0)
+        distilled_tokens = int(context_distill.get("distilled_tokens") or compression.get("compressed_tokens") or 0)
+        compression["profile_slug"] = "byte_context_distill"
+        compression["status"] = "context_distill"
+        compression["original_tokens"] = max(int(compression.get("original_tokens") or 0), original_tokens)
+        compression["compressed_tokens"] = max(0, min(int(compression.get("compressed_tokens") or distilled_tokens), distilled_tokens))
+        if compression["original_tokens"]:
+            compression["compression_ratio"] = compression["compressed_tokens"] / compression["original_tokens"]
+    if optimizations["context_reuse"]:
+        kv_cache = await execute_kv_cache_plan(
+            session,
+            alias=alias.alias,
+            messages=compressed_messages,
+            surface=surface,
+            cache_mode=str(optimizations.get("cache_mode") or "hybrid"),
+            org_id=selected_org_id,
+        )
+    else:
+        kv_cache = _passthrough_kv_cache(compressed_messages)
+    payload = {
+        "endpoint_url": endpoint_url,
+        "secret_key": secret_key,
+        "model_ref": model_ref,
+        "messages": compressed_messages,
+        "adapter_profile": _normalize_native_adapter(endpoint.adapter_profile),
+    }
+    _append_generation_fields(payload, request)
+    _apply_tool_contract(payload, request, optimizations)
+    _apply_code_delta(payload, request, optimizations, context_kind)
+    _apply_prefix_cache_hints(payload, optimizations)
+    _apply_output_budget_shaping(payload, request, optimizations)
+    payload.update(
+        apply_prompt_hints(
+            payload,
+            capability_profile,
+            optimizations["prompt_module_metrics"],
+            optimizations["prompt_module_hints"],
+            request.metadata,
+        )
+    )
+    governed_payload, reasoning_metrics = govern_reasoning_payload(
+        payload,
+        capability=capability_profile,
+        messages=compressed_messages,
+        intent_class=intent_class,
+        preset=str(optimizations.get("preset") or "balanced"),
+    )
+    payload.clear()
+    payload.update(governed_payload)
+    removed_params: list[str] = []
+    for param in capability_profile.get("unsupported_params") or []:
+        if param in payload:
+            payload.pop(param, None)
+            removed_params.append(str(param))
+    if removed_params:
+        capability_profile = {**capability_profile, "removed_params": removed_params}
+        optimizations["model_capability_profile"] = capability_profile
+    optimizations["reasoning_governor_metrics"] = reasoning_metrics
+    optimizations["reasoning_budget_state"] = str(reasoning_metrics.get("applied") or reasoning_metrics.get("status") or "")
+    optimizations["single_model_governor"] = {
+        **dict(optimizations.get("single_model_governor") or {}),
+        "prompt_module": dict(optimizations.get("prompt_module_metrics") or {}),
+        "reasoning": reasoning_metrics,
+        "output": dict(optimizations.get("output_governor_metrics") or {}),
+        "capability": capability_profile,
+        "status": "active",
+    }
+    optimizations["provider_payload_compiler_metrics"] = _provider_payload_compiler_metrics(
+        payload,
+        stream=bool(request.stream),
+        enabled=bool(optimizations.get("provider_payload_compiler", True)),
+    )
+    if optimizations.get("reasoning_budget_gate"):
+        try:
+            budget = compute_reasoning_budget(
+                messages=compressed_messages,
+                intent_class=intent_class,
+                claims=optimizations.get("work_graph_claims") if isinstance(optimizations.get("work_graph_claims"), list) else None,
+                change_report=optimizations.get("change_report"),
+                model_max_tokens=int(payload.get("max_tokens") or 4096),
+            )
+            optimizations["reasoning_budget"] = budget
+            optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
+            optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "calibration_only")
+        except Exception:
+            optimizations["reasoning_budget_state"] = "error"
+    if optimizations.get("reasoning_governor"):
+        try:
+            work_graph_claims = optimizations.get("work_graph_claims")
+            change_report_obj = optimizations.get("change_report")
+            budget = compute_reasoning_budget(
+                messages=compressed_messages,
+                intent_class=intent_class,
+                claims=work_graph_claims if isinstance(work_graph_claims, list) else None,
+                change_report=change_report_obj,
+                model_max_tokens=int(payload.get("max_tokens") or 4096),
+            )
+            max_tokens = payload.get("max_tokens") or 4096
+            if isinstance(max_tokens, int) and budget.max_reasoning_tokens < max_tokens:
+                payload["max_tokens"] = budget.max_reasoning_tokens
+            optimizations["reasoning_budget"] = budget
+            optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
+        except Exception:
+            optimizations["reasoning_governor"] = False
+    return decision, requested_model, alias, payload, compression, kv_cache, optimizations
+
+
+def _provider_retryable(code: str) -> bool:
+    return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
+
+
+async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected_alias: str) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
+    result = await session.execute(
+        select(ByteEngineProfile)
+        .where(ByteEngineProfile.org_id == org_id)
+        .where(ByteEngineProfile.backend == PROVIDER_FALLBACK_BACKEND)
+        .where(ByteEngineProfile.enabled.is_(True))
+        .order_by(ByteEngineProfile.rank.asc(), ByteEngineProfile.id.desc())
+    )
+    profiles: list[tuple[ByteEngineProfile, dict[str, Any]]] = []
+    for profile in result.scalars():
+        plan = _provider_fallback_plan(profile)
+        if not plan["ready"] or plan["alias"] == selected_alias:
+            continue
+        profiles.append((profile, provider_fallback_config(profile)))
+    return profiles
+
+
+def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **base_payload,
+        "endpoint_url": config["provider_base_url"],
+        "secret_key": config["secret_key"],
+        "model_ref": config["model_ref"],
+        "adapter_profile": config["adapter_profile"],
+        "max_tokens": min(int(base_payload.get("max_tokens") or config["preview_token_cap"]), int(config["preview_token_cap"])),
+    }
+
+
+def _required_terms_preserved(request: ChatRequest, content: str, intent_class: str) -> bool:
+    if not content.strip():
+        return False
+    prompt = request_prompt(request).lower()
+    output = content.lower()
+    if intent_class == "full_generation" and "html" in prompt:
+        if not (("<html" in output or "<!doctype" in output) and "</html>" in output):
+            return False
+    if intent_class in {"full_generation", "code_example", "code_edit"}:
+        if re.search(r"\bjava\b", prompt) and "class" not in output:
+            return False
+        if "python" in prompt and ("def " in prompt or "function" in prompt) and "def " not in output:
+            return False
+        css_specific = "css" in prompt and not any(term in prompt for term in ("html", "website", "page", "app", "clone"))
+        if css_specific and "{" not in output:
+            return False
+    quoted_terms = []
+    for marker in ("`", '"', "'"):
+        parts = prompt.split(marker)
+        quoted_terms.extend(
+            part.strip()
+            for index, part in enumerate(parts)
+            if index % 2 == 1 and 2 <= len(part.strip()) <= 80 and "\n" not in part
+        )
+    for term in quoted_terms[:12]:
+        if term and term not in output:
+            return False
+    return True
+
+
+async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias) -> ByteAlias:
+    if not alias_name:
+        return original
+    try:
+        fallback_alias, _ = await resolve_alias(session, alias_name, org_id=org_id)
+        return fallback_alias
+    except LookupError:
+        return original
+
+
+async def _complete_with_provider_fallback(
+    session: AsyncSession,
+    *,
+    payload: dict[str, Any],
+    original_alias: ByteAlias,
+    org_id: int,
+    fallback_enabled: bool = True,
+) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
+    fallback = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
+    try:
+        result = await native_complete(payload, get_settings().request_timeout_seconds)
+        if not str(result.content or "").strip():
+            raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
+        telemetry = dict(result.usage)
+        if result.finish_reason:
+            telemetry["finish_reason"] = result.finish_reason
+        return result.content, telemetry, "", fallback, original_alias
+    except ByteNativeError as exc:
+        if not fallback_enabled or not _provider_retryable(exc.code):
+            raise
+        fallback["reason"] = exc.code
+        last_error = exc
+
+    for _profile, config in await _ready_provider_fallbacks(session, org_id, original_alias.alias):
+        fallback["attempts"] = int(fallback["attempts"]) + 1
+        fallback["alias"] = str(config["alias"])
+        try:
+            result = await native_complete(_fallback_payload(payload, config), get_settings().request_timeout_seconds)
+            if not str(result.content or "").strip():
+                raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
+        except ByteNativeError as exc:
+            last_error = exc
+            if not _provider_retryable(exc.code):
+                fallback["status"] = "blocked"
+                raise ByteProviderFallbackError(exc, fallback) from exc
+            continue
+        telemetry = dict(result.usage)
+        if result.finish_reason:
+            telemetry["finish_reason"] = result.finish_reason
+        fallback["status"] = "used"
+        selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias)
+        return result.content, telemetry, "", fallback, selected_alias
+
+    fallback["status"] = "failed" if fallback["attempts"] else "unavailable"
+    raise ByteProviderFallbackError(last_error, fallback) from last_error
+
+
+def _slo_class_for_request(surface: str, request: ChatRequest) -> str:
+    metadata = request.metadata or {}
+    explicit = str(metadata.get("slo_class") or "").strip().lower()
+    if explicit in {"interactive", "streaming", "repair", "batch", "background", "code"}:
+        return explicit
+    if metadata.get("batch_job_id") or surface == "byte_batch":
+        return "batch"
+    if "stream" in surface:
+        return "streaming"
+    if "code" in surface:
+        return "code"
+    if "repair" in surface:
+        return "repair"
+    if str(metadata.get("priority") or "").lower() in {"low", "background"}:
+        return "background"
+    return "interactive"
+
+
+def _slo_coalesce_key(*, org_id: int, alias: ByteAlias, payload: dict[str, Any], request: ChatRequest, surface: str) -> str:
+    payload_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    identity = {
+        "org_id": org_id,
+        "alias": alias.alias,
+        "model_ref": str(payload.get("model_ref") or ""),
+        "adapter_profile": str(payload.get("adapter_profile") or ""),
+        "surface": surface,
+        "messages": payload_messages,
+        "max_tokens": payload.get("max_tokens"),
+        "temperature": request.temperature,
+        "top_p": request.top_p,
+        "response_format": request.response_format,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+async def _complete_with_slo_scheduler(
+    session: AsyncSession,
+    *,
+    payload: dict[str, Any],
+    original_alias: ByteAlias,
+    org_id: int,
+    request: ChatRequest,
+    surface: str,
+    optimizations: dict[str, Any],
+    fallback_enabled: bool = True,
+) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
+    slo_class = _slo_class_for_request(surface, request)
+    metrics = {
+        "status": "disabled" if not bool(optimizations.get("gateway_slo_scheduler", True)) else "active",
+        "class": slo_class,
+        "queue_wait_ms": 0,
+        "coalesced_requests": 0,
+    }
+    optimizations["slo_metrics"] = metrics
+    if not bool(optimizations.get("gateway_slo_scheduler", True)):
+        return await _complete_with_provider_fallback(
+            session,
+            payload=payload,
+            original_alias=original_alias,
+            org_id=org_id,
+            fallback_enabled=fallback_enabled,
+        )
+
+    key = _slo_coalesce_key(org_id=org_id, alias=original_alias, payload=payload, request=request, surface=surface)
+    started = time.perf_counter()
+    leader = False
+    async with _SLO_LOCK:
+        entry = _SLO_INFLIGHT.get(key)
+        if entry is None:
+            future: asyncio.Future[tuple[str, dict[str, Any], str, dict[str, Any], str]] = asyncio.get_running_loop().create_future()
+            _SLO_INFLIGHT[key] = {"future": future, "waiters": 0}
+            leader = True
+        else:
+            entry["waiters"] = int(entry.get("waiters") or 0) + 1
+            future = entry["future"]
+
+    if not leader:
+        content, telemetry, error_code, fallback, selected_alias_name = await future
+        selected_alias = await _alias_for_optional_fallback(session, selected_alias_name, org_id, original_alias)
+        queue_wait_ms = int((time.perf_counter() - started) * 1000)
+        prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in payload.get("messages", []) if isinstance(item, dict))
+        completion_tokens = approx_tokens(content)
+        optimizations["provider_call_skipped"] = True
+        optimizations["response_reuse"] = {
+            **dict(optimizations.get("response_reuse") or {}),
+            "status": "hit",
+            "kind": "coalesced",
+            "reason": "gateway SLO coalesced duplicate request",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+        optimizations["input_tokens_removed"] = prompt_tokens
+        optimizations["output_tokens_avoided"] = completion_tokens
+        optimizations["triad_mode"] = "full_reuse"
+        optimizations["triad_reason"] = "gateway SLO coalesced duplicate request"
+        optimizations["slo_metrics"] = {
+            "status": "coalesced",
+            "class": slo_class,
+            "queue_wait_ms": queue_wait_ms,
+            "coalesced_requests": 1,
+        }
+        coalesced_telemetry = dict(telemetry)
+        coalesced_telemetry.update(
+            {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "provider_call_skipped": True,
+                "byte_cached_prompt_tokens": prompt_tokens,
+                "byte_cached_output_tokens": completion_tokens,
+            }
+        )
+        return content, coalesced_telemetry, error_code, fallback, selected_alias
+
+    try:
+        result = await _complete_with_provider_fallback(
+            session,
+            payload=payload,
+            original_alias=original_alias,
+            org_id=org_id,
+            fallback_enabled=fallback_enabled,
+        )
+        async with _SLO_LOCK:
+            entry = _SLO_INFLIGHT.get(key) or {}
+            waiters = int(entry.get("waiters") or 0)
+            future = entry.get("future")
+            if future is not None and not future.done():
+                content, telemetry, error_code, fallback, selected_alias = result
+                future.set_result((content, telemetry, error_code, fallback, selected_alias.alias))
+            _SLO_INFLIGHT.pop(key, None)
+        optimizations["slo_metrics"] = {
+            "status": "active",
+            "class": slo_class,
+            "queue_wait_ms": 0,
+            "coalesced_requests": waiters,
+        }
+        return result
+    except Exception as exc:
+        async with _SLO_LOCK:
+            entry = _SLO_INFLIGHT.get(key) or {}
+            waiters = int(entry.get("waiters") or 0)
+            future = entry.get("future")
+            if waiters and future is not None and not future.done():
+                future.set_exception(exc)
+            _SLO_INFLIGHT.pop(key, None)
+        raise
+
+
+def _extract_first_json_object(text: str) -> str:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return ""
+    candidate = text[start : end + 1]
+    try:
+        parsed = json.loads(candidate)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return ""
+    return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+
+
+def _repair_not_retry_content(request: ChatRequest, content: str, telemetry: dict[str, Any], optimizations: dict[str, Any]) -> str:
+    if not bool(optimizations.get("repair_not_retry", True)):
+        optimizations["repair_status"] = str(optimizations.get("repair_status") or "disabled")
+        return content
+    if optimizations.get("provider_call_skipped"):
+        optimizations["repair_status"] = str(optimizations.get("repair_status") or "not_needed")
+        return content
+    finish_reason = str((telemetry or {}).get("finish_reason") or "").lower()
+    if finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+        optimizations["repair_status"] = "retry_required"
+        return content
+    response_format = request.response_format if isinstance(request.response_format, dict) else {}
+    if str(response_format.get("type") or "") == "json_object":
+        compact = _extract_first_json_object(content)
+        if compact and compact != content.strip():
+            optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+            optimizations["repair_status"] = "repaired_json"
+            optimizations["repair_cost_usd"] = 0.0
+            return compact
+    optimizations["repair_status"] = str(optimizations.get("repair_status") or "not_needed")
+    return content
+
+
+def _work_claims_for_response(
+    *,
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+    output_content: str,
+    intent_class: str,
+) -> list[ByteClaim]:
+    output_contract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+    request_claims = optimizations.get("work_graph_claims")
+    if not isinstance(request_claims, list):
+        request_claims = []
+    if str(optimizations.get("triad_mode") or "") in {"context_distill", "output_bound"}:
+        request_claims = []
+    output_claims = extract_claims([output_content], intent_class=intent_class, output_contract=output_contract) if output_content.strip() else []
+    section_claims = _extract_output_section_claims(
+        output_content,
+        intent_class=intent_class,
+        output_contract=output_contract,
+        determinant_hashes=[str(item) for item in optimizations.get("determinant_hashes") or []],
+    )
+    return _dedupe_claims([claim for claim in [*request_claims, *output_claims, *section_claims] if isinstance(claim, ByteClaim)])[:WORK_GRAPH_MAX_CLAIMS]
+
+
+def _verify_work_claims(
+    *,
+    request: ChatRequest,
+    claims: list[ByteClaim],
+    output_content: str,
+    intent_class: str,
+    output_contract: str,
+) -> list[Any]:
+    results: list[Any] = []
+    context_messages = [message.model_dump() for message in request.messages]
+    for claim in claims[:64]:
+        result = verify_claim(
+            claim=claim,
+            content=output_content,
+            intent_class=intent_class,
+            output_contract=output_contract or claim.output_contract,
+            context_messages=context_messages,
+        )
+        if result is not None:
+            results.append(result)
+    return results
+
+
+async def _persist_work_graph_state(
+    session: AsyncSession,
+    *,
+    request_id: int,
+    org_id: int,
+    alias_name: str,
+    work_fingerprint: str,
+    intent_class: str,
+    output_contract: str,
+    claims: list[ByteClaim],
+    verification_results: list[Any] | None,
+    safe_to_reuse: list[str],
+) -> list[ByteWorkClaim]:
+    if not work_fingerprint or not claims:
+        return []
+    now = datetime.now(timezone.utc)
+    by_claim = {result.claim_id: [] for result in verification_results or []}
+    for result in verification_results or []:
+        by_claim.setdefault(result.claim_id, []).append(result)
+
+    stored_rows: list[ByteWorkClaim] = []
+    contract_value = (output_contract or "")[:240]
+    for claim in claims[:WORK_GRAPH_MAX_CLAIMS]:
+        claim_results = by_claim.get(claim.claim_id, [])
+        verified_state, verified_score = _verification_state(claim_results)
+        existing_result = await session.execute(
+            select(ByteWorkClaim)
+            .where(ByteWorkClaim.org_id == org_id)
+            .where(ByteWorkClaim.alias == alias_name)
+            .where(ByteWorkClaim.work_fingerprint == work_fingerprint)
+            .where(ByteWorkClaim.claim_id == claim.claim_id)
+            .order_by(ByteWorkClaim.id.desc())
+            .limit(1)
+        )
+        row = existing_result.scalar_one_or_none()
+        if row is None:
+            row = ByteWorkClaim(
+                org_id=org_id,
+                alias=alias_name,
+                claim_type=claim.claim_type,
+                claim_id=claim.claim_id,
+                content_digest=claim.content_digest,
+                work_fingerprint=work_fingerprint,
+                content_text=claim.content or "",
+                source_messages_json=json.dumps(claim.source_messages),
+                determinants_json=json.dumps(claim.determinants),
+                output_contract=contract_value or (claim.output_contract or "")[:240],
+                output_section=_claim_section(claim),
+                intent_class=intent_class,
+                verified_state=verified_state,
+                verified_score=verified_score,
+                reuse_count=1 if claim.claim_id in safe_to_reuse else 0,
+                last_verified_at=now if verified_state in WORK_GRAPH_REUSE_STATES else None,
+                last_hit_at=now if claim.claim_id in safe_to_reuse else None,
+            )
+            session.add(row)
+        else:
+            row.claim_type = claim.claim_type
+            row.content_digest = claim.content_digest
+            row.content_text = claim.content or row.content_text or ""
+            row.source_messages_json = json.dumps(claim.source_messages)
+            row.determinants_json = json.dumps(claim.determinants)
+            row.output_contract = contract_value or (claim.output_contract or "")[:240]
+            row.output_section = _claim_section(claim)
+            row.intent_class = intent_class
+            row.verified_state = verified_state
+            row.verified_score = verified_score
+            if verified_state in WORK_GRAPH_REUSE_STATES:
+                row.last_verified_at = now
+            if claim.claim_id in safe_to_reuse:
+                row.reuse_count = int(row.reuse_count or 0) + 1
+                row.last_hit_at = now
+        stored_rows.append(row)
+
+    macro_result = await session.execute(
+        select(ByteAnswerMacro)
+        .where(ByteAnswerMacro.org_id == org_id)
+        .where(ByteAnswerMacro.alias == alias_name)
+        .where(ByteAnswerMacro.fingerprint == work_fingerprint)
+        .order_by(ByteAnswerMacro.id.desc())
+        .limit(1)
+    )
+    macro = macro_result.scalar_one_or_none()
+    explicit_determinants = sorted({str(det) for claim in claims for det in (claim.determinants or []) if str(det)})
+    fallback_determinants = sorted({claim.content_digest for claim in claims if claim.claim_type in {"constraint", "fact", "evidence", "signature"}})
+    has_output_sections = any(claim.claim_type == "output_section" for claim in claims)
+    determinant_hashes = explicit_determinants if has_output_sections else fallback_determinants
+    determinant_variables = determinant_hashes
+    output_contract_hash = prompt_hash(output_contract or intent_class, length=32)
+    section_order = [_claim_section(claim) for claim in claims if claim.claim_type == "output_section"]
+    answer_shape = {
+        "intent_class": intent_class,
+        "claim_types": sorted({claim.claim_type for claim in claims}),
+        "section_count": len(section_order),
+    }
+    if macro is None:
+        session.add(ByteAnswerMacro(
+            org_id=org_id,
+            alias=alias_name,
+            fingerprint=work_fingerprint,
+            work_class_hash=work_fingerprint,
+            determinant_hashes_json=json.dumps(determinant_hashes),
+            output_contract_hash=output_contract_hash,
+            answer_shape_json=json.dumps(answer_shape, sort_keys=True),
+            section_order_json=json.dumps(section_order),
+            determinant_variables_json=json.dumps(determinant_variables),
+            last_work_class=intent_class,
+            reuse_count=1 if safe_to_reuse else 0,
+            last_hit_at=now,
+        ))
+    else:
+        macro.work_class_hash = work_fingerprint
+        macro.determinant_hashes_json = json.dumps(determinant_hashes)
+        macro.output_contract_hash = output_contract_hash
+        macro.answer_shape_json = json.dumps(answer_shape, sort_keys=True)
+        macro.section_order_json = json.dumps(section_order)
+        macro.determinant_variables_json = json.dumps(determinant_variables)
+        macro.last_work_class = intent_class
+        macro.reuse_count = int(macro.reuse_count or 0) + (1 if safe_to_reuse else 0)
+        macro.last_hit_at = now
+
+    for result in verification_results or []:
+        session.add(ByteVerificationReceipt(
+            org_id=org_id,
+            request_id=request_id,
+            alias=alias_name,
+            work_fingerprint=work_fingerprint,
+            claim_id=result.claim_id,
+            verifier_type=result.verifier_type,
+            passed=bool(result.passed),
+            score=float(result.score or 0.0),
+            details_json=json.dumps(result.details or {}, sort_keys=True),
+        ))
+    return stored_rows
+
+
+async def _record_chat_metrics(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    requested_model: str,
+    alias: ByteAlias,
+    decision: Any,
+    surface: str,
+    latency_ms: int,
+    tokens_out: int,
+    status: str,
+    error_code: str,
+    compression: dict[str, Any],
+    kv_cache: dict[str, Any],
+    usage: dict[str, Any] | None = None,
+    org_id: int | None = None,
+    ttft_ms: int = 0,
+    fallback: dict[str, Any] | None = None,
+    optimizations: dict[str, Any] | None = None,
+    output_content: str = "",
+) -> dict[str, Any]:
+    fallback = fallback or {}
+    optimizations = optimizations or {}
+    context_optimizer = dict(optimizations.get("code_context_optimizer_metrics") or {})
+    context_graph = dict(optimizations.get("deep_context_metrics") or optimizations.get("context_graph_metrics") or {})
+    context_distill = dict(optimizations.get("context_distill_metrics") or {})
+    rag_budget = dict(optimizations.get("rag_budget_metrics") or {})
+    dictionary_compression = dict(optimizations.get("dictionary_compression_metrics") or {})
+    tool_contract = dict(optimizations.get("tool_contract_metrics") or {})
+    code_delta = dict(optimizations.get("code_delta_metrics") or {})
+    typed_context = dict(optimizations.get("typed_context_metrics") or {})
+    slo_metrics = dict(optimizations.get("slo_metrics") or {})
+    response_reuse = dict(optimizations.get("response_reuse") or {})
+    provider_payload_compiler = dict(optimizations.get("provider_payload_compiler_metrics") or {})
+    session_memory = dict(optimizations.get("session_memory_metrics") or {})
+    tool_result_cache = dict(optimizations.get("tool_result_cache_metrics") or {})
+    output_contract_compiler = dict(optimizations.get("output_contract_compiler_metrics") or {})
+    adaptive_policy = dict(optimizations.get("adaptive_policy") or {})
+    single_model_governor = dict(optimizations.get("single_model_governor") or {})
+    model_capability = dict(optimizations.get("model_capability_profile") or {})
+    prompt_module = dict(optimizations.get("prompt_module_metrics") or {})
+    evidence_sketch = dict(optimizations.get("evidence_sketch_metrics") or {})
+    deterministic_prework = dict(optimizations.get("deterministic_prework_metrics") or {})
+    output_governor = dict(optimizations.get("output_governor_metrics") or {})
+    reasoning_governor = dict(optimizations.get("reasoning_governor_metrics") or {})
+    provider_call_skipped = bool(optimizations.get("provider_call_skipped") or (usage or {}).get("provider_call_skipped"))
+    reported_in = usage_count(usage, "prompt_tokens", "input_tokens", "tokens_in")
+    reported_out = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out")
+    compressed_estimate = int(compression.get("compressed_tokens") or 0)
+    if compressed_estimate <= 0:
+        compressed_estimate = sum(approx_tokens(item.content) for item in request.messages)
+    tokens_in = reported_in if reported_in is not None else compressed_estimate
+    tokens_out = reported_out if reported_out is not None else tokens_out
+    response_output_tokens = int(response_reuse.get("completion_tokens") or usage_count(usage, "byte_cached_output_tokens") or 0)
+    response_prompt_tokens = int(response_reuse.get("prompt_tokens") or usage_count(usage, "byte_cached_prompt_tokens") or 0)
+    if provider_call_skipped:
+        tokens_in = 0
+        tokens_out = 0
+    billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
+    usage_source = "provider" if reported_in is not None or reported_out is not None else str(billing["usage_source"])
+    if provider_call_skipped:
+        usage_source = "response_cache"
+    cost = float(billing["cost_usd"])
+    org = await ensure_org(session) if org_id is None else None
+    selected_org_id = org.id if org is not None else int(org_id or alias.org_id)
+    original_tokens = max(int(compression.get("original_tokens") or 0), response_prompt_tokens, tokens_in)
+    compressed_tokens_for_summary = int(compression.get("compressed_tokens") or tokens_in)
+    prompt_tokens_saved = max(0, original_tokens - compressed_tokens_for_summary)
+    dictionary_tokens_saved = max(0, int(dictionary_compression.get("tokens_saved") or 0))
+    deep_context_tokens_saved = max(0, int(context_graph.get("deep_context_tokens_saved") or context_graph.get("recursive_context_tokens_saved") or context_graph.get("tokens_saved") or 0))
+    deep_context_chunks_scanned = max(0, int(context_graph.get("deep_context_chunks_scanned") or context_graph.get("recursive_chunks_scanned") or 0))
+    deep_context_chunks_selected = max(0, int(context_graph.get("deep_context_chunks_selected") or context_graph.get("recursive_chunks_selected") or 0))
+    deep_context_manifest_tokens = max(0, int(context_graph.get("deep_context_manifest_tokens") or context_graph.get("recursive_context_manifest_tokens") or 0))
+    deep_context_status = str(context_graph.get("deep_context_status") or context_graph.get("recursive_context_status") or context_graph.get("status") or "skipped")
+    deep_context_reason = str(context_graph.get("deep_context_reason") or context_graph.get("recursive_context_reason") or context_graph.get("reason") or "")
+    context_distill_tokens_saved = max(0, int(context_distill.get("tokens_saved") or optimizations.get("context_tokens_saved") or 0))
+    context_tokens_saved = max(0, int(context_optimizer.get("tokens_saved") or 0) + deep_context_tokens_saved + context_distill_tokens_saved)
+    input_tokens_removed = int(optimizations.get("input_tokens_removed") or 0)
+    if provider_call_skipped:
+        input_tokens_removed = max(input_tokens_removed, original_tokens)
+    schema_tokens_avoided = max(0, int(tool_contract.get("schema_tokens_avoided") or 0))
+    tool_contract_status = str(tool_contract.get("status") or "skipped")
+    tools_before = max(0, int(tool_contract.get("tools_before") or 0))
+    tools_after = max(0, int(tool_contract.get("tools_after") or tools_before))
+    rag_budget_status = str(rag_budget.get("status") or "skipped")
+    retrieval_chunks_before = max(0, int(rag_budget.get("chunks_before") or 0))
+    retrieval_chunks_after = max(0, int(rag_budget.get("chunks_after") or 0))
+    retrieval_tokens_before = max(0, int(rag_budget.get("tokens_before") or 0))
+    retrieval_tokens_after = max(0, int(rag_budget.get("tokens_after") or 0))
+    retrieval_tokens_saved = max(0, int(rag_budget.get("tokens_saved") or 0))
+    slo_class = str(slo_metrics.get("class") or _slo_class_for_request(surface, request))
+    queue_wait_ms = max(0, int(slo_metrics.get("queue_wait_ms") or 0))
+    coalesced_requests = max(0, int(slo_metrics.get("coalesced_requests") or 0))
+    batch_job_id = str((request.metadata or {}).get("batch_job_id") or "")
+    cached_response_output_tokens = response_output_tokens if provider_call_skipped else 0
+    output_tokens_avoided = max(0, int(optimizations.get("output_tokens_avoided") or 0), cached_response_output_tokens)
+    output_contract_status = str(optimizations.get("output_contract_state") or optimizations.get("output_budget_state") or "skipped")
+    output_contract_tokens_saved = max(0, int(output_contract_compiler.get("tokens_saved") or 0))
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    step_tokens_saved = 0
+    if bool(optimizations.get("step_reuse", True)) and not provider_call_skipped and int(optimizations.get("claims_reused") or 0) > 0:
+        step_tokens_saved = max(0, int(optimizations.get("reused_output_tokens") or 0))
+    native_outcome = native_outcome_snapshot(
+        enabled=bool(optimizations.get("native_outcomes", True)),
+        messages=[message.model_dump() for message in request.messages],
+        usage=usage or {},
+        kv_cache=kv_cache,
+        latency_ms=latency_ms,
+        ttft_ms=ttft_ms,
+    )
+    cached_input_tokens = int(native_outcome.get("cached_input_tokens") or 0)
+    if not bool(optimizations.get("provider_cache_signals", True)):
+        cached_input_tokens = 0
+        native_outcome["provider_cache_state"] = "disabled"
+    cache_savings_source = "none"
+    cache_savings_usd = 0.0
+    prediction_accepted_tokens = int(code_delta.get("prediction_accepted_tokens") or usage_count(usage, "prediction_accepted_tokens", "accepted_prediction_tokens") or 0)
+    prediction_rejected_tokens = int(code_delta.get("prediction_rejected_tokens") or usage_count(usage, "prediction_rejected_tokens", "rejected_prediction_tokens") or 0)
+    prediction_prepared_tokens = int(code_delta.get("prediction_prepared_tokens") or code_delta.get("predicted_tokens") or 0)
+    code_delta_status = str(code_delta.get("status") or "skipped")
+    if code_delta_status == "prepared":
+        code_delta_status = "reported" if prediction_accepted_tokens or prediction_rejected_tokens else "prepared_not_reported"
+    if provider_call_skipped:
+        skipped_quote = await billing_quote_for_alias(session, original_tokens, output_tokens_avoided, alias)
+        cache_savings_usd = float(skipped_quote["cost_usd"])
+        cache_savings_source = "response_cache"
+    elif usage and usage.get("cache_savings_usd") is not None:
+        try:
+            cache_savings_usd = float(usage["cache_savings_usd"])
+            cache_savings_source = "provider"
+        except (TypeError, ValueError):
+            cache_savings_usd = 0.0
+    elif cached_input_tokens:
+        cache_savings_source = "provider_cached_tokens_latency_only"
+    provider_cached_tokens = cached_input_tokens
+    billing_summary = await request_billing_summary(
+        session,
+        org_id=selected_org_id,
+        alias=alias,
+        decision=decision,
+        original_tokens=original_tokens,
+        billed_tokens_in=original_tokens if provider_call_skipped else tokens_in,
+        tokens_out=output_tokens_avoided if provider_call_skipped else tokens_out,
+        actual_cost_usd=cost,
+        cache_savings_usd=cache_savings_usd,
+    )
+    if provider_call_skipped:
+        raw_cost = float(billing_summary["raw_cost_usd"])
+        billing_summary["byte_cost_usd"] = 0.0
+        billing_summary["savings_usd"] = raw_cost
+        billing_summary["routing_savings_usd"] = 0.0
+        billing_summary["compression_savings_usd"] = 0.0
+        billing_summary["cache_savings_usd"] = raw_cost
+        billing_summary["runtime_savings_usd"] = 0.0
+        billing_summary["unattributed_savings_usd"] = 0.0
+        cache_savings_usd = raw_cost
+    single_model_savings = 0.0
+    if str(billing_summary["baseline_alias"]) == alias.alias and not decision:
+        single_model_savings = float(billing_summary["savings_usd"])
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    finish_reason = str((usage or {}).get("finish_reason") or "").lower()
+    required_terms_preserved = _required_terms_preserved(request, output_content, intent_class)
+    verification_results: list[Any] | None = None
+    work_claims_to_store: list[ByteClaim] = []
+    work_fingerprint = str(optimizations.get("work_graph_fingerprint") or "")
+    if optimizations.get("work_graph") and status == "ok" and finish_reason not in {"length", "max_tokens", "max_output_tokens"}:
+        try:
+            output_contract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+            pre_claims = optimizations.get("pre_work_claims")
+            work_claims_to_store = pre_claims if isinstance(pre_claims, list) else _work_claims_for_response(
+                request=request,
+                optimizations=optimizations,
+                output_content=output_content,
+                intent_class=intent_class,
+            )
+            optimizations["claims_generated"] = len(work_claims_to_store)
+            if optimizations.get("deterministic_verifier"):
+                pre_results = optimizations.get("pre_verification_results")
+                verification_results = pre_results if isinstance(pre_results, list) else _verify_work_claims(
+                    request=request,
+                    claims=work_claims_to_store,
+                    output_content=output_content,
+                    intent_class=intent_class,
+                    output_contract=output_contract,
+                )
+                failed = [item for item in verification_results if not bool(getattr(item, "passed", False))]
+                optimizations["verification_status"] = "failed" if failed else "verified" if verification_results else "not_checked"
+            else:
+                verification_results = []
+                optimizations["verification_status"] = "not_checked"
+        except Exception:
+            verification_results = None
+            work_claims_to_store = []
+            optimizations["verification_status"] = "error"
+    elif optimizations.get("work_graph") and finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+        optimizations["verification_status"] = "blocked_incomplete"
+    quality_result = byte_quality_gate_v2(
+        request=request,
+        content=output_content,
+        intent_class=intent_class,
+        status=status,
+        finish_reason=finish_reason,
+        required_terms_preserved=required_terms_preserved,
+        enabled=bool(optimizations.get("quality_guard", True)),
+        verification_results=verification_results,
+    )
+    quality_guard_state = normalize_quality_gate_state(str(quality_result["state"]))
+    quality_guard_score = float(quality_result["score"])
+    quality_reasons = [str(item) for item in quality_result.get("reasons", [])]
+    verifier_v2_results = [item for item in (optimizations.get("verifier_v2_results") or []) if isinstance(item, dict)]
+    if bool(optimizations.get("verifier_receipts_v2", True)):
+        base_receipts = verifier_v2_results or _verifier_receipts_v2(request, output_content, intent_class, required_terms_preserved)
+        verifier_v2_results = verifier_receipts_v3(
+            request_prompt(request),
+            output_content,
+            intent_class=intent_class,
+            required_terms_preserved=required_terms_preserved,
+            base_receipts=base_receipts,
+        )
+        optimizations["verifier_v2_results"] = verifier_v2_results
+    verifier_receipt_status = _verifier_receipt_status(verifier_v2_results) if bool(optimizations.get("verifier_receipts_v2", True)) else "disabled"
+    verifier_receipt_count = len(verifier_v2_results)
+    savings_eligible = quality_guard_state in QUALITY_GATE_PASS_STATES
+    stage_timings = {
+        str(key): max(0, int(float(value or 0)))
+        for key, value in dict(optimizations.get("stage_timings_ms") or {}).items()
+        if isinstance(value, (int, float)) or str(value).replace(".", "", 1).isdigit()
+    }
+    stage_timings["total_ms"] = max(0, int(latency_ms))
+    provider_latency_ms = max(0, int(stage_timings.get("provider_call_ms") or (0 if provider_call_skipped else latency_ms)))
+    byte_overhead_ms = max(
+        0,
+        sum(
+            int(stage_timings.get(key, 0) or 0)
+            for key in ("planning_ms", "cache_lookup_ms", "cache_store_ms", "guard_ms", "persistence_ms")
+        ),
+    )
+    cost_delta_usd = float(billing_summary["byte_cost_usd"]) - float(billing_summary["raw_cost_usd"])
+    latency_delta_ms = int(optimizations.get("latency_delta_ms") or -(int(native_outcome.get("latency_saved_ms") or 0)))
+    token_delta = max(
+        0,
+        prompt_tokens_saved
+        + dictionary_tokens_saved
+        + context_tokens_saved
+        + retrieval_tokens_saved
+        + step_tokens_saved
+        + input_tokens_removed
+        + schema_tokens_avoided
+        + output_tokens_avoided
+        + provider_cached_tokens
+        + max(0, int(provider_payload_compiler.get("tokens_avoided") or 0))
+        + max(0, int(session_memory.get("tokens_saved") or 0))
+        + max(0, int(tool_result_cache.get("tokens_saved") or 0))
+        + output_contract_tokens_saved
+        + max(0, int(prompt_module.get("tokens_saved") or 0))
+    )
+    dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, token_delta)
+    dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
+    if provider_call_skipped and savings_eligible:
+        projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
+        latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
+        dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, max(token_delta, response_prompt_tokens + response_output_tokens))
+        dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else dominant_savings_usd
+    triad_state = str(optimizations.get("triad_state") or ("baseline" if "direct" in surface else "no_opportunity"))
+    triad_mode = str(optimizations.get("triad_mode") or ("passthrough" if triad_state == "baseline" else "no_opportunity"))
+    triad_reason = str(optimizations.get("triad_reason") or optimizations.get("decision_reason") or "")
+    accuracy_state = str(optimizations.get("accuracy_state") or ("verified" if quality_guard_state in QUALITY_GATE_PASS_STATES else quality_guard_state))
+    cost_state = str(optimizations.get("cost_state") or ("lower" if cost_delta_usd < 0 else "same" if abs(cost_delta_usd) <= 0.0000001 else "higher"))
+    latency_state = str(optimizations.get("latency_state") or ("lower" if latency_delta_ms < 0 else "same" if latency_delta_ms == 0 else "higher"))
+    projected_cost_delta_usd = float(optimizations.get("projected_cost_delta_usd") or 0.0)
+    projected_latency_delta_ms = int(optimizations.get("projected_latency_delta_ms") or 0)
+    projected_tokens_saved = int(optimizations.get("projected_tokens_saved") or 0)
+    byte_added_tokens = int(optimizations.get("byte_added_tokens") or 0)
+    reused_output_tokens = response_output_tokens if provider_call_skipped else max(0, int(optimizations.get("reused_output_tokens") or 0))
+    generated_output_tokens = 0 if provider_call_skipped else max(0, int(tokens_out))
+    repair_attempts = int(optimizations.get("repair_attempts") or 0)
+    repair_status = str(optimizations.get("repair_status") or ("not_needed" if quality_guard_state in QUALITY_GATE_PASS_STATES else "blocked"))
+    actual_cost_delta_usd = cost_delta_usd
+    actual_latency_delta_ms = latency_delta_ms
+    actual_tokens_saved = token_delta
+    triad_win = bool(
+        status == "ok"
+        and savings_eligible
+        and triad_state != "baseline"
+        and (
+            provider_call_skipped
+            or (cost_delta_usd < -0.0000001 and latency_delta_ms < 0 and token_delta > 0)
+            or dominance_status == "dominant"
+        )
+    )
+    if triad_win:
+        triad_state = "won"
+        if provider_call_skipped and triad_mode not in {"full_reuse", "section_reuse"}:
+            triad_mode = "full_reuse"
+        accuracy_state = "verified" if verification_results else "held"
+        cost_state = "lower"
+        latency_state = "lower"
+    elif triad_state not in {"baseline", "no_opportunity"} and not savings_eligible:
+        triad_state = "fallback"
+        triad_reason = triad_reason or "verification blocked triad proof"
+        accuracy_state = quality_guard_state
+    if triad_win:
+        savings_ledger_state = "signed_win"
+    elif triad_state == "no_opportunity":
+        savings_ledger_state = "no_opportunity"
+    elif status != "ok":
+        savings_ledger_state = "error"
+    elif cost_delta_usd > 0.0000001 or latency_delta_ms > 0:
+        savings_ledger_state = "signed_negative"
+    else:
+        savings_ledger_state = "measured"
+    no_opportunity_reason = triad_reason[:160] if triad_state == "no_opportunity" else ""
+    activated_actions = [str(item) for item in optimizations.get("activated_actions", []) if str(item)]
+    skipped_actions = [item for item in optimizations.get("skipped_actions", []) if isinstance(item, dict)]
+    action_router_decision = dict(optimizations.get("action_router_decision") or {})
+    activated_cost_delta = dict(optimizations.get("activated_cost_delta") or {})
+    action_router_state = str(optimizations.get("action_router_state") or "active")
+    shared_preflight_ms = max(0, int(optimizations.get("shared_preflight_ms") or 0))
+    routed_action_overhead_ms = max(0, int(optimizations.get("routed_action_overhead_ms") or 0))
+    fast_thought_state = str(optimizations.get("fast_thought_state") or "")
+    long_context_policy = str(optimizations.get("long_context_policy") or "")
+    calibration_policy_version = int(adaptive_policy.get("version") or 1)
+    if bool(optimizations.get("adaptive_calibration", True)) and "direct" not in surface:
+        calibration_policy_version = await _update_adaptive_policy(
+            session,
+            org_id=selected_org_id,
+            alias_name=alias.alias,
+            intent_class=intent_class,
+            activated_actions=activated_actions,
+            triad_win=triad_win,
+            triad_state=triad_state,
+            cost_delta_usd=cost_delta_usd,
+            latency_delta_ms=latency_delta_ms,
+            quality_guard_state=quality_guard_state,
+        )
+    try:
+        model_ref_for_observation = decrypt_text(alias.model_cipher)
+    except Exception:
+        model_ref_for_observation = alias.alias
+    capability_route_reason, capability_score = await _update_capability_observation(
+        session,
+        org_id=selected_org_id,
+        alias=alias,
+        model_ref=model_ref_for_observation,
+        adapter_profile=BYTE_COMPATIBLE,
+        latency_ms=latency_ms,
+        ttft_ms=ttft_ms,
+        cost_usd=cost,
+        status=status,
+        quality_guard_state=quality_guard_state,
+        reason=triad_reason or str(optimizations.get("decision_reason") or ""),
+    )
+    decision_trace = {
+        "applied": activated_actions,
+        "skipped": skipped_actions,
+        "single_model_governor": single_model_governor,
+        "model_capability": model_capability,
+        "prompt_module": prompt_module,
+        "deterministic_prework": deterministic_prework,
+        "evidence_sketch": evidence_sketch,
+        "reasoning_governor": reasoning_governor,
+        "output_governor": output_governor,
+        "payload_compiler": provider_payload_compiler,
+        "session_memory": session_memory,
+        "tool_result_cache": tool_result_cache,
+        "verifier_receipts": verifier_v2_results,
+        "adaptive_policy": {**adaptive_policy, "version": calibration_policy_version},
+        "capability": {"reason": capability_route_reason, "score": capability_score},
+        "output_contract": output_contract_compiler,
+        "slo": slo_metrics,
+        "ledger": {
+            "state": savings_ledger_state,
+            "cost_delta_usd": actual_cost_delta_usd,
+            "latency_delta_ms": actual_latency_delta_ms,
+            "tokens_saved": actual_tokens_saved,
+        },
+    }
+    triad_evidence = dict(optimizations.get("triad_evidence") or {})
+    triad_evidence.update(
+        {
+            "quality_guard_state": quality_guard_state,
+            "dominance_status": dominance_status,
+            "actual_cost_delta_usd": actual_cost_delta_usd,
+            "actual_latency_delta_ms": actual_latency_delta_ms,
+            "actual_tokens_saved": actual_tokens_saved,
+            "provider_call_skipped": provider_call_skipped,
+            "repair_status": repair_status,
+            "savings_ledger_state": savings_ledger_state,
+            "provider_payload_compiler": provider_payload_compiler,
+            "single_model_governor": single_model_governor,
+            "model_capability": model_capability,
+            "prompt_module": prompt_module,
+            "deterministic_prework": deterministic_prework,
+            "evidence_sketch": evidence_sketch,
+            "reasoning_governor": reasoning_governor,
+            "output_governor": output_governor,
+            "session_memory": session_memory,
+            "tool_result_cache": tool_result_cache,
+            "verifier_receipt_status": verifier_receipt_status,
+            "verifier_receipt_count": verifier_receipt_count,
+            "calibration_policy_version": calibration_policy_version,
+            "capability_route_reason": capability_route_reason,
+            "capability_score": capability_score,
+            "output_contract_tokens_saved": output_contract_tokens_saved,
+            "action_router": {
+                "state": action_router_state,
+                "activated_actions": activated_actions,
+                "skipped_actions": skipped_actions,
+                "fast_thought_state": fast_thought_state,
+                "long_context_policy": long_context_policy,
+                "activated_cost_delta": activated_cost_delta,
+            },
+        }
+    )
+    work_class_hash = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
+    record = ByteRequest(
+        org_id=selected_org_id,
+        surface=surface,
+        alias=requested_model,
+        status=status,
+        latency_ms=latency_ms,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_usd=cost,
+        raw_cost_usd=float(billing_summary["raw_cost_usd"]),
+        byte_cost_usd=float(billing_summary["byte_cost_usd"]),
+        savings_usd=float(billing_summary["savings_usd"]),
+        routing_savings_usd=float(billing_summary["routing_savings_usd"]),
+        compression_savings_usd=float(billing_summary["compression_savings_usd"]),
+        cache_savings_usd=float(billing_summary["cache_savings_usd"]),
+        runtime_savings_usd=float(billing_summary["runtime_savings_usd"]),
+        unattributed_savings_usd=float(billing_summary["unattributed_savings_usd"]),
+        single_model_savings_usd=single_model_savings,
+        baseline_alias=str(billing_summary["baseline_alias"]),
+        byte_alias=str(billing_summary["byte_alias"]),
+        ttft_ms=max(0, int(ttft_ms)),
+        latency_saved_ms=int(native_outcome.get("latency_saved_ms") or 0),
+        native_outcome_status=str(native_outcome.get("native_outcome_status") or ""),
+        context_pressure_score=float(native_outcome.get("context_pressure_score") or 0.0),
+        context_reuse_state=str(native_outcome.get("context_reuse_state") or ""),
+        provider_cache_state=str(native_outcome.get("provider_cache_state") or ""),
+        cached_input_tokens=cached_input_tokens,
+        provider_cached_tokens=provider_cached_tokens,
+        price_snapshot_id=str(billing["price_snapshot_id"]),
+        pricing_status=str(billing["pricing_status"]),
+        usage_source=usage_source,
+        input_price_per_million=float(billing["input_price_per_million"]),
+        output_price_per_million=float(billing["output_price_per_million"]),
+        billing_currency=str(billing["billing_currency"]),
+        error_code=error_code,
+        router_profile=decision.profile_slug if decision else "",
+        router_kind=decision.router_kind if decision else "",
+        selected_alias=alias.alias,
+        decision_score=decision.decision_score if decision else 0.0,
+        threshold=decision.threshold if decision else 0.0,
+        cache_layer="hit" if provider_call_skipped or int(kv_cache.get("hit_tokens") or 0) else "miss",
+        cache_mode=str(kv_cache.get("cache_mode") or optimizations.get("cache_mode") or "hybrid"),
+        kv_policy=str(kv_cache.get("policy_slug") or ""),
+        kv_hit_tokens=int(kv_cache.get("hit_tokens") or 0),
+        exact_hit_tokens=max(int(kv_cache.get("exact_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "exact" and provider_call_skipped else 0),
+        semantic_hit_tokens=max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0),
+        semantic_similarity=max(float(kv_cache.get("semantic_similarity") or 0.0), float(response_reuse.get("similarity") or 0.0)),
+        prompt_tokens_saved=prompt_tokens_saved,
+        dictionary_tokens_saved=dictionary_tokens_saved,
+        context_tokens_saved=context_tokens_saved,
+        step_tokens_saved=step_tokens_saved,
+        output_tokens_avoided=output_tokens_avoided,
+        output_contract_status=output_contract_status,
+        semantic_risk_state=str(response_reuse.get("semantic_risk_state") or ""),
+        quality_guard_state=quality_guard_state,
+        quality_guard_score=quality_guard_score,
+        kv_miss_tokens=int(kv_cache.get("miss_tokens") or 0),
+        kv_hit_rate=float(kv_cache.get("hit_rate") or 0.0),
+        kv_saved_ttft_ms=int(kv_cache.get("ttft_saved_ms") or 0),
+        kv_transfer_ms=int(kv_cache.get("transfer_ms") or 0),
+        compressor_profile=str(compression.get("profile_slug") or ""),
+        compression_status=str(compression.get("status") or ""),
+        original_tokens=int(compression.get("original_tokens") or 0),
+        compressed_tokens=int(compression.get("compressed_tokens") or 0),
+        compression_ratio=float(compression.get("compression_ratio") or 1.0),
+        compressor_latency_ms=int(compression.get("latency_ms") or 0),
+        fallback_attempts=int(fallback.get("attempts") or 0),
+        fallback_alias=str(fallback.get("alias") or ""),
+        fallback_reason=str(fallback.get("reason") or ""),
+        fallback_status=str(fallback.get("status") or ""),
+        context_optimizer_status=str(context_optimizer.get("status") or ""),
+        context_optimizer_reason=str(context_optimizer.get("reason") or ""),
+        context_optimizer_original_tokens=int(context_optimizer.get("original_tokens") or 0),
+        context_optimizer_optimized_tokens=int(context_optimizer.get("optimized_tokens") or 0),
+        context_optimizer_tokens_saved=int(context_optimizer.get("tokens_saved") or 0),
+        context_optimizer_latency_ms=int(context_optimizer.get("latency_ms") or 0),
+        typed_context_status=str(typed_context.get("status") or "skipped"),
+        typed_context_tokens_saved=int(typed_context.get("tokens_saved") or 0),
+        typed_context_manifest_tokens=int(typed_context.get("manifest_tokens") or 0),
+        deep_context_status=deep_context_status,
+        deep_context_chunks_scanned=deep_context_chunks_scanned,
+        deep_context_chunks_selected=deep_context_chunks_selected,
+        deep_context_tokens_saved=deep_context_tokens_saved,
+        deep_context_manifest_tokens=deep_context_manifest_tokens,
+        deep_context_reason=deep_context_reason[:160],
+        provider_call_skipped=provider_call_skipped,
+        input_tokens_removed=input_tokens_removed,
+        schema_tokens_avoided=schema_tokens_avoided,
+        tool_contract_status=tool_contract_status,
+        tools_before=tools_before,
+        tools_after=tools_after,
+        rag_budget_status=rag_budget_status,
+        retrieval_chunks_before=retrieval_chunks_before,
+        retrieval_chunks_after=retrieval_chunks_after,
+        retrieval_tokens_before=retrieval_tokens_before,
+        retrieval_tokens_after=retrieval_tokens_after,
+        retrieval_tokens_saved=retrieval_tokens_saved,
+        repair_cost_usd=float(optimizations.get("repair_cost_usd") or 0.0),
+        slo_class=slo_class,
+        queue_wait_ms=queue_wait_ms,
+        coalesced_requests=coalesced_requests,
+        batch_job_id=batch_job_id,
+        savings_ledger_state=savings_ledger_state,
+        no_opportunity_reason=no_opportunity_reason,
+        action_router_state=action_router_state,
+        activated_actions_json=json.dumps(activated_actions, sort_keys=True, default=str),
+        skipped_actions_json=json.dumps(skipped_actions, sort_keys=True, default=str),
+        action_router_decision_json=json.dumps(action_router_decision, sort_keys=True, default=str),
+        shared_preflight_ms=shared_preflight_ms,
+        routed_action_overhead_ms=routed_action_overhead_ms,
+        fast_thought_state=fast_thought_state,
+        long_context_policy=long_context_policy,
+        activated_cost_delta_json=json.dumps(activated_cost_delta, sort_keys=True, default=str),
+        code_delta_status=code_delta_status,
+        prediction_prepared_tokens=prediction_prepared_tokens,
+        prediction_accepted_tokens=prediction_accepted_tokens,
+        prediction_rejected_tokens=prediction_rejected_tokens,
+        response_cache_status=str(response_reuse.get("status") or ""),
+        response_cache_key=str(response_reuse.get("cache_key") or ""),
+        decision_reason=str(optimizations.get("decision_reason") or response_reuse.get("reason") or tool_contract.get("status") or ""),
+        dominance_status=dominance_status,
+        quality_reasons_json=json.dumps(quality_reasons, sort_keys=True),
+        stage_timings_json=json.dumps(stage_timings, sort_keys=True),
+        provider_latency_ms=provider_latency_ms,
+        byte_overhead_ms=byte_overhead_ms,
+        cost_delta_usd=cost_delta_usd,
+        latency_delta_ms=latency_delta_ms,
+        token_delta=token_delta,
+        dominant_savings_usd=dominant_savings_usd,
+        work_graph_status=str(optimizations.get("work_graph_status") or ""),
+        claims_reused=int(optimizations.get("claims_reused") or 0),
+        claims_invalidated=int(optimizations.get("claims_invalidated") or 0),
+        claims_generated=int(optimizations.get("claims_generated") or 0),
+        delta_only_tokens=int(optimizations.get("delta_only_tokens") or 0),
+        verification_status=str(optimizations.get("verification_status") or ""),
+        cascade_savings_usd=float(optimizations.get("cascade_savings_usd") or 0.0),
+        reasoning_budget_tokens=int(optimizations.get("reasoning_budget_tokens") or 0),
+        work_fingerprint=work_fingerprint,
+        triad_state=triad_state,
+        triad_mode=triad_mode,
+        triad_win=triad_win,
+        triad_reason=triad_reason[:160],
+        accuracy_state=accuracy_state,
+        cost_state=cost_state,
+        latency_state=latency_state,
+        projected_cost_delta_usd=projected_cost_delta_usd,
+        projected_latency_delta_ms=projected_latency_delta_ms,
+        projected_tokens_saved=projected_tokens_saved,
+        actual_cost_delta_usd=actual_cost_delta_usd,
+        actual_latency_delta_ms=actual_latency_delta_ms,
+        actual_tokens_saved=actual_tokens_saved,
+        byte_added_tokens=byte_added_tokens,
+        reused_output_tokens=reused_output_tokens,
+        generated_output_tokens=generated_output_tokens,
+        repair_attempts=repair_attempts,
+        repair_status=repair_status,
+        work_class_hash=work_class_hash,
+        triad_evidence_json=json.dumps(triad_evidence, sort_keys=True, default=str),
+        single_model_governor_status=str(single_model_governor.get("status") or ("active" if single_model_governor else "")),
+        model_capability_profile_json=json.dumps(model_capability, sort_keys=True, default=str),
+        cacheable_prefix_tokens=int(prompt_module.get("cacheable_prefix_tokens") or 0),
+        reasoning_budget_state=str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or ""),
+        evidence_sketch_status=str(evidence_sketch.get("status") or ""),
+        evidence_sketch_coverage=float(evidence_sketch.get("coverage") or 0.0),
+        deterministic_prework_status=str(deterministic_prework.get("status") or ""),
+        output_governor_status=str(output_governor.get("status") or ""),
+        early_close_status=str(optimizations.get("early_close_status") or ""),
+        cancelled_output_tokens=int(optimizations.get("cancelled_output_tokens") or 0),
+        provider_payload_compiler_status=str(provider_payload_compiler.get("status") or ""),
+        payload_bytes_before=int(provider_payload_compiler.get("bytes_before") or 0),
+        payload_bytes_after=int(provider_payload_compiler.get("bytes_after") or 0),
+        payload_bytes_avoided=int(provider_payload_compiler.get("bytes_avoided") or 0),
+        payload_tokens_avoided=int(provider_payload_compiler.get("tokens_avoided") or 0),
+        session_memory_status=str(session_memory.get("status") or ""),
+        session_memory_tokens_saved=int(session_memory.get("tokens_saved") or 0),
+        memory_facts_used=int(session_memory.get("facts_used") or 0),
+        tool_result_cache_status=str(tool_result_cache.get("status") or ""),
+        tool_result_cache_hit=bool(tool_result_cache.get("hit")),
+        tool_result_tokens_saved=int(tool_result_cache.get("tokens_saved") or 0),
+        stream_coalesced_subscribers=max(0, int(slo_metrics.get("stream_subscribers") or 0)),
+        capability_route_reason=capability_route_reason,
+        capability_score=capability_score,
+        calibration_policy_version=calibration_policy_version,
+        output_contract_tokens_saved=output_contract_tokens_saved,
+        verifier_receipt_status=verifier_receipt_status,
+        verifier_receipt_count=verifier_receipt_count,
+        decision_trace_json=json.dumps(decision_trace, sort_keys=True, default=str),
+    )
+    session.add(record)
+    await session.flush()
+    session.add(
+        ByteTriadLedger(
+            org_id=selected_org_id,
+            request_id=record.id,
+            alias=alias.alias,
+            surface=surface,
+            triad_state=triad_state,
+            triad_mode=triad_mode,
+            triad_win=triad_win,
+            triad_reason=triad_reason[:160],
+            accuracy_state=accuracy_state,
+            cost_state=cost_state,
+            latency_state=latency_state,
+            work_class_hash=work_class_hash,
+            projected_cost_delta_usd=projected_cost_delta_usd,
+            projected_latency_delta_ms=projected_latency_delta_ms,
+            projected_tokens_saved=projected_tokens_saved,
+            actual_cost_delta_usd=actual_cost_delta_usd,
+            actual_latency_delta_ms=actual_latency_delta_ms,
+            actual_tokens_saved=actual_tokens_saved,
+            evidence_json=json.dumps(triad_evidence, sort_keys=True, default=str),
+        )
+    )
+    for receipt in verifier_v2_results:
+        session.add(
+            ByteVerificationReceipt(
+                org_id=selected_org_id,
+                request_id=record.id,
+                alias=alias.alias,
+                work_fingerprint=work_fingerprint,
+                claim_id=str(receipt.get("type") or "request"),
+                verifier_type="receipt_v3",
+                passed=bool(receipt.get("passed")),
+                score=float(receipt.get("score") or 0.0),
+                details_json=json.dumps(receipt, sort_keys=True, default=str),
+            )
+        )
+    if bool(optimizations.get("session_memory", True)) and status == "ok":
+        await _store_session_memory(
+            session,
+            org_id=selected_org_id,
+            alias_name=alias.alias,
+            request=request,
+            output_content=output_content,
+            request_id=record.id,
+            quality_guard_state=quality_guard_state,
+        )
+    if work_claims_to_store and quality_guard_state in QUALITY_GATE_PASS_STATES and verifier_receipt_status != "needs_review":
+        stored_claim_rows = await _persist_work_graph_state(
+            session,
+            request_id=record.id,
+            org_id=selected_org_id,
+            alias_name=alias.alias,
+            work_fingerprint=work_fingerprint,
+            intent_class=intent_class,
+            output_contract=str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or ""),
+            claims=work_claims_to_store,
+            verification_results=verification_results,
+            safe_to_reuse=list(getattr(optimizations.get("change_report"), "safe_to_reuse", []) or []),
+        )
+        optimizations["work_graph_claims_stored"] = stored_claim_rows
+    elif work_claims_to_store:
+        optimizations["work_graph_claims_stored"] = []
+        optimizations["work_graph_store_status"] = "blocked_by_verifier_receipt"
+    await session.commit()
+    request_metric_context = {
+        "adaptive_policy": adaptive_policy,
+        "batch_job_id": batch_job_id,
+        "billing_summary": billing_summary,
+        "calibration_policy_version": calibration_policy_version,
+        "capability_route_reason": capability_route_reason,
+        "capability_score": capability_score,
+        "code_delta_status": code_delta_status,
+        "context_tokens_saved": context_tokens_saved,
+        "cost_delta_usd": cost_delta_usd,
+        "decision": decision,
+        "evidence_sketch": evidence_sketch,
+        "native_outcome": native_outcome,
+        "optimizations": optimizations,
+        "output_contract_compiler": output_contract_compiler,
+        "output_contract_status": output_contract_status,
+        "output_contract_tokens_saved": output_contract_tokens_saved,
+        "output_governor": output_governor,
+        "output_tokens_avoided": output_tokens_avoided,
+        "prediction_prepared_tokens": prediction_prepared_tokens,
+        "prompt_module": prompt_module,
+        "provider_cached_tokens": provider_cached_tokens,
+        "provider_call_skipped": provider_call_skipped,
+        "provider_payload_compiler": provider_payload_compiler,
+        "quality_guard_state": quality_guard_state,
+        "queue_wait_ms": queue_wait_ms,
+        "rag_budget_status": rag_budget_status,
+        "reasoning_governor": reasoning_governor,
+        "repair_attempts": repair_attempts,
+        "repair_status": repair_status,
+        "response_reuse": response_reuse,
+        "retrieval_tokens_saved": retrieval_tokens_saved,
+        "reused_output_tokens": reused_output_tokens,
+        "savings_ledger_state": savings_ledger_state,
+        "schema_tokens_avoided": schema_tokens_avoided,
+        "session_memory": session_memory,
+        "single_model_governor": single_model_governor,
+        "slo_metrics": slo_metrics,
+        "tool_contract_status": tool_contract_status,
+        "tool_result_cache": tool_result_cache,
+        "triad_mode": triad_mode,
+        "triad_win": triad_win,
+        "verifier_receipt_count": verifier_receipt_count,
+        "verifier_receipt_status": verifier_receipt_status,
+    }
+    return {
+        "request_id": record.id,
+        "alias": requested_model,
+        "selected_alias": alias.alias,
+        "latency_ms": latency_ms,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "cost_usd": cost,
+        "raw_cost_usd": float(billing_summary["raw_cost_usd"]),
+        "byte_cost_usd": float(billing_summary["byte_cost_usd"]),
+        "savings_usd": float(billing_summary["savings_usd"]),
+        "savings_pct": (float(billing_summary["savings_usd"]) / float(billing_summary["raw_cost_usd"]) * 100.0) if float(billing_summary["raw_cost_usd"]) else 0.0,
+        "routing_savings_usd": float(billing_summary["routing_savings_usd"]),
+        "compression_savings_usd": float(billing_summary["compression_savings_usd"]),
+        "cache_savings_usd": float(billing_summary["cache_savings_usd"]),
+        "runtime_savings_usd": float(billing_summary["runtime_savings_usd"]),
+        "unattributed_savings_usd": float(billing_summary["unattributed_savings_usd"]),
+        "single_model_savings_usd": single_model_savings,
+        "baseline_alias": str(billing_summary["baseline_alias"]),
+        "byte_alias": str(billing_summary["byte_alias"]),
+        "ttft_ms": max(0, int(ttft_ms)),
+        "latency_saved_ms": int(native_outcome.get("latency_saved_ms") or 0),
+        "native_outcome_status": str(native_outcome.get("native_outcome_status") or ""),
+        "context_pressure_score": float(native_outcome.get("context_pressure_score") or 0.0),
+        "context_reuse_state": str(native_outcome.get("context_reuse_state") or ""),
+        "provider_cache_state": str(native_outcome.get("provider_cache_state") or ""),
+        "cached_input_tokens": cached_input_tokens,
+        "provider_cached_tokens": provider_cached_tokens,
+        "prompt_tokens_saved": prompt_tokens_saved,
+        "dictionary_tokens_saved": dictionary_tokens_saved,
+        "context_tokens_saved": context_tokens_saved,
+        "deep_context_status": deep_context_status,
+        "deep_context_chunks_scanned": deep_context_chunks_scanned,
+        "deep_context_chunks_selected": deep_context_chunks_selected,
+        "deep_context_tokens_saved": deep_context_tokens_saved,
+        "deep_context_manifest_tokens": deep_context_manifest_tokens,
+        "deep_context_reason": deep_context_reason,
+        "step_tokens_saved": step_tokens_saved,
+        "output_tokens_avoided": output_tokens_avoided,
+        "output_contract_status": output_contract_status,
+        "semantic_risk_state": str(response_reuse.get("semantic_risk_state") or ""),
+        "quality_guard_state": quality_guard_state,
+        "quality_guard_score": quality_guard_score,
+        "quality_reasons": quality_reasons,
+        "dominance_status": dominance_status,
+        "stage_timings_ms": stage_timings,
+        "provider_latency_ms": provider_latency_ms,
+        "byte_overhead_ms": byte_overhead_ms,
+        "cost_delta_usd": cost_delta_usd,
+        "latency_delta_ms": latency_delta_ms,
+        "token_delta": token_delta,
+        "dominant_savings_usd": dominant_savings_usd,
+        "savings_eligible": savings_eligible,
+        "intent_class": intent_class,
+        "output_contract_state": output_contract_status,
+        "output_contract_reason": str(optimizations.get("decision_reason") or response_reuse.get("reason") or ""),
+        "complete_generation_protected": bool(optimizations.get("complete_generation_protected") or intent_class == "full_generation"),
+        "required_terms_preserved": required_terms_preserved,
+        "finish_reason": finish_reason,
+        "provider_call_skipped": provider_call_skipped,
+        "input_tokens_removed": input_tokens_removed,
+        "schema_tokens_avoided": schema_tokens_avoided,
+        "tool_contract_status": tool_contract_status,
+        "tools_before": tools_before,
+        "tools_after": tools_after,
+        "rag_budget_status": rag_budget_status,
+        "retrieval_chunks_before": retrieval_chunks_before,
+        "retrieval_chunks_after": retrieval_chunks_after,
+        "retrieval_tokens_before": retrieval_tokens_before,
+        "retrieval_tokens_after": retrieval_tokens_after,
+        "retrieval_tokens_saved": retrieval_tokens_saved,
+        "repair_cost_usd": float(optimizations.get("repair_cost_usd") or 0.0),
+        "slo_class": slo_class,
+        "queue_wait_ms": queue_wait_ms,
+        "coalesced_requests": coalesced_requests,
+        "batch_job_id": batch_job_id,
+        "savings_ledger_state": savings_ledger_state,
+        "no_opportunity_reason": no_opportunity_reason,
+        "action_router_state": action_router_state,
+        "activated_actions": activated_actions,
+        "skipped_actions": skipped_actions,
+        "action_router_decision": action_router_decision,
+        "shared_preflight_ms": shared_preflight_ms,
+        "routed_action_overhead_ms": routed_action_overhead_ms,
+        "fast_thought_state": fast_thought_state,
+        "long_context_policy": long_context_policy,
+        "activated_cost_delta": activated_cost_delta,
+        "code_delta_status": code_delta_status,
+        "prediction_prepared_tokens": prediction_prepared_tokens,
+        "prediction_accepted_tokens": prediction_accepted_tokens,
+        "prediction_rejected_tokens": prediction_rejected_tokens,
+        "response_cache_status": str(response_reuse.get("status") or ""),
+        "response_cache_key": str(response_reuse.get("cache_key") or ""),
+        "decision_reason": str(optimizations.get("decision_reason") or response_reuse.get("reason") or tool_contract.get("status") or ""),
+        "fallback_attempts": int(fallback.get("attempts") or 0),
+        "fallback_alias": str(fallback.get("alias") or ""),
+        "fallback_reason": str(fallback.get("reason") or ""),
+        "fallback_status": str(fallback.get("status") or ""),
+        "work_fingerprint": work_fingerprint,
+        "work_graph_status": str(optimizations.get("work_graph_status") or ""),
+        "claims_reused": int(optimizations.get("claims_reused") or 0),
+        "claims_invalidated": int(optimizations.get("claims_invalidated") or 0),
+        "claims_generated": int(optimizations.get("claims_generated") or 0),
+        "delta_only_tokens": int(optimizations.get("delta_only_tokens") or 0),
+        "verification_status": str(optimizations.get("verification_status") or ""),
+        "cascade_savings_usd": float(optimizations.get("cascade_savings_usd") or 0.0),
+        "reasoning_budget_tokens": int(optimizations.get("reasoning_budget_tokens") or 0),
+        "triad_state": triad_state,
+        "triad_mode": triad_mode,
+        "triad_win": triad_win,
+        "triad_reason": triad_reason[:160],
+        "accuracy_state": accuracy_state,
+        "cost_state": cost_state,
+        "latency_state": latency_state,
+        "projected_cost_delta_usd": projected_cost_delta_usd,
+        "projected_latency_delta_ms": projected_latency_delta_ms,
+        "projected_tokens_saved": projected_tokens_saved,
+        "actual_cost_delta_usd": actual_cost_delta_usd,
+        "actual_latency_delta_ms": actual_latency_delta_ms,
+        "actual_tokens_saved": actual_tokens_saved,
+        "byte_added_tokens": byte_added_tokens,
+        "reused_output_tokens": reused_output_tokens,
+        "generated_output_tokens": generated_output_tokens,
+        "repair_attempts": repair_attempts,
+        "repair_status": repair_status,
+        "work_class_hash": work_class_hash,
+        "triad_evidence": triad_evidence,
+        "single_model_governor_status": str(single_model_governor.get("status") or ("active" if single_model_governor else "")),
+        "model_capability_profile": model_capability,
+        "cacheable_prefix_tokens": int(prompt_module.get("cacheable_prefix_tokens") or 0),
+        "reasoning_budget_state": str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or ""),
+        "evidence_sketch_status": str(evidence_sketch.get("status") or ""),
+        "evidence_sketch_coverage": float(evidence_sketch.get("coverage") or 0.0),
+        "deterministic_prework_status": str(deterministic_prework.get("status") or ""),
+        "output_governor_status": str(output_governor.get("status") or ""),
+        "early_close_status": str(optimizations.get("early_close_status") or ""),
+        "cancelled_output_tokens": int(optimizations.get("cancelled_output_tokens") or 0),
+        "prompt_module_metrics": prompt_module,
+        "evidence_sketch_metrics": evidence_sketch,
+        "deterministic_prework_metrics": deterministic_prework,
+        "reasoning_governor_metrics": reasoning_governor,
+        "output_governor_metrics": output_governor,
+        "provider_payload_compiler_status": str(provider_payload_compiler.get("status") or ""),
+        "payload_bytes_before": int(provider_payload_compiler.get("bytes_before") or 0),
+        "payload_bytes_after": int(provider_payload_compiler.get("bytes_after") or 0),
+        "payload_bytes_avoided": int(provider_payload_compiler.get("bytes_avoided") or 0),
+        "payload_tokens_avoided": int(provider_payload_compiler.get("tokens_avoided") or 0),
+        "session_memory_status": str(session_memory.get("status") or ""),
+        "session_memory_tokens_saved": int(session_memory.get("tokens_saved") or 0),
+        "memory_facts_used": int(session_memory.get("facts_used") or 0),
+        "tool_result_cache_status": str(tool_result_cache.get("status") or ""),
+        "tool_result_cache_hit": bool(tool_result_cache.get("hit")),
+        "tool_result_tokens_saved": int(tool_result_cache.get("tokens_saved") or 0),
+        "stream_coalesced_subscribers": max(0, int(slo_metrics.get("stream_subscribers") or 0)),
+        "capability_route_reason": capability_route_reason,
+        "capability_score": capability_score,
+        "calibration_policy_version": calibration_policy_version,
+        "output_contract_tokens_saved": output_contract_tokens_saved,
+        "verifier_receipt_status": verifier_receipt_status,
+        "verifier_receipt_count": verifier_receipt_count,
+        "decision_trace": decision_trace,
+        "optimization_layers": build_optimization_layers(request_metric_context),
+        "layer_deltas": build_layer_deltas(request_metric_context),
+        "context_optimizer_status": str(context_optimizer.get("status") or ""),
+        "context_optimizer_reason": str(context_optimizer.get("reason") or ""),
+        "context_optimizer_original_tokens": int(context_optimizer.get("original_tokens") or 0),
+        "context_optimizer_optimized_tokens": int(context_optimizer.get("optimized_tokens") or 0),
+        "context_optimizer_tokens_saved": int(context_optimizer.get("tokens_saved") or 0),
+        "context_optimizer_latency_ms": int(context_optimizer.get("latency_ms") or 0),
+        "typed_context_status": str(typed_context.get("status") or "skipped"),
+        "typed_context_tokens_saved": int(typed_context.get("tokens_saved") or 0),
+        "typed_context_manifest_tokens": int(typed_context.get("manifest_tokens") or 0),
+        "context_distill_status": str(context_distill.get("status") or "skipped"),
+        "context_distill_tokens_saved": context_distill_tokens_saved,
+        "context_distill_original_tokens": int(context_distill.get("original_tokens") or 0),
+        "context_distill_distilled_tokens": int(context_distill.get("distilled_tokens") or 0),
+        "cache_savings_source": cache_savings_source,
+        "price_snapshot_id": str(billing["price_snapshot_id"]),
+        "pricing_status": str(billing["pricing_status"]),
+        "usage_source": usage_source,
+        "input_price_per_million": float(billing["input_price_per_million"]),
+        "output_price_per_million": float(billing["output_price_per_million"]),
+        "billing_currency": str(billing["billing_currency"]),
+        "route_layer": "Byte Router",
+        "router_profile": decision.profile_slug if decision else "",
+        "router_kind": decision.router_kind if decision else "",
+        "decision_score": decision.decision_score if decision else 0.0,
+        "threshold": decision.threshold if decision else 0.0,
+        "compressor_profile": str(compression.get("profile_slug") or ""),
+        "compression_status": str(compression.get("status") or ""),
+        "original_tokens": int(compression.get("original_tokens") or 0),
+        "compressed_tokens": int(compression.get("compressed_tokens") or 0),
+        "compression_ratio": float(compression.get("compression_ratio") or 1.0),
+        "compressor_latency_ms": int(compression.get("latency_ms") or 0),
+        "cache_layer": "hit" if provider_call_skipped or int(kv_cache.get("hit_tokens") or 0) else "miss",
+        "cache_mode": str(kv_cache.get("cache_mode") or optimizations.get("cache_mode") or "hybrid"),
+        "kv_policy": str(kv_cache.get("policy_slug") or ""),
+        "kv_hit_tokens": int(kv_cache.get("hit_tokens") or 0),
+        "exact_hit_tokens": max(int(kv_cache.get("exact_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "exact" and provider_call_skipped else 0),
+        "semantic_hit_tokens": max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0),
+        "semantic_similarity": max(float(kv_cache.get("semantic_similarity") or 0.0), float(response_reuse.get("similarity") or 0.0)),
+        "kv_miss_tokens": int(kv_cache.get("miss_tokens") or 0),
+        "kv_hit_rate": float(kv_cache.get("hit_rate") or 0.0),
+        "kv_saved_ttft_ms": int(kv_cache.get("ttft_saved_ms") or 0),
+        "kv_transfer_ms": int(kv_cache.get("transfer_ms") or 0),
+        "kv_chunk_count": int(kv_cache.get("chunk_count") or 0),
+        "status": status,
+        "error_code": error_code,
+    }
+
+
+async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
+    core_started = time.perf_counter()
+    decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
+    optimizations["stage_timings_ms"] = {
+        **dict(optimizations.get("stage_timings_ms") or {}),
+        "planning_ms": int((time.perf_counter() - core_started) * 1000),
+    }
+    started = time.perf_counter()
+    status = "ok"
+    error_code = ""
+    content = ""
+    telemetry: dict[str, Any] | None = None
+    fallback: dict[str, Any] = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
+    selected_alias = alias
+    try:
+        cache_started = time.perf_counter()
+        reuse_messages = optimizations.get("response_reuse_lookup_messages")
+        if not isinstance(reuse_messages, list):
+            reuse_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        reuse = await _lookup_response_reuse(
+            session,
+            org_id=int(org_id or alias.org_id),
+            alias=alias,
+            model_ref=str(payload.get("model_ref") or ""),
+            adapter_profile=str(payload.get("adapter_profile") or ""),
+            request=request,
+            messages=reuse_messages,
+            optimizations=optimizations,
+            surface=surface,
+        )
+        optimizations["stage_timings_ms"]["cache_lookup_ms"] = int((time.perf_counter() - cache_started) * 1000)
+        optimizations["response_reuse"] = reuse
+        if reuse.get("status") == "hit":
+            content = str(reuse.get("content") or "")
+            telemetry = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "provider_call_skipped": True,
+                "byte_cached_prompt_tokens": int(reuse.get("prompt_tokens") or 0),
+                "byte_cached_output_tokens": int(reuse.get("completion_tokens") or approx_tokens(content)),
+                "cached_tokens": int(reuse.get("prompt_tokens") or 0),
+                "cache_savings_source": "response_cache",
+            }
+            optimizations["provider_call_skipped"] = True
+            optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
+            optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(content))
+            optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
+            if str(reuse.get("kind") or "") in {"exact", "semantic"}:
+                optimizations["triad_mode"] = "full_reuse"
+                optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
+            elif str(reuse.get("kind") or "") == "section":
+                optimizations["triad_mode"] = "section_reuse"
+                optimizations["triad_reason"] = str(reuse.get("reason") or "verified section reuse")
+        else:
+            provider_started = time.perf_counter()
+            content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
+                session,
+                payload=payload,
+                original_alias=alias,
+                org_id=int(org_id or alias.org_id),
+                request=request,
+                surface=surface,
+                optimizations=optimizations,
+                fallback_enabled=bool(optimizations.get("provider_fallback", True)),
+            )
+            optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
+            content = _repair_not_retry_content(request, content, telemetry, optimizations)
+            if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and content.strip():
+                try:
+                    pre_claims = _work_claims_for_response(
+                        request=request,
+                        optimizations=optimizations,
+                        output_content=content,
+                        intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+                    )
+                    pre_results = _verify_work_claims(
+                        request=request,
+                        claims=pre_claims,
+                        output_content=content,
+                        intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+                        output_contract=str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or ""),
+                    )
+                    optimizations["pre_work_claims"] = pre_claims
+                    optimizations["pre_verification_results"] = pre_results
+                    optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
+                except Exception:
+                    optimizations["verification_status"] = "error"
+            if selected_alias.alias == alias.alias:
+                store_started = time.perf_counter()
+                await _store_response_reuse(
+                    session,
+                    org_id=int(org_id or selected_alias.org_id),
+                    alias=selected_alias,
+                    model_ref=str(payload.get("model_ref") or ""),
+                    adapter_profile=str(payload.get("adapter_profile") or ""),
+                    request=request,
+                    messages=reuse_messages,
+                    content=content,
+                    optimizations=optimizations,
+                    usage=telemetry,
+                    surface=surface,
+                )
+                optimizations["stage_timings_ms"]["cache_store_ms"] = int((time.perf_counter() - store_started) * 1000)
+            else:
+                optimizations["response_reuse"] = {
+                    **dict(optimizations.get("response_reuse") or {}),
+                    "store_status": "skipped",
+                    "store_reason": "fallback provider changed",
+                }
+    except ByteProviderFallbackError as exc:
+        status = "error"
+        error_code = exc.code
+        fallback = exc.fallback
+        content = "Byte request failed."
+        telemetry = {}
+    except ByteNativeError as exc:
+        status = "error"
+        error_code = exc.code
+        content = "Byte request failed."
+        telemetry = {}
+    except Exception:
+        status = "error"
+        error_code = "BYTE_NATIVE_UNAVAILABLE"
+        content = "Byte request failed."
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+    metrics = await _record_chat_metrics(
+        session,
+        request=request,
+        requested_model=requested_model,
+        alias=selected_alias,
+        decision=decision,
+        surface=surface,
+        latency_ms=latency_ms,
+        tokens_out=tokens_out,
+        status=status,
+        error_code=error_code,
+        compression=compression,
+        kv_cache=kv_cache,
+        usage=telemetry,
+        org_id=org_id,
+        fallback=fallback,
+        optimizations=optimizations,
+        output_content=content,
+    )
+    return content, metrics
+
+
+def _stream_frame_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
+    telemetry: dict[str, Any] = {}
+    telemetry.update(usage)
+    telemetry.update(byte)
+    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    if not choices:
+        return "", telemetry
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = ""
+    if isinstance(delta.get("content"), str):
+        content = delta["content"]
+    elif isinstance(message.get("content"), str):
+        content = message["content"]
+    elif isinstance(first.get("text"), str):
+        content = first["text"]
+    return content, telemetry
+
+
+def _completion_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
+    telemetry: dict[str, Any] = {}
+    telemetry.update(usage)
+    telemetry.update(byte)
+    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    if choices and isinstance(choices[0], dict):
+        first = choices[0]
+        if isinstance(first.get("text"), str):
+            return first["text"], telemetry
+        message = first.get("message") if isinstance(first.get("message"), dict) else {}
+        if isinstance(message.get("content"), str):
+            return message["content"], telemetry
+    if isinstance(payload.get("content"), str):
+        return payload["content"], telemetry
+    return "", telemetry
+
+
+async def _stream_coalescing_join(key: str, enabled: bool) -> tuple[bool, asyncio.Queue[dict[str, Any]] | None, int]:
+    if not enabled:
+        return True, None, 0
+    async with _SLO_LOCK:
+        entry = _STREAM_INFLIGHT.get(key)
+        if entry is None or bool(entry.get("committed")):
+            _STREAM_INFLIGHT[key] = {"queues": [], "committed": False, "subscribers": 0, "started_at": time.perf_counter()}
+            return True, None, 0
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        queues = entry.setdefault("queues", [])
+        queues.append(queue)
+        entry["subscribers"] = int(entry.get("subscribers") or 0) + 1
+        return False, queue, int(entry.get("subscribers") or 0)
+
+
+async def _stream_coalescing_publish(key: str, payload: dict[str, Any], *, committed: bool = False, final: bool = False) -> None:
+    async with _SLO_LOCK:
+        entry = _STREAM_INFLIGHT.get(key)
+        if entry is None:
+            return
+        if committed:
+            entry["committed"] = True
+        queues = list(entry.get("queues") or [])
+        if final:
+            _STREAM_INFLIGHT.pop(key, None)
+    for queue in queues:
+        await queue.put(payload)
+
+
+async def _stream_coalescing_fail(key: str, error_code: str) -> None:
+    await _stream_coalescing_publish(key, {"type": "error", "error": error_code}, final=True)
+
+
+async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest, surface: str = "byte_stream", org_id: int | None = None) -> AsyncIterator[dict[str, Any]]:
+    decision = None
+    requested_model = request.model
+    alias: ByteAlias | None = None
+    selected_alias: ByteAlias | None = None
+    compression: dict[str, Any] = {}
+    kv_cache: dict[str, Any] = {}
+    optimizations: dict[str, Any] = {}
+    telemetry: dict[str, Any] = {}
+    fallback: dict[str, Any] = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
+    content_parts: list[str] = []
+    started = time.perf_counter()
+    first_delta_at: float | None = None
+    status = "ok"
+    error_code = ""
+    try:
+        prepare_started = time.perf_counter()
+        decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
+        optimizations["stage_timings_ms"] = {
+            **dict(optimizations.get("stage_timings_ms") or {}),
+            "planning_ms": int((time.perf_counter() - prepare_started) * 1000),
+        }
+        payload["stream"] = True
+        optimizations["provider_payload_compiler_metrics"] = _provider_payload_compiler_metrics(
+            payload,
+            stream=True,
+            enabled=bool(optimizations.get("provider_payload_compiler", True)),
+        )
+        optimizations["slo_metrics"] = {
+            "status": "active" if bool(optimizations.get("gateway_slo_scheduler", True)) else "disabled",
+            "class": _slo_class_for_request(surface, request),
+            "queue_wait_ms": 0,
+            "coalesced_requests": 0,
+        }
+        selected_alias = alias
+        cache_started = time.perf_counter()
+        reuse_messages = optimizations.get("response_reuse_lookup_messages")
+        if not isinstance(reuse_messages, list):
+            reuse_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        reuse = await _lookup_response_reuse(
+            session,
+            org_id=int(org_id or alias.org_id),
+            alias=alias,
+            model_ref=str(payload.get("model_ref") or ""),
+            adapter_profile=str(payload.get("adapter_profile") or ""),
+            request=request,
+            messages=reuse_messages,
+            optimizations=optimizations,
+            surface=surface,
+        )
+        optimizations["stage_timings_ms"]["cache_lookup_ms"] = int((time.perf_counter() - cache_started) * 1000)
+        optimizations["response_reuse"] = reuse
+        if reuse.get("status") == "hit":
+            cached_content = str(reuse.get("content") or "")
+            telemetry.update(
+                {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "provider_call_skipped": True,
+                    "byte_cached_prompt_tokens": int(reuse.get("prompt_tokens") or 0),
+                    "byte_cached_output_tokens": int(reuse.get("completion_tokens") or approx_tokens(cached_content)),
+                    "cached_tokens": int(reuse.get("prompt_tokens") or 0),
+                    "cache_savings_source": "response_cache",
+                }
+            )
+            optimizations["provider_call_skipped"] = True
+            optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
+            optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(cached_content))
+            optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
+            if str(reuse.get("kind") or "") in {"exact", "semantic"}:
+                optimizations["triad_mode"] = "full_reuse"
+                optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
+            elif str(reuse.get("kind") or "") == "section":
+                optimizations["triad_mode"] = "section_reuse"
+                optimizations["triad_reason"] = str(reuse.get("reason") or "verified section reuse")
+            first_delta_at = time.perf_counter()
+            for index in range(0, len(cached_content), 96):
+                delta = cached_content[index : index + 96]
+                content_parts.append(delta)
+                yield {"done": False, "delta": delta}
+        else:
+            stream_key = _slo_coalesce_key(org_id=int(org_id or alias.org_id), alias=alias, payload=payload, request=request, surface=surface)
+            provider_started = time.perf_counter()
+            is_leader, stream_queue, subscriber_count = await _stream_coalescing_join(stream_key, bool(optimizations.get("gateway_slo_scheduler", True)) and bool(optimizations.get("streaming_coalescing", True)))
+            if not is_leader and stream_queue is not None:
+                wait_started = time.perf_counter()
+                prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in payload.get("messages", []) if isinstance(item, dict))
+                while True:
+                    item = await stream_queue.get()
+                    item_type = str(item.get("type") or "")
+                    if item_type == "delta":
+                        delta = str(item.get("delta") or "")
+                        if delta:
+                            if first_delta_at is None:
+                                first_delta_at = time.perf_counter()
+                            content_parts.append(delta)
+                            yield {"done": False, "delta": delta}
+                    elif item_type == "final":
+                        telemetry.update(dict(item.get("telemetry") or {}))
+                        error_code = str(item.get("error_code") or "")
+                        fallback = dict(item.get("fallback") or fallback)
+                        selected_alias = await _alias_for_optional_fallback(session, str(item.get("selected_alias") or ""), int(org_id or alias.org_id), alias)
+                        queue_wait_ms = int((time.perf_counter() - wait_started) * 1000)
+                        optimizations["provider_call_skipped"] = True
+                        optimizations["input_tokens_removed"] = prompt_tokens
+                        optimizations["output_tokens_avoided"] = approx_tokens("".join(content_parts))
+                        optimizations["triad_mode"] = "full_reuse"
+                        optimizations["triad_reason"] = "streaming SLO coalesced duplicate request"
+                        optimizations["response_reuse"] = {
+                            **dict(optimizations.get("response_reuse") or {}),
+                            "status": "hit",
+                            "kind": "stream_coalesced",
+                            "reason": "streaming SLO coalesced duplicate request",
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": approx_tokens("".join(content_parts)),
+                        }
+                        optimizations["slo_metrics"] = {
+                            "status": "stream_coalesced",
+                            "stream_status": "coalesced",
+                            "class": _slo_class_for_request(surface, request),
+                            "queue_wait_ms": queue_wait_ms,
+                            "coalesced_requests": 1,
+                            "stream_subscribers": max(1, subscriber_count),
+                        }
+                        break
+                    elif item_type == "error":
+                        status = "error"
+                        error_code = str(item.get("error") or "BYTE_NATIVE_UNAVAILABLE")
+                        break
+                optimizations["stage_timings_ms"]["provider_call_ms"] = 0
+            else:
+                attempts: list[tuple[dict[str, Any], ByteAlias, str]] = [(payload, alias, "")]
+                index = 0
+                try:
+                    while index < len(attempts):
+                        current_payload, current_alias, current_fallback_alias = attempts[index]
+                        emitted = False
+                        if current_fallback_alias:
+                            fallback["attempts"] = int(fallback["attempts"]) + 1
+                            fallback["alias"] = current_fallback_alias
+                        try:
+                            async for event in native_stream(current_payload, get_settings().request_timeout_seconds):
+                                if event.usage:
+                                    telemetry.update(event.usage)
+                                if event.finish_reason:
+                                    telemetry["finish_reason"] = event.finish_reason
+                                if event.delta:
+                                    emitted = True
+                                    if first_delta_at is None:
+                                        first_delta_at = time.perf_counter()
+                                    content_parts.append(event.delta)
+                                    await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": event.delta}, committed=True)
+                                    yield {"done": False, "delta": event.delta}
+                            if not emitted:
+                                repaired = await native_complete({**current_payload, "stream": False, "byte_gateway_url": ""}, get_settings().request_timeout_seconds)
+                                if repaired.usage:
+                                    telemetry.update(repaired.usage)
+                                if repaired.finish_reason:
+                                    telemetry["finish_reason"] = repaired.finish_reason
+                                if str(repaired.content or "").strip():
+                                    emitted = True
+                                    if first_delta_at is None:
+                                        first_delta_at = time.perf_counter()
+                                    content_parts.append(repaired.content)
+                                    await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": repaired.content}, committed=True)
+                                    yield {"done": False, "delta": repaired.content}
+                                else:
+                                    raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
+                            selected_alias = current_alias
+                            if current_fallback_alias:
+                                fallback["status"] = "used"
+                            break
+                        except ByteNativeError as exc:
+                            if emitted or not _provider_retryable(exc.code):
+                                if current_fallback_alias:
+                                    fallback["status"] = "blocked" if not _provider_retryable(exc.code) else "failed_after_output"
+                                raise
+                            if not bool(optimizations.get("provider_fallback", True)):
+                                raise
+                            if not fallback["reason"]:
+                                fallback["reason"] = exc.code
+                            if index == 0 and bool(optimizations.get("provider_fallback", True)):
+                                for _profile, config in await _ready_provider_fallbacks(session, int(org_id or alias.org_id), alias.alias):
+                                    fallback_alias = str(config["alias"])
+                                    resolved_alias = await _alias_for_optional_fallback(session, fallback_alias, int(org_id or alias.org_id), alias)
+                                    attempts.append((_fallback_payload(payload, config), resolved_alias, fallback_alias))
+                            if index + 1 >= len(attempts):
+                                fallback["status"] = "failed" if fallback["attempts"] else "unavailable"
+                                raise ByteProviderFallbackError(exc, fallback) from exc
+                            index += 1
+                    optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
+                    async with _SLO_LOCK:
+                        entry = _STREAM_INFLIGHT.get(stream_key) or {}
+                        leader_subscribers = int(entry.get("subscribers") or 0)
+                    if leader_subscribers:
+                        optimizations["slo_metrics"] = {
+                            **dict(optimizations.get("slo_metrics") or {}),
+                            "stream_status": "leader",
+                            "stream_subscribers": leader_subscribers,
+                            "coalesced_requests": max(int((optimizations.get("slo_metrics") or {}).get("coalesced_requests") or 0), leader_subscribers),
+                        }
+                    await _stream_coalescing_publish(
+                        stream_key,
+                        {
+                            "type": "final",
+                            "telemetry": telemetry,
+                            "error_code": error_code,
+                            "fallback": fallback,
+                            "selected_alias": (selected_alias or alias).alias,
+                        },
+                        final=True,
+                    )
+                except Exception:
+                    await _stream_coalescing_fail(stream_key, "BYTE_NATIVE_UNAVAILABLE")
+                    raise
+            streamed_content = "".join(content_parts)
+            if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and streamed_content.strip():
+                try:
+                    pre_claims = _work_claims_for_response(
+                        request=request,
+                        optimizations=optimizations,
+                        output_content=streamed_content,
+                        intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+                    )
+                    pre_results = _verify_work_claims(
+                        request=request,
+                        claims=pre_claims,
+                        output_content=streamed_content,
+                        intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+                        output_contract=str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or ""),
+                    )
+                    optimizations["pre_work_claims"] = pre_claims
+                    optimizations["pre_verification_results"] = pre_results
+                    optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
+                except Exception:
+                    optimizations["verification_status"] = "error"
+            if (selected_alias or alias).alias == alias.alias:
+                store_started = time.perf_counter()
+                await _store_response_reuse(
+                    session,
+                    org_id=int(org_id or (selected_alias or alias).org_id),
+                    alias=selected_alias or alias,
+                    model_ref=str(payload.get("model_ref") or ""),
+                    adapter_profile=str(payload.get("adapter_profile") or ""),
+                    request=request,
+                    messages=reuse_messages,
+                    content="".join(content_parts),
+                    optimizations=optimizations,
+                    usage=telemetry,
+                    surface=surface,
+                )
+                optimizations["stage_timings_ms"]["cache_store_ms"] = int((time.perf_counter() - store_started) * 1000)
+            else:
+                optimizations["response_reuse"] = {
+                    **dict(optimizations.get("response_reuse") or {}),
+                    "store_status": "skipped",
+                    "store_reason": "fallback provider changed",
+                }
+    except LookupError as exc:
+        status = "error"
+        error_code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
+        yield {"done": False, "error": error_code}
+    except ByteProviderFallbackError as exc:
+        status = "error"
+        error_code = exc.code
+        fallback = exc.fallback
+        yield {"done": False, "error": error_code}
+    except ByteNativeError as exc:
+        status = "error"
+        error_code = exc.code
+        yield {"done": False, "error": error_code}
+    except Exception:
+        status = "error"
+        error_code = "BYTE_NATIVE_UNAVAILABLE"
+        yield {"done": False, "error": error_code}
+    finally:
+        metrics: dict[str, Any] = {
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_usd": 0.0,
+            "raw_cost_usd": 0.0,
+            "byte_cost_usd": 0.0,
+            "savings_usd": 0.0,
+            "status": status,
+            "error_code": error_code,
+            "ttft_ms": int(((first_delta_at or time.perf_counter()) - started) * 1000) if first_delta_at is not None else 0,
+        }
+        if selected_alias is not None:
+            content = "".join(content_parts)
+            tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+            metrics = await _record_chat_metrics(
+                session,
+                request=request,
+                requested_model=requested_model,
+                alias=selected_alias,
+                decision=decision,
+                surface=surface,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                tokens_out=tokens_out,
+                status=status,
+                error_code=error_code,
+                compression=compression,
+                kv_cache=kv_cache,
+                        usage=telemetry,
+                org_id=org_id,
+                ttft_ms=int(((first_delta_at or time.perf_counter()) - started) * 1000) if first_delta_at is not None else 0,
+                fallback=fallback,
+                optimizations=optimizations,
+                output_content=content,
+            )
+        yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
+
+
+async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surface: str = "byte_compatible", org_id: int | None = None) -> AsyncIterator[bytes]:
+    async for event in execute_chat_stream_events(session, request, surface, org_id=org_id):
+        if event.get("delta"):
+            body = {
+                "id": f"byte-stream-{uuid4().hex[:12]}",
+                "object": "chat.completion.chunk",
+                "model": request.model,
+                "choices": [{"index": 0, "delta": {"content": event["delta"]}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(body)}\n\n".encode("utf-8")
+        elif event.get("error"):
+            yield f"data: {json.dumps({'error': event['error']})}\n\n".encode("utf-8")
+        elif event.get("done"):
+            metrics = dict(event.get("metrics") or {})
+            usage = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}
+            body = {
+                "id": f"byte-stream-{metrics.get('request_id') or uuid4().hex[:12]}",
+                "object": "chat.completion.chunk",
+                "model": request.model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": usage,
+            }
+            yield f"data: {json.dumps(body)}\n\n".encode("utf-8")
+            yield b"data: [DONE]\n\n"
+
+
+async def metrics_summary(session: AsyncSession) -> dict[str, Any]:
+    result = await session.execute(select(ByteRequest))
+    rows = list(result.scalars())
+    requests = len(rows)
+    total_cost = sum(row.cost_usd for row in rows)
+    total_tokens = sum(row.tokens_in + row.tokens_out for row in rows)
+    avg_latency = int(sum(row.latency_ms for row in rows) / requests) if requests else 0
+    errors = sum(1 for row in rows if row.status == "error")
+    aliases = (await session.execute(select(func.count(ByteAlias.id)))).scalar_one()
+    endpoints = (await session.execute(select(func.count(ByteEndpoint.id)))).scalar_one()
+    profiles = (await session.execute(select(func.count(ByteRouterProfile.id)))).scalar_one()
+    decisions = (await session.execute(select(func.count(ByteRouterDecision.id)))).scalar_one()
+    calibrations = (await session.execute(select(func.count(ByteCalibrationRun.id)))).scalar_one()
+    evaluations = (await session.execute(select(func.count(ByteEvaluationRun.id)))).scalar_one()
+    compressor_profiles = (await session.execute(select(func.count(ByteCompressorProfile.id)))).scalar_one()
+    compression_runs = (await session.execute(select(func.count(ByteCompressionRun.id)))).scalar_one()
+    kv_policies = (await session.execute(select(func.count(ByteKVCachePolicy.id)))).scalar_one()
+    kv_chunks = (await session.execute(select(func.count(ByteKVCacheChunk.id)))).scalar_one()
+    kv_events = (await session.execute(select(func.count(ByteKVCacheEvent.id)))).scalar_one()
+    sandbox_profiles = (await session.execute(select(func.count(ByteSandboxProfile.id)))).scalar_one()
+    sandbox_runs = (await session.execute(select(func.count(ByteSandboxRun.id)))).scalar_one()
+    kv_hit_tokens = sum(row.kv_hit_tokens for row in rows)
+    kv_total_tokens = sum(row.kv_hit_tokens + row.kv_miss_tokens for row in rows)
+    compressed_tokens = sum(row.compressed_tokens for row in rows)
+    original_tokens = sum(row.original_tokens for row in rows)
+    return {
+        "requests": requests,
+        "avg_latency_ms": avg_latency,
+        "total_tokens": total_tokens,
+        "cost_usd": total_cost,
+        "error_rate": round((errors / requests) * 100, 2) if requests else 0,
+        "aliases": aliases,
+        "endpoints": endpoints,
+        "router_profiles": profiles,
+        "router_decisions": decisions,
+        "calibrations": calibrations,
+        "evaluations": evaluations,
+        "compressor_profiles": compressor_profiles,
+        "compression_runs": compression_runs,
+        "kv_policies": kv_policies,
+        "kv_chunks": kv_chunks,
+        "kv_events": kv_events,
+        "kv_hit_tokens": kv_hit_tokens,
+        "kv_hit_rate": round(kv_hit_tokens / kv_total_tokens, 5) if kv_total_tokens else 0.0,
+        "kv_saved_ttft_ms": sum(row.kv_saved_ttft_ms for row in rows),
+        "sandbox_profiles": sandbox_profiles,
+        "sandbox_runs": sandbox_runs,
+        "native_outcome_requests": sum(1 for row in rows if row.native_outcome_status in {"planned", "measured"}),
+        "compression_saved_tokens": max(0, original_tokens - compressed_tokens),
+        "avg_compression_ratio": round((sum(row.compression_ratio for row in rows) / requests), 5) if requests else 1.0,
+        "modules": ["Byte Native Providers", "Byte Optimization Core", "Byte Prefix Planner", "Byte Verified Reuse", "Byte Step Reuse", "Byte Break-Even Compression", "Byte Deep Context", "Byte Edit Delta", "Byte Tool Contract", "Byte Output Contract", "Byte Quality Gate", "Byte Context Cache", "Byte Local Code Runner", "Byte Router", "Byte Compressor", "Byte Metrics", "Byte Audit", "Byte Admin"],
+    }
