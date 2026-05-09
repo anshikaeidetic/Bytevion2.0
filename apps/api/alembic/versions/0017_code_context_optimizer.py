@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0017_code_context_optimizer"
-down_revision = "0016_endpoint_org_label_scope"
+revision = "0017"
+down_revision = "0016"
 branch_labels = None
 depends_on = None
 

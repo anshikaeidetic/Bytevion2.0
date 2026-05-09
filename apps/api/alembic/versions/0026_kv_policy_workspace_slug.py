@@ -1,8 +1,8 @@
 from alembic import context, op
 import sqlalchemy as sa
 
-revision = "0026_kv_policy_workspace_slug"
-down_revision = "0025_byte_work_graph_receipts"
+revision = "0026"
+down_revision = "0025"
 branch_labels = None
 depends_on = None
 

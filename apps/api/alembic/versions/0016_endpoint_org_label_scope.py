@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0016_endpoint_org_label_scope"
-down_revision = "0015_client_optimizations"
+revision = "0016"
+down_revision = "0015"
 branch_labels = None
 depends_on = None
 

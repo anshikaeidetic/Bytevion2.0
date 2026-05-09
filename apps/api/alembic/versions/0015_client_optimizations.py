@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0015_client_optimizations"
-down_revision = "0014_provider_fallback_metrics"
+revision = "0015"
+down_revision = "0014"
 branch_labels = None
 depends_on = None
 

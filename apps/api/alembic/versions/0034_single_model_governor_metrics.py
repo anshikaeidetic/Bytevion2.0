@@ -1,8 +1,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0034_single_model_governor_metrics"
-down_revision = "0033_next_depth_optimization_replacement"
+revision = "0034"
+down_revision = "0033"
 branch_labels = None
 depends_on = None
 

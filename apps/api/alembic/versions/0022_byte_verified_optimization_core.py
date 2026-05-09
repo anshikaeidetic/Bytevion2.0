@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0022_byte_verified_optimization_core"
-down_revision = "0021_quality_dominance_profile"
+revision = "0022"
+down_revision = "0021"
 branch_labels = None
 depends_on = None
 

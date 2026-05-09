@@ -6,8 +6,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0021_quality_dominance_profile"
-down_revision = "0020_code_workspace_active_path"
+revision = "0021"
+down_revision = "0020"
 branch_labels = None
 depends_on = None
 

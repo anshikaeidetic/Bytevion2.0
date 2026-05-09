@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0014_provider_fallback_metrics"
-down_revision = "0013_native_provider_outcomes"
+revision = "0014"
+down_revision = "0013"
 branch_labels = None
 depends_on = None
 

@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0013_native_provider_outcomes"
-down_revision = "0012_byte_savings_latency"
+revision = "0013"
+down_revision = "0012"
 branch_labels = None
 depends_on = None
 

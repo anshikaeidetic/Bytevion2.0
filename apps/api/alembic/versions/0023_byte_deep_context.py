@@ -9,8 +9,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0023_byte_deep_context"
-down_revision = "0022_byte_verified_optimization_core"
+revision = "0023"
+down_revision = "0022"
 branch_labels = None
 depends_on = None
 

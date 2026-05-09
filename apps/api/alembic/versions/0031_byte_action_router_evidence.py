@@ -1,8 +1,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0031_byte_action_router_evidence"
-down_revision = "0030_research_action_methods"
+revision = "0031"
+down_revision = "0030"
 branch_labels = None
 depends_on = None
 

@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0019_native_optimization_core"
-down_revision = "0018_cache_modes_single_model"
+revision = "0019"
+down_revision = "0018"
 branch_labels = None
 depends_on = None
 

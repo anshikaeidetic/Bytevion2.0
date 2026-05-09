@@ -3,8 +3,8 @@ from __future__ import annotations
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0002_byte_router"
-down_revision = "0001_byte_core"
+revision = "0002"
+down_revision = "0001"
 branch_labels = None
 depends_on = None
 

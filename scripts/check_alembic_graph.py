@@ -11,6 +11,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 VERSIONS_DIR = ROOT / "apps" / "api" / "alembic" / "versions"
 PREFIX_RE = re.compile(r"^(\d{4})_.+\.py$")
+REVISION_RE = re.compile(r"^\d{4}$")
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,8 @@ def _load_revision(path: Path) -> RevisionFile:
     revision = _assignment(tree, "revision")
     if not isinstance(revision, str):
         raise ValueError("revision must be a string")
+    if not REVISION_RE.match(revision):
+        raise ValueError("revision must be the four digit migration prefix")
     down_revision = _normalize_down_revision(_assignment(tree, "down_revision"))
     return RevisionFile(path=path, revision=revision, down_revision=down_revision, prefix=int(match.group(1)))
 
@@ -92,8 +95,8 @@ def _identity_failures(records: list[RevisionFile]) -> list[str]:
         if count > 1:
             failures.append(f"duplicate migration prefix: {prefix:04d}")
     for record in records:
-        if record.path.stem != record.revision:
-            failures.append(f"{record.relpath}: filename stem must match revision id {record.revision}")
+        if record.prefix != int(record.revision):
+            failures.append(f"{record.relpath}: filename prefix must match revision id {record.revision}")
     prefixes = sorted(prefix_counts)
     if prefixes:
         expected = list(range(1, len(prefixes) + 1))
