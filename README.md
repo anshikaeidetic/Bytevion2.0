@@ -88,5 +88,3 @@ Brand scan:
 $env:BYTE_BRAND_DENYLIST="comma,separated,private,terms"
 npm run brand:scan
 ```
-
-Third-party legal notices are isolated under `legal/` and are not part of the runtime product UI or product documentation.
