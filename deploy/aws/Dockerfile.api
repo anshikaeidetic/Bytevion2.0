@@ -1,4 +1,4 @@
-FROM golang:1.24-bookworm AS gateway-build
+FROM golang:1.26.2-bookworm AS gateway-build
 
 WORKDIR /src/engines/byte-gateway
 COPY engines/byte-gateway/go.mod engines/byte-gateway/go.sum ./

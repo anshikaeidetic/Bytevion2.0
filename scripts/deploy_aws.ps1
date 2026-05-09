@@ -11,10 +11,10 @@ $root = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $root
 
 function Invoke-Json {
-  param([string[]]$Args)
-  $json = & aws @Args --output json
+  param([string[]]$CliArgs)
+  $json = & aws @CliArgs --output json
   if ($LASTEXITCODE -ne 0) {
-    throw "AWS command failed: aws $($Args -join ' ')"
+    throw "AWS command failed: aws $($CliArgs -join ' ')"
   }
   if (-not $json) {
     return $null
@@ -23,10 +23,10 @@ function Invoke-Json {
 }
 
 function Invoke-Text {
-  param([string[]]$Args)
-  $text = & aws @Args --output text
+  param([string[]]$CliArgs)
+  $text = & aws @CliArgs --output text
   if ($LASTEXITCODE -ne 0) {
-    throw "AWS command failed: aws $($Args -join ' ')"
+    throw "AWS command failed: aws $($CliArgs -join ' ')"
   }
   return [string]$text
 }
