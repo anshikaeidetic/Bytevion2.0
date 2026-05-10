@@ -1287,6 +1287,67 @@ def test_preset_overrides_run_non_routing_layers_on_single_model(monkeypatch: An
         assert metrics["dominance_status"] in {"partial", "neutral", "dominant", "regressed"}
 
 
+def test_max_savings_repairs_efficient_route_before_expensive_fallback(monkeypatch: Any) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def repairable_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        calls.append(payload)
+        messages = payload.get("messages") or []
+        repairing = any(str(item.get("content") or "").startswith("Repair the draft") for item in messages if isinstance(item, dict))
+        content = "too short"
+        if repairing:
+            content = "def parse_invoices(): validate totals, produce a concise error report, include edge cases and tests."
+        prompt_tokens = max(1, sum(services.approx_tokens(str(item.get("content") or "")) for item in messages if isinstance(item, dict)))
+        return ByteNativeResult(
+            content=content,
+            usage={"prompt_tokens": prompt_tokens, "completion_tokens": services.approx_tokens(content)},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", repairable_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        expensive = f"byte-expensive-{uuid4().hex[:8]}"
+        cheap = f"byte-cheap-{uuid4().hex[:8]}"
+        endpoint = client.post(
+            "/api/v1/endpoints",
+            headers=headers,
+            json={"label": f"endpoint-{expensive}", "endpoint_url": "https://provider.byte.test/v1", "secret_key": "secret", "adapter_profile": "byte_compatible"},
+        )
+        assert endpoint.status_code == 200
+        expensive_alias = client.post(
+            "/api/v1/aliases",
+            headers=headers,
+            json={"endpoint_id": endpoint.json()["id"], "alias": expensive, "model_ref": "private-expensive", "input_price_per_million": 10.0, "output_price_per_million": 10.0},
+        )
+        assert expensive_alias.status_code == 200
+        cheap_alias = client.post(
+            "/api/v1/aliases",
+            headers=headers,
+            json={"endpoint_id": endpoint.json()["id"], "alias": cheap, "model_ref": "private-cheap", "input_price_per_million": 0.02, "output_price_per_million": 0.04},
+        )
+        assert cheap_alias.status_code == 200
+        client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "max_savings"})
+        payload = {
+            "model": expensive,
+            "messages": [{"role": "user", "content": "Write a robust Python function to parse invoices, validate totals, produce a concise error report, include edge cases and tests. " * 20}],
+            "optimization_overrides": {"preset": "max_savings", "cache_mode": "hybrid"},
+        }
+        first = client.post("/api/v1/chat/complete", headers=headers, json=payload)
+        second = client.post("/api/v1/chat/complete", headers=headers, json=payload)
+        assert first.status_code == 200
+        assert second.status_code == 200
+        first_metrics = first.json()["byte"]["metrics"]
+        second_metrics = second.json()["byte"]["metrics"]
+        assert first_metrics["selected_alias"] == cheap
+        assert first_metrics["quality_fallback_state"] == "efficient_repair"
+        assert first_metrics["savings_pct"] >= 25
+        assert second_metrics["provider_call_skipped"] is True
+        assert second_metrics["response_cache_status"] == "hit"
+        assert second_metrics["savings_pct"] == 100.0
+        assert [item.get("model_ref") for item in calls] == ["private-cheap", "private-cheap"]
+
+
 def test_rag_budget_tool_gate_and_slo_metrics_are_recorded(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 

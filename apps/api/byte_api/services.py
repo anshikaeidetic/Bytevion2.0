@@ -85,6 +85,7 @@ from .native_adapters import (
     url_profile_hint,
 )
 from .request_metrics import build_layer_deltas, build_optimization_layers
+from .route_repair import attempt_verified_efficient_route_repair
 from .single_model_governor import (
     apply_prompt_hints,
     build_evidence_sketch,
@@ -322,7 +323,6 @@ def _determinants_match(macro: ByteAnswerMacro | None, determinant_hashes: list[
     stored = sorted(_safe_json_list(getattr(macro, "determinant_hashes_json", None)))
     current = sorted(str(item) for item in determinant_hashes if str(item))
     return stored == current
-
 def _assemble_verified_sections(
     rows: list[ByteWorkClaim],
     macro: ByteAnswerMacro | None,
@@ -6822,39 +6822,35 @@ async def _maybe_fallback_to_auto_pair_baseline(
     request: ChatRequest,
     decision: Any,
     selected_alias: ByteAlias,
+    payload: dict[str, Any],
     content: str,
     telemetry: dict[str, Any] | None,
     optimizations: dict[str, Any],
     org_id: int,
 ) -> tuple[str, dict[str, Any] | None, ByteAlias, bool]:
     baseline_alias = await routing_baseline_alias(session=session, org_id=org_id, decision=decision, optimizations=optimizations, auto_router_profile=AUTO_ROUTER_PROFILE, auto_pair_status_fn=auto_pair_status, resolve_alias_fn=resolve_alias) if decision is not None else None
-    if baseline_alias is None:
-        return content, telemetry, selected_alias, False
-
-    if selected_alias.alias == baseline_alias.alias:
+    if baseline_alias is None or selected_alias.alias == baseline_alias.alias:
         return content, telemetry, selected_alias, False
     preview = _quality_gate_preview(request, content=content, telemetry=telemetry, optimizations=optimizations)
     if normalize_quality_gate_state(str(preview.get("state") or "")) in QUALITY_GATE_PASS_STATES:
         optimizations["quality_fallback_state"] = "not_needed"
         return content, telemetry, selected_alias, False
-
+    first_tokens_in = usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in") or sum(approx_tokens(_message_text_for_core(item)) for item in request.messages)
+    first_tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+    first_quote = await billing_quote_for_alias(session, int(first_tokens_in or 0), int(first_tokens_out or 0), selected_alias)
+    repair_result = await attempt_verified_efficient_route_repair(payload=payload, request_messages=[message.model_dump() for message in request.messages], draft_content=content, native_complete_fn=native_complete, timeout_seconds=get_settings().request_timeout_seconds, preview_fn=lambda repaired, repaired_usage: _quality_gate_preview(request, content=repaired, telemetry=repaired_usage, optimizations=optimizations), pass_states=QUALITY_GATE_PASS_STATES, enabled=bool(optimizations.get("quality_guard", True)), preset=str(optimizations.get("preset") or ""), first_cost_usd=float(first_quote["cost_usd"]), first_tokens_in=int(first_tokens_in or 0), first_tokens_out=int(first_tokens_out or 0), original_state=str(preview.get("state") or "quality_guard"))
+    if repair_result is not None:
+        repaired_content, repaired_telemetry, repair_updates = repair_result
+        optimizations.update(repair_updates)
+        return repaired_content, repaired_telemetry, selected_alias, False
     endpoint = await session.get(ByteEndpoint, int(baseline_alias.endpoint_id))
     if endpoint is None:
         optimizations["quality_fallback_state"] = "baseline_missing"
         return content, telemetry, selected_alias, False
-
-    first_tokens_in = usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in")
-    first_tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out")
-    if not first_tokens_in:
-        first_tokens_in = sum(approx_tokens(_message_text_for_core(item)) for item in request.messages)
-    if not first_tokens_out:
-        first_tokens_out = approx_tokens(content)
-    first_quote = await billing_quote_for_alias(session, int(first_tokens_in or 0), int(first_tokens_out or 0), selected_alias)
     baseline_started = time.perf_counter()
     result = await native_complete(_direct_payload_for_alias(request, baseline_alias, endpoint), get_settings().request_timeout_seconds)
     next_telemetry = dict(result.usage)
-    if result.finish_reason:
-        next_telemetry["finish_reason"] = result.finish_reason
+    next_telemetry["finish_reason"] = str(result.finish_reason or "")
     next_telemetry["byte_extra_cost_usd"] = float(first_quote["cost_usd"])
     next_telemetry["byte_extra_tokens_in"] = int(first_tokens_in or 0)
     next_telemetry["byte_extra_tokens_out"] = int(first_tokens_out or 0)
@@ -6947,6 +6943,10 @@ def _verify_work_claims(
         if result is not None:
             results.append(result)
     return results
+
+
+
+
 
 
 async def _persist_work_graph_state(
@@ -7478,7 +7478,7 @@ async def _record_chat_metrics(
             "byte_ttca_guard": {
                 "quality_fallback_state": str(optimizations.get("quality_fallback_state") or ""),
                 "fallback_latency_ms": int(optimizations.get("quality_fallback_ms") or 0),
-                "accuracy_preserved": str(optimizations.get("quality_fallback_state") or "") in {"used", "not_needed"},
+                "accuracy_preserved": str(optimizations.get("quality_fallback_state") or "") in {"used", "not_needed", "efficient_repair"},
             },
         },
         "quality_fallback": {
@@ -8140,6 +8140,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     request=request,
                     decision=decision,
                     selected_alias=selected_alias,
+                    payload=payload,
                     content=content,
                     telemetry=telemetry,
                     optimizations=optimizations,
@@ -8282,7 +8283,6 @@ async def _stream_coalescing_publish(key: str, payload: dict[str, Any], *, commi
 
 async def _stream_coalescing_fail(key: str, error_code: str) -> None:
     await _stream_coalescing_publish(key, {"type": "error", "error": error_code}, final=True)
-
 
 async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest, surface: str = "byte_stream", org_id: int | None = None) -> AsyncIterator[dict[str, Any]]:
     decision = None
