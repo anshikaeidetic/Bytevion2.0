@@ -1909,6 +1909,101 @@ def test_settings_max_savings_routes_requested_expensive_alias_to_cheaper_model(
             get_settings.cache_clear()
 
 
+def test_settings_balanced_routes_simple_work_and_preserves_hard_work() -> None:
+    with _TwoModelServer() as base_url:
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, auth = _signup(client)
+                key = client.post("/api/v1/keys", headers=headers, json={"name": "alias-balanced"}).json()["key"]
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"label": "byte-alias-balanced", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+                ).json()
+                fetched = client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+                assert fetched.status_code == 200
+                models = client.get("/api/v1/models", headers=headers).json()["models"]
+                for model in models:
+                    enabled = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+                    assert enabled.status_code == 200
+                baseline = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["model_id"] == "byte-beta-baseline")
+
+                patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "balanced"})
+                assert patched.status_code == 200
+                simple = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={"messages": [{"role": "user", "content": "Summarize the invoice support queue in one short paragraph."}], "model": baseline["byte_alias"]},
+                )
+                assert simple.status_code == 200
+                assert simple.json()["choices"][0]["message"]["content"] == "efficient lane"
+                latest_simple = asyncio.run(_latest_request(auth["org"]["id"]))
+                assert latest_simple.router_profile == "byte-alias-savings"
+                assert latest_simple.baseline_alias == baseline["byte_alias"]
+                assert latest_simple.byte_alias != latest_simple.baseline_alias
+                assert latest_simple.routing_savings_usd > 0
+
+                hard_prompt = " ".join([f"architecture_{index} proof_{index} latency_{index} workflow_{index} 12345 {{schema}} ?" for index in range(180)]) + " Ω"
+                hard = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={"messages": [{"role": "user", "content": hard_prompt}], "model": baseline["byte_alias"]},
+                )
+                assert hard.status_code == 200
+                assert hard.json()["choices"][0]["message"]["content"] == "baseline lane"
+                latest_hard = asyncio.run(_latest_request(auth["org"]["id"]))
+                assert latest_hard.router_profile == "byte-alias-savings"
+                assert latest_hard.baseline_alias == latest_hard.byte_alias
+                assert latest_hard.quality_guard_state == "quality_held"
+        finally:
+            get_settings.cache_clear()
+
+
+def test_settings_lowest_latency_routes_requested_alias_to_verified_cheaper_lane() -> None:
+    with _TwoModelServer() as base_url:
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, auth = _signup(client)
+                key = client.post("/api/v1/keys", headers=headers, json={"name": "alias-low-latency"}).json()["key"]
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"label": "byte-alias-low-latency", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+                ).json()
+                fetched = client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+                assert fetched.status_code == 200
+                models = client.get("/api/v1/models", headers=headers).json()["models"]
+                for model in models:
+                    enabled = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+                    assert enabled.status_code == 200
+                baseline = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["model_id"] == "byte-beta-baseline")
+
+                patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "lowest_latency"})
+                assert patched.status_code == 200
+                response = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "messages": [{"role": "user", "content": "Explain the Byte incident triage workflow with three crisp bullets."}],
+                        "model": baseline["byte_alias"],
+                    },
+                )
+                assert response.status_code == 200
+                assert response.json()["choices"][0]["message"]["content"] == "efficient lane"
+                latest = asyncio.run(_latest_request(auth["org"]["id"]))
+                assert latest.router_profile == "byte-alias-savings"
+                assert latest.baseline_alias == baseline["byte_alias"]
+                assert latest.byte_alias != latest.baseline_alias
+                assert latest.routing_savings_usd > 0
+                detail = client.get(f"/api/v1/requests/{latest.id}", headers=headers).json()
+                assert detail["decision_trace"]["research_methods"]["byte_step_policy"]["forced_reason"] == "verified_25pct_savings_latency_lane"
+                assert detail["quality_guard_state"] == "quality_held"
+        finally:
+            get_settings.cache_clear()
+
+
 def test_settings_alias_savings_falls_back_to_requested_model_for_quality() -> None:
     with _TwoModelServer() as base_url:
         get_settings.cache_clear()
