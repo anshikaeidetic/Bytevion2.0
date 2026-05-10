@@ -4211,8 +4211,7 @@ def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest,
     if not changed or total_saved <= 0:
         optimizations["context_distill_metrics"] = {"status": "skipped", "reason": "no eligible context", "tokens_saved": 0}
         if not any(bool(optimizations.get(key)) for key in ("response_cache", "semantic_reuse", "prefix_cache", "provider_cache_signals", "output_bound", "tool_result_cache", "gateway_slo_scheduler")):
-            optimizations["triad_state"] = "no_opportunity"
-            optimizations["triad_mode"] = "passthrough"
+            optimizations["triad_state"] = "no_opportunity"; optimizations["triad_mode"] = "passthrough"
             optimizations["triad_reason"] = "context distill had no safe token reduction"
         return messages
     optimizations["context_distill_metrics"] = {

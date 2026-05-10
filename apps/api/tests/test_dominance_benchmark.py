@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from byte_api.product import _benchmark_accuracy_lift_pct, _benchmark_gate_status
+from byte_api.dominance_benchmark import _benchmark_accuracy_lift_pct, _benchmark_gate_status
 
 
 def test_accuracy_lift_uses_verifier_confidence_when_direct_is_already_high_quality() -> None:

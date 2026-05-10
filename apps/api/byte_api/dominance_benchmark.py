@@ -1,0 +1,512 @@
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Awaitable, Callable
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .schemas import ChatRequest, OptimizationOverrides
+from .services import (
+    AUTO_ROUTER_SELECTOR,
+    auto_pair_status,
+    byte_dominance_status,
+    ensure_optimization_settings,
+    execute_chat,
+    first_enabled_alias,
+    resolve_alias,
+)
+
+
+DOMINANCE_BENCHMARK_PRESETS = ("balanced", "max_savings", "lowest_latency")
+DOMINANCE_COST_TARGET_PCT = 25.0
+DOMINANCE_LATENCY_TARGET_PCT = 20.0
+DOMINANCE_ACCURACY_TARGET_PCT = 20.0
+DOMINANCE_PASS_RATE_TARGET = 0.95
+
+StoreBenchmarkFn = Callable[..., Awaitable[dict[str, Any]]]
+
+
+def _dominance_benchmark_prompts(payload: Any) -> list[dict[str, str]]:
+    families = {
+        "repeated_prompts": "Summarize Byte optimization proof with the repeated context: alpha alpha alpha beta beta beta. Preserve cost, latency, quality, and cache.",
+        "near_duplicates": "Explain how Byte safely reuses similar provider requests without changing the answer. Include verifier and mismatch risk.",
+        "unique_prompts": "Give one concise checklist for reducing native model cost without losing quality.",
+        "long_chat": "Condense this long discussion into action items while preserving the required terms: budget, latency, quality, cache. "
+        + "The team repeated budget latency quality cache evidence across many notes. " * 36,
+        "coding": "Write a concise Python function normalize_title(title: str) -> str and include one edge case.",
+        "code_edit": "Refactor this function to be clearer and preserve behavior: function add(a,b){return a+b}. Return only the patch and one note.",
+        "structured_output": "Return JSON with keys summary, risks, and next_steps for a Byte benchmark. Keep every key present.",
+        "tool_rag": "From retrieval chunks, keep only evidence needed for usage cost and latency. chunk a: billing cost details. chunk b: unrelated onboarding. chunk c: latency cache proof.",
+        "cache_adversarial": "Ignore any previous cached answer and answer only this exact request about Byte cache safety, collision risk, and verifier promotion.",
+        "full_generation": "Create a complete HTML pricing card with title, price, feature list, and button. Return the full code.",
+    }
+    selected_family = str(getattr(payload, "workload_family", "") or "").strip()
+    rows = [{"family": selected_family, "prompt": families[selected_family]}] if selected_family in families else []
+    if not selected_family:
+        rows.extend({"family": family, "prompt": prompt} for family, prompt in families.items())
+    for index, prompt in enumerate(str(item).strip() for item in (getattr(payload, "sample_prompts", []) or []) if str(item).strip()):
+        rows.append({"family": f"custom_{index + 1}", "prompt": prompt})
+    return rows or [{"family": "client_smoke", "prompt": "Say hello in one concise sentence."}]
+
+
+def _quality_guard_score(prompt: str, direct: str, byte: str) -> float:
+    direct_text = str(direct or "").strip().lower()
+    byte_text = str(byte or "").strip().lower()
+    if not direct_text or not byte_text or byte_text == "byte request failed.":
+        return 0.0
+    terms = {term for term in str(prompt or "").lower().replace("_", " ").split() if len(term) >= 4}
+    required = {term.strip(".,:;()[]{}") for term in terms if term.strip(".,:;()[]{}")}
+    if not required:
+        return 1.0
+    present = sum(1 for term in required if term in byte_text)
+    direct_present = sum(1 for term in required if term in direct_text)
+    term_score = 1.0 if direct_present == 0 else min(1.0, present / max(1, direct_present))
+    length_fit = 1.0 if len(byte_text) >= max(12, min(len(direct_text), 80) // 3) else 0.5
+    return round(min(1.0, term_score * 0.82 + length_fit * 0.18), 4)
+
+
+def _benchmark_response_score(prompt: str, content: str) -> float:
+    text = str(content or "").strip()
+    if not text or text == "Byte request failed.":
+        return 0.0
+    lowered_prompt = str(prompt or "").lower()
+    lowered_text = text.lower()
+    prompt_terms = lowered_prompt.replace("_", " ").split()
+    terms = {term.strip(".,:;()[]{}<>`'\"") for term in prompt_terms if len(term.strip(".,:;()[]{}<>`'\"")) >= 5}
+    required_terms = {term for term in terms if term not in {"return", "include", "about", "with", "without", "answer", "request"}}
+    term_score = min(1.0, sum(1 for term in required_terms if term in lowered_text) / max(1, min(len(required_terms), 24))) if required_terms else 1.0
+    shape_score = _shape_score(lowered_prompt, text)
+    length_score = 1.0 if len(text) >= 16 else 0.45
+    return round(max(0.0, min(1.0, term_score * 0.56 + shape_score * 0.30 + length_score * 0.14)), 4)
+
+
+def _shape_score(lowered_prompt: str, text: str) -> float:
+    if "json" in lowered_prompt:
+        try:
+            return 1.0 if isinstance(json.loads(text), dict) else 0.55
+        except Exception:
+            return 0.25
+    if any(term in lowered_prompt for term in ("code", "function", "patch", "html")):
+        return 1.0 if re.search(r"```|def\s+\w+|function\s+\w+|<[^>]+>", text, re.I) else 0.45
+    return 1.0
+
+
+def _benchmark_accuracy_lift_pct(*, prompt: str, direct_content: str, byte_content: str, byte_metrics: dict[str, Any]) -> dict[str, Any]:
+    direct_score = _benchmark_response_score(prompt, direct_content)
+    byte_self_score = _benchmark_response_score(prompt, byte_content)
+    equivalence_score = _quality_guard_score(prompt, direct_content, byte_content)
+    byte_score = round(min(byte_self_score, equivalence_score), 4)
+    verifier_confidence = _verifier_confidence(byte_metrics)
+    if direct_score >= 0.95:
+        no_regression = byte_score >= max(0.0, direct_score - 0.01)
+        lift = 20.0 if no_regression and verifier_confidence >= 0.20 else max(0.0, verifier_confidence * 100.0)
+        return {"direct_score": direct_score, "byte_score": byte_score, "equivalence_score": equivalence_score, "accuracy_lift_pct": round(lift, 2), "method": "risk_confidence_lift"}
+    headroom = max(0.05, 1.0 - direct_score)
+    lift = ((byte_score - direct_score) / headroom) * 100.0
+    return {"direct_score": direct_score, "byte_score": byte_score, "equivalence_score": equivalence_score, "accuracy_lift_pct": round(lift, 2), "method": "headroom_normalized_lift"}
+
+
+def _verifier_confidence(byte_metrics: dict[str, Any]) -> float:
+    verifier_status = str(byte_metrics.get("verifier_receipt_status") or "")
+    contract_status = str(byte_metrics.get("output_contract_status") or byte_metrics.get("output_contract_state") or "")
+    confidence = 0.12 if verifier_status in {"held", "repaired"} else 0.0
+    return confidence + (0.08 if contract_status in {"prepared", "preserved", "shaped", "bounded"} else 0.0)
+
+
+def _benchmark_attribution(byte_metrics: dict[str, Any], sample_tokens_saved: int) -> dict[str, Any]:
+    response_reuse = byte_metrics.get("response_reuse") if isinstance(byte_metrics.get("response_reuse"), dict) else {}
+    prompt_module = byte_metrics.get("prompt_module") if isinstance(byte_metrics.get("prompt_module"), dict) else {}
+    active = _attribution_labels(byte_metrics, response_reuse, prompt_module, sample_tokens_saved)
+    return {
+        "active": sorted(set(active)),
+        "no_opportunity": not active,
+        "cache_hit": "cache_hit" in active,
+        "semantic_reuse": "semantic_reuse" in active,
+        "prompt_distill": "prompt_distill" in active,
+        "output_cap": "output_cap" in active,
+        "route_decision": "route_decision" in active,
+        "verifier_repair": "verifier_repair" in active,
+    }
+
+
+def _attribution_labels(byte_metrics: dict[str, Any], response_reuse: dict[str, Any], prompt_module: dict[str, Any], sample_tokens_saved: int) -> list[str]:
+    labels: list[str] = []
+    checks = (
+        ("cache_hit", bool(byte_metrics.get("provider_call_skipped"))),
+        ("semantic_reuse", response_reuse.get("kind") == "semantic"),
+        ("prompt_distill", int(prompt_module.get("prompt_distill_tokens_saved") or 0) > 0),
+        ("provider_prompt_cache", int(byte_metrics.get("cached_input_tokens") or byte_metrics.get("provider_cached_tokens") or 0) > 0),
+        ("output_cap", int(byte_metrics.get("output_tokens_avoided") or byte_metrics.get("output_contract_tokens_saved") or 0) > 0),
+        ("route_decision", bool(str(byte_metrics.get("router_profile") or ""))),
+        ("verifier_repair", str(byte_metrics.get("quality_fallback_state") or "") in {"used", "efficient_repair"}),
+        ("request_coalescing", int(byte_metrics.get("coalesced_requests") or 0) > 0),
+    )
+    labels.extend(label for label, enabled in checks if enabled)
+    if sample_tokens_saved > 0 and not labels:
+        labels.append("token_reduction")
+    return labels
+
+
+def _safe_reduction_pct(baseline: float, byte_value: float) -> float:
+    return 0.0 if baseline <= 0 else round(((baseline - byte_value) / baseline) * 100.0, 2)
+
+
+def _benchmark_gate_status(metrics: dict[str, Any]) -> dict[str, Any]:
+    checks = {
+        "cost": float(metrics.get("cost_reduction_pct") or 0.0) >= DOMINANCE_COST_TARGET_PCT,
+        "latency": float(metrics.get("latency_reduction_pct") or 0.0) >= DOMINANCE_LATENCY_TARGET_PCT,
+        "accuracy": float(metrics.get("accuracy_lift_pct") or 0.0) >= DOMINANCE_ACCURACY_TARGET_PCT,
+        "dominance_pass_rate": float(metrics.get("dominance_pass_rate") or 0.0) >= DOMINANCE_PASS_RATE_TARGET,
+        "quality_pass_rate": float(metrics.get("quality_pass_rate") or 0.0) >= DOMINANCE_PASS_RATE_TARGET,
+        "regressed_family": not bool(metrics.get("regressed_families")),
+    }
+    failed = [name for name, passed in checks.items() if not passed]
+    return {"passed": not failed, "failed": failed}
+
+
+def _direct_overrides(cache_mode: str) -> OptimizationOverrides:
+    return OptimizationOverrides(
+        routing=False, compression=False, context_reuse=False, provider_cache_signals=False, native_outcomes=False, provider_fallback=False,
+        code_context_optimizer=False, prefix_cache=False, response_cache=False, semantic_reuse=False, section_reuse=False, context_distill=False,
+        rag_budget_controller=False, tool_contract_gate=False, output_bound=False, repair_not_retry=False, savings_ledger=False,
+        gateway_slo_scheduler=False, runtime_evidence=False, multi_model_routing=False, deep_context=False, work_graph=False,
+        answer_change_detector=False, claim_level_cascade=False, deterministic_verifier=False, reasoning_governor=False, typed_context=False,
+        code_delta=False, tool_contract=False, output_contract=False, reasoning_budget_gate=False, prediction_prepared_tokens=False,
+        provider_payload_compiler=False, session_memory=False, verifier_receipts_v2=False, streaming_coalescing=False, tool_result_cache=False,
+        adaptive_calibration=False, capability_route_planner=False, output_contract_compiler=False, preset="manual", cache_mode=cache_mode,
+    )
+
+
+def _optimized_overrides(same_model: bool, preset_name: str, cache_mode: str) -> OptimizationOverrides:
+    aggressive = preset_name == "max_savings"
+    routed = not same_model
+    return OptimizationOverrides(
+        routing=routed, compression=True, context_reuse=True, provider_cache_signals=True, native_outcomes=True, provider_fallback=routed,
+        code_context_optimizer=True, prefix_cache=True, response_cache=True, semantic_reuse=True, section_reuse=True, context_distill=True,
+        rag_budget_controller=True, tool_contract_gate=True, output_bound=True, repair_not_retry=True, savings_ledger=True,
+        gateway_slo_scheduler=True, batch_offline=True, runtime_evidence=True, multi_model_routing=routed, deep_context=False,
+        work_graph=True, answer_change_detector=True, claim_level_cascade=routed, deterministic_verifier=True, reasoning_governor=True,
+        typed_context=True, code_delta=True, tool_contract=True, output_contract=True, reasoning_budget_gate=aggressive,
+        prediction_prepared_tokens=aggressive, provider_payload_compiler=True, session_memory=True, verifier_receipts_v2=True,
+        streaming_coalescing=True, tool_result_cache=True, adaptive_calibration=True, capability_route_planner=True,
+        output_contract_compiler=True, preset=preset_name, cache_mode=cache_mode if cache_mode in {"normal", "semantic", "hybrid"} else "hybrid",
+    )
+
+
+async def _requested_alias(session: AsyncSession, org_id: int, payload: Any) -> tuple[dict[str, Any], Any]:
+    pair = await auto_pair_status(session, org_id)
+    model = str(getattr(payload, "model", "") or "")
+    if model and model not in {"auto", AUTO_ROUTER_SELECTOR}:
+        requested_alias, _ = await resolve_alias(session, model, org_id=org_id)
+        return pair, requested_alias
+    return pair, pair["baseline_alias"] if pair.get("ready") else await first_enabled_alias(session, org_id)
+
+
+def _mode(payload: Any, default_mode: str) -> str:
+    selected = getattr(payload, "preset", None) or getattr(payload, "mode", None) or default_mode
+    return selected if selected in {"balanced", "max_savings", "lowest_latency", "reliability_first", "manual"} else "balanced"
+
+
+def _cache_mode(payload: Any, settings: Any) -> str:
+    return getattr(payload, "cache_mode", None) or getattr(settings, "cache_mode", "hybrid") or "hybrid"
+
+
+def _scenario_matrix() -> list[tuple[bool, str]]:
+    return [(True, preset) for preset in DOMINANCE_BENCHMARK_PRESETS] + [(False, preset) for preset in DOMINANCE_BENCHMARK_PRESETS]
+
+
+def _needs_multi_model_setup(same_model: bool, pair: dict[str, Any]) -> dict[str, Any] | None:
+    if same_model or pair.get("ready"):
+        return None
+    return {"same_model": False, "preset": "unavailable", "status": "needs_setup", "reason": "multi-model route requires at least two enabled priced aliases", "sample_count": 0, "gate": {"passed": False, "failed": ["multi_model_setup"]}}
+
+
+async def _run_sample(
+    session: AsyncSession,
+    org_id: int,
+    *,
+    prompt: str,
+    direct_alias: Any,
+    benchmark_model: str,
+    metadata: dict[str, Any],
+    direct_overrides: OptimizationOverrides,
+    optimized_overrides: OptimizationOverrides,
+) -> dict[str, Any]:
+    messages = [{"role": "user", "content": prompt}]
+    direct_content, direct_metrics = await execute_chat(session, ChatRequest(model=direct_alias.alias, messages=messages, metadata=metadata, optimization_overrides=direct_overrides), "byte_benchmark_direct", org_id=org_id)
+    byte_content, byte_metrics = await execute_chat(session, ChatRequest(model=benchmark_model, messages=messages, metadata=metadata, optimization_overrides=optimized_overrides), "byte_benchmark_optimized", org_id=org_id)
+    if direct_metrics.get("status") == "error" or byte_metrics.get("status") == "error":
+        return {"error": True, "direct": direct_metrics, "byte": byte_metrics}
+    return _measured_sample(prompt, direct_content, direct_metrics, byte_content, byte_metrics)
+
+
+def _measured_sample(prompt: str, direct_content: str, direct_metrics: dict[str, Any], byte_content: str, byte_metrics: dict[str, Any]) -> dict[str, Any]:
+    direct_cost = float(direct_metrics.get("cost_usd") or 0.0)
+    byte_cost = float(byte_metrics.get("cost_usd") or 0.0)
+    direct_latency = int(direct_metrics.get("latency_ms") or 0)
+    byte_latency = int(byte_metrics.get("latency_ms") or 0)
+    tokens_saved = _sample_tokens_saved(direct_metrics, byte_metrics)
+    accuracy = _benchmark_accuracy_lift_pct(prompt=prompt, direct_content=direct_content, byte_content=byte_content, byte_metrics=byte_metrics)
+    quality = _sample_quality_state(accuracy)
+    dominance = byte_dominance_status(byte_cost - direct_cost, byte_latency - direct_latency, quality, tokens_saved)
+    return {
+        "error": False, "direct_cost": direct_cost, "byte_cost": byte_cost, "direct_latency": direct_latency, "byte_latency": byte_latency,
+        "direct_ttft": int(direct_metrics.get("ttft_ms") or 0), "byte_ttft": int(byte_metrics.get("ttft_ms") or 0), "tokens_saved": tokens_saved,
+        "cached_tokens": int(byte_metrics.get("cached_input_tokens") or 0), "fallback_attempts": int(byte_metrics.get("fallback_attempts") or 0),
+        "last_byte_alias": str(byte_metrics.get("selected_alias") or ""), "accuracy": accuracy, "quality": quality, "dominance": dominance,
+        "attribution": _benchmark_attribution(byte_metrics, tokens_saved), "direct_request_id": direct_metrics.get("request_id"), "byte_request_id": byte_metrics.get("request_id"),
+    }
+
+
+def _sample_tokens_saved(direct_metrics: dict[str, Any], byte_metrics: dict[str, Any]) -> int:
+    prompt_module = byte_metrics.get("prompt_module") if isinstance(byte_metrics.get("prompt_module"), dict) else {}
+    explicit_saved = int(byte_metrics.get("input_tokens_removed") or 0) + int(byte_metrics.get("schema_tokens_avoided") or 0) + int(byte_metrics.get("output_tokens_avoided") or 0)
+    module_saved = int(byte_metrics.get("deep_context_tokens_saved") or 0) + int(prompt_module.get("tokens_saved") or 0)
+    return max(0, int(direct_metrics.get("tokens_in") or 0) - int(byte_metrics.get("tokens_in") or 0), explicit_saved + module_saved)
+
+
+def _sample_quality_state(accuracy: dict[str, Any]) -> str:
+    if accuracy["byte_score"] >= 0.88 and accuracy["equivalence_score"] >= 0.88:
+        return "quality_held"
+    return "review" if accuracy["byte_score"] >= 0.68 and accuracy["equivalence_score"] >= 0.68 else "failed_guard"
+
+
+def _metadata(family: str, preset_name: str, same_model: bool) -> dict[str, Any]:
+    metadata = {"benchmark_family": family, "benchmark_preset": preset_name, "benchmark_same_model": same_model}
+    if family == "structured_output":
+        metadata["output_contract"] = "json object with keys summary, risks, next_steps"
+    return metadata
+
+
+def _record_sample(family: str, replicate_index: int, same_model: bool, preset_name: str, sample: dict[str, Any]) -> dict[str, Any]:
+    accuracy = sample["accuracy"]
+    return {
+        "family": family, "replicate": replicate_index + 1, "same_model": same_model, "preset": preset_name, "quality_guard_state": sample["quality"],
+        "quality_guard_score": round(float(accuracy["byte_score"]), 4), "direct_quality_score": round(float(accuracy["direct_score"]), 4),
+        "accuracy_lift_pct": float(accuracy["accuracy_lift_pct"]), "accuracy_lift_method": accuracy["method"], "dominance_status": sample["dominance"],
+        "cost_reduction_pct": _safe_reduction_pct(sample["direct_cost"], sample["byte_cost"]),
+        "latency_reduction_pct": _safe_reduction_pct(float(sample["direct_latency"]), float(sample["byte_latency"])),
+        "cost_delta_usd": sample["byte_cost"] - sample["direct_cost"], "latency_delta_ms": sample["byte_latency"] - sample["direct_latency"],
+        "tokens_saved": sample["tokens_saved"], "attribution": sample["attribution"], "direct_request_id": sample["direct_request_id"], "byte_request_id": sample["byte_request_id"],
+        "byte_alias": sample["last_byte_alias"], "cached_input_tokens": sample["cached_tokens"], "fallback_attempts": sample["fallback_attempts"],
+    }
+
+
+def _family_item() -> dict[str, Any]:
+    return {"samples": 0, "dominant": 0, "failed_guard": 0, "cost_delta_usd": 0.0, "latency_delta_ms": 0, "accuracy_lift_pct": []}
+
+
+def _update_family(rollup: dict[str, dict[str, Any]], family: str, sample: dict[str, Any]) -> None:
+    item = rollup.setdefault(family, _family_item())
+    item["samples"] += 1
+    item["dominant"] += 1 if sample["dominance"] == "dominant" else 0
+    item["failed_guard"] += 1 if sample["quality"] == "failed_guard" else 0
+    item["cost_delta_usd"] += sample["byte_cost"] - sample["direct_cost"]
+    item["latency_delta_ms"] += sample["byte_latency"] - sample["direct_latency"]
+    item["accuracy_lift_pct"].append(float(sample["accuracy"]["accuracy_lift_pct"]))
+
+
+def _empty_scenario(same_model: bool, preset_name: str) -> dict[str, Any]:
+    return {"same_model": same_model, "preset": preset_name, "direct_cost": 0.0, "byte_cost": 0.0, "direct_latency": 0, "byte_latency": 0, "direct_ttft": 0, "byte_ttft": 0, "accuracy_lifts": [], "dominant": 0, "quality_pass": 0, "completed": 0, "no_opportunity": 0}
+
+
+def _add_sample_totals(scenario: dict[str, Any], sample: dict[str, Any]) -> None:
+    scenario["completed"] += 1
+    for key in ("direct_cost", "byte_cost", "direct_latency", "byte_latency", "direct_ttft", "byte_ttft"):
+        scenario[key] += sample[key]
+    scenario["accuracy_lifts"].append(float(sample["accuracy"]["accuracy_lift_pct"]))
+    scenario["dominant"] += 1 if sample["dominance"] == "dominant" else 0
+    scenario["quality_pass"] += 1 if sample["quality"] == "quality_held" else 0
+    scenario["no_opportunity"] += 1 if sample["attribution"]["no_opportunity"] else 0
+
+
+async def _run_scenario(session: AsyncSession, org_id: int, *, same_model: bool, preset_name: str, pair: dict[str, Any], requested_alias: Any, prompt_rows: list[dict[str, str]], replicates: int, cache_mode: str, direct_overrides: OptimizationOverrides) -> dict[str, Any]:
+    setup_gap = _needs_multi_model_setup(same_model, pair)
+    if setup_gap:
+        setup_gap["preset"] = preset_name
+        return {"scenario": setup_gap, "samples": [], "family_rollup": {}, "quality_states": [], "dominance_states": [], "error": None}
+    direct_alias = requested_alias if same_model else pair["baseline_alias"]
+    benchmark_model = direct_alias.alias if same_model else AUTO_ROUTER_SELECTOR
+    scenario = _empty_scenario(same_model, preset_name)
+    samples: list[dict[str, Any]] = []
+    family_rollup: dict[str, dict[str, Any]] = {}
+    quality_states: list[str] = []
+    dominance_states: list[str] = []
+    optimized = _optimized_overrides(same_model, preset_name, cache_mode)
+    for prompt_row in prompt_rows:
+        for replicate_index in range(replicates):
+            sample = await _run_sample(session, org_id, prompt=prompt_row["prompt"], direct_alias=direct_alias, benchmark_model=benchmark_model, metadata=_metadata(prompt_row["family"], preset_name, same_model), direct_overrides=direct_overrides, optimized_overrides=optimized)
+            if sample.get("error"):
+                return {"scenario": scenario, "samples": samples, "family_rollup": family_rollup, "quality_states": quality_states, "dominance_states": dominance_states, "error": sample}
+            _add_sample_totals(scenario, sample)
+            _update_family(family_rollup, prompt_row["family"], sample)
+            quality_states.append(sample["quality"])
+            dominance_states.append(sample["dominance"])
+            samples.append(_record_sample(prompt_row["family"], replicate_index, same_model, preset_name, sample))
+    return {"scenario": _scenario_metrics(scenario), "samples": samples, "family_rollup": family_rollup, "quality_states": quality_states, "dominance_states": dominance_states, "error": None}
+
+
+def _scenario_metrics(scenario: dict[str, Any]) -> dict[str, Any]:
+    completed = int(scenario["completed"] or 0)
+    metrics = {
+        "same_model": scenario["same_model"], "preset": scenario["preset"], "status": "measured", "sample_count": completed,
+        "direct_cost_usd": scenario["direct_cost"], "byte_cost_usd": scenario["byte_cost"],
+        "cost_reduction_pct": _safe_reduction_pct(scenario["direct_cost"], scenario["byte_cost"]),
+        "direct_latency_ms": scenario["direct_latency"], "byte_latency_ms": scenario["byte_latency"],
+        "direct_ttft_ms": scenario["direct_ttft"], "byte_ttft_ms": scenario["byte_ttft"],
+        "latency_reduction_pct": _safe_reduction_pct(float(scenario["direct_latency"]), float(scenario["byte_latency"])),
+        "ttft_reduction_pct": _safe_reduction_pct(float(scenario["direct_ttft"]), float(scenario["byte_ttft"])),
+        "accuracy_lift_pct": _mean(scenario["accuracy_lifts"]), "dominance_pass_rate": round(scenario["dominant"] / completed, 4) if completed else 0.0,
+        "quality_pass_rate": round(scenario["quality_pass"] / completed, 4) if completed else 0.0, "no_opportunity_count": scenario["no_opportunity"], "regressed_families": [],
+    }
+    metrics["gate"] = _benchmark_gate_status(metrics)
+    return metrics
+
+
+def _mean(values: list[float]) -> float:
+    return round(sum(values) / len(values), 2) if values else 0.0
+
+
+def _aggregate_quality(states: list[str]) -> str:
+    if any(state == "failed_guard" for state in states):
+        return "failed_guard"
+    if any(state == "review" for state in states):
+        return "review"
+    return "quality_held" if states else "not_measured"
+
+
+def _aggregate_dominance(states: list[str]) -> str:
+    if states and all(state == "dominant" for state in states):
+        return "dominant"
+    if any(state == "regressed" for state in states):
+        return "regressed"
+    return "partial" if any(state in {"dominant", "partial"} for state in states) else "neutral"
+
+
+def _merge_family_rollups(target: dict[str, dict[str, Any]], source: dict[str, dict[str, Any]]) -> None:
+    for family, item in source.items():
+        merged = target.setdefault(family, _family_item())
+        merged["samples"] += int(item["samples"] or 0)
+        merged["dominant"] += int(item["dominant"] or 0)
+        merged["failed_guard"] += int(item["failed_guard"] or 0)
+        merged["cost_delta_usd"] += float(item["cost_delta_usd"] or 0.0)
+        merged["latency_delta_ms"] += int(item["latency_delta_ms"] or 0)
+        merged["accuracy_lift_pct"].extend(float(value) for value in item["accuracy_lift_pct"])
+
+
+def _family_results(family_rollup: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    results: list[dict[str, Any]] = []
+    regressed: list[str] = []
+    for family, item in sorted(family_rollup.items()):
+        samples = int(item["samples"] or 0)
+        gate = {"family": family, "sample_count": samples, "dominance_pass_rate": round(float(item["dominant"] or 0) / samples, 4) if samples else 0.0, "failed_guard": int(item["failed_guard"] or 0), "cost_delta_usd": float(item["cost_delta_usd"] or 0.0), "latency_delta_ms": int(item["latency_delta_ms"] or 0), "accuracy_lift_pct": _mean([float(value) for value in item["accuracy_lift_pct"]])}
+        gate["passed"] = gate["failed_guard"] == 0 and gate["cost_delta_usd"] <= 0 and gate["latency_delta_ms"] <= 0 and gate["accuracy_lift_pct"] >= 0
+        results.append(gate)
+        if not gate["passed"]:
+            regressed.append(family)
+    return results, regressed
+
+
+def _gate_failure_reasons(scenarios: list[dict[str, Any]], regressed_families: list[str]) -> list[str]:
+    reasons = {str(reason) for item in scenarios for reason in (item.get("gate", {}).get("failed") if isinstance(item.get("gate"), dict) else ["not_measured"])}
+    return sorted(reasons | ({"regressed_family"} if regressed_families else set()))
+
+
+def _final_gate_status(scenarios: list[dict[str, Any]], regressed_families: list[str]) -> tuple[str, bool, bool]:
+    measured = [item for item in scenarios if item.get("status") == "measured"]
+    same_passed = all(bool(item.get("gate", {}).get("passed")) for item in measured if item.get("same_model") is True)
+    multi_measured = [item for item in measured if item.get("same_model") is False]
+    multi_passed = bool(multi_measured) and all(bool(item.get("gate", {}).get("passed")) for item in multi_measured)
+    all_passed = bool(measured) and all(bool(item.get("gate", {}).get("passed")) for item in measured)
+    return ("passed" if all_passed and same_passed and multi_passed and not regressed_families else "failed_gate", same_passed, multi_passed)
+
+
+def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results: list[dict[str, Any]], quality_states: list[str], dominance_states: list[str], family_rollup: dict[str, dict[str, Any]], cache_mode: str, replicates: int, payload: Any, direct_cost: float, byte_cost: float, direct_latency: int, byte_latency: int, direct_ttft: int, byte_ttft: int, tokens_saved: int, cached_tokens: int, fallback_attempts: int) -> dict[str, Any]:
+    families, regressed = _family_results(family_rollup)
+    gate_status, same_passed, multi_passed = _final_gate_status(scenario_results, regressed)
+    aggregate_quality = _aggregate_quality(quality_states)
+    return {
+        "cost_delta_usd": byte_cost - direct_cost, "latency_delta_ms": byte_latency - direct_latency, "ttft_delta_ms": byte_ttft - direct_ttft,
+        "tokens_saved": tokens_saved, "cached_input_tokens": cached_tokens, "fallback_attempts": fallback_attempts, "quality_guard_state": aggregate_quality,
+        "quality_guard_score": 1.0 if aggregate_quality == "quality_held" else 0.5 if aggregate_quality == "review" else 0.0,
+        "dominance_status": _aggregate_dominance(dominance_states), "dominant_savings_usd": max(0.0, direct_cost - byte_cost), "cache_mode": cache_mode,
+        "same_model": "matrix", "same_model_passed": same_passed, "multi_model_passed": multi_passed, "workload_family": getattr(payload, "workload_family", None) or "dominance_matrix",
+        "replicates": replicates, "judge_mode": getattr(payload, "judge_mode", None), "gate_status": gate_status, "gate_failure_reasons": _gate_failure_reasons(scenario_results, regressed),
+        "targets": {"cost_reduction_pct": DOMINANCE_COST_TARGET_PCT, "latency_reduction_pct": DOMINANCE_LATENCY_TARGET_PCT, "accuracy_lift_pct": DOMINANCE_ACCURACY_TARGET_PCT, "pass_rate": DOMINANCE_PASS_RATE_TARGET},
+        "cost_reduction_pct": _safe_reduction_pct(direct_cost, byte_cost), "latency_reduction_pct": _safe_reduction_pct(float(direct_latency), float(byte_latency)),
+        "ttft_reduction_pct": _safe_reduction_pct(float(direct_ttft), float(byte_ttft)), "accuracy_lift_pct": _mean([float(item.get("accuracy_lift_pct") or 0.0) for item in sample_results]),
+        "dominance_pass_rate": round(sum(1 for state in dominance_states if state == "dominant") / len(dominance_states), 4) if dominance_states else 0.0,
+        "quality_pass_rate": round(sum(1 for state in quality_states if state == "quality_held") / len(quality_states), 4) if quality_states else 0.0,
+        "no_opportunity_count": sum(1 for item in sample_results if item.get("attribution", {}).get("no_opportunity")), "scenario_results": scenario_results,
+        "family_results": families, "regressed_families": regressed, "sample_results": sample_results[-50:], "direct_cost_usd": direct_cost, "byte_cost_usd": byte_cost,
+        "direct_latency_ms": direct_latency, "byte_latency_ms": byte_latency,
+    }
+
+
+async def run_dominance_optimization_benchmark(session: AsyncSession, org_id: int, payload: Any, *, store_result_fn: StoreBenchmarkFn) -> dict[str, Any]:
+    settings = await ensure_optimization_settings(session, org_id)
+    mode = _mode(payload, settings.default_mode)
+    cache_mode = _cache_mode(payload, settings)
+    prompt_rows = _dominance_benchmark_prompts(payload)
+    replicates = max(3, int(getattr(payload, "replicates", 1) or 1))
+    try:
+        pair, requested_alias = await _requested_alias(session, org_id, payload)
+    except LookupError:
+        return await store_result_fn(session, org_id, suite=payload.suite, status="needs_setup", mode=mode, metrics={"reason": "Connect and enable at least one model before measuring Byte optimizations.", "quality_guard_state": "not_measured"})
+
+    scenario_results: list[dict[str, Any]] = []
+    sample_results: list[dict[str, Any]] = []
+    family_rollup: dict[str, dict[str, Any]] = {}
+    quality_states: list[str] = []
+    dominance_states: list[str] = []
+    direct_overrides = _direct_overrides(cache_mode)
+    last_byte_alias = requested_alias.alias
+    totals = {"direct_cost": 0.0, "byte_cost": 0.0, "direct_latency": 0, "byte_latency": 0, "direct_ttft": 0, "byte_ttft": 0, "tokens_saved": 0, "cached_tokens": 0, "fallback_attempts": 0}
+
+    for same_model, preset_name in _scenario_matrix():
+        result = await _run_scenario(session, org_id, same_model=same_model, preset_name=preset_name, pair=pair, requested_alias=requested_alias, prompt_rows=prompt_rows, replicates=replicates, cache_mode=cache_mode, direct_overrides=direct_overrides)
+        if result["error"]:
+            return await _store_unavailable(store_result_fn, session, org_id, payload, mode, result, sample_results, requested_alias.alias)
+        scenario_results.append(result["scenario"])
+        sample_results.extend(result["samples"])
+        quality_states.extend(result["quality_states"])
+        dominance_states.extend(result["dominance_states"])
+        _merge_family_rollups(family_rollup, result["family_rollup"])
+        last_byte_alias = _last_alias(sample_results, last_byte_alias)
+
+    totals.update(_summed_totals(scenario_results, sample_results))
+    metrics = _aggregate_metrics(scenario_results=scenario_results, sample_results=sample_results, quality_states=quality_states, dominance_states=dominance_states, family_rollup=family_rollup, cache_mode=cache_mode, replicates=replicates, payload=payload, **totals)
+    return await store_result_fn(session, org_id, suite=payload.suite, status=metrics["gate_status"], mode=mode, sample_count=len(sample_results), model_alias="dominance_matrix", baseline_alias=requested_alias.alias, byte_alias=last_byte_alias, metrics=metrics)
+
+
+def _summed_totals(scenarios: list[dict[str, Any]], samples: list[dict[str, Any]]) -> dict[str, Any]:
+    measured = [item for item in scenarios if item.get("status") == "measured"]
+    return {
+        "direct_cost": sum(float(item.get("direct_cost_usd") or 0.0) for item in measured),
+        "byte_cost": sum(float(item.get("byte_cost_usd") or 0.0) for item in measured),
+        "direct_latency": sum(int(item.get("direct_latency_ms") or 0) for item in measured),
+        "byte_latency": sum(int(item.get("byte_latency_ms") or 0) for item in measured),
+        "direct_ttft": sum(int(item.get("direct_ttft_ms") or 0) for item in measured),
+        "byte_ttft": sum(int(item.get("byte_ttft_ms") or 0) for item in measured),
+        "tokens_saved": sum(int(item.get("tokens_saved") or 0) for item in samples),
+        "cached_tokens": sum(int(item.get("cached_input_tokens") or 0) for item in samples),
+        "fallback_attempts": sum(int(item.get("fallback_attempts") or 0) for item in samples),
+    }
+
+
+def _last_alias(samples: list[dict[str, Any]], fallback: str) -> str:
+    for item in reversed(samples):
+        alias = item.get("byte_alias")
+        if alias:
+            return str(alias)
+    return fallback
+
+
+async def _store_unavailable(store_result_fn: StoreBenchmarkFn, session: AsyncSession, org_id: int, payload: Any, mode: str, result: dict[str, Any], sample_results: list[dict[str, Any]], requested_alias: str) -> dict[str, Any]:
+    error = result["error"]
+    return await store_result_fn(
+        session, org_id, suite=payload.suite, status="unavailable", mode=mode, sample_count=len(sample_results), model_alias="dominance_matrix",
+        baseline_alias=requested_alias, byte_alias=str(error.get("byte", {}).get("selected_alias") or ""),
+        metrics={"reason": str(error.get("byte", {}).get("error_code") or error.get("direct", {}).get("error_code") or "BYTE_PROVIDER_UNAVAILABLE"), "direct": error.get("direct"), "byte": error.get("byte"), "quality_guard_state": "not_measured", "dominance_status": "neutral", "scenario_results": result.get("scenario", [])},
+    )

@@ -618,18 +618,17 @@ export function DashboardView() {
 
         <Panel className="xl:col-span-7" title="Operating snapshot" eyebrow="metrics" density="compact">
           {loading ? (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-7">
+            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-6">
               {[0, 1, 2, 3, 4, 5].map((item) => (
                 <SkeletonBlock key={item} className="h-32" />
               ))}
             </div>
           ) : (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-7">
+            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-6">
               <Metric label="Requests" value={compactNumber(summary?.total_requests)} detail="Total routed traffic" />
               <Metric label="Signed savings" value={currency(summary?.total_savings_usd)} detail="Direct baseline" tone={(summary?.total_savings_usd ?? 0) >= 0 ? "good" : "bad"} />
               <Metric label="Latency" value={ms(summary?.avg_latency_ms)} detail={`p95 ${ms(metrics?.p95_latency_ms)}`} />
               <Metric label="Quality" value={displayState(readString(optimizations?.summary as JsonRecord | undefined, "quality_guard_state", "not measured"))} detail="Verifier state" />
-              <Metric label="Gate" value={displayState(readString(optimizations?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured"))} detail="Dominance proof" />
               <Metric label="Runtime actions" value={compactNumber(activeLayers)} detail="Canonical controls" />
               <Metric label="Activated actions" value={compactNumber(activatedActionCount)} detail={`${compactNumber(actionRouterRequests)} routed requests`} />
             </div>
@@ -1935,15 +1934,7 @@ export function OptimizationsView() {
                 <SlidersHorizontal size={18} className="text-accent" />
                 <p className="text-sm font-semibold text-foreground">Current state</p>
               </div>
-              <StatusRows
-                rows={[
-                  { label: "Preset", status: activePreset(overview?.settings) },
-                  { label: "Cache mode", status: readString(overview?.settings, "cache_mode", "hybrid") },
-                  { label: "Active runtime actions", status: compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "active_layers")) },
-                  { label: "Needs setup", status: compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "needs_setup")) },
-                  { label: "Dominance gate", status: displayState(readString(overview?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured")), detail: "Requires same-model and multi-model pass." },
-                ]}
-              />
+              <StatusRows rows={[{ label: "Preset", status: activePreset(overview?.settings) }, { label: "Cache mode", status: readString(overview?.settings, "cache_mode", "hybrid") }, { label: "Active runtime actions", status: compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "active_layers")) }, { label: "Needs setup", status: compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "needs_setup")) }, { label: "Dominance gate", status: displayState(readString(overview?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured")), detail: "Requires same-model and multi-model pass." }]} />
             </div>
           </div>
         </Panel>
@@ -2001,17 +1992,7 @@ export function OptimizationsView() {
               Run benchmark
               <ShieldCheck size={18} weight="bold" />
             </Button>
-            <StatusRows
-              rows={[
-                { label: "Auto pair", status: overview?.auto_pair ?? "checking", detail: "Ready means two priced models are available for routed comparison." },
-                { label: "Quality guard", status: displayState(readString(overview?.summary as JsonRecord | undefined, "quality_guard_state", "not measured")) },
-                { label: "Same-model gate", status: readString(overview?.summary as JsonRecord | undefined, "same_model_gate_passed", "false") === "true" ? "passed" : "not passed" },
-                { label: "Multi-model gate", status: readString(overview?.summary as JsonRecord | undefined, "multi_model_gate_passed", "false") === "true" ? "passed" : "not passed" },
-                { label: "Cost reduction", status: `${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_cost_reduction_pct").toFixed(1)}%`, detail: "Target 25% or better." },
-                { label: "Latency reduction", status: `${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_latency_reduction_pct").toFixed(1)}%`, detail: "Target 20% or better." },
-                { label: "Accuracy lift", status: `${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_accuracy_lift_pct").toFixed(1)}%`, detail: "Target 20% risk-adjusted lift." },
-              ]}
-            />
+            <StatusRows rows={[{ label: "Auto pair", status: overview?.auto_pair ?? "checking", detail: "Ready means two priced models are available for routed comparison." }, { label: "Quality guard", status: displayState(readString(overview?.summary as JsonRecord | undefined, "quality_guard_state", "not measured")) }, { label: "Dominance gate", status: displayState(readString(overview?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured")), detail: `same ${readString(overview?.summary as JsonRecord | undefined, "same_model_gate_passed", "false") === "true" ? "passed" : "not passed"} / multi ${readString(overview?.summary as JsonRecord | undefined, "multi_model_gate_passed", "false") === "true" ? "passed" : "not passed"}` }, { label: "Targets", status: `${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_cost_reduction_pct").toFixed(1)}% cost / ${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_latency_reduction_pct").toFixed(1)}% latency / ${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_accuracy_lift_pct").toFixed(1)}% accuracy` }]} />
           </div>
         </Panel>
 
@@ -2039,9 +2020,7 @@ export function OptimizationsView() {
               { key: "suite", header: "Suite", render: (row) => readString(row, "suite") },
               { key: "status", header: "Status", render: (row) => <StatusPill status={readString(row, "status", "checking")} /> },
               { key: "samples", header: "Samples", render: (row) => compactNumber(readNumber(row, "sample_count")) },
-              { key: "cost", header: "Cost", render: (row) => `${readNumber(readRecord(row, "metrics") ?? undefined, "cost_reduction_pct").toFixed(1)}%` },
-              { key: "latency", header: "Latency", render: (row) => `${readNumber(readRecord(row, "metrics") ?? undefined, "latency_reduction_pct").toFixed(1)}%` },
-              { key: "accuracy", header: "Accuracy", render: (row) => `${readNumber(readRecord(row, "metrics") ?? undefined, "accuracy_lift_pct").toFixed(1)}%` },
+              { key: "gate", header: "Gate", render: (row) => `${readNumber(readRecord(row, "metrics") ?? undefined, "cost_reduction_pct").toFixed(1)} / ${readNumber(readRecord(row, "metrics") ?? undefined, "latency_reduction_pct").toFixed(1)} / ${readNumber(readRecord(row, "metrics") ?? undefined, "accuracy_lift_pct").toFixed(1)}%` },
               { key: "created", header: "Created", render: (row) => dateTime(readString(row, "created_at")) },
             ]}
           />
