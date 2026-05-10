@@ -65,6 +65,7 @@ from .byte_action_router import apply_action_router_plan, build_action_router_pl
 from .config import get_settings
 from .code_context_optimizer import optimize_code_context_messages
 from .crypto import decrypt_text, encrypt_text, hash_client_key, new_client_key, secure_equal
+from .engine_wiring import ensure_provider_fallback_from_enabled_alias, org_fallback_slug
 from .engine_runtime import engine_alias, engine_configured, engine_model_ref, engine_status, engine_v1_url, start_engine, start_engine_if_configured, stop_engine as stop_byte_engine
 from .native_adapters import (
     BYTE_AUTO,
@@ -321,7 +322,6 @@ def _determinants_match(macro: ByteAnswerMacro | None, determinant_hashes: list[
     stored = sorted(_safe_json_list(getattr(macro, "determinant_hashes_json", None)))
     current = sorted(str(item) for item in determinant_hashes if str(item))
     return stored == current
-
 
 def _assemble_verified_sections(
     rows: list[ByteWorkClaim],
@@ -1035,17 +1035,18 @@ def _settings_engine_profile() -> dict[str, Any]:
         "claim_gate": True,
     }
 
-
-async def ensure_default_engine_profile(session: AsyncSession) -> ByteEngineProfile | None:
+async def ensure_default_engine_profile(session: AsyncSession, org_id: int | None = None) -> ByteEngineProfile | None:
     defaults = _settings_engine_profile()
     if get_settings().engine_backend != PROVIDER_FALLBACK_BACKEND and not defaults["model_ref"]:
         return None
-    result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.slug == defaults["slug"]))
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    if org_id is not None:
+        defaults = {**defaults, "slug": org_fallback_slug(selected_org_id, defaults["slug"]), "alias": org_fallback_slug(selected_org_id, defaults["alias"])}
+    result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.org_id == selected_org_id, ByteEngineProfile.slug == defaults["slug"]))
     profile = result.scalar_one_or_none()
     if profile:
         return profile
-    return await create_engine_profile(session, **defaults)
-
+    return await create_engine_profile(session, **defaults, org_id=selected_org_id)
 
 async def _sync_engine_endpoint(session: AsyncSession, profile: ByteEngineProfile, model_ref: str, secret_key: str) -> ByteEngineProfile:
     if not profile.auto_alias or not model_ref:
@@ -1097,7 +1098,6 @@ async def _sync_engine_endpoint(session: AsyncSession, profile: ByteEngineProfil
     await session.refresh(profile)
     return profile
 
-
 async def create_engine_profile(
     session: AsyncSession,
     slug: str,
@@ -1143,7 +1143,7 @@ async def create_engine_profile(
         "score_floor": 0.0,
         "retry_budget": 1,
         "provider_weight": 0,
-        "status": "ready" if enabled else "disabled",
+        "status": "ready" if enabled and model_ref and secret_key else "disabled" if not enabled else "unconfigured",
     }
     if profile:
         for key, value in values.items():
@@ -1157,24 +1157,22 @@ async def create_engine_profile(
     await audit(session, "byte.engine.profile.saved", slug)
     return profile
 
-
 async def list_engine_profiles(session: AsyncSession, org_id: int | None = None) -> list[ByteEngineProfile]:
-    await ensure_default_engine_profile(session)
-    query = select(ByteEngineProfile)
-    if org_id is not None:
-        query = query.where(ByteEngineProfile.org_id == org_id)
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    await ensure_default_engine_profile(session, org_id=org_id)
+    query = select(ByteEngineProfile).where(ByteEngineProfile.org_id == selected_org_id)
     result = await session.execute(query.order_by(ByteEngineProfile.id.desc()))
     return list(result.scalars())
 
-
-async def get_engine_profile(session: AsyncSession, slug: str) -> ByteEngineProfile:
-    await ensure_default_engine_profile(session)
-    result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.slug == slug))
+async def get_engine_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> ByteEngineProfile:
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    await ensure_default_engine_profile(session, org_id=org_id)
+    query = select(ByteEngineProfile).where(ByteEngineProfile.org_id == selected_org_id, ByteEngineProfile.slug == slug)
+    result = await session.execute(query)
     profile = result.scalar_one_or_none()
     if not profile:
         raise LookupError("BYTE_ENGINE_PROFILE_NOT_FOUND")
     return profile
-
 
 def provider_fallback_config(profile: ByteEngineProfile) -> dict[str, Any]:
     adapter_profile = normalize_adapter_profile(profile.adapter_profile or BYTE_COMPATIBLE)
@@ -1196,7 +1194,6 @@ def provider_fallback_config(profile: ByteEngineProfile) -> dict[str, Any]:
         "streaming_enabled": profile.streaming_enabled,
         "claim_gate": profile.claim_gate,
     }
-
 
 def _provider_fallback_plan(profile: ByteEngineProfile) -> dict[str, Any]:
     config = provider_fallback_config(profile)
@@ -1271,18 +1268,18 @@ async def engine_profile_public(profile: ByteEngineProfile) -> dict[str, Any]:
     }
 
 
-async def engine_profile_launch_plan(session: AsyncSession, slug: str) -> dict[str, Any]:
-    profile = await get_engine_profile(session, slug)
+async def engine_profile_launch_plan(session: AsyncSession, slug: str, org_id: int | None = None) -> dict[str, Any]:
+    profile = await get_engine_profile(session, slug, org_id=org_id)
     return _provider_fallback_plan(profile)
 
 
-async def start_engine_profile(session: AsyncSession, slug: str) -> dict[str, Any]:
-    profile = await get_engine_profile(session, slug)
+async def start_engine_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> dict[str, Any]:
+    profile = await get_engine_profile(session, slug, org_id=org_id)
     return {**_provider_fallback_plan(profile), "managed": False, "pid": None, "uptime_seconds": 0, "last_error": ""}
 
 
-async def stop_engine_profile(session: AsyncSession, slug: str) -> dict[str, Any]:
-    profile = await get_engine_profile(session, slug)
+async def stop_engine_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> dict[str, Any]:
+    profile = await get_engine_profile(session, slug, org_id=org_id)
     return {**_provider_fallback_plan(profile), "managed": False, "pid": None, "uptime_seconds": 0, "last_error": ""}
 
 
@@ -1292,6 +1289,9 @@ async def active_provider_fallback_status(session: AsyncSession, org_id: int | N
         (profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]),
         None,
     )
+    if ready_active is None and org_id is not None and await ensure_provider_fallback_from_enabled_alias(session, int(org_id)):
+        profiles = await list_engine_profiles(session, org_id=org_id)
+        ready_active = next((profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]), None)
     active = ready_active or next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
     if not active:
         return {
@@ -3907,37 +3907,37 @@ async def sidecar_health() -> str:
         return "unconfigured" if not settings.enable_sidecar_supervision else "unavailable"
 
 
-async def engine_runtime_status(session: AsyncSession | None = None) -> dict[str, Any]:
+async def engine_runtime_status(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
-        return await active_provider_fallback_status(session)
+        return await active_provider_fallback_status(session, org_id=org_id)
     return await engine_status()
 
 
-async def start_engine_runtime(session: AsyncSession | None = None) -> dict[str, Any]:
+async def start_engine_runtime(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
-        profiles = await list_engine_profiles(session)
-        active = next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
-        if active:
-            return await start_engine_profile(session, active.slug)
+        status = await active_provider_fallback_status(session, org_id=org_id)
+        if status.get("slug"):
+            return await start_engine_profile(session, str(status["slug"]), org_id=org_id)
+        return status
     return await start_engine()
 
 
-async def start_engine_runtime_if_configured(session: AsyncSession | None = None) -> dict[str, Any]:
+async def start_engine_runtime_if_configured(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
-        profiles = await list_engine_profiles(session)
+        profiles = await list_engine_profiles(session, org_id=org_id)
         active = next((profile for profile in profiles if profile.enabled), None)
         if active:
-            return await start_engine_profile(session, active.slug)
-        return await active_provider_fallback_status(session)
+            return await start_engine_profile(session, active.slug, org_id=org_id)
+        return await active_provider_fallback_status(session, org_id=org_id)
     return await start_engine_if_configured()
 
 
-async def stop_engine_runtime(session: AsyncSession | None = None) -> dict[str, Any]:
+async def stop_engine_runtime(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
-        profiles = await list_engine_profiles(session)
+        profiles = await list_engine_profiles(session, org_id=org_id)
         active = next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
         if active:
-            return await stop_engine_profile(session, active.slug)
+            return await stop_engine_profile(session, active.slug, org_id=org_id)
     return await stop_byte_engine()
 
 
@@ -6513,8 +6513,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
 
-
 async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected_alias: str) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
+    await ensure_provider_fallback_from_enabled_alias(session, org_id, exclude_alias=selected_alias)
     result = await session.execute(
         select(ByteEngineProfile)
         .where(ByteEngineProfile.org_id == org_id)

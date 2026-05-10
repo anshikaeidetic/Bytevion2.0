@@ -6,12 +6,23 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from byte_api.app import create_app
 from byte_api.config import get_settings
 from byte_router import scan_brand
+
+
+def _signup(client: TestClient) -> dict[str, str]:
+    suffix = uuid4().hex[:10]
+    response = client.post(
+        "/api/v1/auth/signup",
+        json={"email": f"engine-{suffix}@byte.test", "password": "byte-password-123", "org_name": f"Byte Engine {suffix}"},
+    )
+    assert response.status_code == 200
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
@@ -99,6 +110,42 @@ def test_provider_fallback_status_does_not_expose_private_provider_ref(monkeypat
             assert started.json()["status"] == "ready"
     finally:
         _reset_settings()
+
+
+def test_engine_status_bootstraps_authenticated_provider_alias() -> None:
+    alias_name = f"byte-engine-{uuid4().hex[:10]}"
+    private_model = f"private-model-{uuid4().hex}"
+    private_secret = f"private-secret-{uuid4().hex}"
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        endpoint = client.post(
+            "/api/v1/endpoints",
+            headers=headers,
+            json={"label": f"endpoint-{alias_name}", "endpoint_url": "https://provider.byte.test/v1", "secret_key": private_secret, "adapter_profile": "byte_compatible"},
+        )
+        assert endpoint.status_code == 200
+        alias = client.post(
+            "/api/v1/aliases",
+            headers=headers,
+            json={"endpoint_id": endpoint.json()["id"], "alias": alias_name, "model_ref": private_model, "input_price_per_million": 0.02, "output_price_per_million": 0.04},
+        )
+        assert alias.status_code == 200
+
+        status = client.get("/api/v1/engine/status", headers=headers)
+        assert status.status_code == 200
+        assert status.json()["status"] == "ready"
+        assert status.json()["ready"] is True
+        assert status.json()["alias"] == alias_name
+        assert status.json()["model_state"] == "configured"
+        assert private_model not in status.text
+        assert private_secret not in status.text
+
+        profiles = client.get("/api/v1/engine/profiles", headers=headers)
+        assert profiles.status_code == 200
+        assert any(item["alias"] == alias_name and item["ready"] for item in profiles.json())
+        started = client.post("/api/v1/engine/start", headers=headers)
+        assert started.status_code == 200
+        assert started.json()["status"] == "ready"
 
 
 def test_chat_payload_forwards_byte_generation_fields(monkeypatch) -> None:

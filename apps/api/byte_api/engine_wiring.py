@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .crypto import decrypt_text
+from .models import ByteAlias, ByteEndpoint, ByteEngineProfile
+from .native_adapters import BYTE_COMPATIBLE, normalize_adapter_profile
+
+PROVIDER_FALLBACK_BACKEND = "byte_provider"
+
+
+def org_fallback_slug(org_id: int, base_slug: str = "byte-provider-fallback") -> str:
+    suffix = f"-{org_id}"
+    return f"{(base_slug or 'byte-provider-fallback')[: 80 - len(suffix)]}{suffix}"
+
+
+def _decrypt_config(value: str) -> str:
+    try:
+        return decrypt_text(value) if value else ""
+    except Exception:
+        return ""
+
+
+async def ensure_provider_fallback_from_enabled_alias(
+    session: AsyncSession,
+    org_id: int,
+    *,
+    base_slug: str = "byte-provider-fallback",
+    exclude_alias: str = "",
+) -> ByteEngineProfile | None:
+    result = await session.execute(
+        select(ByteAlias)
+        .where(ByteAlias.org_id == org_id)
+        .where(ByteAlias.enabled.is_(True))
+        .order_by(ByteAlias.input_price_per_million.asc(), ByteAlias.output_price_per_million.asc(), ByteAlias.id.asc())
+    )
+    selected: tuple[ByteAlias, ByteEndpoint, str, str, str] | None = None
+    for alias in result.scalars().all():
+        if exclude_alias and alias.alias == exclude_alias:
+            continue
+        endpoint = await session.get(ByteEndpoint, alias.endpoint_id)
+        if endpoint is None:
+            continue
+        endpoint_url = _decrypt_config(endpoint.endpoint_cipher).rstrip("/")
+        model_ref = _decrypt_config(alias.model_cipher)
+        secret_key = _decrypt_config(endpoint.secret_cipher)
+        if endpoint_url and model_ref and secret_key:
+            selected = (alias, endpoint, endpoint_url, model_ref, secret_key)
+            break
+    if selected is None:
+        return None
+    alias, endpoint, endpoint_url, model_ref, secret_key = selected
+    slug = org_fallback_slug(org_id, base_slug)
+    profile_result = await session.execute(
+        select(ByteEngineProfile)
+        .where(ByteEngineProfile.org_id == org_id)
+        .where(ByteEngineProfile.backend == PROVIDER_FALLBACK_BACKEND)
+        .where(ByteEngineProfile.slug == slug)
+    )
+    profile = profile_result.scalar_one_or_none()
+    if profile is None:
+        profile = ByteEngineProfile(org_id=org_id, slug=slug, label="Byte Provider Fallback")
+        session.add(profile)
+    profile.backend = PROVIDER_FALLBACK_BACKEND
+    profile.enabled = True
+    profile.endpoint_id = endpoint.id
+    profile.auto_alias = alias.alias
+    profile.provider_base_url = endpoint_url
+    profile.provider_port = 443
+    profile.model_cipher = alias.model_cipher
+    profile.secret_cipher = endpoint.secret_cipher
+    profile.adapter_profile = normalize_adapter_profile(endpoint.adapter_profile or BYTE_COMPATIBLE)
+    profile.fallback_policy = "retryable_native_error"
+    profile.provider_plan_cipher = ""
+    profile.rank = 100
+    profile.streaming_enabled = True
+    profile.claim_gate = True
+    profile.reason_policy = "retryable_native_error"
+    profile.preview_token_cap = 8192
+    profile.concurrency_cap = 64
+    profile.score_floor = 0.0
+    profile.retry_budget = 1
+    profile.provider_weight = 0
+    profile.status = "ready" if model_ref and secret_key else "unconfigured"
+    await session.commit()
+    await session.refresh(profile)
+    return profile

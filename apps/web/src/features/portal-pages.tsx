@@ -2507,7 +2507,8 @@ export function OperationsView() {
       setBusy(null);
     }
   };
-  const healthKeys = ["status", "database", "gateway", "engine", "sandbox", "kv_cache"];
+  const healthKeys = ["status", "database", "gateway", "engine_status", "sandbox_status", "kv_cache_status"];
+  const engineState = readString(health, "engine_status", readString(engine, "status", "checking"));
   const healthIssues = healthKeys.filter((key) => {
     const value = readString(health ?? {}, key, "checking").toLowerCase();
     return !(value.includes("ready") || value.includes("ok"));
@@ -2516,7 +2517,6 @@ export function OperationsView() {
   const failedJobs = batchJobs.filter((job) => job.status === "failed").length;
   const completedJobs = batchJobs.filter((job) => job.status === "completed").length;
   const layer = (key: string) => (overview?.layers ?? []).find((item) => item.key === key);
-
   return (
     <div>
       {pageTitle("Operations", "Queues, runtime, SLO, batch, diagnostics.")}
@@ -2561,8 +2561,8 @@ export function OperationsView() {
         <SectionGrid>
           <Panel className="xl:col-span-4" title="System health" eyebrow="readiness">
             <StatusRows
-              rows={["status", "database", "gateway", "engine", "sandbox", "kv_cache"].map((key) => ({
-                label: key === "sandbox" ? "execution" : key.replace("_", " "),
+              rows={["status", "database", "gateway", "engine_status", "sandbox_status", "kv_cache_status"].map((key) => ({
+                label: key === "sandbox_status" ? "execution" : key.replace("_status", "").replace("_", " "),
                 status: readString(health ?? {}, key, "checking"),
               }))}
             />
@@ -2611,7 +2611,7 @@ export function OperationsView() {
       {activeTab === "execution" ? (
         <SectionGrid>
           <Panel className="xl:col-span-6" title="Engine" eyebrow="runtime">
-            <StatusRows rows={[{ label: "State", status: readString(engine, "status", "checking") }, { label: "Profiles", status: compactNumber(engineProfiles.length) }]} />
+            <StatusRows rows={[{ label: "State", status: engineState }, { label: "Profiles", status: compactNumber(engineProfiles.length) }]} />
             <div className="mt-4 flex flex-wrap gap-3">
               <Button onClick={() => void engineAction("start")} busy={busy === "start"}>Start</Button>
               <Button variant="outline" onClick={() => void engineAction("stop")} busy={busy === "stop"}>Stop</Button>
