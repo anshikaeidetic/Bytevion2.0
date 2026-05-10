@@ -4,6 +4,7 @@ param(
   [string]$Region = "",
   [int]$DesiredCount = 1,
   [string]$CertificateArn = "",
+  [string]$CustomDomainName = "",
   [switch]$SkipBuild
 )
 
@@ -265,21 +266,37 @@ $dbPassword = New-Token 32
 $byteSecret = New-Token 64
 $templatePath = Join-Path $root "deploy\aws\cloudformation.yml"
 
-aws cloudformation deploy `
-  --region $Region `
-  --stack-name $StackName `
-  --template-file $templatePath `
-  --capabilities CAPABILITY_NAMED_IAM `
-  --parameter-overrides `
-    "ProjectName=$ProjectName" `
-    "VpcId=$vpcId" `
-    "SubnetIds=$subnetCsv" `
-    "ApiImageUri=$apiRepositoryUri`:$imageTag" `
-    "WebImageUri=$webRepositoryUri`:$imageTag" `
-    "DatabasePassword=$dbPassword" `
-    "ByteSecret=$byteSecret" `
-    "DesiredCount=$DesiredCount" `
-    "CertificateArn=$CertificateArn" | Out-Host
+$parameterOverrides = @(
+  "ProjectName=$ProjectName",
+  "VpcId=$vpcId",
+  "SubnetIds=$subnetCsv",
+  "ApiImageUri=$apiRepositoryUri`:$imageTag",
+  "WebImageUri=$webRepositoryUri`:$imageTag",
+  "DatabasePassword=$dbPassword",
+  "ByteSecret=$byteSecret",
+  "DesiredCount=$DesiredCount"
+)
+if ($CertificateArn) {
+  $parameterOverrides += "CertificateArn=$CertificateArn"
+}
+if ($CustomDomainName) {
+  $parameterOverrides += "CustomDomainName=$CustomDomainName"
+}
+
+$deployArgs = @(
+  "cloudformation",
+  "deploy",
+  "--region",
+  $Region,
+  "--stack-name",
+  $StackName,
+  "--template-file",
+  $templatePath,
+  "--capabilities",
+  "CAPABILITY_NAMED_IAM",
+  "--parameter-overrides"
+) + $parameterOverrides
+& aws @deployArgs | Out-Host
 if ($LASTEXITCODE -ne 0) {
   throw "BYTE_AWS_STACK_DEPLOY_FAILED"
 }

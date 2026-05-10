@@ -31,9 +31,13 @@ Parameters:
   CertificateArn:
     Type: String
     Default: ""
+  CustomDomainName:
+    Type: String
+    Default: ""
 
 Conditions:
   UseHttps: !Not [!Equals [!Ref CertificateArn, ""]]
+  UseCustomDomain: !Not [!Equals [!Ref CustomDomainName, ""]]
 
 Resources:
   LogGroup:
@@ -208,7 +212,13 @@ Resources:
             - Name: BYTE_API_URL
               Value: http://127.0.0.1:8010
             - Name: BYTE_WEB_ORIGIN
-              Value: http://localhost:3000
+              Value: !If
+                - UseCustomDomain
+                - !If
+                  - UseHttps
+                  - !Sub https://${CustomDomainName}
+                  - !Sub http://${CustomDomainName}
+                - http://localhost:3000
             - Name: BYTE_GATEWAY_BIN
               Value: /app/engines/byte-gateway/byte-gateway
             - Name: BYTE_GATEWAY_HOST
@@ -390,9 +400,17 @@ Resources:
 Outputs:
   ServiceUrl:
     Value: !If
-      - UseHttps
-      - !Sub https://${LoadBalancer.DNSName}
-      - !Sub http://${LoadBalancer.DNSName}
+      - UseCustomDomain
+      - !If
+        - UseHttps
+        - !Sub https://${CustomDomainName}
+        - !Sub http://${CustomDomainName}
+      - !If
+        - UseHttps
+        - !Sub https://${LoadBalancer.DNSName}
+        - !Sub http://${LoadBalancer.DNSName}
+  PublicDomainName:
+    Value: !If [UseCustomDomain, !Ref CustomDomainName, ""]
   LoadBalancerDnsName:
     Value: !GetAtt LoadBalancer.DNSName
   ClusterName:
