@@ -384,7 +384,7 @@ const OPTIMIZATION_PRESETS = [
     payload: {
       default_mode: "balanced",
       cache_mode: "hybrid",
-      verified_reuse: true,
+      routing: true, multi_model_routing: true, provider_fallback: true, verified_reuse: true,
       context_distill: true,
       rag_budget_controller: true,
       tool_contract_gate: true,
@@ -414,7 +414,7 @@ const OPTIMIZATION_PRESETS = [
     payload: {
       default_mode: "max_savings",
       cache_mode: "hybrid",
-      verified_reuse: true,
+      routing: true, multi_model_routing: true, provider_fallback: true, verified_reuse: true,
       context_distill: true,
       rag_budget_controller: true,
       tool_contract_gate: true,
@@ -444,7 +444,7 @@ const OPTIMIZATION_PRESETS = [
     payload: {
       default_mode: "lowest_latency",
       cache_mode: "hybrid",
-      verified_reuse: true,
+      routing: true, multi_model_routing: true, provider_fallback: true, verified_reuse: true,
       context_distill: false,
       rag_budget_controller: true,
       tool_contract_gate: true,
@@ -474,7 +474,7 @@ const OPTIMIZATION_PRESETS = [
     payload: {
       default_mode: "reliability_first",
       cache_mode: "normal",
-      verified_reuse: true,
+      routing: true, multi_model_routing: true, provider_fallback: true, verified_reuse: true,
       context_distill: false,
       rag_budget_controller: true,
       tool_contract_gate: true,

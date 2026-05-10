@@ -145,7 +145,7 @@ from byte_answer_change.engine import detect_answer_changes
 from byte_verifier.engine import verify_claim
 from byte_reasoning.engine import compute_reasoning_budget
 from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
-from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
+from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, apply_mode_runtime_defaults, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
 
 _sidecar_process: subprocess.Popen[bytes] | None = None
 _compressor_adapter = ByteModelAdapter()
@@ -759,6 +759,7 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
         if str(mode) not in OPTIMIZATION_MODES:
             raise ValueError("BYTE_OPTIMIZATION_MODE_INVALID")
         settings.default_mode = str(mode)
+        apply_mode_runtime_defaults(settings, settings.default_mode)
     cache_mode = values.get("cache_mode")
     if cache_mode is not None:
         if str(cache_mode) not in CACHE_MODES:
@@ -793,7 +794,6 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
     await session.commit()
     await session.refresh(settings)
     return settings
-
 
 def optimization_flag(settings: ByteOptimizationSettings, key: str, request: ChatRequest | None = None) -> bool:
     if key in RETIRED_OPTIMIZATION_KEYS:

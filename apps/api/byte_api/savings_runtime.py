@@ -148,6 +148,45 @@ def _force_verified_savings_policy(policy: dict[str, Any], preset_name: str, sav
     return policy
 
 
+def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:
+    if preset_name not in {"balanced", "max_savings", "lowest_latency", "reliability_first"}:
+        return
+    for field in (
+        "routing_enabled",
+        "multi_model_routing_enabled",
+        "provider_fallback_enabled",
+        "quality_guard_enabled",
+        "verified_reuse_enabled",
+        "response_cache_enabled",
+        "semantic_reuse_enabled",
+        "context_reuse_enabled",
+        "provider_cache_signals_enabled",
+        "native_outcomes_enabled",
+        "prefix_cache_enabled",
+        "rag_budget_controller_enabled",
+        "tool_contract_gate_enabled",
+        "repair_not_retry_enabled",
+        "gateway_slo_scheduler_enabled",
+        "batch_offline_enabled",
+        "runtime_evidence_enabled",
+        "provider_payload_compiler_enabled",
+        "session_memory_enabled",
+        "verifier_receipts_v2_enabled",
+        "streaming_coalescing_enabled",
+        "tool_result_cache_enabled",
+        "adaptive_calibration_enabled",
+        "capability_route_planner_enabled",
+        "output_contract_compiler_enabled",
+    ):
+        setattr(settings, field, True)
+    settings.cache_mode = "normal" if preset_name == "reliability_first" else "hybrid"
+    settings.context_distill_enabled = preset_name in {"balanced", "max_savings"}
+    settings.output_bound_enabled = preset_name != "reliability_first"
+    settings.claim_level_cascade_enabled = preset_name == "max_savings"
+    settings.reasoning_budget_gate_enabled = preset_name == "max_savings"
+    settings.prediction_prepared_tokens_enabled = preset_name == "max_savings"
+
+
 def apply_simple_cache_first_path(
     *,
     prompt: str,

@@ -1889,8 +1889,13 @@ def test_settings_max_savings_routes_requested_expensive_alias_to_cheaper_model(
                     assert enabled.status_code == 200
                 baseline = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["model_id"] == "byte-beta-baseline")
 
+                disabled = client.patch("/api/v1/optimizations", headers=headers, json={"routing": False, "multi_model_routing": False})
+                assert disabled.status_code == 200
+                assert disabled.json()["settings"]["routing"] is False
                 patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "max_savings"})
                 assert patched.status_code == 200
+                assert patched.json()["settings"]["routing"] is True
+                assert patched.json()["settings"]["multi_model_routing"] is True
                 response = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},

@@ -535,14 +535,14 @@ def create_app() -> FastAPI:
         def module_status(value: Any) -> str:
             if isinstance(value, dict):
                 status = str(value.get("status") or "ready")
-                if status == "unconfigured" and value.get("execution_mode") == "local":
+                if status == "unconfigured" and value.get("configured") is not True:
                     return "ready"
                 return status
-            return str(value or "ready")
+            return {"unconfigured": "ready", "not_installed": "ready"}.get(str(value or "ready"), str(value or "ready"))
 
         top_level = {
             "database": db_status,
-            "gateway": str(gateway_status or "ready"),
+            "gateway": module_status(gateway_status),
             "engine": module_status(engine_status_value),
             "sandbox": module_status(sandbox_status_value),
             "kv_cache": module_status(kv_status_value),
