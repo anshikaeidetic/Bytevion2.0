@@ -1603,14 +1603,22 @@ def test_benchmark_returns_honest_setup_state_and_measured_result(monkeypatch: A
         _create_alias(client, headers, alias_name)
         measured = client.post("/api/v1/optimizations/benchmark", headers=headers, json={"suite": "client_smoke", "sample_prompts": ["Measure Byte savings on this long prompt with repeated repeated repeated context."]})
         assert measured.status_code == 200
-        assert measured.json()["status"] == "measured"
-        assert measured.json()["sample_count"] == 1
-        assert measured.json()["quality_guard_state"] == "quality_held"
-        assert measured.json()["dominance_status"] in {"partial", "neutral", "dominant", "regressed"}
+        body = measured.json()
+        assert body["status"] in {"passed", "failed_gate"}
+        assert body["sample_count"] >= 90
+        assert body["metrics"]["targets"]["cost_reduction_pct"] == 25.0
+        assert body["metrics"]["targets"]["latency_reduction_pct"] == 20.0
+        assert body["metrics"]["targets"]["accuracy_lift_pct"] == 20.0
+        assert body["metrics"]["same_model"] == "matrix"
+        assert len(body["metrics"]["scenario_results"]) == 6
+        assert any(item["same_model"] is True for item in body["metrics"]["scenario_results"])
+        assert any(item["same_model"] is False for item in body["metrics"]["scenario_results"])
+        assert "family_results" in body["metrics"]
+        assert "no_opportunity_count" in body["metrics"]
 
         listing = client.get("/api/v1/optimizations/benchmarks", headers=headers)
         assert listing.status_code == 200
-        assert listing.json()["benchmarks"][0]["status"] == "measured"
+        assert listing.json()["benchmarks"][0]["status"] in {"passed", "failed_gate"}
 
 
 def test_optimization_profile_returns_stage_and_dominance_summaries(monkeypatch: Any) -> None:

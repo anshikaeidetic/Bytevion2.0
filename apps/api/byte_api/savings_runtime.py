@@ -12,6 +12,7 @@ from .models import ByteAlias
 AUTO_ROUTER_SELECTOR = "byte-router/auto"
 ALIAS_SAVINGS_ROUTER_PROFILE = "byte-alias-savings"
 AUTO_ROUTER_THRESHOLD = 0.56
+VERIFIED_ROUTE_SAVINGS_FLOOR = 0.25
 
 
 async def maybe_apply_alias_savings_route(
@@ -101,6 +102,17 @@ async def _decide_alias_savings_route(
         decision_score=float(getattr(decision, "decision_score", 0.0) or 0.0),
         quality_fallback_available=quality_fallback_available,
     )
+    risk = _quality_route_risk(prompt, preset_name, quality_fallback_available)
+    policy = {
+        **policy,
+        "verified_route_floor": VERIFIED_ROUTE_SAVINGS_FLOOR,
+        "quality_risk_state": risk["state"],
+        "quality_risk_terms": risk["terms"],
+        "expected_latency_delta_ms": _expected_route_latency_delta_ms(prompt, savings_pct),
+    }
+    if risk["state"] == "blocked":
+        policy["selected_policy"] = "precision"
+        policy["blocked_reason"] = risk["reason"]
     policy = _force_verified_savings_policy(policy, preset_name, savings_pct, quality_fallback_available)
     if policy["selected_policy"] == "efficiency" and decision.selected_alias == baseline_alias.alias:
         decision = replace(decision, selected_alias=efficiency_alias.alias, selected_lane="efficiency", threshold=1.0)
@@ -131,21 +143,53 @@ async def _verified_savings_pct(
 
 
 def _savings_floor(preset_name: str) -> float:
-    if preset_name == "max_savings":
-        return 0.02
-    if preset_name == "balanced":
-        return 0.08
-    if preset_name == "lowest_latency":
-        return 0.04
+    if preset_name in {"balanced", "max_savings", "lowest_latency"}:
+        return VERIFIED_ROUTE_SAVINGS_FLOOR
     return 1.0
 
 
 def _force_verified_savings_policy(policy: dict[str, Any], preset_name: str, savings_pct: float, quality_fallback_available: bool) -> dict[str, Any]:
-    if preset_name == "max_savings" and quality_fallback_available and savings_pct >= 0.25:
+    if policy.get("quality_risk_state") == "blocked":
+        return policy
+    if savings_pct < VERIFIED_ROUTE_SAVINGS_FLOOR:
+        return {**policy, "selected_policy": "precision", "blocked_reason": "verified savings below 25 percent"}
+    if preset_name == "max_savings" and quality_fallback_available:
         return {**policy, "selected_policy": "efficiency", "forced_reason": "verified_25pct_savings_with_quality_fallback"}
-    if preset_name == "lowest_latency" and savings_pct >= 0.25:
+    if preset_name == "lowest_latency":
         return {**policy, "selected_policy": "efficiency", "forced_reason": "verified_25pct_savings_latency_lane"}
     return policy
+
+
+def _quality_route_risk(prompt: str, preset_name: str, quality_fallback_available: bool) -> dict[str, Any]:
+    lowered = str(prompt or "").lower()
+    high_risk_terms = (
+        "verbatim",
+        "exactly",
+        "do not change",
+        "must not change",
+        "legal",
+        "medical",
+        "financial",
+        "security incident",
+        "migration",
+        "production",
+        "json",
+        "schema",
+        "complete file",
+        "full code",
+        "entire code",
+    )
+    hits = [term for term in high_risk_terms if term in lowered]
+    if hits and not quality_fallback_available:
+        return {"state": "blocked", "reason": "quality fallback unavailable for high-risk route", "terms": hits[:8]}
+    if preset_name == "balanced" and len(hits) >= 3:
+        return {"state": "blocked", "reason": "balanced mode kept high-risk request on precision lane", "terms": hits[:8]}
+    return {"state": "guarded" if hits else "clear", "reason": "", "terms": hits[:8]}
+
+
+def _expected_route_latency_delta_ms(prompt: str, savings_pct: float) -> int:
+    tokens = approx_tokens(prompt)
+    return -max(20, min(900, int(tokens * 0.35) + int(max(0.0, savings_pct) * 160)))
 
 
 def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:

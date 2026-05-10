@@ -147,7 +147,7 @@ from byte_answer_change.engine import detect_answer_changes
 from byte_verifier.engine import verify_claim
 from byte_reasoning.engine import compute_reasoning_budget
 from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
-from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, apply_mode_runtime_defaults, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
+from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, VERIFIED_ROUTE_SAVINGS_FLOOR, apply_mode_runtime_defaults, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
 
 _sidecar_process: subprocess.Popen[bytes] | None = None
 _compressor_adapter = ByteModelAdapter()
@@ -2665,7 +2665,7 @@ async def decide_auto_route(
         raise LookupError("BYTE_AUTO_PAIR_NO_SAVINGS")
     preset_name = str(preset or "balanced")
     savings_pct = ((baseline_cost - efficiency_cost) / baseline_cost) if baseline_cost > 0 else 0.0
-    savings_floor = 0.20 if preset_name == "max_savings" else 0.08 if preset_name == "balanced" else 0.04 if preset_name == "lowest_latency" else 0.0
+    savings_floor = VERIFIED_ROUTE_SAVINGS_FLOOR if preset_name in {"balanced", "max_savings", "lowest_latency"} else 1.0
     if savings_pct < savings_floor:
         raise LookupError("BYTE_AUTO_PAIR_SAVINGS_FLOOR")
     threshold = 0.86 if preset_name == "balanced" else AUTO_ROUTER_THRESHOLD
@@ -2686,7 +2686,7 @@ async def decide_auto_route(
         quality_fallback_available=quality_fallback_available,
     )
     if policy_trace is not None:
-        policy_trace.update(policy)
+        policy_trace.update({**policy, "verified_route_floor": VERIFIED_ROUTE_SAVINGS_FLOOR})
     if policy["selected_policy"] == "efficiency" and decision.selected_alias == baseline_alias:
         decision = replace(decision, selected_alias=efficiency_alias, selected_lane="efficiency", threshold=1.0)
     elif policy["selected_policy"] == "precision" and decision.selected_alias == efficiency_alias:
@@ -4210,9 +4210,10 @@ def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest,
         distilled_messages.append(item)
     if not changed or total_saved <= 0:
         optimizations["context_distill_metrics"] = {"status": "skipped", "reason": "no eligible context", "tokens_saved": 0}
-        optimizations["triad_state"] = "no_opportunity"
-        optimizations["triad_mode"] = "passthrough"
-        optimizations["triad_reason"] = "context distill had no safe token reduction"
+        if not any(bool(optimizations.get(key)) for key in ("response_cache", "semantic_reuse", "prefix_cache", "provider_cache_signals", "output_bound", "tool_result_cache", "gateway_slo_scheduler")):
+            optimizations["triad_state"] = "no_opportunity"
+            optimizations["triad_mode"] = "passthrough"
+            optimizations["triad_reason"] = "context distill had no safe token reduction"
         return messages
     optimizations["context_distill_metrics"] = {
         "status": "optimized",
