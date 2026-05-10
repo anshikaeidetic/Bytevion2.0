@@ -1284,12 +1284,12 @@ async def stop_engine_profile(session: AsyncSession, slug: str, org_id: int | No
 
 
 async def active_provider_fallback_status(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
-    profiles = await list_engine_profiles(session, org_id=org_id)
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id; profiles = await list_engine_profiles(session, org_id=org_id)
     ready_active = next(
         (profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]),
         None,
     )
-    if ready_active is None and org_id is not None and await ensure_provider_fallback_from_enabled_alias(session, int(org_id)):
+    if ready_active is None and await ensure_provider_fallback_from_enabled_alias(session, selected_org_id):
         profiles = await list_engine_profiles(session, org_id=org_id)
         ready_active = next((profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]), None)
     active = ready_active or next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
