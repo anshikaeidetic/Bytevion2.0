@@ -215,6 +215,12 @@ function Start-ImageBuild {
   }
 }
 
+function Test-StackExists {
+  param([string]$Name)
+  & aws cloudformation describe-stacks --stack-name $Name --region $Region --query "Stacks[0].StackName" --output text 2>$null | Out-Null
+  return $LASTEXITCODE -eq 0
+}
+
 if (-not $Region) {
   $Region = (& aws configure get region).Trim()
   if (-not $Region) {
@@ -262,43 +268,83 @@ if ($subnets.Count -lt 2) {
 }
 $subnetCsv = ($subnets | Select-Object -First 3) -join ","
 
-$dbPassword = New-Token 32
-$byteSecret = New-Token 64
-$templatePath = Join-Path $root "deploy\aws\cloudformation.yml"
+$templatePath = (Resolve-Path (Join-Path $root "deploy\aws\cloudformation.yml")).Path
+$stackExists = Test-StackExists $StackName
 
-$parameterOverrides = @(
-  "ProjectName=$ProjectName",
-  "VpcId=$vpcId",
-  "SubnetIds=$subnetCsv",
-  "ApiImageUri=$apiRepositoryUri`:$imageTag",
-  "WebImageUri=$webRepositoryUri`:$imageTag",
-  "DatabasePassword=$dbPassword",
-  "ByteSecret=$byteSecret",
-  "DesiredCount=$DesiredCount"
-)
-if ($CertificateArn) {
-  $parameterOverrides += "CertificateArn=$CertificateArn"
-}
-if ($CustomDomainName) {
-  $parameterOverrides += "CustomDomainName=$CustomDomainName"
-}
-
-$deployArgs = @(
-  "cloudformation",
-  "deploy",
-  "--region",
-  $Region,
-  "--stack-name",
-  $StackName,
-  "--template-file",
-  $templatePath,
-  "--capabilities",
-  "CAPABILITY_NAMED_IAM",
-  "--parameter-overrides"
-) + $parameterOverrides
-& aws @deployArgs | Out-Host
-if ($LASTEXITCODE -ne 0) {
-  throw "BYTE_AWS_STACK_DEPLOY_FAILED"
+if ($stackExists) {
+  $existingParameters = Invoke-Json @("cloudformation", "describe-stacks", "--stack-name", $StackName, "--region", $Region, "--query", "Stacks[0].Parameters")
+  $existingParameterKeys = @($existingParameters | ForEach-Object { $_.ParameterKey })
+  $stackParameters = @(
+    "ParameterKey=ProjectName,ParameterValue=$ProjectName",
+    "ParameterKey=VpcId,ParameterValue=$vpcId",
+    "ParameterKey=SubnetIds,ParameterValue=$subnetCsv",
+    "ParameterKey=ApiImageUri,ParameterValue=$apiRepositoryUri`:$imageTag",
+    "ParameterKey=WebImageUri,ParameterValue=$webRepositoryUri`:$imageTag",
+    "ParameterKey=DatabaseName,UsePreviousValue=true",
+    "ParameterKey=DatabaseUsername,UsePreviousValue=true",
+    "ParameterKey=DatabasePassword,UsePreviousValue=true",
+    "ParameterKey=ByteSecret,UsePreviousValue=true",
+    "ParameterKey=DesiredCount,ParameterValue=$DesiredCount"
+  )
+  if ($CertificateArn) {
+    $stackParameters += "ParameterKey=CertificateArn,ParameterValue=$CertificateArn"
+  } elseif ($existingParameterKeys -contains "CertificateArn") {
+    $stackParameters += "ParameterKey=CertificateArn,UsePreviousValue=true"
+  }
+  if ($CustomDomainName) {
+    $stackParameters += "ParameterKey=CustomDomainName,ParameterValue=$CustomDomainName"
+  } elseif ($existingParameterKeys -contains "CustomDomainName") {
+    $stackParameters += "ParameterKey=CustomDomainName,UsePreviousValue=true"
+  }
+  $updateOutput = & aws cloudformation update-stack --region $Region --stack-name $StackName --template-body "file://$templatePath" --capabilities CAPABILITY_NAMED_IAM --parameters @stackParameters 2>&1
+  $updateExitCode = $LASTEXITCODE
+  $updateOutput | Out-Host
+  if ($updateExitCode -ne 0) {
+    if (($updateOutput -join "`n") -notmatch "No updates are to be performed") {
+      throw "BYTE_AWS_STACK_DEPLOY_FAILED"
+    }
+  } else {
+    & aws cloudformation wait stack-update-complete --stack-name $StackName --region $Region
+    if ($LASTEXITCODE -ne 0) {
+      throw "BYTE_AWS_STACK_DEPLOY_FAILED"
+    }
+  }
+} else {
+  $dbPassword = New-Token 32
+  $byteSecret = New-Token 64
+  $parameterOverrides = @(
+    "ProjectName=$ProjectName",
+    "VpcId=$vpcId",
+    "SubnetIds=$subnetCsv",
+    "ApiImageUri=$apiRepositoryUri`:$imageTag",
+    "WebImageUri=$webRepositoryUri`:$imageTag",
+    "DatabasePassword=$dbPassword",
+    "ByteSecret=$byteSecret",
+    "DesiredCount=$DesiredCount"
+  )
+  if ($CertificateArn) {
+    $parameterOverrides += "CertificateArn=$CertificateArn"
+  }
+  if ($CustomDomainName) {
+    $parameterOverrides += "CustomDomainName=$CustomDomainName"
+  }
+  $deployArgs = @(
+    "cloudformation",
+    "deploy",
+    "--region",
+    $Region,
+    "--stack-name",
+    $StackName,
+    "--template-file",
+    $templatePath,
+    "--capabilities",
+    "CAPABILITY_NAMED_IAM",
+    "--parameter-overrides"
+  ) + $parameterOverrides
+  & aws @deployArgs | Out-Host
+  if ($LASTEXITCODE -ne 0) {
+    throw "BYTE_AWS_STACK_DEPLOY_FAILED"
+  }
 }
 
 $outputs = Invoke-Json @("cloudformation", "describe-stacks", "--stack-name", $StackName, "--region", $Region, "--query", "Stacks[0].Outputs")
