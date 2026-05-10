@@ -444,6 +444,9 @@ def _safe_visible_ref(value: str | None) -> str:
 def _request_summary(row: ByteRequest) -> dict[str, Any]:
     raw_cost = row.raw_cost_usd or row.cost_usd
     byte_cost = row.byte_cost_usd or row.cost_usd
+    decision_trace = _json_dict(getattr(row, "decision_trace_json", "{}"))
+    quality_fallback = decision_trace.get("quality_fallback") if isinstance(decision_trace, dict) else {}
+    quality_fallback = quality_fallback if isinstance(quality_fallback, dict) else {}
     return {
         "id": row.id,
         "received_at": serialize_dt(row.created_at),
@@ -604,7 +607,9 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "output_contract_tokens_saved": getattr(row, "output_contract_tokens_saved", 0),
         "verifier_receipt_status": getattr(row, "verifier_receipt_status", ""),
         "verifier_receipt_count": getattr(row, "verifier_receipt_count", 0),
-        "decision_trace": _json_dict(getattr(row, "decision_trace_json", "{}")),
+        "quality_fallback_state": str(quality_fallback.get("state") or ""),
+        "quality_fallback_reason": str(quality_fallback.get("reason") or ""),
+        "decision_trace": decision_trace,
         "pricing_status": row.pricing_status,
         "usage_source": row.usage_source,
         "price_snapshot_id": row.price_snapshot_id or None,
@@ -967,6 +972,7 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     output_bound_won = lambda row: bool(getattr(row, "triad_win", False)) and str(getattr(row, "triad_mode", "") or "") == "output_bound"
     runtime_evidence_seen = lambda row: int(getattr(row, "cached_input_tokens", 0) or getattr(row, "provider_cached_tokens", 0) or 0) > 0 or str(getattr(row, "native_outcome_status", "") or "") in {"planned", "measured"}
     routing_seen = lambda row: bool(getattr(row, "router_profile", "") or "") or float(getattr(row, "cascade_savings_usd", 0.0) or 0.0) > 0
+    quality_fallback_used = lambda row: isinstance(_json_dict(getattr(row, "decision_trace_json", "{}")).get("quality_fallback"), dict) and _json_dict(getattr(row, "decision_trace_json", "{}")).get("quality_fallback", {}).get("state") == "used"
     rag_budget_used = lambda row: str(getattr(row, "rag_budget_status", "") or "") in {"optimized", "guarded"} and int(getattr(row, "retrieval_tokens_saved", 0) or 0) > 0
     tool_gate_used = lambda row: str(getattr(row, "tool_contract_status", "") or "") == "optimized" and int(getattr(row, "schema_tokens_avoided", 0) or 0) > 0
     repair_used = lambda row: int(getattr(row, "repair_attempts", 0) or 0) > 0
@@ -1340,7 +1346,7 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             "provider_cached_tokens": sum(max(0, int(row.provider_cached_tokens or row.cached_input_tokens or 0)) for row in rows),
         },
         "auto_pair": {"ready": bool(pair.get("ready")), "error_code": pair.get("error_code") or "", "model_count": pair.get("model_count") or 0},
-        "summary": {
+            "summary": {
             "active_layers": sum(1 for card in cards if card["status"] == "active"),
             "ready_layers": sum(1 for card in cards if card["status"] in {"active", "ready", "measured", "prepared", "preserved", "provider_not_reported", "no-opportunity", "needs-calibration"}),
             "needs_setup": sum(1 for card in cards if card["status"] == "needs_setup"),
@@ -1348,6 +1354,7 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             "triad_wins": sum(1 for row in rows if bool(getattr(row, "triad_win", False))),
             "triad_no_opportunity": sum(1 for row in rows if str(getattr(row, "triad_state", "") or "") == "no_opportunity"),
             "triad_fallbacks": sum(1 for row in rows if str(getattr(row, "triad_state", "") or "") == "fallback"),
+            "quality_fallbacks": sum(1 for row in rows if quality_fallback_used(row)),
             "triad_tokens_saved": sum(max(0, int(getattr(row, "actual_tokens_saved", 0) or 0)) for row in rows if bool(getattr(row, "triad_win", False))),
             "triad_cost_saved_usd": round(sum(max(0.0, -float(getattr(row, "actual_cost_delta_usd", 0.0) or 0.0)) for row in rows if bool(getattr(row, "triad_win", False))), 8),
             "triad_latency_saved_ms": sum(max(0, -int(getattr(row, "actual_latency_delta_ms", 0) or 0)) for row in rows if bool(getattr(row, "triad_win", False))),

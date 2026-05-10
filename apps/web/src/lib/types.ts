@@ -206,6 +206,8 @@ export interface RequestSummary {
   output_contract_tokens_saved?: number;
   verifier_receipt_status?: string;
   verifier_receipt_count?: number;
+  quality_fallback_state?: string;
+  quality_fallback_reason?: string;
   decision_trace?: JsonRecord;
   ttft_ms?: number;
   total_latency_ms?: number;

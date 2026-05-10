@@ -124,8 +124,8 @@ def optimization_setup_fields() -> dict[str, list[str]]:
 def optimization_activation_conditions() -> dict[str, str]:
     return {
         "verified_reuse": "Skips the provider only for verified exact or safe semantic cache hits.",
-        "context_distill": "Requires long separable context, preserved constraints, token reduction, and verification.",
-        "rag_budget_controller": "Requires retrieval chunks or workspace context attached to request metadata.",
+        "context_distill": "Requires long separable context; Byte Local Splitter and prompt-module compaction must preserve constraints.",
+        "rag_budget_controller": "Requires retrieval chunks or workspace context; Byte uses one-pass evidence budgeting before generation.",
         "tool_contract_gate": "Requires more than six tools and automatic tool choice.",
         "output_bound": "Counts token savings only when max output was actually shaped downward.",
         "repair_not_retry": "Runs only for one deterministic repair opportunity before output is committed.",
@@ -141,7 +141,7 @@ def optimization_activation_conditions() -> dict[str, str]:
         "adaptive_calibration": "Learns only from measured outcomes and disables regressions.",
         "capability_route_planner": "Observes model capability and routes only when allowed.",
         "output_contract_compiler": "Compiles concise contracts while preserving full artifacts.",
-        "reasoning_budget_gate": "Calibration-only until Direct-vs-Byte evidence exists.",
-        "claim_level_cascade": "Needs multiple enabled priced aliases and claim-level proof.",
-        "prediction_prepared_tokens": "Counts savings only if the provider reports accepted prediction tokens.",
+        "reasoning_budget_gate": "Uses Byte Step Policy and Direct-vs-Byte evidence before tightening reasoning budgets.",
+        "claim_level_cascade": "Needs multiple enabled priced aliases, claim-level proof, and accuracy-aware fallback.",
+        "prediction_prepared_tokens": "Counts savings only if the provider reports accepted prediction tokens; Byte can still prepare code deltas.",
     }

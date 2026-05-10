@@ -10,6 +10,7 @@ import byte_api.services as services
 from byte_api.app import create_app
 from byte_api.native_adapters import ByteNativeDelta, ByteNativeResult
 from byte_api.schemas import ChatRequest
+from byte_api.single_model_governor import compile_prompt_module
 
 
 CANONICAL_CARDS = {
@@ -35,6 +36,50 @@ CANONICAL_CARDS = {
     "claim_level_cascade",
     "prediction_prepared_tokens",
 }
+
+
+def test_prompt_module_applies_byte_local_splitter_and_adaptive_shots() -> None:
+    examples = "\n\n".join(
+        [
+            f"Example {index}: invoice price calculation\nInput: item price {index}\nOutput: total keeps price"
+            if index in {2, 7}
+            else f"Example {index}: unrelated calendar wording\nInput: schedule note {index}\nOutput: short note"
+            for index in range(12)
+        ]
+    )
+    noisy_code = "\n".join(
+        [
+            "import decimal",
+            "def calculate_total(items):",
+            "    total = decimal.Decimal('0')",
+            *[f"    # unrelated generated context line {index}" for index in range(240)],
+            "    for item in items:",
+            "        total += decimal.Decimal(str(item['price']))",
+            "    return total",
+            "FAILED tests/test_invoice.py::test_total KeyError: price",
+        ]
+    )
+    text = f"{examples}\n\nTask: Fix invoice price handling without changing calculate_total.\n\n{noisy_code}"
+    result = compile_prompt_module(
+        [{"role": "user", "content": text}],
+        adapter_profile="byte_compatible",
+        model_ref="gpt-5-mini",
+        metadata={
+            "preset": "max_savings",
+            "context_kind": "code",
+            "intent_class": "code_edit",
+            "query_text": "Fix invoice price handling without changing calculate_total.",
+        },
+    )
+    metrics = result.metrics
+    compiled = result.messages[0]["content"]
+    assert metrics["tokens_saved"] > 0
+    assert metrics["local_splitter_status"] == "optimized"
+    assert metrics["adaptive_shots_status"] == "optimized"
+    assert metrics["adaptive_shots_after"] < metrics["adaptive_shots_before"]
+    assert "calculate_total" in compiled
+    assert "invoice price" in compiled
+    assert "unrelated generated context line 120" not in compiled
 
 
 def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, Any]]:
@@ -403,6 +448,49 @@ def test_output_contract_preserves_complete_code_generation_requests(monkeypatch
         assert repeated_metrics["provider_call_skipped"] is False
         assert repeated_metrics["semantic_risk_state"] == "protected"
         assert metrics["dominance_status"] in {"partial", "neutral", "dominant", "regressed"}
+
+
+def test_no_opportunity_same_model_path_does_not_add_prompt_cost(monkeypatch: Any) -> None:
+    captured: dict[str, Any] = {}
+
+    async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        messages = payload.get("messages") or []
+        captured["messages"] = messages
+        prompt_tokens = max(1, sum(services.approx_tokens(str(item.get("content") or "")) for item in messages))
+        return ByteNativeResult(
+            content='{"status":"ok","next_steps":["ship"]}',
+            usage={"prompt_tokens": prompt_tokens, "completion_tokens": 6},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", counted_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-noop-cost-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        key = client.post("/api/v1/keys", headers=headers, json={"name": "noop-cost"}).json()["key"]
+        prompt = "Return JSON with status and next_steps for this short release check."
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": alias_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+                "optimization_overrides": {"preset": "max_savings", "cache_mode": "hybrid"},
+            },
+        )
+        assert response.status_code == 200
+        request_id = response.json()["id"].removeprefix("byte-")
+        detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
+        sent_text = "\n".join(str(item.get("content") or "") for item in captured["messages"])
+        direct_prompt_tokens = services.approx_tokens(prompt)
+        assert "Byte output contract" not in sent_text
+        assert detail["tokens_in"] == direct_prompt_tokens
+        assert detail["raw_cost_usd"] == detail["byte_cost_usd"]
+        assert detail["savings_usd"] == 0
+        assert detail["byte_added_tokens"] == 0
+        assert detail["savings_ledger_state"] in {"measured", "no_opportunity"}
 
 
 def test_retired_dictionary_compression_cannot_activate(monkeypatch: Any) -> None:

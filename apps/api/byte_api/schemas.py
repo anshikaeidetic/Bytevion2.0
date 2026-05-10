@@ -384,6 +384,8 @@ class RequestOut(BaseModel):
     output_contract_tokens_saved: int = 0
     verifier_receipt_status: str = ""
     verifier_receipt_count: int = 0
+    quality_fallback_state: str = ""
+    quality_fallback_reason: str = ""
     decision_trace: dict[str, Any] = Field(default_factory=dict)
     error_code: str
     created_at: str

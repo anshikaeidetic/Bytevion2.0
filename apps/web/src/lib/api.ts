@@ -172,6 +172,8 @@ function normalizeRequestList(payload: unknown): RequestListResponse {
       output_contract_tokens_saved: Number(row.output_contract_tokens_saved ?? 0),
       verifier_receipt_status: typeof row.verifier_receipt_status === "string" ? row.verifier_receipt_status : undefined,
       verifier_receipt_count: Number(row.verifier_receipt_count ?? 0),
+      quality_fallback_state: typeof row.quality_fallback_state === "string" ? row.quality_fallback_state : undefined,
+      quality_fallback_reason: typeof row.quality_fallback_reason === "string" ? row.quality_fallback_reason : undefined,
       decision_trace: row.decision_trace && typeof row.decision_trace === "object" && !Array.isArray(row.decision_trace) ? row.decision_trace as JsonRecord : undefined,
       ttft_ms: Number(row.ttft_ms ?? 0),
       total_latency_ms: Number(row.total_latency_ms ?? row.latency_ms ?? 0),

@@ -380,7 +380,7 @@ const OPTIMIZATION_PRESETS = [
   {
     key: "balanced",
     title: "Balanced",
-    body: "Reuse, distill, gates, SLO, ledger.",
+    body: "Policy routing, local splitter, guarded reuse.",
     payload: {
       default_mode: "balanced",
       cache_mode: "hybrid",
@@ -410,7 +410,7 @@ const OPTIMIZATION_PRESETS = [
   {
     key: "max_savings",
     title: "Max Savings",
-    body: "All modes on; evidence gates claims.",
+    body: "Aggressive Byte methods with TTCA fallback.",
     payload: {
       default_mode: "max_savings",
       cache_mode: "hybrid",
@@ -440,7 +440,7 @@ const OPTIMIZATION_PRESETS = [
   {
     key: "lowest_latency",
     title: "Lowest Latency",
-    body: "Provider-skip reuse and SLO first.",
+    body: "Fast route, cache, and output budgets first.",
     payload: {
       default_mode: "lowest_latency",
       cache_mode: "hybrid",
@@ -470,7 +470,7 @@ const OPTIMIZATION_PRESETS = [
   {
     key: "reliability_first",
     title: "Reliability First",
-    body: "Reuse active; shaping waits.",
+    body: "Accuracy guard first, shaping conservative.",
     payload: {
       default_mode: "reliability_first",
       cache_mode: "normal",

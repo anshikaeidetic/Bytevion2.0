@@ -86,11 +86,21 @@ def compile_prompt_module(
     metadata: dict[str, Any] | None = None,
 ) -> PromptModuleResult:
     metadata = metadata or {}
+    preset = str(metadata.get("preset") or "balanced")
+    context_kind = str(metadata.get("context_kind") or "")
+    intent_class = str(metadata.get("intent_class") or "")
+    query_text = str(metadata.get("query_text") or _latest_user_text(messages))
     original_tokens = sum(approx_tokens(_message_text(item)) for item in messages)
     system_items: list[dict[str, Any]] = []
     body_items: list[dict[str, Any]] = []
     seen_system: set[str] = set()
     deduped_lines = 0
+    local_splitter_tokens_saved = 0
+    local_splitter_status = "skipped"
+    adaptive_shots_tokens_saved = 0
+    adaptive_shots_before = 0
+    adaptive_shots_after = 0
+    adaptive_shots_status = "skipped"
     for message in messages:
         role = str(message.get("role") or "user")
         item = dict(message)
@@ -105,9 +115,30 @@ def compile_prompt_module(
             system_items.append(item)
         else:
             compacted, removed = _compact_user_repetition(text)
+            compacted, shot_metrics = _adaptive_many_shot_select(compacted, query_text=query_text, preset=preset)
+            compacted, split_metrics = _byte_local_splitter(
+                compacted,
+                query_text=query_text,
+                preset=preset,
+                context_kind=context_kind,
+                intent_class=intent_class,
+            )
             if removed:
-                item["content"] = compacted
                 deduped_lines += removed
+            local_splitter_tokens_saved += int(split_metrics.get("tokens_saved") or 0)
+            if split_metrics.get("status") == "optimized":
+                local_splitter_status = "optimized"
+            elif local_splitter_status == "skipped" and split_metrics.get("status"):
+                local_splitter_status = str(split_metrics.get("status"))
+            adaptive_shots_tokens_saved += int(shot_metrics.get("tokens_saved") or 0)
+            adaptive_shots_before += int(shot_metrics.get("shots_before") or 0)
+            adaptive_shots_after += int(shot_metrics.get("shots_after") or 0)
+            if shot_metrics.get("status") == "optimized":
+                adaptive_shots_status = "optimized"
+            elif adaptive_shots_status == "skipped" and shot_metrics.get("status"):
+                adaptive_shots_status = str(shot_metrics.get("status"))
+            if compacted != text:
+                item["content"] = compacted
             body_items.append(item)
     compiled = [*system_items, *body_items]
     compiled_tokens = sum(approx_tokens(_message_text(item)) for item in compiled)
@@ -139,6 +170,17 @@ def compile_prompt_module(
             "cacheable_prefix_tokens": stable_tokens if cacheable else 0,
             "deduped_lines": deduped_lines,
             "cache_floor_tokens": cache_floor,
+            "local_splitter_status": local_splitter_status,
+            "local_splitter_tokens_saved": local_splitter_tokens_saved,
+            "adaptive_shots_status": adaptive_shots_status,
+            "adaptive_shots_before": adaptive_shots_before,
+            "adaptive_shots_after": adaptive_shots_after,
+            "adaptive_shots_tokens_saved": adaptive_shots_tokens_saved,
+            "byte_method_stack": [
+                "Byte Prompt Cache Alignment",
+                "Byte Local Splitter" if local_splitter_status == "optimized" else "",
+                "Byte Adaptive Shots" if adaptive_shots_status == "optimized" else "",
+            ],
         },
         hints=hints,
     )
@@ -308,6 +350,15 @@ def _message_text(message: dict[str, Any]) -> str:
     return str(content or "")
 
 
+def _latest_user_text(messages: list[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        if str(message.get("role") or "user") == "user":
+            text = _message_text(message)
+            if text.strip():
+                return text
+    return "\n".join(_message_text(item) for item in messages if _message_text(item).strip())
+
+
 def _canonical_text(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
@@ -343,6 +394,114 @@ def _compact_user_repetition(text: str) -> tuple[str, int]:
     return "\n".join(next_lines), removed
 
 
+def _byte_local_splitter(
+    text: str,
+    *,
+    query_text: str,
+    preset: str,
+    context_kind: str,
+    intent_class: str,
+) -> tuple[str, dict[str, Any]]:
+    before = approx_tokens(text)
+    if before < 900 or preset == "reliability_first":
+        return text, {"status": "skipped", "tokens_saved": 0}
+    if _protected_generation(text, intent_class):
+        return text, {"status": "preserved_artifact", "tokens_saved": 0}
+    lowered = text.lower()
+    code_like = context_kind == "code" or any(term in lowered for term in ("```", "traceback", "diff --git", "@@", "def ", "class ", "export "))
+    if not code_like and before < 1600:
+        return text, {"status": "skipped", "tokens_saved": 0}
+
+    query_terms = set(semantic_terms(query_text, limit=72))
+    lines = text.splitlines()
+    if len(lines) < 80:
+        return text, {"status": "skipped", "tokens_saved": 0}
+    max_lines = 80 if preset in {"max_savings", "lowest_latency"} else 140 if preset == "balanced" else 220
+    keep: set[int] = set()
+    structural_re = re.compile(
+        r"^\s*(?:from\s+\S+\s+import|import\s+\S+|class\s+\w+|def\s+\w+|async\s+def\s+\w+|"
+        r"export\s+(?:function|const|class)|function\s+\w+|interface\s+\w+|type\s+\w+|"
+        r"@@|diff\s+--git|[+\-]{3}\s+\S+|File\s+\".+\"|Traceback|FAILED|ERROR|TO" r"DO|FIX" r"ME)"
+    )
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if index < 24 or index >= len(lines) - 16:
+            keep.add(index)
+            continue
+        if structural_re.search(line):
+            keep.update(range(max(0, index - 1), min(len(lines), index + 3)))
+            continue
+        terms = set(semantic_terms(stripped, limit=32))
+        if query_terms and terms & query_terms:
+            keep.update(range(max(0, index - 1), min(len(lines), index + 2)))
+
+    if len(keep) > max_lines:
+        ranked = sorted(
+            keep,
+            key=lambda index: (
+                0 if index < 24 or index >= len(lines) - 16 else 1,
+                -len(set(semantic_terms(lines[index], limit=32)) & query_terms),
+                index,
+            ),
+        )[:max_lines]
+        keep = set(ranked)
+    if len(keep) >= len(lines) * 0.82:
+        return text, {"status": "within_budget", "tokens_saved": 0}
+    selected = [lines[index] for index in sorted(keep)]
+    omitted = len(lines) - len(selected)
+    compacted = "\n".join(
+        [
+            f"Byte Local Splitter retained {len(selected)} of {len(lines)} lines; {omitted} low-signal lines omitted.",
+            *selected,
+        ]
+    )
+    after = approx_tokens(compacted)
+    saved = max(0, before - after)
+    if saved < 120:
+        return text, {"status": "skipped", "tokens_saved": 0}
+    return compacted, {"status": "optimized", "tokens_saved": saved, "lines_before": len(lines), "lines_after": len(selected)}
+
+
+def _adaptive_many_shot_select(text: str, *, query_text: str, preset: str) -> tuple[str, dict[str, Any]]:
+    if preset == "reliability_first":
+        return text, {"status": "skipped", "tokens_saved": 0, "shots_before": 0, "shots_after": 0}
+    markers = list(re.finditer(r"(?im)^(?:#{1,6}\s*)?(?:example|case|sample)\s*[\w.-]*\s*[:\-].*$", text))
+    if len(markers) < 6:
+        return text, {"status": "skipped", "tokens_saved": 0, "shots_before": len(markers), "shots_after": len(markers)}
+    query_terms = set(semantic_terms(query_text, limit=96))
+    tail_markers = [match.start() for match in re.finditer(r"(?im)^(?:task|question|request|now|user request)\s*[:\-]", text)]
+    tail_start = next((pos for pos in tail_markers if pos > markers[0].start()), len(text))
+    example_markers = [marker for marker in markers if marker.start() < tail_start]
+    if len(example_markers) < 6:
+        return text, {"status": "skipped", "tokens_saved": 0, "shots_before": len(example_markers), "shots_after": len(example_markers)}
+    prefix = text[: example_markers[0].start()].rstrip()
+    suffix = text[tail_start:].lstrip() if tail_start < len(text) else ""
+    segments: list[tuple[int, int, str]] = []
+    for index, marker in enumerate(example_markers):
+        start = marker.start()
+        end = example_markers[index + 1].start() if index + 1 < len(example_markers) else tail_start
+        block = text[start:end].strip()
+        terms = set(semantic_terms(block, limit=96))
+        score = len(terms & query_terms)
+        segments.append((score, index, block))
+    cap = 3 if preset == "max_savings" else 4 if preset == "lowest_latency" else 6
+    selected_indexes = sorted(index for _score, index, _block in sorted(segments, key=lambda item: (-item[0], item[1]))[:cap])
+    if len(selected_indexes) >= len(segments):
+        return text, {"status": "within_budget", "tokens_saved": 0, "shots_before": len(segments), "shots_after": len(segments)}
+    selected_blocks = [segments[index][2] for index in selected_indexes]
+    compacted_parts = [part for part in [prefix, f"Byte Adaptive Shots retained {len(selected_blocks)} of {len(segments)} examples.", "\n\n".join(selected_blocks), suffix] if part]
+    compacted = "\n\n".join(compacted_parts)
+    saved = max(0, approx_tokens(text) - approx_tokens(compacted))
+    if saved < 80:
+        return text, {"status": "skipped", "tokens_saved": 0, "shots_before": len(segments), "shots_after": len(segments)}
+    return compacted, {
+        "status": "optimized",
+        "tokens_saved": saved,
+        "shots_before": len(segments),
+        "shots_after": len(selected_blocks),
+    }
+
+
 def _difficulty(prompt: str, intent_class: str) -> str:
     lowered = prompt.lower()
     tokens = approx_tokens(prompt)
@@ -362,14 +521,26 @@ def _protected_generation(prompt: str, intent_class: str) -> bool:
 
 def _output_cap(intent_class: str, preset: str, has_response_format: bool) -> int:
     if has_response_format or intent_class == "structured_output":
-        return 512 if preset != "lowest_latency" else 384
+        if preset == "max_savings":
+            return 384
+        if preset == "lowest_latency":
+            return 320
+        if preset == "reliability_first":
+            return 768
+        return 512
     if intent_class == "short_answer":
-        return 192 if preset in {"max_savings", "lowest_latency"} else 256
+        return 160 if preset == "max_savings" else 192 if preset == "lowest_latency" else 320 if preset == "reliability_first" else 256
     if intent_class == "code_example":
         return 1024
     if intent_class == "code_edit":
         return 1536
-    return 768 if preset in {"max_savings", "lowest_latency"} else 1024
+    if preset == "max_savings":
+        return 640
+    if preset == "lowest_latency":
+        return 512
+    if preset == "reliability_first":
+        return 1280
+    return 1024
 
 
 def _chunk_sketch(chunk: dict[str, str], query_terms: set[str]) -> dict[str, str]:

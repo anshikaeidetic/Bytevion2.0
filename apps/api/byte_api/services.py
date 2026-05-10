@@ -152,6 +152,7 @@ _compressor_adapter = ByteModelAdapter()
 AUTO_ROUTER_SELECTOR = "byte-router/auto"
 AUTO_ROUTER_PROFILE = "auto"
 AUTO_ROUTER_THRESHOLD = 0.56
+COST_FIRST_PRESETS = {"max_savings", "lowest_latency"}
 WORK_GRAPH_MAX_CLAIMS = 96
 WORK_GRAPH_REUSE_STATES = {"verified", "passed"}
 _SLO_LOCK = asyncio.Lock()
@@ -2580,21 +2581,116 @@ async def auto_pair_roles(session: AsyncSession, org_id: int) -> dict[int, str]:
     return roles
 
 
-async def decide_auto_route(session: AsyncSession, org_id: int, prompt: str, surface: str) -> Any:
+def _byte_step_policy(
+    *,
+    prompt: str,
+    preset: str,
+    savings_pct: float,
+    decision_score: float,
+    quality_fallback_available: bool,
+) -> dict[str, Any]:
+    tokens = approx_tokens(prompt)
+    lowered = prompt.lower()
+    high_precision_terms = (
+        "verbatim",
+        "exact",
+        "must not change",
+        "do not change",
+        "legal",
+        "medical",
+        "security",
+        "financial",
+        "json",
+        "schema",
+        "migration",
+        "production",
+    )
+    risk_hits = [term for term in high_precision_terms if term in lowered]
+    long_context = tokens >= 1800
+    risk_score = min(1.0, 0.16 * len(risk_hits) + (0.18 if long_context else 0.0) + (0.12 if decision_score >= 0.82 else 0.0))
+    cheap_confidence = min(1.0, savings_pct + max(0.0, 0.82 - decision_score) * 0.65 + (0.12 if quality_fallback_available else 0.0))
+    if preset == "max_savings":
+        min_confidence = 0.34 if quality_fallback_available else 0.52
+        max_risk = 0.82 if quality_fallback_available else 0.42
+    elif preset == "lowest_latency":
+        min_confidence = 0.30 if tokens <= 2200 else 0.44
+        max_risk = 0.70 if quality_fallback_available else 0.36
+    elif preset == "reliability_first":
+        min_confidence = 0.86
+        max_risk = 0.22
+    else:
+        min_confidence = 0.62 if quality_fallback_available else 0.76
+        max_risk = 0.48 if quality_fallback_available else 0.28
+    selected_policy = "efficiency" if cheap_confidence >= min_confidence and risk_score <= max_risk else "precision"
+    if preset == "balanced" and decision_score >= 0.86:
+        selected_policy = "precision"
+    return {
+        "policy": "Byte Step Policy",
+        "preset": preset,
+        "prompt_tokens": tokens,
+        "savings_pct": round(savings_pct, 5),
+        "decision_score": round(decision_score, 5),
+        "cheap_confidence": round(cheap_confidence, 5),
+        "min_confidence": round(min_confidence, 5),
+        "risk_score": round(risk_score, 5),
+        "max_risk": round(max_risk, 5),
+        "risk_terms": risk_hits[:8],
+        "quality_fallback_available": bool(quality_fallback_available),
+        "selected_policy": selected_policy,
+    }
+
+
+async def decide_auto_route(
+    session: AsyncSession,
+    org_id: int,
+    prompt: str,
+    surface: str,
+    *,
+    preset: str = "balanced",
+    quality_fallback_available: bool = True,
+    policy_trace: dict[str, Any] | None = None,
+) -> Any:
     status = await auto_pair_status(session, org_id)
     if not status.get("ready"):
         raise LookupError("BYTE_AUTO_PAIR_INCOMPLETE")
     efficiency_alias = status["efficiency_alias"].alias
     baseline_alias = status["baseline_alias"].alias
+    prompt_tokens = approx_tokens(prompt)
+    expected_output_tokens = max(16, min(2048, int(prompt_tokens * 0.65) or 16))
+    baseline_quote = await billing_quote_for_alias(session, prompt_tokens, expected_output_tokens, status["baseline_alias"])
+    efficiency_quote = await billing_quote_for_alias(session, prompt_tokens, expected_output_tokens, status["efficiency_alias"])
+    baseline_cost = float(baseline_quote["cost_usd"])
+    efficiency_cost = float(efficiency_quote["cost_usd"])
+    if efficiency_cost >= baseline_cost:
+        raise LookupError("BYTE_AUTO_PAIR_NO_SAVINGS")
+    preset_name = str(preset or "balanced")
+    savings_pct = ((baseline_cost - efficiency_cost) / baseline_cost) if baseline_cost > 0 else 0.0
+    savings_floor = 0.20 if preset_name == "max_savings" else 0.08 if preset_name == "balanced" else 0.04 if preset_name == "lowest_latency" else 0.0
+    if savings_pct < savings_floor:
+        raise LookupError("BYTE_AUTO_PAIR_SAVINGS_FLOOR")
+    threshold = 0.86 if preset_name == "balanced" else AUTO_ROUTER_THRESHOLD
     decision = make_decision(
         profile_slug=AUTO_ROUTER_PROFILE,
         router_kind="byte_matrix",
         efficient_alias=efficiency_alias,
         strong_alias=baseline_alias,
-        threshold=AUTO_ROUTER_THRESHOLD,
+        threshold=threshold,
         prompt=prompt,
         artifact_config={},
     )
+    policy = _byte_step_policy(
+        prompt=prompt,
+        preset=preset_name,
+        savings_pct=savings_pct,
+        decision_score=float(getattr(decision, "decision_score", 0.0) or 0.0),
+        quality_fallback_available=quality_fallback_available,
+    )
+    if policy_trace is not None:
+        policy_trace.update(policy)
+    if policy["selected_policy"] == "efficiency" and decision.selected_alias == baseline_alias:
+        decision = replace(decision, selected_alias=efficiency_alias, selected_lane="efficiency", threshold=1.0)
+    elif policy["selected_policy"] == "precision" and decision.selected_alias == efficiency_alias:
+        decision = replace(decision, selected_alias=baseline_alias, selected_lane="precision", threshold=0.0)
     await record_router_decision(session, decision, surface)
     return decision
 
@@ -2611,6 +2707,23 @@ async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
     if alias is None:
         raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
     return alias
+
+
+async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
+    result = await session.execute(
+        select(ByteAlias)
+        .where(ByteAlias.org_id == org_id)
+        .where(ByteAlias.enabled.is_(True))
+        .order_by(ByteAlias.id.asc())
+    )
+    priced: list[tuple[float, int, ByteAlias]] = []
+    for alias in result.scalars().all():
+        quote = await billing_quote_for_alias(session, 1, 1, alias)
+        if quote["pricing_status"] == "verified":
+            priced.append((float(quote["cost_usd"]), int(alias.id or 0), alias))
+    if priced:
+        return min(priced, key=lambda item: (item[0], item[1]))[2]
+    return await first_enabled_alias(session, org_id)
 
 
 async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
@@ -4172,8 +4285,11 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
         }
         return messages
 
-    max_chunks = max(1, min(int(metadata.get("rag_max_chunks") or 8), 16))
-    max_tokens = max(256, min(int(metadata.get("rag_token_budget") or 1600), 12000))
+    preset = str(optimizations.get("preset") or "balanced")
+    default_chunks = 4 if preset in {"max_savings", "lowest_latency"} else 8 if preset == "balanced" else 12
+    default_budget = 900 if preset == "max_savings" else 1000 if preset == "lowest_latency" else 1600 if preset == "balanced" else 2400
+    max_chunks = max(1, min(int(metadata.get("rag_max_chunks") or default_chunks), 16))
+    max_tokens = max(256, min(int(metadata.get("rag_token_budget") or default_budget), 12000))
     selected, sketch_metrics, sketch_text = build_evidence_sketch(
         chunks,
         request_prompt(request),
@@ -4537,6 +4653,12 @@ def byte_quality_gate_v2(
         return {"state": "failed_guard", "score": 0.0, "reasons": ["empty output"]}
     if finish_reason in {"length", "max_tokens", "max_output_tokens"}:
         return {"state": "review", "score": 0.45, "reasons": ["provider stopped on token limit"]}
+    response_format = request.response_format if isinstance(request.response_format, dict) else {}
+    if str(response_format.get("type") or "") == "json_object":
+        try:
+            json.loads(content)
+        except Exception:
+            return {"state": "failed_guard", "score": 0.2, "reasons": ["invalid json object"]}
     if not required_terms_preserved:
         return {"state": "failed_guard", "score": 0.35, "reasons": ["required terms or requested structure missing"]}
     score = 0.94
@@ -4944,6 +5066,7 @@ async def _apply_session_memory_context(
     body_messages = [item for item in messages if str(item.get("role") or "") != "system"]
     next_messages = list(messages)
     status = "miss"
+    explicit = {str(item) for item in optimizations.get("explicit_optimization_overrides") or []}
     if manifest:
         memory_message = {"role": "system", "content": manifest}
         if original_tokens > 1200 and len(body_messages) > 8:
@@ -4954,9 +5077,11 @@ async def _apply_session_memory_context(
                 compact_block = "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
             next_messages = [*system_messages, {**memory_message, "content": manifest + compact_block}, *body_messages[-6:]]
             status = "compacted"
-        else:
+        elif "session_memory" in explicit:
             next_messages = [*system_messages, memory_message, *body_messages]
             status = "used"
+        else:
+            status = "available_cost_guarded"
     elif original_tokens > 1600 and len(body_messages) > 10:
         older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
         compact_facts = _fact_candidates_from_text(older_text, limit=10)
@@ -4971,7 +5096,7 @@ async def _apply_session_memory_context(
     tokens_saved = max(0, original_tokens - optimized_tokens)
     optimizations["session_memory_metrics"] = {
         "status": status,
-        "facts_used": len(rows) if manifest else 0,
+        "facts_used": len(rows) if manifest and status in {"used", "compacted"} else 0,
         "tokens_saved": tokens_saved,
         "original_tokens": original_tokens,
         "optimized_tokens": optimized_tokens,
@@ -5936,6 +6061,14 @@ def _apply_prefix_cache_hints(payload: dict[str, Any], optimizations: dict[str, 
     optimizations["prefix_cache_state"] = "prepared"
 
 
+def _direct_baseline_prompt_tokens(request: ChatRequest, messages: list[dict[str, Any]]) -> int:
+    message_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    metadata = request.metadata or {}
+    retrieval_tokens = sum(approx_tokens(str(item.get("text") or "")) for item in _metadata_rag_chunks(metadata))
+    tool_tokens = approx_tokens(json.dumps(request.tools, ensure_ascii=False, sort_keys=True, default=str)) if request.tools else 0
+    return max(0, message_tokens + retrieval_tokens + tool_tokens)
+
+
 async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surface: str, org_id: int | None = None) -> tuple[Any, str, ByteAlias, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     decision = None
     requested_model = request.model
@@ -5966,15 +6099,25 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if requested_model in {"auto", AUTO_ROUTER_SELECTOR}:
         if optimizations["routing"]:
             try:
-                decision = await decide_auto_route(session, selected_org_id, request_prompt(request), surface)
+                auto_route_policy: dict[str, Any] = {}
+                decision = await decide_auto_route(
+                    session,
+                    selected_org_id,
+                    request_prompt(request),
+                    surface,
+                    preset=str(optimizations.get("preset") or "balanced"),
+                    quality_fallback_available=not bool(request.stream),
+                    policy_trace=auto_route_policy,
+                )
+                optimizations["auto_route_policy"] = auto_route_policy
                 selected_model = decision.selected_alias
                 optimizations["routing_status"] = "active"
             except LookupError as exc:
-                selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+                selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
                 optimizations["routing_status"] = "inactive"
                 optimizations["routing_reason"] = str(exc) or "BYTE_AUTO_PAIR_INCOMPLETE"
         else:
-            selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+            selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
             optimizations["routing_status"] = "inactive"
             optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
     elif is_router_selector(requested_model):
@@ -5982,11 +6125,21 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             profile_slug = parse_router_selector(requested_model)
             if profile_slug == AUTO_ROUTER_PROFILE:
                 try:
-                    decision = await decide_auto_route(session, selected_org_id, request_prompt(request), surface)
+                    auto_route_policy = {}
+                    decision = await decide_auto_route(
+                        session,
+                        selected_org_id,
+                        request_prompt(request),
+                        surface,
+                        preset=str(optimizations.get("preset") or "balanced"),
+                        quality_fallback_available=not bool(request.stream),
+                        policy_trace=auto_route_policy,
+                    )
+                    optimizations["auto_route_policy"] = auto_route_policy
                     selected_model = decision.selected_alias
                     optimizations["routing_status"] = "active"
                 except LookupError as exc:
-                    selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+                    selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
                     optimizations["routing_status"] = "inactive"
                     optimizations["routing_reason"] = str(exc) or "BYTE_AUTO_PAIR_INCOMPLETE"
             else:
@@ -5994,7 +6147,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 selected_model = decision.selected_alias
                 optimizations["routing_status"] = "active"
         else:
-            selected_model = (await first_enabled_alias(session, selected_org_id)).alias
+            selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
             optimizations["routing_status"] = "inactive"
             optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
     alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
@@ -6004,6 +6157,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
     optimizations["model_capability_profile"] = capability_profile
     request_messages = [message.model_dump() for message in request.messages]
+    optimizations["direct_baseline_prompt_tokens"] = _direct_baseline_prompt_tokens(request, request_messages)
     optimizations["response_reuse_lookup_messages"] = [dict(item) for item in request_messages]
     context_kind = str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} else "chat"))
     intent_class = _intent_class(request)
@@ -6080,7 +6234,6 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         "action_router_ms": action_router_ms,
     }
     if bool(optimizations.get("output_bound", True)):
-        original_messages = [{"role": "system", "content": _byte_output_contract_message(intent_class)}, *original_messages]
         optimizations["output_contract_state"] = "prepared"
     original_messages = _apply_context_distill(original_messages, request, optimizations, intent_class)
     original_messages = _apply_rag_budget_controller(original_messages, request, optimizations)
@@ -6197,19 +6350,36 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     )
     optimizations["code_context_optimizer_metrics"] = context_optimizer.metrics()
     original_messages = context_optimizer.messages
+    prompt_module_metadata = {
+        **dict(request.metadata or {}),
+        "preset": str(optimizations.get("preset") or "balanced"),
+        "context_kind": context_kind,
+        "intent_class": intent_class,
+        "query_text": request_prompt(request),
+    }
     prompt_module = compile_prompt_module(
         original_messages,
         adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
         model_ref=model_ref,
-        metadata=request.metadata,
+        metadata=prompt_module_metadata,
     )
     original_messages = prompt_module.messages
     optimizations["prompt_module_metrics"] = dict(prompt_module.metrics)
     optimizations["prompt_module_hints"] = dict(prompt_module.hints)
     optimizations["deterministic_prework_metrics"] = {
-        "status": "applied" if int(prompt_module.metrics.get("deduped_lines") or 0) else "observed",
+        "status": (
+            "applied"
+            if int(prompt_module.metrics.get("deduped_lines") or 0)
+            or str(prompt_module.metrics.get("local_splitter_status") or "") == "optimized"
+            or str(prompt_module.metrics.get("adaptive_shots_status") or "") == "optimized"
+            else "observed"
+        ),
         "tokens_saved": int(prompt_module.metrics.get("tokens_saved") or 0),
         "deduped_lines": int(prompt_module.metrics.get("deduped_lines") or 0),
+        "local_splitter_status": str(prompt_module.metrics.get("local_splitter_status") or "skipped"),
+        "local_splitter_tokens_saved": int(prompt_module.metrics.get("local_splitter_tokens_saved") or 0),
+        "adaptive_shots_status": str(prompt_module.metrics.get("adaptive_shots_status") or "skipped"),
+        "adaptive_shots_tokens_saved": int(prompt_module.metrics.get("adaptive_shots_tokens_saved") or 0),
     }
     optimizations["single_model_governor"] = {
         "status": "active",
@@ -6608,6 +6778,95 @@ async def _complete_with_slo_scheduler(
         raise
 
 
+def _direct_payload_for_alias(request: ChatRequest, alias: ByteAlias, endpoint: ByteEndpoint) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
+        "secret_key": decrypt_text(endpoint.secret_cipher),
+        "model_ref": decrypt_text(alias.model_cipher),
+        "messages": [message.model_dump() for message in request.messages],
+        "adapter_profile": _normalize_native_adapter(endpoint.adapter_profile),
+    }
+    _append_generation_fields(payload, request)
+    return payload
+
+
+def _quality_gate_preview(
+    request: ChatRequest,
+    *,
+    content: str,
+    telemetry: dict[str, Any] | None,
+    optimizations: dict[str, Any],
+    status: str = "ok",
+) -> dict[str, Any]:
+    finish_reason = str((telemetry or {}).get("finish_reason") or "").lower()
+    verification_results = optimizations.get("pre_verification_results")
+    return byte_quality_gate_v2(
+        request=request,
+        content=content,
+        intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+        status=status,
+        finish_reason=finish_reason,
+        required_terms_preserved=_required_terms_preserved(request, content, str(optimizations.get("intent_class") or _intent_class(request))),
+        enabled=bool(optimizations.get("quality_guard", True)),
+        verification_results=verification_results if isinstance(verification_results, list) else None,
+    )
+
+
+async def _maybe_fallback_to_auto_pair_baseline(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    decision: Any,
+    selected_alias: ByteAlias,
+    content: str,
+    telemetry: dict[str, Any] | None,
+    optimizations: dict[str, Any],
+    org_id: int,
+) -> tuple[str, dict[str, Any] | None, ByteAlias, bool]:
+    if decision is None or getattr(decision, "profile_slug", "") != AUTO_ROUTER_PROFILE:
+        return content, telemetry, selected_alias, False
+    status = await auto_pair_status(session, org_id)
+    if not status.get("ready"):
+        return content, telemetry, selected_alias, False
+    baseline_alias = status["baseline_alias"]
+    if selected_alias.alias == baseline_alias.alias:
+        return content, telemetry, selected_alias, False
+    preview = _quality_gate_preview(request, content=content, telemetry=telemetry, optimizations=optimizations)
+    if normalize_quality_gate_state(str(preview.get("state") or "")) in QUALITY_GATE_PASS_STATES:
+        optimizations["quality_fallback_state"] = "not_needed"
+        return content, telemetry, selected_alias, False
+
+    endpoint = await session.get(ByteEndpoint, int(baseline_alias.endpoint_id))
+    if endpoint is None:
+        optimizations["quality_fallback_state"] = "baseline_missing"
+        return content, telemetry, selected_alias, False
+
+    first_tokens_in = usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in")
+    first_tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out")
+    if not first_tokens_in:
+        first_tokens_in = sum(approx_tokens(_message_text_for_core(item)) for item in request.messages)
+    if not first_tokens_out:
+        first_tokens_out = approx_tokens(content)
+    first_quote = await billing_quote_for_alias(session, int(first_tokens_in or 0), int(first_tokens_out or 0), selected_alias)
+    baseline_started = time.perf_counter()
+    result = await native_complete(_direct_payload_for_alias(request, baseline_alias, endpoint), get_settings().request_timeout_seconds)
+    next_telemetry = dict(result.usage)
+    if result.finish_reason:
+        next_telemetry["finish_reason"] = result.finish_reason
+    next_telemetry["byte_extra_cost_usd"] = float(first_quote["cost_usd"])
+    next_telemetry["byte_extra_tokens_in"] = int(first_tokens_in or 0)
+    next_telemetry["byte_extra_tokens_out"] = int(first_tokens_out or 0)
+    optimizations["quality_fallback_state"] = "used"
+    optimizations["quality_fallback_reason"] = str(preview.get("state") or "quality_guard")
+    optimizations["quality_fallback_ms"] = int((time.perf_counter() - baseline_started) * 1000)
+    optimizations["routing_status"] = "quality_fallback"
+    optimizations["decision_reason"] = "efficient route failed quality guard; direct baseline used"
+    optimizations["triad_state"] = "fallback"
+    optimizations["triad_mode"] = "passthrough"
+    optimizations["triad_reason"] = "direct baseline preserved accuracy"
+    return result.content, next_telemetry, baseline_alias, True
+
+
 def _extract_first_json_object(text: str) -> str:
     start = text.find("{")
     end = text.rfind("}")
@@ -6889,9 +7148,18 @@ async def _record_chat_metrics(
     if provider_call_skipped:
         usage_source = "response_cache"
     cost = float(billing["cost_usd"])
+    try:
+        cost += max(0.0, float((usage or {}).get("byte_extra_cost_usd") or 0.0))
+    except (TypeError, ValueError):
+        pass
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id or alias.org_id)
-    original_tokens = max(int(compression.get("original_tokens") or 0), response_prompt_tokens, tokens_in)
+    direct_baseline_tokens = max(0, int(optimizations.get("direct_baseline_prompt_tokens") or 0))
+    original_tokens = max(direct_baseline_tokens, response_prompt_tokens)
+    if original_tokens <= 0:
+        original_tokens = max(int(compression.get("original_tokens") or 0), tokens_in)
+    if direct_baseline_tokens and tokens_in > direct_baseline_tokens:
+        optimizations["byte_added_tokens"] = max(int(optimizations.get("byte_added_tokens") or 0), tokens_in - direct_baseline_tokens)
     compressed_tokens_for_summary = int(compression.get("compressed_tokens") or tokens_in)
     prompt_tokens_saved = max(0, original_tokens - compressed_tokens_for_summary)
     dictionary_tokens_saved = max(0, int(dictionary_compression.get("tokens_saved") or 0))
@@ -7195,6 +7463,29 @@ async def _record_chat_metrics(
         "adaptive_policy": {**adaptive_policy, "version": calibration_policy_version},
         "capability": {"reason": capability_route_reason, "score": capability_score},
         "output_contract": output_contract_compiler,
+        "research_methods": {
+            "byte_step_policy": dict(optimizations.get("auto_route_policy") or {}),
+            "byte_local_splitter": {
+                "status": str(prompt_module.get("local_splitter_status") or "skipped"),
+                "tokens_saved": int(prompt_module.get("local_splitter_tokens_saved") or 0),
+            },
+            "byte_adaptive_shots": {
+                "status": str(prompt_module.get("adaptive_shots_status") or "skipped"),
+                "shots_before": int(prompt_module.get("adaptive_shots_before") or 0),
+                "shots_after": int(prompt_module.get("adaptive_shots_after") or 0),
+                "tokens_saved": int(prompt_module.get("adaptive_shots_tokens_saved") or 0),
+            },
+            "byte_ttca_guard": {
+                "quality_fallback_state": str(optimizations.get("quality_fallback_state") or ""),
+                "fallback_latency_ms": int(optimizations.get("quality_fallback_ms") or 0),
+                "accuracy_preserved": str(optimizations.get("quality_fallback_state") or "") in {"used", "not_needed"},
+            },
+        },
+        "quality_fallback": {
+            "state": str(optimizations.get("quality_fallback_state") or ""),
+            "reason": str(optimizations.get("quality_fallback_reason") or ""),
+            "latency_ms": int(optimizations.get("quality_fallback_ms") or 0),
+        },
         "slo": slo_metrics,
         "ledger": {
             "state": savings_ledger_state,
@@ -7701,6 +7992,8 @@ async def _record_chat_metrics(
         "output_contract_tokens_saved": output_contract_tokens_saved,
         "verifier_receipt_status": verifier_receipt_status,
         "verifier_receipt_count": verifier_receipt_count,
+        "quality_fallback_state": str(optimizations.get("quality_fallback_state") or ""),
+        "quality_fallback_reason": str(optimizations.get("quality_fallback_reason") or ""),
         "decision_trace": decision_trace,
         "optimization_layers": build_optimization_layers(request_metric_context),
         "layer_deltas": build_layer_deltas(request_metric_context),
@@ -7841,6 +8134,21 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
                 except Exception:
                     optimizations["verification_status"] = "error"
+            if decision is not None:
+                content, telemetry, selected_alias, quality_fallback_used = await _maybe_fallback_to_auto_pair_baseline(
+                    session,
+                    request=request,
+                    decision=decision,
+                    selected_alias=selected_alias,
+                    content=content,
+                    telemetry=telemetry,
+                    optimizations=optimizations,
+                    org_id=int(org_id or alias.org_id),
+                )
+                if quality_fallback_used:
+                    optimizations["pre_work_claims"] = []
+                    optimizations["pre_verification_results"] = []
+                    optimizations["verification_status"] = "direct_baseline"
             if selected_alias.alias == alias.alias:
                 store_started = time.perf_counter()
                 await _store_response_reuse(

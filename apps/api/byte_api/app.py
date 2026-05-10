@@ -175,6 +175,9 @@ def _json_value(raw: str, fallback: Any) -> Any:
 
 
 def request_out(item: ByteRequest) -> RequestOut:
+    decision_trace = _json_value(getattr(item, "decision_trace_json", "{}"), {})
+    quality_fallback = decision_trace.get("quality_fallback") if isinstance(decision_trace, dict) else {}
+    quality_fallback = quality_fallback if isinstance(quality_fallback, dict) else {}
     return RequestOut(
         id=item.id,
         surface=item.surface,
@@ -308,7 +311,9 @@ def request_out(item: ByteRequest) -> RequestOut:
         output_contract_tokens_saved=getattr(item, "output_contract_tokens_saved", 0),
         verifier_receipt_status=getattr(item, "verifier_receipt_status", ""),
         verifier_receipt_count=getattr(item, "verifier_receipt_count", 0),
-        decision_trace=_json_value(getattr(item, "decision_trace_json", "{}"), {}),
+        quality_fallback_state=str(quality_fallback.get("state") or ""),
+        quality_fallback_reason=str(quality_fallback.get("reason") or ""),
+        decision_trace=decision_trace,
         error_code=item.error_code,
         created_at=serialize_dt(item.created_at),
     )

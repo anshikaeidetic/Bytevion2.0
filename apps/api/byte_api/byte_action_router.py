@@ -143,6 +143,7 @@ def build_action_router_plan(
     output_contract: str,
 ) -> dict[str, Any]:
     metadata = request.metadata or {}
+    preset = str(flags.get("preset") or "balanced")
     texts = _message_texts(messages)
     prompt = "\n".join(texts)
     prompt_tokens = sum(approx_tokens(text) for text in texts)
@@ -164,8 +165,10 @@ def build_action_router_plan(
     full_generation = intent_class == "full_generation" or long_context_policy == "protected_full_generation"
     bids: list[ActionBid] = []
 
-    if bool(flags.get("context_distill")) and not full_generation and prompt_tokens >= 520:
-        bids.append(ActionBid("context_distill", 84, max(0, int(prompt_tokens * 0.32)), 18, "long separable context"))
+    distill_floor = 420 if preset == "max_savings" else 760 if preset == "balanced" else 1200
+    if bool(flags.get("context_distill")) and preset != "reliability_first" and not full_generation and prompt_tokens >= distill_floor:
+        ratio = 0.38 if preset == "max_savings" else 0.28 if preset == "balanced" else 0.2
+        bids.append(ActionBid("context_distill", 84, max(0, int(prompt_tokens * ratio)), 18, "long separable context"))
     if bool(flags.get("rag_budget_controller")) and chunks:
         chunk_tokens = sum(approx_tokens(str(chunk.get("text") or chunk.get("content") or chunk)) for chunk in chunks)
         try:
@@ -177,8 +180,9 @@ def build_action_router_plan(
     if bool(flags.get("tool_contract_gate")) and tools_before > 6 and not explicit_tool_choice:
         expected = max(0, _expected_schema_tokens(tools) - _expected_schema_tokens(tools[:6]))
         bids.append(ActionBid("tool_contract_gate", 78, expected, 8, "automatic tool list can be narrowed"))
-    if bool(flags.get("output_bound")) and structured_output and not full_generation:
-        bids.append(ActionBid("output_bound", 52, 120, 20, "bounded structured output"))
+    if bool(flags.get("output_bound")) and structured_output and not full_generation and preset != "reliability_first":
+        expected_output = 180 if preset == "max_savings" else 120 if preset == "balanced" else 80
+        bids.append(ActionBid("output_bound", 52, expected_output, 20, "bounded structured output"))
     if bool(flags.get("repair_not_retry")) and structured_output and not str(surface).endswith("stream"):
         bids.append(ActionBid("repair_not_retry", 34, 60, 35, "bounded repair candidate"))
     if bool(flags.get("reasoning_budget_gate")):
@@ -230,6 +234,7 @@ def build_action_router_plan(
         },
         "long_context_policy": long_context_policy,
         "fast_thought_state": fast_thought_state,
+        "preset": preset,
         "activated_cost_delta": {
             "projected_tokens_saved": projected_tokens,
             "projected_latency_ms": projected_latency_ms,
