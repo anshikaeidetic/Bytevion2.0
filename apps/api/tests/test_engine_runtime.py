@@ -140,6 +140,15 @@ def test_engine_status_bootstraps_authenticated_provider_alias() -> None:
         assert private_model not in status.text
         assert private_secret not in status.text
 
+        health = client.get("/api/v1/health", headers=headers)
+        assert health.status_code == 200
+        assert health.json()["engine_status"] == "ready"
+        assert health.json()["details"]["engine"]["status"] == "ready"
+        runtime = client.get("/api/v1/runtime", headers=headers)
+        assert runtime.status_code == 200
+        assert runtime.json()["engine"]["status"] == "ready"
+        assert runtime.json()["engine"]["alias"] == alias_name
+
         profiles = client.get("/api/v1/engine/profiles", headers=headers)
         assert profiles.status_code == 200
         assert any(item["alias"] == alias_name and item["ready"] for item in profiles.json())

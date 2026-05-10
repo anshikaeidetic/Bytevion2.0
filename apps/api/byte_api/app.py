@@ -14,7 +14,7 @@ from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout, ByteSandbox
 from .config import get_settings
 from .db import SessionLocal, get_session, init_db
 from .models import ByteAlias, ByteCalibrationRun, ByteClientKey, ByteCompressorProfile, ByteEndpoint, ByteEngineProfile, ByteEvaluationRun, ByteKVCacheEvent, ByteKVCachePolicy, ByteRequest, ByteRouterProfile, ByteSandboxProfile, ByteSandboxRun, ByteWorkflowRun
-from .auth import CurrentUser, require_user_or_dev
+from .auth import CurrentUser, optional_user, require_user_or_dev
 from byte_api.byte_utils import native_kv_tier
 from .product import register_product_routes
 from .schemas import (
@@ -521,16 +521,16 @@ def create_app() -> FastAPI:
     configure_security(app, settings)
 
     @app.get("/api/v1/health")
-    async def health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    async def health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
         db_status = "ready"
         try:
             await session.execute(select(ByteEndpoint).limit(1))
         except Exception:
             db_status = "unavailable"
         gateway_status = await sidecar_health()
-        engine_status_value = await engine_runtime_status(session)
-        sandbox_status_value = await sandbox_health(session)
-        kv_status_value = await kv_cache_health(session)
+        engine_status_value = await engine_runtime_status(session, org_id=getattr(current, "org_id", None))
+        sandbox_status_value = await sandbox_health(session, org_id=getattr(current, "org_id", None))
+        kv_status_value = await kv_cache_health(session, org_id=getattr(current, "org_id", None))
 
         def module_status(value: Any) -> str:
             if isinstance(value, dict):
@@ -566,12 +566,12 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/v1/runtime")
-    async def runtime(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    async def runtime(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
         return {
             "logo": ">b_",
             "icon": ">b_",
-            "engine": await engine_runtime_status(session),
-            "sandbox": await sandbox_health(session),
+            "engine": await engine_runtime_status(session, org_id=getattr(current, "org_id", None)),
+            "sandbox": await sandbox_health(session, org_id=getattr(current, "org_id", None)),
             "modules": [
                 "Byte Native Providers",
                 "Byte Native Action Set",
