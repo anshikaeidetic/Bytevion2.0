@@ -224,6 +224,45 @@ def test_max_savings_single_model_uses_response_cache_without_routing(monkeypatc
         assert detail["routing_savings_usd"] == 0
 
 
+def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch: Any) -> None:
+    async def cached_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        messages = payload.get("messages") or []
+        prompt_tokens = max(12, sum(services.approx_tokens(str(item.get("content") or "")) for item in messages if isinstance(item, dict)))
+        cached_tokens = max(1, prompt_tokens // 2)
+        return ByteNativeResult(
+            content="Byte cached input policy summary preserves accuracy and reduces repeated same-model input cost.",
+            usage={"prompt_tokens": prompt_tokens, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": cached_tokens}},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", cached_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-provider-cache-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        response = client.post(
+            "/api/v1/chat/complete",
+            headers=headers,
+            json={
+                "model": alias_name,
+                "messages": [{"role": "user", "content": "Summarize Byte cached input policy briefly."}],
+                "optimization_overrides": {"preset": "max_savings"},
+            },
+        )
+        assert response.status_code == 200
+        metrics = response.json()["byte"]["metrics"]
+        assert metrics["provider_call_skipped"] is False
+        assert metrics["cache_savings_source"] == "provider_cached_tokens"
+        assert metrics["cache_savings_usd"] > 0
+        assert metrics["single_model_savings_usd"] > 0
+        assert metrics["cache_savings_usd"] >= metrics["single_model_savings_usd"]
+        assert abs(metrics["routing_savings_usd"]) < 1e-18
+        assert metrics["byte_cost_usd"] < metrics["raw_cost_usd"]
+        detail = client.get(f"/api/v1/requests/{metrics['request_id']}", headers=headers).json()
+        assert detail["single_model_governor_status"] == "active"
+        assert detail["model_capability_profile"]["status"] == "active"
+
+
 def test_exact_response_reuse_allows_repeated_code_prompt_without_semantic_reuse(monkeypatch: Any) -> None:
     calls = 0
 
@@ -1346,6 +1385,44 @@ def test_max_savings_repairs_efficient_route_before_expensive_fallback(monkeypat
         assert second_metrics["response_cache_status"] == "hit"
         assert second_metrics["savings_pct"] == 100.0
         assert [item.get("model_ref") for item in calls] == ["private-cheap", "private-cheap"]
+
+
+def test_multi_model_route_reuses_verified_cache_across_selected_aliases(monkeypatch: Any) -> None:
+    calls: list[str] = []
+
+    async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        calls.append(str(payload.get("model_ref") or ""))
+        return ByteNativeResult(
+            content="Byte route-scoped cache answer preserves the same invoice facts and accuracy guard.",
+            usage={"prompt_tokens": 26, "completion_tokens": 12},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", counted_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        expensive = f"byte-route-expensive-{uuid4().hex[:8]}"
+        cheap = f"byte-route-cheap-{uuid4().hex[:8]}"
+        endpoint = client.post(
+            "/api/v1/endpoints",
+            headers=headers,
+            json={"label": f"endpoint-{expensive}", "endpoint_url": "https://provider.byte.test/v1", "secret_key": "secret", "adapter_profile": "byte_compatible"},
+        )
+        assert endpoint.status_code == 200
+        assert client.post("/api/v1/aliases", headers=headers, json={"endpoint_id": endpoint.json()["id"], "alias": expensive, "model_ref": "private-expensive", "input_price_per_million": 8.0, "output_price_per_million": 8.0}).status_code == 200
+        assert client.post("/api/v1/aliases", headers=headers, json={"endpoint_id": endpoint.json()["id"], "alias": cheap, "model_ref": "private-cheap", "input_price_per_million": 0.04, "output_price_per_million": 0.08}).status_code == 200
+        prompt = "Summarize the stable Byte invoice cache facts and accuracy guard for the customer support runbook."
+        first = client.post("/api/v1/chat/complete", headers=headers, json={"model": expensive, "messages": [{"role": "user", "content": prompt}], "optimization_overrides": {"preset": "manual", "routing": False, "verified_reuse": True}})
+        second = client.post("/api/v1/chat/complete", headers=headers, json={"model": expensive, "messages": [{"role": "user", "content": prompt}], "optimization_overrides": {"preset": "max_savings", "cache_mode": "hybrid"}})
+        assert first.status_code == 200
+        assert second.status_code == 200
+        metrics = second.json()["byte"]["metrics"]
+        assert calls == ["private-expensive"]
+        assert metrics["selected_alias"] == cheap
+        assert metrics["provider_call_skipped"] is True
+        assert metrics["response_cache_status"] == "hit"
+        assert metrics["semantic_risk_state"] == "safe_route_exact"
+        assert metrics["cache_savings_usd"] > 0
 
 
 def test_rag_budget_tool_gate_and_slo_metrics_are_recorded(monkeypatch: Any) -> None:

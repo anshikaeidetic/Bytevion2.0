@@ -91,65 +91,26 @@ def compile_prompt_module(
     intent_class = str(metadata.get("intent_class") or "")
     query_text = str(metadata.get("query_text") or _latest_user_text(messages))
     original_tokens = sum(approx_tokens(_message_text(item)) for item in messages)
-    system_items: list[dict[str, Any]] = []
-    body_items: list[dict[str, Any]] = []
-    seen_system: set[str] = set()
-    deduped_lines = 0
-    local_splitter_tokens_saved = 0
-    local_splitter_status = "skipped"
-    adaptive_shots_tokens_saved = 0
-    adaptive_shots_before = 0
-    adaptive_shots_after = 0
-    adaptive_shots_status = "skipped"
-    for message in messages:
-        role = str(message.get("role") or "user")
-        item = dict(message)
-        text = _message_text(item)
-        if role == "system":
-            key = _canonical_text(text)
-            if key and key in seen_system:
-                continue
-            if key:
-                seen_system.add(key)
-            item["content"] = _compact_instruction_text(text)
-            system_items.append(item)
-        else:
-            compacted, removed = _compact_user_repetition(text)
-            compacted, shot_metrics = _adaptive_many_shot_select(compacted, query_text=query_text, preset=preset)
-            compacted, split_metrics = _byte_local_splitter(
-                compacted,
-                query_text=query_text,
-                preset=preset,
-                context_kind=context_kind,
-                intent_class=intent_class,
-            )
-            if removed:
-                deduped_lines += removed
-            local_splitter_tokens_saved += int(split_metrics.get("tokens_saved") or 0)
-            if split_metrics.get("status") == "optimized":
-                local_splitter_status = "optimized"
-            elif local_splitter_status == "skipped" and split_metrics.get("status"):
-                local_splitter_status = str(split_metrics.get("status"))
-            adaptive_shots_tokens_saved += int(shot_metrics.get("tokens_saved") or 0)
-            adaptive_shots_before += int(shot_metrics.get("shots_before") or 0)
-            adaptive_shots_after += int(shot_metrics.get("shots_after") or 0)
-            if shot_metrics.get("status") == "optimized":
-                adaptive_shots_status = "optimized"
-            elif adaptive_shots_status == "skipped" and shot_metrics.get("status"):
-                adaptive_shots_status = str(shot_metrics.get("status"))
-            if compacted != text:
-                item["content"] = compacted
-            body_items.append(item)
+    compiled_items = _compile_prompt_items(messages, query_text=query_text, preset=preset, context_kind=context_kind, intent_class=intent_class)
+    system_items = list(compiled_items["system_items"])
+    body_items = list(compiled_items["body_items"])
+    body_metrics = dict(compiled_items["metrics"])
     compiled = [*system_items, *body_items]
     compiled_tokens = sum(approx_tokens(_message_text(item)) for item in compiled)
-    stable_prefix = "\n\n".join(_message_text(item) for item in system_items if _message_text(item).strip())
-    stable_tokens = approx_tokens(stable_prefix)
-    dynamic_tokens = max(0, compiled_tokens - stable_tokens)
     profile = model_capability_profile(adapter_profile, model_ref)
     cache_floor = 1024 if profile.get("supports_implicit_prefix_cache") or profile.get("supports_prompt_cache_key") or profile.get("supports_prompt_cache_control") else 0
+    stable_prefix = "\n\n".join(_message_text(item) for item in system_items if _message_text(item).strip())
+    stable_source = "system"
+    stable_tokens = approx_tokens(stable_prefix)
+    if _needs_compiled_prefix(cache_floor, stable_tokens, compiled_tokens):
+        stable_prefix = _compiled_prefix_for_cache(compiled, cache_floor)
+        stable_tokens = approx_tokens(stable_prefix)
+        stable_source = "compiled_prefix"
+    dynamic_tokens = max(0, compiled_tokens - stable_tokens)
     cache_key_seed = stable_prefix or str(metadata.get("workspace_id") or metadata.get("session_id") or model_ref)
     cacheable = stable_tokens >= cache_floor if cache_floor else False
     status = "cache_aligned" if cacheable else "aligned_below_cache_floor" if cache_floor else "compiled"
+    deduped_lines = int(body_metrics.get("deduped_lines") or 0)
     if deduped_lines or compiled_tokens < original_tokens:
         status = "deduped_cache_aligned" if cacheable else "deduped"
     hints = {
@@ -168,18 +129,26 @@ def compile_prompt_module(
             "stable_prefix_tokens": stable_tokens,
             "dynamic_tokens": dynamic_tokens,
             "cacheable_prefix_tokens": stable_tokens if cacheable else 0,
-            "deduped_lines": deduped_lines,
+            "deduped_lines": int(body_metrics.get("deduped_lines") or 0),
             "cache_floor_tokens": cache_floor,
-            "local_splitter_status": local_splitter_status,
-            "local_splitter_tokens_saved": local_splitter_tokens_saved,
-            "adaptive_shots_status": adaptive_shots_status,
-            "adaptive_shots_before": adaptive_shots_before,
-            "adaptive_shots_after": adaptive_shots_after,
-            "adaptive_shots_tokens_saved": adaptive_shots_tokens_saved,
+            "local_splitter_status": str(body_metrics.get("local_splitter_status") or "skipped"),
+            "local_splitter_tokens_saved": int(body_metrics.get("local_splitter_tokens_saved") or 0),
+            "adaptive_shots_status": str(body_metrics.get("adaptive_shots_status") or "skipped"),
+            "adaptive_shots_before": int(body_metrics.get("adaptive_shots_before") or 0),
+            "adaptive_shots_after": int(body_metrics.get("adaptive_shots_after") or 0),
+            "adaptive_shots_tokens_saved": int(body_metrics.get("adaptive_shots_tokens_saved") or 0),
+            "prompt_distill_status": str(body_metrics.get("prompt_distill_status") or "skipped"),
+            "prompt_distill_method": str(body_metrics.get("prompt_distill_method") or ""),
+            "prompt_distill_tokens_saved": int(body_metrics.get("prompt_distill_tokens_saved") or 0),
+            "dictionary_distill_status": str(body_metrics.get("dictionary_distill_status") or "skipped"),
+            "dictionary_distill_entries": int(body_metrics.get("dictionary_distill_entries") or 0),
+            "dictionary_distill_tokens_saved": int(body_metrics.get("dictionary_distill_tokens_saved") or 0),
+            "cacheable_prefix_source": stable_source if cacheable else "",
             "byte_method_stack": [
                 "Byte Prompt Cache Alignment",
-                "Byte Local Splitter" if local_splitter_status == "optimized" else "",
-                "Byte Adaptive Shots" if adaptive_shots_status == "optimized" else "",
+                "Byte Local Splitter" if body_metrics.get("local_splitter_status") == "optimized" else "",
+                "Byte Adaptive Shots" if body_metrics.get("adaptive_shots_status") == "optimized" else "",
+                "Byte Prompt Distill" if body_metrics.get("prompt_distill_status") == "optimized" else "",
             ],
         },
         hints=hints,
@@ -394,6 +363,115 @@ def _compact_user_repetition(text: str) -> tuple[str, int]:
     return "\n".join(next_lines), removed
 
 
+def _compile_prompt_items(
+    messages: list[dict[str, Any]],
+    *,
+    query_text: str,
+    preset: str,
+    context_kind: str,
+    intent_class: str,
+) -> dict[str, Any]:
+    system_items: list[dict[str, Any]] = []
+    body_items: list[dict[str, Any]] = []
+    metrics = _empty_body_metrics()
+    seen_system: set[str] = set()
+    for message in messages:
+        item = dict(message)
+        text = _message_text(item)
+        if str(message.get("role") or "user") == "system":
+            system_item = _compile_system_item(item, text, seen_system)
+            if system_item is not None:
+                system_items.append(system_item)
+            continue
+        body_item, body_metrics = _compile_body_item(item, text, query_text=query_text, preset=preset, context_kind=context_kind, intent_class=intent_class)
+        body_items.append(body_item)
+        _merge_body_metrics(metrics, body_metrics)
+    return {"system_items": system_items, "body_items": body_items, "metrics": metrics}
+
+
+def _empty_body_metrics() -> dict[str, Any]:
+    return {
+        "deduped_lines": 0,
+        "local_splitter_tokens_saved": 0,
+        "local_splitter_status": "skipped",
+        "adaptive_shots_tokens_saved": 0,
+        "adaptive_shots_before": 0,
+        "adaptive_shots_after": 0,
+        "adaptive_shots_status": "skipped",
+        "prompt_distill_tokens_saved": 0,
+        "prompt_distill_status": "skipped",
+        "prompt_distill_method": "",
+        "dictionary_distill_tokens_saved": 0,
+        "dictionary_distill_entries": 0,
+        "dictionary_distill_status": "skipped",
+    }
+
+
+def _compile_system_item(item: dict[str, Any], text: str, seen_system: set[str]) -> dict[str, Any] | None:
+    key = _canonical_text(text)
+    if key and key in seen_system:
+        return None
+    if key:
+        seen_system.add(key)
+    item["content"] = _compact_instruction_text(text)
+    return item
+
+
+def _compile_body_item(
+    item: dict[str, Any],
+    text: str,
+    *,
+    query_text: str,
+    preset: str,
+    context_kind: str,
+    intent_class: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    compacted, removed = _compact_user_repetition(text)
+    compacted, shot_metrics = _adaptive_many_shot_select(compacted, query_text=query_text, preset=preset)
+    compacted, split_metrics = _byte_local_splitter(compacted, query_text=query_text, preset=preset, context_kind=context_kind, intent_class=intent_class)
+    compacted, distill_metrics = _byte_prompt_distill(compacted, query_text=query_text, preset=preset, context_kind=context_kind, intent_class=intent_class)
+    if compacted != text:
+        item["content"] = compacted
+    return item, {"removed": removed, "split": split_metrics, "shots": shot_metrics, "distill": distill_metrics}
+
+
+def _merge_body_metrics(total: dict[str, Any], item: dict[str, Any]) -> None:
+    split_metrics = dict(item.get("split") or {})
+    shot_metrics = dict(item.get("shots") or {})
+    distill_metrics = dict(item.get("distill") or {})
+    total["deduped_lines"] = _metric_int(total, "deduped_lines") + _metric_int(item, "removed")
+    total["local_splitter_tokens_saved"] = _metric_int(total, "local_splitter_tokens_saved") + _metric_int(split_metrics, "tokens_saved")
+    total["local_splitter_status"] = _rollup_status(_metric_str(total, "local_splitter_status", "skipped"), _metric_str(split_metrics, "status", ""))
+    total["adaptive_shots_tokens_saved"] = _metric_int(total, "adaptive_shots_tokens_saved") + _metric_int(shot_metrics, "tokens_saved")
+    total["adaptive_shots_before"] = _metric_int(total, "adaptive_shots_before") + _metric_int(shot_metrics, "shots_before")
+    total["adaptive_shots_after"] = _metric_int(total, "adaptive_shots_after") + _metric_int(shot_metrics, "shots_after")
+    total["adaptive_shots_status"] = _rollup_status(_metric_str(total, "adaptive_shots_status", "skipped"), _metric_str(shot_metrics, "status", ""))
+    total["prompt_distill_tokens_saved"] = _metric_int(total, "prompt_distill_tokens_saved") + _metric_int(distill_metrics, "tokens_saved")
+    total["prompt_distill_status"] = _rollup_status(_metric_str(total, "prompt_distill_status", "skipped"), _metric_str(distill_metrics, "status", ""))
+    total["prompt_distill_method"] = _metric_str(distill_metrics, "method", _metric_str(total, "prompt_distill_method", ""))
+    total["dictionary_distill_tokens_saved"] = _metric_int(total, "dictionary_distill_tokens_saved") + _metric_int(distill_metrics, "dictionary_tokens_saved")
+    total["dictionary_distill_entries"] = _metric_int(total, "dictionary_distill_entries") + _metric_int(distill_metrics, "dictionary_entries")
+    total["dictionary_distill_status"] = _rollup_status(_metric_str(total, "dictionary_distill_status", "skipped"), _metric_str(distill_metrics, "dictionary_status", ""))
+
+
+def _metric_int(source: dict[str, Any], key: str) -> int:
+    value = source.get(key)
+    return int(value) if value else 0
+
+
+def _metric_str(source: dict[str, Any], key: str, default: str) -> str:
+    value = source.get(key)
+    return str(value) if value else default
+
+
+def _rollup_status(current: str, next_status: str) -> str:
+    if not next_status:
+        return current
+    if next_status == "optimized" or current == "optimized":
+        return "optimized"
+    return next_status if current == "skipped" else current
+
+
 def _byte_local_splitter(
     text: str,
     *,
@@ -403,7 +481,7 @@ def _byte_local_splitter(
     intent_class: str,
 ) -> tuple[str, dict[str, Any]]:
     before = approx_tokens(text)
-    if before < 900 or preset == "reliability_first":
+    if _local_splitter_disabled(before, preset):
         return text, {"status": "skipped", "tokens_saved": 0}
     if _protected_generation(text, intent_class):
         return text, {"status": "preserved_artifact", "tokens_saved": 0}
@@ -462,6 +540,10 @@ def _byte_local_splitter(
     return compacted, {"status": "optimized", "tokens_saved": saved, "lines_before": len(lines), "lines_after": len(selected)}
 
 
+def _local_splitter_disabled(tokens: int, preset: str) -> bool:
+    return tokens < 900 or preset == "reliability_first"
+
+
 def _adaptive_many_shot_select(text: str, *, query_text: str, preset: str) -> tuple[str, dict[str, Any]]:
     if preset == "reliability_first":
         return text, {"status": "skipped", "tokens_saved": 0, "shots_before": 0, "shots_after": 0}
@@ -500,6 +582,147 @@ def _adaptive_many_shot_select(text: str, *, query_text: str, preset: str) -> tu
         "shots_before": len(segments),
         "shots_after": len(selected_blocks),
     }
+
+
+def _byte_prompt_distill(
+    text: str,
+    *,
+    query_text: str,
+    preset: str,
+    context_kind: str,
+    intent_class: str,
+) -> tuple[str, dict[str, Any]]:
+    before = approx_tokens(text)
+    metrics = {"status": "skipped", "tokens_saved": 0, "dictionary_status": "skipped", "dictionary_tokens_saved": 0}
+    floor = 560 if preset == "max_savings" else 720 if preset == "lowest_latency" else 1100
+    if preset == "reliability_first" or before < floor or _protected_generation(text, intent_class):
+        return text, metrics
+    encoded, dictionary = _byte_dictionary_distill(text)
+    if dictionary["status"] == "optimized":
+        return encoded, {**metrics, **dictionary, "method": "dictionary_encoding", "dictionary_status": "optimized", "dictionary_tokens_saved": dictionary["tokens_saved"]}
+    if context_kind == "code" or _looks_like_code_or_patch(text):
+        return text, {**metrics, "dictionary_status": dictionary["status"]}
+    distilled, salience = _byte_salience_distill(text, query_text=query_text, preset=preset)
+    if salience["status"] == "optimized":
+        return distilled, {**metrics, **salience, "method": "salience_chunks", "dictionary_status": dictionary["status"]}
+    return text, {**metrics, "status": salience["status"], "dictionary_status": dictionary["status"]}
+
+
+def _byte_dictionary_distill(text: str) -> tuple[str, dict[str, Any]]:
+    lines = text.splitlines()
+    if len(lines) < 18:
+        return text, {"status": "skipped", "tokens_saved": 0}
+    counts: dict[str, int] = {}
+    originals: dict[str, str] = {}
+    for line in lines:
+        normalized = _canonical_text(line)
+        if len(normalized) < 28:
+            continue
+        counts[normalized] = counts.get(normalized, 0) + 1
+        originals.setdefault(normalized, line.strip())
+    repeated = [key for key, count in counts.items() if count >= 3]
+    if not repeated:
+        return text, {"status": "skipped", "tokens_saved": 0}
+    dictionary = {
+        f"BD{index}": originals[key]
+        for index, key in enumerate(sorted(repeated, key=lambda item: (-counts[item], item))[:20], start=1)
+    }
+    reverse = {_canonical_text(value): key for key, value in dictionary.items()}
+    seen: set[str] = set()
+    next_lines: list[str] = []
+    for line in lines:
+        normalized = _canonical_text(line)
+        code = reverse.get(normalized)
+        if not code:
+            next_lines.append(line)
+        elif normalized in seen:
+            next_lines.append(code)
+        else:
+            seen.add(normalized)
+            next_lines.append(line)
+    header = ["Byte dictionary: read each code as the exact text below."]
+    header.extend(f"{code}: {value}" for code, value in dictionary.items())
+    encoded = "\n".join([*header, "", *next_lines]).strip()
+    saved = max(0, approx_tokens(text) - approx_tokens(encoded))
+    if saved < max(80, int(approx_tokens(text) * 0.12)):
+        return text, {"status": "break_even_skipped", "tokens_saved": 0, "dictionary_entries": len(dictionary)}
+    return encoded, {"status": "optimized", "tokens_saved": saved, "dictionary_entries": len(dictionary)}
+
+
+def _byte_salience_distill(text: str, *, query_text: str, preset: str) -> tuple[str, dict[str, Any]]:
+    units = _distill_units(text)
+    if len(units) < 14:
+        return text, {"status": "skipped", "tokens_saved": 0}
+    before = approx_tokens(text)
+    budget_ratio = 0.42 if preset == "max_savings" else 0.5 if preset == "lowest_latency" else 0.62
+    budget = max(320, int(before * budget_ratio))
+    query_terms = set(semantic_terms(query_text, limit=96))
+    selected = _select_distill_units(units, query_terms, budget)
+    if len(selected) >= len(units):
+        return text, {"status": "within_budget", "tokens_saved": 0}
+    body = "\n".join(unit for _index, unit in selected)
+    distilled = f"Byte prompt distillation retained source order, numbers, constraints, and query-relevant evidence.\n{body}".strip()
+    after = approx_tokens(distilled)
+    saved = max(0, before - after)
+    if saved < max(128, int(before * 0.18)):
+        return text, {"status": "break_even_skipped", "tokens_saved": 0}
+    return distilled, {"status": "optimized", "tokens_saved": saved, "units_seen": len(units), "units_retained": len(selected)}
+
+
+def _select_distill_units(units: list[str], query_terms: set[str], budget: int) -> list[tuple[int, str]]:
+    scored = [(_distill_unit_score(unit, index, len(units), query_terms), index, unit) for index, unit in enumerate(units)]
+    keep_indexes: set[int] = {index for score, index, _unit in scored if score >= 8}
+    used = sum(approx_tokens(units[index]) for index in keep_indexes)
+    for score, index, unit in sorted(scored, key=lambda item: (-item[0], item[1])):
+        tokens = approx_tokens(unit)
+        if index in keep_indexes or used + tokens > budget:
+            continue
+        if score <= 2 and keep_indexes:
+            continue
+        keep_indexes.add(index)
+        used += tokens
+    return [(index, units[index]) for index in sorted(keep_indexes)]
+
+
+def _distill_unit_score(unit: str, index: int, total: int, query_terms: set[str]) -> int:
+    lowered = unit.lower()
+    terms = set(semantic_terms(unit, limit=80))
+    score = min(12, len(terms & query_terms) * 3)
+    if index < 4 or index >= max(0, total - 4):
+        score += 6
+    if re.search(r"(^|\n)\s*(#{1,6}|[A-Z][A-Za-z0-9 _/-]{2,}:)\s*", unit):
+        score += 4
+    if re.search(r"\b(must|required|constraint|error|failed|total|price|latency|cost|accuracy|source|id)\b", lowered):
+        score += 5
+    if re.search(r"\b\d+(?:[.,:/-]\d+)*%?\b", unit):
+        score += 3
+    return score
+
+
+def _distill_units(text: str) -> list[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) >= 14:
+        return lines
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
+    return parts if len(parts) >= len(lines) else lines
+
+
+def _looks_like_code_or_patch(text: str) -> bool:
+    return bool(re.search(r"```|diff --git|@@|Traceback|^\s*(def|class|import|export|function|const|interface)\s", text, re.M))
+
+
+def _compiled_prefix_for_cache(messages: list[dict[str, Any]], floor_tokens: int) -> str:
+    parts = [f"{item.get('role', 'user')}:{_message_text(item)}" for item in messages if _message_text(item).strip()]
+    prefix = "\n\n".join(parts)
+    target_chars = max(4096, floor_tokens * 4)
+    if len(prefix) <= target_chars:
+        return prefix
+    cut = prefix.rfind("\n", 0, target_chars)
+    return prefix[: cut if cut > target_chars // 2 else target_chars]
+
+
+def _needs_compiled_prefix(cache_floor: int, stable_tokens: int, compiled_tokens: int) -> bool:
+    return bool(cache_floor and stable_tokens < cache_floor and compiled_tokens >= cache_floor)
 
 
 def _difficulty(prompt: str, intent_class: str) -> str:

@@ -25,6 +25,10 @@ class ByteKVCacheConfig:
     ttl_seconds: int = 3600
     semantic_threshold: float = 0.62
     semantic_max_candidates: int = 12
+    compression_mode: str = "turboquant"
+    kv_quant_bits: float = 3.5
+    recent_window_tokens: int = 128
+    sink_tokens: int = 64
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,11 @@ class ByteKVCachePlan:
     ttft_saved_ms: int
     transfer_ms: int
     kv_footprint_mb: float
+    compressed_kv_footprint_mb: float
+    kv_compression_ratio: float
+    kv_compression_method: str
+    kv_quality_floor: str
+    provider_cache_tokens: int
     placement: list[dict[str, Any]]
 
     def model_dump(self) -> dict[str, Any]:
@@ -73,6 +82,10 @@ def normalize_config(config: ByteKVCacheConfig) -> ByteKVCacheConfig:
         ttl_seconds=_clamp_int(config.ttl_seconds, 60, 2_592_000),
         semantic_threshold=max(0.25, min(0.95, float(config.semantic_threshold or 0.62))),
         semantic_max_candidates=_clamp_int(config.semantic_max_candidates, 1, 64),
+        compression_mode=str(config.compression_mode or "turboquant").strip().lower(),
+        kv_quant_bits=max(2.0, min(8.0, float(config.kv_quant_bits or 3.5))),
+        recent_window_tokens=_clamp_int(config.recent_window_tokens, 0, 8192),
+        sink_tokens=_clamp_int(config.sink_tokens, 0, 1024),
     )
 
 
@@ -160,6 +173,51 @@ def _footprint_mb(tokens: int) -> float:
     return round((tokens * 16 * 1024) / (1024 * 1024), 5)
 
 
+def _compressed_footprint_mb(tokens: int, config: ByteKVCacheConfig) -> float:
+    if str(config.compression_mode) not in {"turboquant", "quantized"} or tokens <= 0:
+        return _footprint_mb(tokens)
+    protected = min(tokens, max(0, config.recent_window_tokens + config.sink_tokens))
+    compressed = max(0, tokens - protected)
+    base_bytes = 16 * 1024
+    compressed_bytes = (protected * base_bytes) + (compressed * base_bytes * (config.kv_quant_bits / 16.0))
+    return round(compressed_bytes / (1024 * 1024), 5)
+
+
+def _compression_quality(config: ByteKVCacheConfig) -> str:
+    if str(config.compression_mode) not in {"turboquant", "quantized"}:
+        return "full_precision"
+    if config.kv_quant_bits >= 3.5 and config.recent_window_tokens >= 64:
+        return "near_lossless"
+    if config.kv_quant_bits >= 2.5:
+        return "guarded"
+    return "aggressive"
+
+
+def _compression_method(config: ByteKVCacheConfig) -> str:
+    if str(config.compression_mode) not in {"turboquant", "quantized"}:
+        return "full_precision"
+    return f"byte_turboquant_{str(config.kv_quant_bits).rstrip('0').rstrip('.')}bit_recent_sink"
+
+
+def _transfer_tokens(tokens: int, config: ByteKVCacheConfig) -> int:
+    if str(config.compression_mode) not in {"turboquant", "quantized"}:
+        return tokens
+    protected = min(tokens, max(0, config.recent_window_tokens + config.sink_tokens))
+    compressed = max(0, tokens - protected)
+    return max(1, int(math.ceil(protected + compressed * (config.kv_quant_bits / 16.0))))
+
+
+def _prefix_similarity(left: list[str], right: list[str]) -> float:
+    if not left or not right:
+        return 0.0
+    common = 0
+    for left_term, right_term in zip(left, right):
+        if left_term != right_term:
+            break
+        common += 1
+    return common / max(1, min(len(left), len(right), 24))
+
+
 def _tier_for_miss(tokens: int, config: ByteKVCacheConfig) -> str:
     if tokens < config.admission_min_tokens:
         return "warm_context" if config.warm_context_tokens else "archive_context"
@@ -214,6 +272,11 @@ def build_cache_plan(
             ttft_saved_ms=0,
             transfer_ms=0,
             kv_footprint_mb=0.0,
+            compressed_kv_footprint_mb=0.0,
+            kv_compression_ratio=1.0,
+            kv_compression_method=_compression_method(config),
+            kv_quality_floor=_compression_quality(config),
+            provider_cache_tokens=0,
             placement=[],
         )
     placement: list[dict[str, Any]] = []
@@ -236,7 +299,8 @@ def build_cache_plan(
                 candidate_terms = candidate.get("terms") or []
                 if isinstance(candidate_terms, str):
                     candidate_terms = [item for item in candidate_terms.split() if item]
-                score = term_similarity(signature["terms"], list(candidate_terms))
+                sparse_score = term_similarity(signature["terms"], list(candidate_terms))
+                score = max(sparse_score, (sparse_score * 0.65) + (_prefix_similarity(signature["terms"], list(candidate_terms)) * 0.35))
                 if score >= config.semantic_threshold and (best is None or score > float(best.get("score") or 0.0)):
                     best = {**candidate, "score": score}
             if best is not None:
@@ -260,7 +324,8 @@ def build_cache_plan(
                 "admitted": admitted,
                 "tokens": tokens,
                 "byte_count": len(chunk.encode("utf-8")),
-                "transfer_ms": round(_transfer_ms(tier, tokens), 3) if hit else 0.0,
+                "compressed_tokens_equiv": _transfer_tokens(tokens, config),
+                "transfer_ms": round(_transfer_ms(tier, _transfer_tokens(tokens, config)), 3) if hit else 0.0,
             }
         )
     total_tokens = sum(int(item["tokens"]) for item in placement)
@@ -272,6 +337,8 @@ def build_cache_plan(
     hit_chunks = sum(1 for item in placement if item["hit"])
     transfer_ms = int(math.ceil(sum(float(item["transfer_ms"]) for item in placement)))
     saved_ms = int(max(0, math.ceil(hit_tokens * 2.6 - transfer_ms)))
+    full_footprint = _footprint_mb(total_tokens)
+    compressed_footprint = _compressed_footprint_mb(total_tokens, config)
     return ByteKVCachePlan(
         policy_slug=config.policy_slug,
         alias=alias,
@@ -289,7 +356,12 @@ def build_cache_plan(
         hit_rate=round(hit_tokens / total_tokens, 5) if total_tokens else 0.0,
         ttft_saved_ms=saved_ms,
         transfer_ms=transfer_ms,
-        kv_footprint_mb=_footprint_mb(total_tokens),
+        kv_footprint_mb=full_footprint,
+        compressed_kv_footprint_mb=compressed_footprint,
+        kv_compression_ratio=round(full_footprint / compressed_footprint, 5) if compressed_footprint else 1.0,
+        kv_compression_method=_compression_method(config),
+        kv_quality_floor=_compression_quality(config),
+        provider_cache_tokens=sum(int(item["tokens"]) for item in placement if item["tier"] == "provider_cache"),
         placement=placement,
     )
 

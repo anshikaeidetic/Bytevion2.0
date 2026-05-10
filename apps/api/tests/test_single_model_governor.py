@@ -109,3 +109,28 @@ def test_evidence_sketch_output_guard_and_verifier_receipts_v3() -> None:
     assert payload["max_tokens"] == 64
     assert output_metrics["status"] == "preserved_artifact"
     assert all(receipt["passed"] for receipt in receipts)
+
+
+def test_prompt_distillation_reduces_long_same_model_context_without_losing_key_facts() -> None:
+    facts = "\n".join(
+        [
+            f"Finding {index}: invoice latency cost accuracy source id src-{index} must be preserved with amount {index * 17}."
+            if index in {8, 19, 27}
+            else f"Background {index}: unrelated onboarding warehouse copy repeated for low-signal context."
+            for index in range(70)
+        ]
+    )
+    result = compile_prompt_module(
+        [{"role": "user", "content": facts + "\nTask: summarize invoice latency cost accuracy facts with source IDs."}],
+        adapter_profile="byte_compatible",
+        model_ref="gpt-5-mini",
+        metadata={"preset": "max_savings", "query_text": "summarize invoice latency cost accuracy facts with source IDs"},
+    )
+    text = result.messages[0]["content"]
+
+    assert result.metrics["prompt_distill_status"] == "optimized"
+    assert result.metrics["prompt_distill_tokens_saved"] > 0
+    assert "src-8" in text
+    assert "src-19" in text
+    assert "src-27" in text
+    assert "Background 35" not in text

@@ -38,7 +38,6 @@ from byte_sandbox import (
     ByteSandboxTimeout,
     ByteSandboxUnavailable,
 )
-
 from .byte_utils import (
     CACHE_COLLISION_TERMS,
     CACHE_MODES,
@@ -62,6 +61,7 @@ from .byte_utils import (
     usage_count,
 )
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
+from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens, lookup_route_response_cache, response_cache_entry_reusable, same_model_savings_value
 from .config import get_settings
 from .code_context_optimizer import optimize_code_context_messages
 from .crypto import decrypt_text, encrypt_text, hash_client_key, new_client_key, secure_equal
@@ -2759,8 +2759,8 @@ async def request_billing_summary(
     raw_cost = float(original_quote["cost_usd"])
     byte_cost = float(actual_cost_usd)
     compression_savings = float(original_quote["cost_usd"]) - float(compressed_quote["cost_usd"])
-    routing_savings = float(compressed_quote["cost_usd"]) - byte_cost
     cache_savings = float(cache_savings_usd)
+    routing_savings = float(compressed_quote["cost_usd"]) - byte_cost - cache_savings; routing_savings = 0.0 if abs(routing_savings) < 1e-18 else routing_savings
     runtime_savings = 0.0
     total_savings = raw_cost - byte_cost
     unattributed = total_savings - compression_savings - routing_savings - cache_savings - runtime_savings
@@ -4609,7 +4609,7 @@ def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messag
 
 
 def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any], surface: str) -> tuple[bool, str]:
-    if not bool(optimizations.get("verified_reuse", True)) or not bool(optimizations.get("response_cache", True)):
+    if not bool(optimizations.get("verified_reuse", True)) or not bool(optimizations.get("response_cache", True)) or getattr(getattr(request, "optimization_overrides", None), "response_cache", None) is False or getattr(getattr(request, "optimization_overrides", None), "verified_reuse", None) is False:
         return False, "verified reuse disabled"
     if "direct" in surface:
         return False, "direct baseline"
@@ -4697,7 +4697,7 @@ async def _lookup_response_reuse(
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text or request_prompt(request), intent_class)
     cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
-    prompt_hash = hashlib.sha256(_canonical_messages(messages).encode("utf-8")).hexdigest()
+    prompt_hash = _response_cache_key("", "", "", messages, request)
     base = {
         "status": "miss" if allowed else "skipped",
         "reason": reason,
@@ -4722,10 +4722,7 @@ async def _lookup_response_reuse(
         .limit(1)
     )
     exact = exact_result.scalar_one_or_none()
-    exact_expires_at = exact.expires_at if exact is not None else None
-    if exact_expires_at is not None and exact_expires_at.tzinfo is None:
-        exact_expires_at = exact_expires_at.replace(tzinfo=timezone.utc)
-    if exact and (exact_expires_at is None or exact_expires_at > now) and normalize_quality_gate_state(exact.quality_guard_state) in QUALITY_GATE_CACHE_STATES:
+    if response_cache_entry_reusable(exact, now):
         exact.reuse_count = int(exact.reuse_count or 0) + 1
         exact.last_hit_at = now
         return {
@@ -4737,6 +4734,8 @@ async def _lookup_response_reuse(
             "completion_tokens": int(exact.completion_tokens or 0),
             "semantic_risk_state": "safe_exact",
         }
+    if (route_hit := await lookup_route_response_cache(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), default={})).get("status") == "hit":
+        return {**base, **route_hit, "semantic_risk_state": "safe_route_exact"}
     if _protected_generation_intent(request):
         return {**base, "reason": "semantic response reuse protected for full generation", "semantic_risk_state": "protected"}
     section_content = str(optimizations.get("section_reuse_content") or "")
@@ -4803,6 +4802,7 @@ async def _lookup_response_reuse(
     }
 
 
+
 async def _store_response_reuse(
     session: AsyncSession,
     *,
@@ -4857,7 +4857,6 @@ async def _store_response_reuse(
             }
             return
     cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
-    canonical = _canonical_messages(messages)
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     if prompt_tokens is None:
@@ -4880,7 +4879,7 @@ async def _store_response_reuse(
             cache_key=cache_key,
             alias=alias.alias,
             answer_cipher=encrypt_text(content),
-            prompt_hash=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            prompt_hash=_response_cache_key("", "", "", messages, request),
             semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
@@ -4890,7 +4889,7 @@ async def _store_response_reuse(
         session.add(row)
     else:
         row.answer_cipher = encrypt_text(content)
-        row.prompt_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        row.prompt_hash = _response_cache_key("", "", "", messages, request)
         row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
         row.prompt_tokens = int(prompt_tokens or 0)
         row.completion_tokens = int(completion_tokens or 0)
@@ -5187,6 +5186,7 @@ def _safe_tool_result(item: dict[str, Any]) -> tuple[str, dict[str, Any], str, i
     result_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
     ttl_seconds = int(item.get("ttl_seconds") or 3600)
     return tool_name, args, result_text.strip(), max(60, min(ttl_seconds, 86400))
+
 
 
 async def _apply_tool_result_cache(
@@ -6368,19 +6368,13 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     optimizations["prompt_module_metrics"] = dict(prompt_module.metrics)
     optimizations["prompt_module_hints"] = dict(prompt_module.hints)
     optimizations["deterministic_prework_metrics"] = {
-        "status": (
-            "applied"
-            if int(prompt_module.metrics.get("deduped_lines") or 0)
-            or str(prompt_module.metrics.get("local_splitter_status") or "") == "optimized"
-            or str(prompt_module.metrics.get("adaptive_shots_status") or "") == "optimized"
-            else "observed"
-        ),
+        "status": deterministic_prework_status(prompt_module.metrics),
         "tokens_saved": int(prompt_module.metrics.get("tokens_saved") or 0),
         "deduped_lines": int(prompt_module.metrics.get("deduped_lines") or 0),
         "local_splitter_status": str(prompt_module.metrics.get("local_splitter_status") or "skipped"),
         "local_splitter_tokens_saved": int(prompt_module.metrics.get("local_splitter_tokens_saved") or 0),
         "adaptive_shots_status": str(prompt_module.metrics.get("adaptive_shots_status") or "skipped"),
-        "adaptive_shots_tokens_saved": int(prompt_module.metrics.get("adaptive_shots_tokens_saved") or 0),
+        "adaptive_shots_tokens_saved": int(prompt_module.metrics.get("adaptive_shots_tokens_saved") or 0), "prompt_distill_status": str(prompt_module.metrics.get("prompt_distill_status") or "skipped"), "prompt_distill_tokens_saved": int(prompt_module.metrics.get("prompt_distill_tokens_saved") or 0),
     }
     optimizations["single_model_governor"] = {
         "status": "active",
@@ -6540,6 +6534,12 @@ def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> d
         "adapter_profile": config["adapter_profile"],
         "max_tokens": min(int(base_payload.get("max_tokens") or config["preview_token_cap"]), int(config["preview_token_cap"])),
     }
+
+
+
+
+
+
 
 
 def _required_terms_preserved(request: ChatRequest, content: str, intent_class: str) -> bool:
@@ -7222,12 +7222,12 @@ async def _record_chat_metrics(
         cache_savings_source = "response_cache"
     elif usage and usage.get("cache_savings_usd") is not None:
         try:
-            cache_savings_usd = float(usage["cache_savings_usd"])
+            cache_savings_usd = float(usage["cache_savings_usd"]); cost = max(0.0, cost - cache_savings_usd)
             cache_savings_source = "provider"
         except (TypeError, ValueError):
             cache_savings_usd = 0.0
     elif cached_input_tokens:
-        cache_savings_source = "provider_cached_tokens_latency_only"
+        input_price = float(billing["input_price_per_million"]); cache_savings_usd = max(0.0, (cached_input_tokens / 1_000_000) * input_price * (1.0 - get_settings().provider_cached_input_price_ratio)); cost = max(0.0, cost - cache_savings_usd); cache_savings_source = "provider_cached_tokens"
     provider_cached_tokens = cached_input_tokens
     billing_summary = await request_billing_summary(
         session,
@@ -7250,9 +7250,7 @@ async def _record_chat_metrics(
         billing_summary["runtime_savings_usd"] = 0.0
         billing_summary["unattributed_savings_usd"] = 0.0
         cache_savings_usd = raw_cost
-    single_model_savings = 0.0
-    if str(billing_summary["baseline_alias"]) == alias.alias and not decision:
-        single_model_savings = float(billing_summary["savings_usd"])
+    single_model_savings = same_model_savings_value(str(billing_summary["baseline_alias"]), alias.alias, bool(decision), float(billing_summary["savings_usd"]))
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     finish_reason = str((usage or {}).get("finish_reason") or "").lower()
     required_terms_preserved = _required_terms_preserved(request, output_content, intent_class)
@@ -7576,7 +7574,7 @@ async def _record_chat_metrics(
         cache_mode=str(kv_cache.get("cache_mode") or optimizations.get("cache_mode") or "hybrid"),
         kv_policy=str(kv_cache.get("policy_slug") or ""),
         kv_hit_tokens=int(kv_cache.get("hit_tokens") or 0),
-        exact_hit_tokens=max(int(kv_cache.get("exact_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "exact" and provider_call_skipped else 0),
+        exact_hit_tokens=exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0)),
         semantic_hit_tokens=max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0),
         semantic_similarity=max(float(kv_cache.get("semantic_similarity") or 0.0), float(response_reuse.get("similarity") or 0.0)),
         prompt_tokens_saved=prompt_tokens_saved,
@@ -8032,17 +8030,19 @@ async def _record_chat_metrics(
         "cache_mode": str(kv_cache.get("cache_mode") or optimizations.get("cache_mode") or "hybrid"),
         "kv_policy": str(kv_cache.get("policy_slug") or ""),
         "kv_hit_tokens": int(kv_cache.get("hit_tokens") or 0),
-        "exact_hit_tokens": max(int(kv_cache.get("exact_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "exact" and provider_call_skipped else 0),
+        "exact_hit_tokens": exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0)),
         "semantic_hit_tokens": max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0),
         "semantic_similarity": max(float(kv_cache.get("semantic_similarity") or 0.0), float(response_reuse.get("similarity") or 0.0)),
         "kv_miss_tokens": int(kv_cache.get("miss_tokens") or 0),
         "kv_hit_rate": float(kv_cache.get("hit_rate") or 0.0),
         "kv_saved_ttft_ms": int(kv_cache.get("ttft_saved_ms") or 0),
         "kv_transfer_ms": int(kv_cache.get("transfer_ms") or 0),
+        "kv_compression_ratio": float(kv_cache.get("kv_compression_ratio") or 1.0), "kv_compression_method": str(kv_cache.get("kv_compression_method") or ""), "kv_quality_floor": str(kv_cache.get("kv_quality_floor") or ""),
         "kv_chunk_count": int(kv_cache.get("chunk_count") or 0),
         "status": status,
         "error_code": error_code,
     }
+
 
 
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
@@ -8094,7 +8094,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
             optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(content))
             optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
-            if str(reuse.get("kind") or "") in {"exact", "semantic"}:
+            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact"}:
                 optimizations["triad_mode"] = "full_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
             elif str(reuse.get("kind") or "") == "section":
@@ -8355,7 +8355,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
             optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(cached_content))
             optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
-            if str(reuse.get("kind") or "") in {"exact", "semantic"}:
+            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact"}:
                 optimizations["triad_mode"] = "full_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
             elif str(reuse.get("kind") or "") == "section":

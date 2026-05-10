@@ -21,6 +21,7 @@ class Settings:
         self.cookie_secure = os.getenv("BYTE_COOKIE_SECURE", "0") == "1"
         self.cookie_domain = os.getenv("BYTE_COOKIE_DOMAIN", "").strip() or None
         self.margin_pct = float(os.getenv("BYTE_MARGIN_PCT", "0.20"))
+        self.provider_cached_input_price_ratio = max(0.0, min(1.0, float(os.getenv("BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO", "0.5"))))
         self.api_url = os.getenv("BYTE_API_URL", os.getenv("NEXT_PUBLIC_BYTE_API_URL", "http://127.0.0.1:8010")).strip().rstrip("/")
         self.gateway_url = os.getenv("BYTE_GATEWAY_URL", "http://127.0.0.1:8090")
         self.model_gateway_override_enabled = bool(

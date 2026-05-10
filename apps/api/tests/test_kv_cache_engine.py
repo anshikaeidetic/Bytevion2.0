@@ -53,3 +53,18 @@ def test_normal_cache_does_not_hit_semantic_candidates() -> None:
     normal = build_cache_plan(alias="byte-default", messages=near, config=ByteKVCacheConfig(chunk_tokens=64, cache_mode="normal"), existing_tiers={}, semantic_candidates=candidates)
     assert normal.hit_tokens == 0
     assert normal.semantic_hit_tokens == 0
+
+
+def test_turboquant_kv_plan_reduces_transfer_footprint_while_preserving_recent_tokens() -> None:
+    messages = [{"role": "user", "content": "Byte runtime cache invoice latency accuracy policy " * 240}]
+    cold = build_cache_plan(alias="byte-default", messages=messages, config=ByteKVCacheConfig(chunk_tokens=128, provider_cache_tokens=512), existing_tiers={})
+    tiers = {str(item["chunk_key"]): "provider_cache" for item in cold.placement}
+    warm = build_cache_plan(alias="byte-default", messages=messages, config=ByteKVCacheConfig(chunk_tokens=128, provider_cache_tokens=512), existing_tiers=tiers)
+
+    assert warm.hit_tokens == warm.total_tokens
+    assert warm.provider_cache_tokens == warm.total_tokens
+    assert warm.kv_compression_method.startswith("byte_turboquant_")
+    assert warm.kv_quality_floor == "near_lossless"
+    assert warm.compressed_kv_footprint_mb < warm.kv_footprint_mb
+    assert warm.kv_compression_ratio > 1.0
+    assert all(int(item["compressed_tokens_equiv"]) <= int(item["tokens"]) for item in warm.placement)

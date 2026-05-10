@@ -505,8 +505,6 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "output_contract_status": getattr(row, "output_contract_status", ""),
         "semantic_risk_state": row.semantic_risk_state,
         "quality_guard_state": row.quality_guard_state,
-        "quality_guard_state": row.quality_guard_state,
-        "quality_guard_score": row.quality_guard_score,
         "quality_guard_score": row.quality_guard_score,
         "quality_reasons": _json_list(row.quality_reasons_json),
         "dominance_status": row.dominance_status,
@@ -589,6 +587,10 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "repair_status": getattr(row, "repair_status", ""),
         "work_class_hash": getattr(row, "work_class_hash", ""),
         "triad_evidence": _json_dict(getattr(row, "triad_evidence_json", "{}")),
+        "single_model_governor_status": getattr(row, "single_model_governor_status", ""), "model_capability_profile": _json_dict(getattr(row, "model_capability_profile_json", "{}")),
+        "cacheable_prefix_tokens": getattr(row, "cacheable_prefix_tokens", 0), "reasoning_budget_state": getattr(row, "reasoning_budget_state", ""),
+        "evidence_sketch_status": getattr(row, "evidence_sketch_status", ""), "evidence_sketch_coverage": getattr(row, "evidence_sketch_coverage", 0.0),
+        "deterministic_prework_status": getattr(row, "deterministic_prework_status", ""), "output_governor_status": getattr(row, "output_governor_status", ""),
         "provider_payload_compiler_status": getattr(row, "provider_payload_compiler_status", ""),
         "payload_bytes_before": getattr(row, "payload_bytes_before", 0),
         "payload_bytes_after": getattr(row, "payload_bytes_after", 0),
@@ -620,7 +622,6 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "compare_side": row.compare_side or None,
     }
 
-
 def _connection_out(item: ByteModelConnection, model_count: int = 0) -> dict[str, Any]:
     return {
         "id": item.id,
@@ -634,7 +635,6 @@ def _connection_out(item: ByteModelConnection, model_count: int = 0) -> dict[str
         "last_error": item.last_error,
         "created_at": serialize_dt(item.created_at),
     }
-
 
 def _provider_model_out(item: ByteProviderModel, role: str = "", auto_pair_ready: bool = False) -> dict[str, Any]:
     display_label = item.display_label or item.model_id

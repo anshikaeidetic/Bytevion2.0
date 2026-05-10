@@ -273,6 +273,9 @@ class RequestOut(BaseModel):
     kv_hit_rate: float
     kv_saved_ttft_ms: int
     kv_transfer_ms: int
+    kv_compression_ratio: float = 1.0
+    kv_compression_method: str = ""
+    kv_quality_floor: str = ""
     router_profile: str
     router_kind: str
     selected_alias: str
@@ -666,6 +669,11 @@ class KVCachePlanOut(BaseModel):
     ttft_saved_ms: int
     transfer_ms: int
     kv_footprint_mb: float
+    compressed_kv_footprint_mb: float = 0.0
+    kv_compression_ratio: float = 1.0
+    kv_compression_method: str = ""
+    kv_quality_floor: str = ""
+    provider_cache_tokens: int = 0
     context_reuse_state: str = ""
     provider_cache_state: str = ""
     cached_input_tokens: int = 0
@@ -689,6 +697,11 @@ class KVCacheEventOut(BaseModel):
     ttft_saved_ms: int
     transfer_ms: int
     kv_footprint_mb: float
+    compressed_kv_footprint_mb: float = 0.0
+    kv_compression_ratio: float = 1.0
+    kv_compression_method: str = ""
+    kv_quality_floor: str = ""
+    provider_cache_tokens: int = 0
     context_reuse_state: str = ""
     provider_cache_state: str = ""
     cached_input_tokens: int = 0
