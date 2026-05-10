@@ -9,6 +9,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+  $PSNativeCommandUseErrorActionPreference = $false
+}
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $root
 
@@ -275,28 +278,30 @@ if ($stackExists) {
   $existingParameters = Invoke-Json @("cloudformation", "describe-stacks", "--stack-name", $StackName, "--region", $Region, "--query", "Stacks[0].Parameters")
   $existingParameterKeys = @($existingParameters | ForEach-Object { $_.ParameterKey })
   $stackParameters = @(
-    "ParameterKey=ProjectName,ParameterValue=$ProjectName",
-    "ParameterKey=VpcId,ParameterValue=$vpcId",
-    "ParameterKey=SubnetIds,ParameterValue=$subnetCsv",
-    "ParameterKey=ApiImageUri,ParameterValue=$apiRepositoryUri`:$imageTag",
-    "ParameterKey=WebImageUri,ParameterValue=$webRepositoryUri`:$imageTag",
-    "ParameterKey=DatabaseName,UsePreviousValue=true",
-    "ParameterKey=DatabaseUsername,UsePreviousValue=true",
-    "ParameterKey=DatabasePassword,UsePreviousValue=true",
-    "ParameterKey=ByteSecret,UsePreviousValue=true",
-    "ParameterKey=DesiredCount,ParameterValue=$DesiredCount"
+    @{ ParameterKey = "ProjectName"; ParameterValue = $ProjectName },
+    @{ ParameterKey = "VpcId"; ParameterValue = $vpcId },
+    @{ ParameterKey = "SubnetIds"; ParameterValue = $subnetCsv },
+    @{ ParameterKey = "ApiImageUri"; ParameterValue = "$apiRepositoryUri`:$imageTag" },
+    @{ ParameterKey = "WebImageUri"; ParameterValue = "$webRepositoryUri`:$imageTag" },
+    @{ ParameterKey = "DatabaseName"; UsePreviousValue = $true },
+    @{ ParameterKey = "DatabaseUsername"; UsePreviousValue = $true },
+    @{ ParameterKey = "DatabasePassword"; UsePreviousValue = $true },
+    @{ ParameterKey = "ByteSecret"; UsePreviousValue = $true },
+    @{ ParameterKey = "DesiredCount"; ParameterValue = "$DesiredCount" }
   )
   if ($CertificateArn) {
-    $stackParameters += "ParameterKey=CertificateArn,ParameterValue=$CertificateArn"
+    $stackParameters += @{ ParameterKey = "CertificateArn"; ParameterValue = $CertificateArn }
   } elseif ($existingParameterKeys -contains "CertificateArn") {
-    $stackParameters += "ParameterKey=CertificateArn,UsePreviousValue=true"
+    $stackParameters += @{ ParameterKey = "CertificateArn"; UsePreviousValue = $true }
   }
   if ($CustomDomainName) {
-    $stackParameters += "ParameterKey=CustomDomainName,ParameterValue=$CustomDomainName"
+    $stackParameters += @{ ParameterKey = "CustomDomainName"; ParameterValue = $CustomDomainName }
   } elseif ($existingParameterKeys -contains "CustomDomainName") {
-    $stackParameters += "ParameterKey=CustomDomainName,UsePreviousValue=true"
+    $stackParameters += @{ ParameterKey = "CustomDomainName"; UsePreviousValue = $true }
   }
-  $updateOutput = & aws cloudformation update-stack --region $Region --stack-name $StackName --template-body "file://$templatePath" --capabilities CAPABILITY_NAMED_IAM --parameters $stackParameters 2>&1
+  $stackParametersPath = Join-Path $env:TEMP "$StackName-stack-parameters.json"
+  $stackParameters | ConvertTo-Json -Depth 4 | Set-Content -Path $stackParametersPath -Encoding ascii
+  $updateOutput = & aws cloudformation update-stack --region $Region --stack-name $StackName --template-body "file://$templatePath" --capabilities CAPABILITY_NAMED_IAM --parameters "file://$stackParametersPath" 2>&1
   $updateExitCode = $LASTEXITCODE
   $updateOutput | Out-Host
   if ($updateExitCode -ne 0) {

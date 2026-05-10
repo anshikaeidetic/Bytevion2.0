@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -31,15 +32,21 @@ def _run_migrations() -> None:
     )
 
 
-def _actual_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+def _actual_columns(conn: sqlite3.Connection, table: str) -> dict[str, str]:
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    return {str(row[1]) for row in rows}
+    return {str(row[1]): str(row[2]).upper() for row in rows}
+
+
+def _sqlite_length(raw_type: str) -> int | None:
+    match = re.search(r"\((\d+)\)", raw_type)
+    return int(match.group(1)) if match else None
 
 
 def main() -> int:
     sys.path.insert(0, str(API_DIR))
     _run_migrations()
     from byte_api.models import Base
+    from sqlalchemy import String
 
     failures: list[str] = []
     try:
@@ -50,9 +57,15 @@ def main() -> int:
                 if not actual:
                     failures.append(f"{table_name}: table missing from Alembic head")
                     continue
-                missing = sorted(expected - actual)
+                missing = sorted(expected - set(actual))
                 if missing:
                     failures.append(f"{table_name}: missing columns: {', '.join(missing)}")
+                for column in table.columns:
+                    if column.name not in actual or not isinstance(column.type, String) or not column.type.length:
+                        continue
+                    actual_length = _sqlite_length(actual[column.name])
+                    if actual_length and actual_length < int(column.type.length):
+                        failures.append(f"{table_name}.{column.name}: length {actual_length} < model length {column.type.length}")
     finally:
         try:
             DATABASE_PATH.unlink()
