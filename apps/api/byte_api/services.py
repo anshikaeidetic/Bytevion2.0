@@ -145,7 +145,7 @@ from byte_answer_change.engine import detect_answer_changes
 from byte_verifier.engine import verify_claim
 from byte_reasoning.engine import compute_reasoning_budget
 from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
-
+from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
 
 _sidecar_process: subprocess.Popen[bytes] | None = None
 _compressor_adapter = ByteModelAdapter()
@@ -2751,9 +2751,9 @@ async def request_billing_summary(
     billed_tokens_in: int,
     tokens_out: int,
     actual_cost_usd: float,
-    cache_savings_usd: float = 0.0,
+    cache_savings_usd: float = 0.0, baseline_alias_name: str = "",
 ) -> dict[str, Any]:
-    baseline_alias = await _baseline_alias_for_request(session, org_id, decision, alias)
+    baseline_alias = (await resolve_alias(session, baseline_alias_name, org_id=org_id))[0] if baseline_alias_name else await _baseline_alias_for_request(session, org_id, decision, alias)
     original_quote = await billing_quote_for_alias(session, max(0, original_tokens), tokens_out, baseline_alias)
     compressed_quote = await billing_quote_for_alias(session, max(0, billed_tokens_in), tokens_out, baseline_alias)
     raw_cost = float(original_quote["cost_usd"])
@@ -4712,8 +4712,6 @@ async def _lookup_response_reuse(
     }
     if not allowed:
         return base
-    if _protected_generation_intent(request):
-        return {**base, "reason": "response reuse protected for full generation", "semantic_risk_state": "protected"}
     now = datetime.now(timezone.utc)
     exact_result = await session.execute(
         select(ByteCacheEntry)
@@ -4739,6 +4737,8 @@ async def _lookup_response_reuse(
             "completion_tokens": int(exact.completion_tokens or 0),
             "semantic_risk_state": "safe_exact",
         }
+    if _protected_generation_intent(request):
+        return {**base, "reason": "semantic response reuse protected for full generation", "semantic_risk_state": "protected"}
     section_content = str(optimizations.get("section_reuse_content") or "")
     if section_content.strip():
         return {
@@ -6150,6 +6150,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
             optimizations["routing_status"] = "inactive"
             optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
+    decision, selected_model = await maybe_apply_alias_savings_route(session=session, org_id=selected_org_id, requested_model=requested_model, selected_model=selected_model, decision=decision, prompt=request_prompt(request), surface=surface, optimizations=optimizations, stream=bool(request.stream), resolve_alias_fn=resolve_alias, lowest_cost_enabled_alias_fn=lowest_cost_enabled_alias, billing_quote_for_alias_fn=billing_quote_for_alias, record_router_decision_fn=record_router_decision, policy_fn=_byte_step_policy)
     alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
@@ -6162,7 +6163,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     context_kind = str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} else "chat"))
     intent_class = _intent_class(request)
     optimizations["intent_class"] = intent_class
-    optimizations["complete_generation_protected"] = intent_class == "full_generation"
+    optimizations["complete_generation_protected"] = intent_class == "full_generation"; apply_simple_cache_first_path_for_request(request=request, optimizations=optimizations, explicit_overrides=explicit_overrides, request_prompt_fn=request_prompt, metadata_rag_chunks_fn=_metadata_rag_chunks, protected_generation_fn=_protected_generation_intent)
     await _apply_adaptive_policy(
         session,
         org_id=selected_org_id,
@@ -6509,7 +6510,6 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["reasoning_governor"] = False
     return decision, requested_model, alias, payload, compression, kv_cache, optimizations
 
-
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
 
@@ -6571,7 +6571,6 @@ def _required_terms_preserved(request: ChatRequest, content: str, intent_class: 
             return False
     return True
 
-
 async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias) -> ByteAlias:
     if not alias_name:
         return original
@@ -6581,13 +6580,14 @@ async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, o
     except LookupError:
         return original
 
-
 async def _complete_with_provider_fallback(
     session: AsyncSession,
     *,
     payload: dict[str, Any],
     original_alias: ByteAlias,
     org_id: int,
+    request: ChatRequest | None = None,
+    optimizations: dict[str, Any] | None = None,
     fallback_enabled: bool = True,
 ) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
     fallback = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
@@ -6600,6 +6600,9 @@ async def _complete_with_provider_fallback(
             telemetry["finish_reason"] = result.finish_reason
         return result.content, telemetry, "", fallback, original_alias
     except ByteNativeError as exc:
+        routed = await complete_routing_error_fallback(session=session, org_id=org_id, request=request, original_alias=original_alias, error_code=exc.code, fallback=fallback, optimizations=optimizations or {}, resolve_alias_fn=resolve_alias, direct_payload_for_alias_fn=_direct_payload_for_alias, native_complete_fn=native_complete, timeout_seconds=get_settings().request_timeout_seconds) if request is not None else None
+        if routed is not None:
+            return routed
         if not fallback_enabled or not _provider_retryable(exc.code):
             raise
         fallback["reason"] = exc.code
@@ -6689,6 +6692,8 @@ async def _complete_with_slo_scheduler(
             payload=payload,
             original_alias=original_alias,
             org_id=org_id,
+            request=request,
+            optimizations=optimizations,
             fallback_enabled=fallback_enabled,
         )
 
@@ -6750,6 +6755,8 @@ async def _complete_with_slo_scheduler(
             payload=payload,
             original_alias=original_alias,
             org_id=org_id,
+            request=request,
+            optimizations=optimizations,
             fallback_enabled=fallback_enabled,
         )
         async with _SLO_LOCK:
@@ -6777,7 +6784,6 @@ async def _complete_with_slo_scheduler(
             _SLO_INFLIGHT.pop(key, None)
         raise
 
-
 def _direct_payload_for_alias(request: ChatRequest, alias: ByteAlias, endpoint: ByteEndpoint) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
@@ -6788,7 +6794,6 @@ def _direct_payload_for_alias(request: ChatRequest, alias: ByteAlias, endpoint: 
     }
     _append_generation_fields(payload, request)
     return payload
-
 
 def _quality_gate_preview(
     request: ChatRequest,
@@ -6811,7 +6816,6 @@ def _quality_gate_preview(
         verification_results=verification_results if isinstance(verification_results, list) else None,
     )
 
-
 async def _maybe_fallback_to_auto_pair_baseline(
     session: AsyncSession,
     *,
@@ -6823,12 +6827,10 @@ async def _maybe_fallback_to_auto_pair_baseline(
     optimizations: dict[str, Any],
     org_id: int,
 ) -> tuple[str, dict[str, Any] | None, ByteAlias, bool]:
-    if decision is None or getattr(decision, "profile_slug", "") != AUTO_ROUTER_PROFILE:
+    baseline_alias = await routing_baseline_alias(session=session, org_id=org_id, decision=decision, optimizations=optimizations, auto_router_profile=AUTO_ROUTER_PROFILE, auto_pair_status_fn=auto_pair_status, resolve_alias_fn=resolve_alias) if decision is not None else None
+    if baseline_alias is None:
         return content, telemetry, selected_alias, False
-    status = await auto_pair_status(session, org_id)
-    if not status.get("ready"):
-        return content, telemetry, selected_alias, False
-    baseline_alias = status["baseline_alias"]
+
     if selected_alias.alias == baseline_alias.alias:
         return content, telemetry, selected_alias, False
     preview = _quality_gate_preview(request, content=content, telemetry=telemetry, optimizations=optimizations)
@@ -6866,7 +6868,6 @@ async def _maybe_fallback_to_auto_pair_baseline(
     optimizations["triad_reason"] = "direct baseline preserved accuracy"
     return result.content, next_telemetry, baseline_alias, True
 
-
 def _extract_first_json_object(text: str) -> str:
     start = text.find("{")
     end = text.rfind("}")
@@ -6878,7 +6879,6 @@ def _extract_first_json_object(text: str) -> str:
     except (TypeError, ValueError, json.JSONDecodeError):
         return ""
     return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
-
 
 def _repair_not_retry_content(request: ChatRequest, content: str, telemetry: dict[str, Any], optimizations: dict[str, Any]) -> str:
     if not bool(optimizations.get("repair_not_retry", True)):
@@ -7238,7 +7238,7 @@ async def _record_chat_metrics(
         billed_tokens_in=original_tokens if provider_call_skipped else tokens_in,
         tokens_out=output_tokens_avoided if provider_call_skipped else tokens_out,
         actual_cost_usd=cost,
-        cache_savings_usd=cache_savings_usd,
+        cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
     )
     if provider_call_skipped:
         raw_cost = float(billing_summary["raw_cost_usd"])

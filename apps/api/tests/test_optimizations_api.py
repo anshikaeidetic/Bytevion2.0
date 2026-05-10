@@ -185,6 +185,77 @@ def test_exact_response_reuse_skips_provider_on_repeated_single_model_prompt(mon
         assert "step_reuse" not in {item["key"] for item in overview["cards"]}
 
 
+def test_max_savings_single_model_uses_response_cache_without_routing(monkeypatch: Any) -> None:
+    calls = 0
+
+    async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        nonlocal calls
+        calls += 1
+        return ByteNativeResult(
+            content="Byte single-model cache answer with stable wording.",
+            usage={"prompt_tokens": 12, "completion_tokens": 7},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", counted_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-single-cache-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        key = client.post("/api/v1/keys", headers=headers, json={"name": "single-cache"}).json()["key"]
+        payload = {
+            "model": alias_name,
+            "messages": [{"role": "user", "content": "Summarize the Byte support policy briefly."}],
+            "optimization_overrides": {"preset": "max_savings"},
+        }
+
+        first = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=payload)
+        second = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=payload)
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert calls == 1
+        request_id = second.json()["id"].removeprefix("byte-")
+        detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
+        assert detail["provider_call_skipped"] is True
+        assert detail["response_cache_status"] == "hit"
+        assert detail["baseline_alias"] == alias_name
+        assert detail["byte_alias"] == alias_name
+        assert detail["cache_savings_usd"] > 0
+        assert detail["routing_savings_usd"] == 0
+
+
+def test_exact_response_reuse_allows_repeated_code_prompt_without_semantic_reuse(monkeypatch: Any) -> None:
+    calls = 0
+
+    async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        nonlocal calls
+        calls += 1
+        return ByteNativeResult(
+            content="def normalize_title(title: str) -> str:\n    return '-'.join(title.lower().split())",
+            usage={"prompt_tokens": 14, "completion_tokens": 16},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", counted_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-code-cache-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        key = client.post("/api/v1/keys", headers=headers, json={"name": "code-cache"}).json()["key"]
+        payload = {"model": alias_name, "messages": [{"role": "user", "content": "Write a concise Python function normalize_title(title: str) -> str."}], "optimization_overrides": {"preset": "max_savings"}}
+
+        first = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=payload)
+        second = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=payload)
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert calls == 1
+        request_id = second.json()["id"].removeprefix("byte-")
+        detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
+        assert detail["provider_call_skipped"] is True
+        assert detail["response_cache_status"] == "hit"
+        assert detail["semantic_risk_state"] == "safe_exact"
+
+
 def test_structured_exact_response_reuse_skips_provider_without_semantic_match(monkeypatch: Any) -> None:
     calls = 0
 

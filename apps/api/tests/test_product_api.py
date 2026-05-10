@@ -694,6 +694,30 @@ class _TwoModelServer:
         self.thread.join(timeout=2)
 
 
+class _EmptyEfficientModelListHandler(_TwoModelListHandler):
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            self.send_response(404)
+            self.end_headers()
+            return
+        payload = _read_json_body(self)
+        model = str(payload.get("model") or "")
+        content = "" if model == "byte-beta-efficient" else "baseline lane"
+        _send_json(self, _compatible_completion_payload(model, content, {"prompt_tokens": 20, "completion_tokens": 20}))
+
+
+class _EmptyEfficientModelServer:
+    def __enter__(self) -> str:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _EmptyEfficientModelListHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def __exit__(self, *_args: Any) -> None:
+        self.server.shutdown()
+        self.thread.join(timeout=2)
+
+
 def test_kv_policy_startup_repairs_stale_global_slug_index() -> None:
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
@@ -1841,6 +1865,130 @@ def test_auto_pair_presets_change_the_runtime_route() -> None:
                 assert max_savings.status_code == 200
                 assert balanced.json()["choices"][0]["message"]["content"] == "baseline lane"
                 assert max_savings.json()["choices"][0]["message"]["content"] == "efficient lane"
+        finally:
+            get_settings.cache_clear()
+
+
+def test_settings_max_savings_routes_requested_expensive_alias_to_cheaper_model() -> None:
+    with _TwoModelServer() as base_url:
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, auth = _signup(client)
+                key = client.post("/api/v1/keys", headers=headers, json={"name": "alias-savings"}).json()["key"]
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"label": "byte-alias-route", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+                ).json()
+                fetched = client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+                assert fetched.status_code == 200
+                models = client.get("/api/v1/models", headers=headers).json()["models"]
+                for model in models:
+                    enabled = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+                    assert enabled.status_code == 200
+                baseline = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["model_id"] == "byte-beta-baseline")
+
+                patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "max_savings"})
+                assert patched.status_code == 200
+                response = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={"messages": [{"role": "user", "content": "Summarize the invoice support queue in one short paragraph."}], "model": baseline["byte_alias"]},
+                )
+                assert response.status_code == 200
+                assert response.json()["choices"][0]["message"]["content"] == "efficient lane"
+
+                latest = asyncio.run(_latest_request(auth["org"]["id"]))
+                assert latest.router_profile == "byte-alias-savings"
+                assert latest.baseline_alias == baseline["byte_alias"]
+                assert latest.byte_alias != latest.baseline_alias
+                assert latest.routing_savings_usd > 0
+                assert latest.savings_usd > 0
+        finally:
+            get_settings.cache_clear()
+
+
+def test_settings_alias_savings_falls_back_to_requested_model_for_quality() -> None:
+    with _TwoModelServer() as base_url:
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, auth = _signup(client)
+                key = client.post("/api/v1/keys", headers=headers, json={"name": "alias-quality"}).json()["key"]
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"label": "byte-alias-quality", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+                ).json()
+                fetched = client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+                assert fetched.status_code == 200
+                models = client.get("/api/v1/models", headers=headers).json()["models"]
+                for model in models:
+                    enabled = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+                    assert enabled.status_code == 200
+                baseline = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["model_id"] == "byte-beta-baseline")
+
+                patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "max_savings"})
+                assert patched.status_code == 200
+                response = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "messages": [{"role": "user", "content": "Return JSON with status and lane for this quality-sensitive route."}],
+                        "model": baseline["byte_alias"],
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                assert response.status_code == 200
+                assert response.json()["choices"][0]["message"]["content"] == '{"status":"ok","lane":"baseline"}'
+                latest = asyncio.run(_latest_request(auth["org"]["id"]))
+                assert latest.router_profile == "byte-alias-savings"
+                assert latest.baseline_alias == latest.byte_alias
+                assert latest.savings_usd < 0
+                detail = client.get(f"/api/v1/requests/{latest.id}", headers=headers).json()
+                assert detail["quality_fallback_state"] == "used"
+                assert detail["quality_guard_state"] == "quality_held"
+        finally:
+            get_settings.cache_clear()
+
+
+def test_settings_alias_savings_falls_back_to_requested_model_on_provider_error() -> None:
+    with _EmptyEfficientModelServer() as base_url:
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, auth = _signup(client)
+                key = client.post("/api/v1/keys", headers=headers, json={"name": "alias-provider-error"}).json()["key"]
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"label": "byte-alias-error", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+                ).json()
+                fetched = client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+                assert fetched.status_code == 200
+                models = client.get("/api/v1/models", headers=headers).json()["models"]
+                for model in models:
+                    enabled = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+                    assert enabled.status_code == 200
+                baseline = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["model_id"] == "byte-beta-baseline")
+
+                patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "max_savings"})
+                assert patched.status_code == 200
+                response = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={"messages": [{"role": "user", "content": "Summarize stable support operations."}], "model": baseline["byte_alias"]},
+                )
+                assert response.status_code == 200
+                assert response.json()["choices"][0]["message"]["content"] == "baseline lane"
+                latest = asyncio.run(_latest_request(auth["org"]["id"]))
+                assert latest.status == "ok"
+                assert latest.router_profile == "byte-alias-savings"
+                assert latest.baseline_alias == latest.byte_alias
+                detail = client.get(f"/api/v1/requests/{latest.id}", headers=headers).json()
+                assert detail["quality_fallback_state"] == "used"
+                assert detail["fallback_status"] == "used"
         finally:
             get_settings.cache_clear()
 
