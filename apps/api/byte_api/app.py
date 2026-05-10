@@ -14,7 +14,7 @@ from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout, ByteSandbox
 from .config import get_settings
 from .db import SessionLocal, get_session, init_db
 from .models import ByteAlias, ByteCalibrationRun, ByteClientKey, ByteCompressorProfile, ByteEndpoint, ByteEngineProfile, ByteEvaluationRun, ByteKVCacheEvent, ByteKVCachePolicy, ByteRequest, ByteRouterProfile, ByteSandboxProfile, ByteSandboxRun, ByteWorkflowRun
-from .auth import CurrentUser, optional_user
+from .auth import CurrentUser, require_user_or_dev
 from byte_api.byte_utils import native_kv_tier
 from .product import register_product_routes
 from .schemas import (
@@ -597,7 +597,7 @@ def create_app() -> FastAPI:
         except (ByteSandboxTimeout, ByteSandboxUnavailable):
             return []
 
-    @app.post("/api/v1/sandbox/profiles", response_model=SandboxProfileOut)
+    @app.post("/api/v1/sandbox/profiles", response_model=SandboxProfileOut, dependencies=[Depends(require_user_or_dev)])
     async def add_sandbox_profile(payload: SandboxProfileCreate, session: AsyncSession = Depends(get_session)) -> SandboxProfileOut:
         item = await create_sandbox_profile(
             session,
@@ -618,14 +618,18 @@ def create_app() -> FastAPI:
         )
         return sandbox_profile_out(item)
 
-    @app.get("/api/v1/sandbox/profiles", response_model=list[SandboxProfileOut])
+    @app.get("/api/v1/sandbox/profiles", response_model=list[SandboxProfileOut], dependencies=[Depends(require_user_or_dev)])
     async def get_sandbox_profiles(session: AsyncSession = Depends(get_session)) -> list[SandboxProfileOut]:
         return [sandbox_profile_out(item) for item in await list_sandbox_profiles(session)]
 
-    @app.post("/api/v1/sandbox/execute", response_model=SandboxExecuteOut, dependencies=[Depends(require_key)])
-    async def run_sandbox(payload: SandboxExecuteCreate, session: AsyncSession = Depends(get_session)) -> SandboxExecuteOut:
+    @app.post("/api/v1/sandbox/execute", response_model=SandboxExecuteOut)
+    async def run_sandbox(
+        payload: SandboxExecuteCreate,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> SandboxExecuteOut:
         try:
-            return SandboxExecuteOut(**await execute_sandbox(session, payload))
+            return SandboxExecuteOut(**await execute_sandbox(session, payload, org_id=current.org_id if current else None))
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_SANDBOX_PROFILE_NOT_FOUND")
         except ValueError as exc:
@@ -637,27 +641,27 @@ def create_app() -> FastAPI:
         except ByteSandboxUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_UNAVAILABLE")
 
-    @app.get("/api/v1/sandbox/runs", response_model=list[SandboxRunOut])
+    @app.get("/api/v1/sandbox/runs", response_model=list[SandboxRunOut], dependencies=[Depends(require_user_or_dev)])
     async def get_sandbox_runs(session: AsyncSession = Depends(get_session)) -> list[SandboxRunOut]:
         return [sandbox_run_out(item) for item in await list_sandbox_runs(session)]
 
-    @app.get("/api/v1/engine/status")
+    @app.get("/api/v1/engine/status", dependencies=[Depends(require_user_or_dev)])
     async def get_engine_status(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         return await engine_runtime_status(session)
 
-    @app.post("/api/v1/engine/start")
+    @app.post("/api/v1/engine/start", dependencies=[Depends(require_user_or_dev)])
     async def start_engine_endpoint(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         return await start_engine_runtime(session)
 
-    @app.post("/api/v1/engine/stop")
+    @app.post("/api/v1/engine/stop", dependencies=[Depends(require_user_or_dev)])
     async def stop_engine_endpoint(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         return await stop_engine_runtime(session)
 
-    @app.get("/api/v1/engine/profiles", response_model=list[EngineProfileOut])
+    @app.get("/api/v1/engine/profiles", response_model=list[EngineProfileOut], dependencies=[Depends(require_user_or_dev)])
     async def get_engine_profiles(session: AsyncSession = Depends(get_session)) -> list[EngineProfileOut]:
         return [await engine_profile_out(item) for item in await list_engine_profiles(session)]
 
-    @app.post("/api/v1/engine/profiles", response_model=EngineProfileOut)
+    @app.post("/api/v1/engine/profiles", response_model=EngineProfileOut, dependencies=[Depends(require_user_or_dev)])
     async def add_engine_profile(payload: EngineProfileCreate, session: AsyncSession = Depends(get_session)) -> EngineProfileOut:
         try:
             item = await create_engine_profile(session, **payload.model_dump())
@@ -665,7 +669,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         return await engine_profile_out(item)
 
-    @app.post("/api/v1/engine/profiles/{slug}/launch-plan", response_model=EngineLaunchPlanOut)
+    @app.post("/api/v1/engine/profiles/{slug}/launch-plan", response_model=EngineLaunchPlanOut, dependencies=[Depends(require_user_or_dev)])
     async def create_engine_launch_plan(slug: str, session: AsyncSession = Depends(get_session)) -> EngineLaunchPlanOut:
         try:
             plan = await engine_profile_launch_plan(session, slug)
@@ -673,7 +677,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
         return EngineLaunchPlanOut(**plan)
 
-    @app.post("/api/v1/engine/profiles/{slug}/start", response_model=EngineRunOut)
+    @app.post("/api/v1/engine/profiles/{slug}/start", response_model=EngineRunOut, dependencies=[Depends(require_user_or_dev)])
     async def start_engine_profile_endpoint(slug: str, session: AsyncSession = Depends(get_session)) -> EngineRunOut:
         try:
             run = await start_engine_profile(session, slug)
@@ -681,7 +685,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
         return EngineRunOut(**run)
 
-    @app.post("/api/v1/engine/profiles/{slug}/stop", response_model=EngineRunOut)
+    @app.post("/api/v1/engine/profiles/{slug}/stop", response_model=EngineRunOut, dependencies=[Depends(require_user_or_dev)])
     async def stop_engine_profile_endpoint(slug: str, session: AsyncSession = Depends(get_session)) -> EngineRunOut:
         try:
             run = await stop_engine_profile(session, slug)
@@ -693,7 +697,7 @@ def create_app() -> FastAPI:
     async def get_compressor_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         return await compressor_health(session)
 
-    @app.post("/api/v1/compressor/profiles", response_model=CompressorProfileOut)
+    @app.post("/api/v1/compressor/profiles", response_model=CompressorProfileOut, dependencies=[Depends(require_user_or_dev)])
     async def add_compressor_profile(payload: CompressorProfileCreate, session: AsyncSession = Depends(get_session)) -> CompressorProfileOut:
         item = await create_compressor_profile(
             session,
@@ -705,11 +709,11 @@ def create_app() -> FastAPI:
         )
         return compressor_profile_out(item)
 
-    @app.get("/api/v1/compressor/profiles", response_model=list[CompressorProfileOut])
+    @app.get("/api/v1/compressor/profiles", response_model=list[CompressorProfileOut], dependencies=[Depends(require_user_or_dev)])
     async def get_compressor_profiles(session: AsyncSession = Depends(get_session)) -> list[CompressorProfileOut]:
         return [compressor_profile_out(item) for item in await list_compressor_profiles(session)]
 
-    @app.post("/api/v1/compressor/preview", response_model=CompressorPreviewOut)
+    @app.post("/api/v1/compressor/preview", response_model=CompressorPreviewOut, dependencies=[Depends(require_user_or_dev)])
     async def compressor_preview(payload: CompressorPreviewCreate, session: AsyncSession = Depends(get_session)) -> CompressorPreviewOut:
         try:
             compressed, metrics = await compress_messages(session, [message.model_dump() for message in payload.messages], "byte_preview", payload.profile_slug)
@@ -727,11 +731,11 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/api/v1/kv-cache/health")
-    async def get_kv_cache_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
+    async def get_kv_cache_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         return await kv_cache_health(session, org_id=current.org_id if current else None)
 
     @app.post("/api/v1/kv-cache/policies", response_model=KVCachePolicyOut)
-    async def add_kv_cache_policy(payload: KVCachePolicyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> KVCachePolicyOut:
+    async def add_kv_cache_policy(payload: KVCachePolicyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KVCachePolicyOut:
         item = await create_kv_cache_policy(
             session,
             slug=payload.slug,
@@ -749,11 +753,11 @@ def create_app() -> FastAPI:
         return kv_cache_policy_out(item)
 
     @app.get("/api/v1/kv-cache/policies", response_model=list[KVCachePolicyOut])
-    async def get_kv_cache_policies(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[KVCachePolicyOut]:
+    async def get_kv_cache_policies(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[KVCachePolicyOut]:
         return [kv_cache_policy_out(item) for item in await list_kv_cache_policies(session, org_id=current.org_id if current else None)]
 
     @app.post("/api/v1/kv-cache/plan", response_model=KVCachePlanOut)
-    async def kv_cache_plan(payload: KVCachePlanCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> KVCachePlanOut:
+    async def kv_cache_plan(payload: KVCachePlanCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KVCachePlanOut:
         try:
             plan = await execute_kv_cache_plan(
                 session,
@@ -768,11 +772,11 @@ def create_app() -> FastAPI:
         return KVCachePlanOut(**plan)
 
     @app.get("/api/v1/kv-cache/events", response_model=list[KVCacheEventOut])
-    async def get_kv_cache_events(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[KVCacheEventOut]:
+    async def get_kv_cache_events(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[KVCacheEventOut]:
         return [kv_cache_event_out(item) for item in await list_kv_cache_events(session, org_id=current.org_id if current else None)]
 
     @app.post("/api/v1/endpoints", response_model=EndpointOut)
-    async def add_endpoint(payload: EndpointCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> EndpointOut:
+    async def add_endpoint(payload: EndpointCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EndpointOut:
         try:
             item = await create_endpoint(session, payload.label, payload.endpoint_url, payload.secret_key, payload.adapter_profile, org_id=current.org_id if current else None)
         except ValueError as exc:
@@ -780,7 +784,7 @@ def create_app() -> FastAPI:
         return endpoint_out(item)
 
     @app.get("/api/v1/endpoints", response_model=list[EndpointOut])
-    async def list_endpoints(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[EndpointOut]:
+    async def list_endpoints(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[EndpointOut]:
         query = select(ByteEndpoint).order_by(ByteEndpoint.id.desc())
         if current:
             query = query.where(ByteEndpoint.org_id == current.org_id)
@@ -788,7 +792,7 @@ def create_app() -> FastAPI:
         return [endpoint_out(item) for item in result.scalars()]
 
     @app.post("/api/v1/aliases", response_model=AliasOut)
-    async def add_alias(payload: AliasCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> AliasOut:
+    async def add_alias(payload: AliasCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> AliasOut:
         try:
             item = await create_alias(session, payload.endpoint_id, payload.alias, payload.model_ref, payload.input_price_per_million, payload.output_price_per_million, org_id=current.org_id if current else None)
         except ValueError as exc:
@@ -796,7 +800,7 @@ def create_app() -> FastAPI:
         return alias_out(item)
 
     @app.get("/api/v1/aliases", response_model=list[AliasOut])
-    async def list_aliases(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[AliasOut]:
+    async def list_aliases(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[AliasOut]:
         query = select(ByteAlias).order_by(ByteAlias.id.desc())
         if current:
             query = query.where(ByteAlias.org_id == current.org_id)
@@ -804,12 +808,12 @@ def create_app() -> FastAPI:
         return [alias_out(item) for item in result.scalars()]
 
     @app.post("/api/v1/keys", response_model=KeyCreateOut)
-    async def add_key(payload: KeyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> KeyCreateOut:
+    async def add_key(payload: KeyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
         raw, record = await create_client_key(session, payload.name, created_by=current.id if current else "", org_id=current.org_id if current else None)
         return KeyCreateOut(key=raw, record=key_out(record))
 
     @app.get("/api/v1/keys", response_model=list[KeyOut])
-    async def list_keys(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> list[KeyOut]:
+    async def list_keys(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[KeyOut]:
         query = select(ByteClientKey).order_by(ByteClientKey.id.desc())
         if current:
             query = query.where(ByteClientKey.org_id == current.org_id)
@@ -817,8 +821,8 @@ def create_app() -> FastAPI:
         return [key_out(item) for item in result.scalars()]
 
     @app.get("/api/v1/router/health")
-    async def router_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        summary = await metrics_summary(session)
+    async def router_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
+        summary = await metrics_summary(session, org_id=current.org_id if current else None)
         runtime = router_runtime_status()
         return {
             "status": "ready",
@@ -833,7 +837,7 @@ def create_app() -> FastAPI:
     async def router_kinds() -> list[dict[str, str]]:
         return [{"kind": kind, "label": label} for kind, label in ROUTER_KIND_LABELS.items()]
 
-    @app.post("/api/v1/router/profiles", response_model=RouterProfileOut)
+    @app.post("/api/v1/router/profiles", response_model=RouterProfileOut, dependencies=[Depends(require_user_or_dev)])
     async def add_router_profile(payload: RouterProfileCreate, session: AsyncSession = Depends(get_session)) -> RouterProfileOut:
         try:
             item = await create_router_profile(
@@ -853,11 +857,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         return profile_out(item)
 
-    @app.get("/api/v1/router/profiles", response_model=list[RouterProfileOut])
+    @app.get("/api/v1/router/profiles", response_model=list[RouterProfileOut], dependencies=[Depends(require_user_or_dev)])
     async def get_router_profiles(session: AsyncSession = Depends(get_session)) -> list[RouterProfileOut]:
         return [profile_out(item) for item in await list_router_profiles(session)]
 
-    @app.post("/api/v1/router/decide", response_model=RouterDecisionOut)
+    @app.post("/api/v1/router/decide", response_model=RouterDecisionOut, dependencies=[Depends(require_user_or_dev)])
     async def router_decide(payload: RouterDecisionRequest, session: AsyncSession = Depends(get_session)) -> RouterDecisionOut:
         prompt = next((message.content for message in reversed(payload.messages) if message.role == "user"), payload.messages[-1].content)
         try:
@@ -866,7 +870,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
         return RouterDecisionOut(**decision.model_dump())
 
-    @app.post("/api/v1/router/calibrations", response_model=CalibrationOut)
+    @app.post("/api/v1/router/calibrations", response_model=CalibrationOut, dependencies=[Depends(require_user_or_dev)])
     async def create_calibration(payload: CalibrationCreate, session: AsyncSession = Depends(get_session)) -> CalibrationOut:
         try:
             item = await run_calibration(session, payload.profile_slug, payload.target_strong_route_pct, payload.samples)
@@ -876,11 +880,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         return calibration_out(item)
 
-    @app.get("/api/v1/router/calibrations", response_model=list[CalibrationOut])
+    @app.get("/api/v1/router/calibrations", response_model=list[CalibrationOut], dependencies=[Depends(require_user_or_dev)])
     async def get_calibrations(session: AsyncSession = Depends(get_session)) -> list[CalibrationOut]:
         return [calibration_out(item) for item in await list_calibration_runs(session)]
 
-    @app.post("/api/v1/router/evaluations", response_model=EvaluationOut)
+    @app.post("/api/v1/router/evaluations", response_model=EvaluationOut, dependencies=[Depends(require_user_or_dev)])
     async def create_evaluation(payload: EvaluationCreate, session: AsyncSession = Depends(get_session)) -> EvaluationOut:
         try:
             item = await run_evaluation(session, payload.profile_slug, payload.benchmark_label, payload.samples)
@@ -890,11 +894,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         return evaluation_out(item)
 
-    @app.get("/api/v1/router/evaluations", response_model=list[EvaluationOut])
+    @app.get("/api/v1/router/evaluations", response_model=list[EvaluationOut], dependencies=[Depends(require_user_or_dev)])
     async def get_evaluations(session: AsyncSession = Depends(get_session)) -> list[EvaluationOut]:
         return [evaluation_out(item) for item in await list_evaluation_runs(session)]
 
-    @app.get("/api/v1/router/workflow-runs", response_model=list[WorkflowRunOut])
+    @app.get("/api/v1/router/workflow-runs", response_model=list[WorkflowRunOut], dependencies=[Depends(require_user_or_dev)])
     async def workflow_runs(session: AsyncSession = Depends(get_session)) -> list[WorkflowRunOut]:
         return [workflow_out(item) for item in await list_workflow_runs(session)]
 
@@ -902,12 +906,16 @@ def create_app() -> FastAPI:
     async def brand_scan() -> dict[str, Any]:
         return brand_scan_summary()
 
-    @app.post("/api/v1/chat/complete", response_model=ChatCompleteOut, dependencies=[Depends(require_key)])
-    async def chat_complete(payload: ChatRequest, session: AsyncSession = Depends(get_session)) -> ChatCompleteOut:
+    @app.post("/api/v1/chat/complete", response_model=ChatCompleteOut)
+    async def chat_complete(
+        payload: ChatRequest,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> ChatCompleteOut:
         if payload.stream:
             raise HTTPException(status_code=400, detail="BYTE_STREAM_REQUIRES_COMPATIBLE_ENDPOINT")
         try:
-            content, metrics = await execute_chat(session, payload, "byte_compatible")
+            content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=current.org_id if current else None)
         except LookupError:
             raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
         except ValueError as exc:
@@ -965,7 +973,7 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/requests", response_model=None)
     async def list_requests(
         session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(optional_user),
+        current: CurrentUser | None = Depends(require_user_or_dev),
         page: int | None = None,
         limit: int = 50,
         status: str = "all",
@@ -1019,8 +1027,8 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/v1/metrics/summary")
-    async def summary(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        return await metrics_summary(session)
+    async def summary(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
+        return await metrics_summary(session, org_id=current.org_id if current else None)
 
     register_product_routes(app)
     return app

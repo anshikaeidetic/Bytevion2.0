@@ -28,6 +28,7 @@ from .auth import (
     public_user,
     refresh_access_token,
     require_user,
+    require_user_or_dev,
     revoke_refresh_token,
     set_refresh_cookie,
     signup_user,
@@ -2956,11 +2957,11 @@ def register_product_routes(app: FastAPI) -> None:
         return {"connections": [_connection_out(item, counts.get(item.id, 0)) for item in connections]}
 
     @app.get("/api/v1/model-gateway/models")
-    async def provider_gateway_models(request: Request) -> dict[str, Any]:
+    async def provider_gateway_models(request: Request, _current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         return await _byte_gateway_json("GET", "models", request)
 
     @app.post("/api/v1/model-gateway/chat/completions")
-    async def provider_gateway_chat(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    async def provider_gateway_chat(payload: dict[str, Any], request: Request, _current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         return await _byte_gateway_json("POST", "chat/completions", request, payload)
 
     @app.post("/api/v1/model-connections")

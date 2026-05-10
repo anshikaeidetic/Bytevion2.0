@@ -3051,7 +3051,7 @@ async def validate_client_key(session: AsyncSession, raw: str | None) -> bool:
     result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
     keys = list(result.scalars())
     if not keys:
-        return True
+        return False
     return await resolve_client_key(session, raw) is not None
 
 
@@ -8318,27 +8318,37 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
             yield b"data: [DONE]\n\n"
 
 
-async def metrics_summary(session: AsyncSession) -> dict[str, Any]:
-    result = await session.execute(select(ByteRequest))
+async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
+    request_query = select(ByteRequest)
+    if org_id is not None:
+        request_query = request_query.where(ByteRequest.org_id == org_id)
+    result = await session.execute(request_query)
     rows = list(result.scalars())
     requests = len(rows)
     total_cost = sum(row.cost_usd for row in rows)
     total_tokens = sum(row.tokens_in + row.tokens_out for row in rows)
     avg_latency = int(sum(row.latency_ms for row in rows) / requests) if requests else 0
     errors = sum(1 for row in rows if row.status == "error")
-    aliases = (await session.execute(select(func.count(ByteAlias.id)))).scalar_one()
-    endpoints = (await session.execute(select(func.count(ByteEndpoint.id)))).scalar_one()
-    profiles = (await session.execute(select(func.count(ByteRouterProfile.id)))).scalar_one()
-    decisions = (await session.execute(select(func.count(ByteRouterDecision.id)))).scalar_one()
-    calibrations = (await session.execute(select(func.count(ByteCalibrationRun.id)))).scalar_one()
-    evaluations = (await session.execute(select(func.count(ByteEvaluationRun.id)))).scalar_one()
-    compressor_profiles = (await session.execute(select(func.count(ByteCompressorProfile.id)))).scalar_one()
-    compression_runs = (await session.execute(select(func.count(ByteCompressionRun.id)))).scalar_one()
-    kv_policies = (await session.execute(select(func.count(ByteKVCachePolicy.id)))).scalar_one()
-    kv_chunks = (await session.execute(select(func.count(ByteKVCacheChunk.id)))).scalar_one()
-    kv_events = (await session.execute(select(func.count(ByteKVCacheEvent.id)))).scalar_one()
-    sandbox_profiles = (await session.execute(select(func.count(ByteSandboxProfile.id)))).scalar_one()
-    sandbox_runs = (await session.execute(select(func.count(ByteSandboxRun.id)))).scalar_one()
+
+    async def scoped_count(model: Any) -> int:
+        query = select(func.count(model.id))
+        if org_id is not None and hasattr(model, "org_id"):
+            query = query.where(model.org_id == org_id)
+        return int((await session.execute(query)).scalar_one() or 0)
+
+    aliases = await scoped_count(ByteAlias)
+    endpoints = await scoped_count(ByteEndpoint)
+    profiles = await scoped_count(ByteRouterProfile)
+    decisions = await scoped_count(ByteRouterDecision)
+    calibrations = await scoped_count(ByteCalibrationRun)
+    evaluations = await scoped_count(ByteEvaluationRun)
+    compressor_profiles = await scoped_count(ByteCompressorProfile)
+    compression_runs = await scoped_count(ByteCompressionRun)
+    kv_policies = await scoped_count(ByteKVCachePolicy)
+    kv_chunks = await scoped_count(ByteKVCacheChunk)
+    kv_events = await scoped_count(ByteKVCacheEvent)
+    sandbox_profiles = await scoped_count(ByteSandboxProfile)
+    sandbox_runs = await scoped_count(ByteSandboxRun)
     kv_hit_tokens = sum(row.kv_hit_tokens for row in rows)
     kv_total_tokens = sum(row.kv_hit_tokens + row.kv_miss_tokens for row in rows)
     compressed_tokens = sum(row.compressed_tokens for row in rows)

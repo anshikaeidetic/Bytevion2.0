@@ -296,7 +296,7 @@ if ($stackExists) {
   } elseif ($existingParameterKeys -contains "CustomDomainName") {
     $stackParameters += "ParameterKey=CustomDomainName,UsePreviousValue=true"
   }
-  $updateOutput = & aws cloudformation update-stack --region $Region --stack-name $StackName --template-body "file://$templatePath" --capabilities CAPABILITY_NAMED_IAM --parameters @stackParameters 2>&1
+  $updateOutput = & aws cloudformation update-stack --region $Region --stack-name $StackName --template-body "file://$templatePath" --capabilities CAPABILITY_NAMED_IAM --parameters $stackParameters 2>&1
   $updateExitCode = $LASTEXITCODE
   $updateOutput | Out-Host
   if ($updateExitCode -ne 0) {

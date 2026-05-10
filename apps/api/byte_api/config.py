@@ -10,9 +10,11 @@ class Settings:
         self.database_url = os.getenv("BYTE_DATABASE_URL", "sqlite+aiosqlite:///./byte_runtime.db")
         self.redis_url = os.getenv("BYTE_REDIS_URL", os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"))
         self.environment = os.getenv("BYTE_ENV", "development").strip().lower() or "development"
+        production = self.environment in {"prod", "production"}
         self.secret = os.getenv("BYTE_SECRET", "byte-development-secret-change-me")
-        if self.environment in {"prod", "production"} and self.secret == "byte-development-secret-change-me":
+        if production and self.secret == "byte-development-secret-change-me":
             raise RuntimeError("BYTE_SECRET_REQUIRED")
+        self.require_auth = os.getenv("BYTE_REQUIRE_AUTH", "1" if production else "0") == "1"
         self.jwt_algorithm = os.getenv("BYTE_JWT_ALGORITHM", "HS256")
         self.access_token_expire_minutes = int(os.getenv("BYTE_ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
         self.refresh_token_expire_days = int(os.getenv("BYTE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))

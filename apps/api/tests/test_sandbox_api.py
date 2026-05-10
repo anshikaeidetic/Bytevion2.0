@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from typing import Any
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import pytest
@@ -9,6 +10,7 @@ import pytest
 import byte_api.app as app_module
 import byte_api.services as services
 from byte_api.app import create_app
+from byte_api.config import get_settings
 from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout
 
 
@@ -116,18 +118,27 @@ def test_sandbox_profile_limits_and_filename_validation(monkeypatch: pytest.Monk
         assert oversized.json()["detail"] == "BYTE_SANDBOX_FILE_SIZE_EXCEEDED"
 
 
-def test_sandbox_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def reject_key(session: Any, raw: str | None) -> bool:
-        return False
+def test_sandbox_requires_signed_user_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BYTE_ENV", "production")
+    monkeypatch.setenv("BYTE_SECRET", f"prod-secret-{uuid4().hex}")
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            payload = {"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('Byte')"}]}
+            denied = client.post("/api/v1/sandbox/execute", json=payload)
+            assert denied.status_code == 401
+            assert denied.json()["detail"] == "BYTE_AUTH_REQUIRED"
 
-    monkeypatch.setattr(app_module, "validate_client_key", reject_key)
-    with TestClient(create_app()) as client:
-        response = client.post(
-            "/api/v1/sandbox/execute",
-            json={"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('Byte')"}]},
-        )
-        assert response.status_code == 401
-        assert response.json()["detail"] == "BYTE_KEY_REQUIRED"
+            signup = client.post(
+                "/api/v1/auth/signup",
+                json={"email": f"sandbox-{uuid4().hex[:8]}@byte.local", "password": "byte-password-123", "org_name": "Byte Sandbox"},
+            )
+            assert signup.status_code == 200
+            headers = {"Authorization": f"Bearer {signup.json()['access_token']}"}
+            execution = client.post("/api/v1/sandbox/execute", headers=headers, json=payload)
+            assert execution.status_code == 200
+    finally:
+        get_settings.cache_clear()
 
 
 def test_sandbox_timeout_and_remote_rejection(monkeypatch: pytest.MonkeyPatch) -> None:

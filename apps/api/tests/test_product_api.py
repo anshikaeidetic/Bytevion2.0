@@ -744,6 +744,28 @@ def test_api_keys_are_org_owned_prefixed_and_hashed() -> None:
         assert raw_key not in record.key_hash
 
 
+def test_production_routes_require_signed_access(monkeypatch: Any) -> None:
+    monkeypatch.setenv("BYTE_ENV", "production")
+    monkeypatch.setenv("BYTE_SECRET", f"prod-secret-{uuid4().hex}")
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            assert client.get("/api/v1/metrics/summary").status_code == 401
+            assert client.get("/api/v1/keys").status_code == 401
+            assert client.post("/api/v1/sandbox/execute", json={"language": "python", "files": [{"name": "main.py", "content": "print('Byte')"}]}).status_code == 401
+            assert client.post("/api/v1/model-gateway/chat/completions", json={"model": "byte", "messages": []}).status_code == 401
+
+            headers, _ = _signup(client)
+            assert client.get("/api/v1/metrics/summary", headers=headers).status_code == 200
+            key_response = client.post("/api/v1/keys", headers=headers, json={"name": "client"})
+            assert key_response.status_code == 200
+
+            denied = client.post("/v1/chat/completions", json={"model": "byte-default", "messages": [{"role": "user", "content": "hello"}]})
+            assert denied.status_code == 401
+    finally:
+        get_settings.cache_clear()
+
+
 def test_v1_client_payloads_require_key_and_hide_internal_fields() -> None:
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)

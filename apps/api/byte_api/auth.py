@@ -168,6 +168,18 @@ async def optional_user(
     return await current_user_from_authorization(authorization, session)
 
 
+async def require_user_or_dev(
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> CurrentUser | None:
+    current = await current_user_from_authorization(authorization, session)
+    if current is not None:
+        return current
+    if get_settings().require_auth:
+        raise HTTPException(status_code=401, detail="BYTE_AUTH_REQUIRED")
+    return None
+
+
 async def cookie_refresh_token(byte_refresh: str | None = Cookie(default=None)) -> str | None:
     return byte_refresh
 
