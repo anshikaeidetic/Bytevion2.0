@@ -1903,6 +1903,13 @@ export function OptimizationsView() {
       setBusy(null);
     }
   };
+  const summary = overview?.summary as JsonRecord | undefined;
+  const presetModeGates = (Array.isArray(overview?.preset_mode_gates)
+    ? overview?.preset_mode_gates
+    : Array.isArray(summary?.preset_mode_gates)
+      ? summary?.preset_mode_gates
+      : []) as JsonRecord[];
+  const rankedReport = (overview?.ranked_report || summary?.ranked_report || {}) as JsonRecord;
 
   return (
     <div>
@@ -1934,7 +1941,7 @@ export function OptimizationsView() {
                 <SlidersHorizontal size={18} className="text-accent" />
                 <p className="text-sm font-semibold text-foreground">Current state</p>
               </div>
-              <StatusRows rows={[{ label: "Preset", status: activePreset(overview?.settings) }, { label: "Cache mode", status: readString(overview?.settings, "cache_mode", "hybrid") }, { label: "Active runtime actions", status: compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "active_layers")) }, { label: "Needs setup", status: compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "needs_setup")) }, { label: "Dominance gate", status: displayState(readString(overview?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured")), detail: "Requires same-model and multi-model pass." }]} />
+              <StatusRows rows={[{ label: "Preset", status: activePreset(overview?.settings) }, { label: "Cache mode", status: readString(overview?.settings, "cache_mode", "hybrid") }, { label: "Active runtime actions", status: compactNumber(readNumber(summary, "active_layers")) }, { label: "Needs setup", status: compactNumber(readNumber(summary, "needs_setup")) }, { label: "Dominance gate", status: displayState(readString(summary, "dominance_gate_status", "not measured")), detail: "Requires same-model and multi-model pass." }, { label: "Ranked report items", status: compactNumber(readNumber(rankedReport, "total_items")), detail: `${compactNumber(readNumber(rankedReport, "discarded_with_reason"))} discarded with reason` }]} />
             </div>
           </div>
         </Panel>
@@ -1992,8 +1999,22 @@ export function OptimizationsView() {
               Run benchmark
               <ShieldCheck size={18} weight="bold" />
             </Button>
-            <StatusRows rows={[{ label: "Auto pair", status: overview?.auto_pair ?? "checking", detail: "Ready means two priced models are available for routed comparison." }, { label: "Quality guard", status: displayState(readString(overview?.summary as JsonRecord | undefined, "quality_guard_state", "not measured")) }, { label: "Dominance gate", status: displayState(readString(overview?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured")), detail: `same ${readString(overview?.summary as JsonRecord | undefined, "same_model_gate_passed", "false") === "true" ? "passed" : "not passed"} / multi ${readString(overview?.summary as JsonRecord | undefined, "multi_model_gate_passed", "false") === "true" ? "passed" : "not passed"}` }, { label: "Targets", status: `${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_cost_reduction_pct").toFixed(1)}% cost / ${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_latency_reduction_pct").toFixed(1)}% latency / ${readNumber(overview?.summary as JsonRecord | undefined, "dominance_gate_accuracy_lift_pct").toFixed(1)}% accuracy` }]} />
+            <StatusRows rows={[{ label: "Auto pair", status: overview?.auto_pair ?? "checking", detail: "Ready means two priced models are available for routed comparison." }, { label: "Quality guard", status: displayState(readString(summary, "quality_guard_state", "not measured")) }, { label: "Dominance gate", status: displayState(readString(summary, "dominance_gate_status", "not measured")), detail: `same ${readString(summary, "same_model_gate_passed", "false") === "true" ? "passed" : "not passed"} / multi ${readString(summary, "multi_model_gate_passed", "false") === "true" ? "passed" : "not passed"}` }, { label: "Targets", status: `${readNumber(summary, "dominance_gate_cost_reduction_pct").toFixed(1)}% cost / ${readNumber(summary, "dominance_gate_latency_reduction_pct").toFixed(1)}% latency / ${readNumber(summary, "dominance_gate_accuracy_lift_pct").toFixed(1)}% accuracy` }]} />
           </div>
+        </Panel>
+
+        <Panel className="xl:col-span-4" title="Preset gates" eyebrow="same + routed">
+          {presetModeGates.length ? (
+            <StatusRows
+              rows={presetModeGates.map((gate) => ({
+                label: `${displayState(readString(gate, "preset", "preset"))} / ${displayState(readString(gate, "execution_mode", "mode"))}`,
+                status: displayState(readString(gate, "status", readString(gate, "passed") === "true" ? "passed" : "failed")),
+                detail: `${readNumber(gate, "cost_reduction_pct").toFixed(1)}% cost, ${readNumber(gate, "latency_reduction_pct").toFixed(1)}% latency, ${readNumber(gate, "accuracy_lift_pct").toFixed(1)}% accuracy`,
+              }))}
+            />
+          ) : (
+            <EmptyState title="No preset gate yet" body="Run the benchmark to see pass/fail for balanced, max savings, and lowest latency in same-model and routed modes." />
+          )}
         </Panel>
 
         <Panel className="xl:col-span-6" title="Work reuse" eyebrow="measurements">
@@ -2135,6 +2156,12 @@ export function SettingsView() {
   const enabledModels = models.filter((item) => item.enabled).length;
   const pricedModels = models.filter((item) => item.pricing_status === "verified").length;
   const activeKeys = keys.filter((item) => item.active).length;
+  const settingsSummary = overview?.summary as JsonRecord | undefined;
+  const settingsPresetModeGates = (Array.isArray(overview?.preset_mode_gates)
+    ? overview?.preset_mode_gates
+    : Array.isArray(settingsSummary?.preset_mode_gates)
+      ? settingsSummary?.preset_mode_gates
+      : []) as JsonRecord[];
 
   return (
     <div>
@@ -2206,6 +2233,19 @@ export function SettingsView() {
                 </button>
               );
             })}
+          </div>
+          <div className="mt-4">
+            {settingsPresetModeGates.length ? (
+              <StatusRows
+                rows={settingsPresetModeGates.map((gate) => ({
+                  label: `${displayState(readString(gate, "preset", "preset"))} / ${displayState(readString(gate, "execution_mode", "mode"))}`,
+                  status: displayState(readString(gate, "status", readString(gate, "passed") === "true" ? "passed" : "failed")),
+                  detail: `${readNumber(gate, "cost_reduction_pct").toFixed(1)}% cost, ${readNumber(gate, "latency_reduction_pct").toFixed(1)}% latency, ${readNumber(gate, "accuracy_lift_pct").toFixed(1)}% accuracy`,
+                }))}
+              />
+            ) : (
+              <EmptyState title="No preset gate yet" body="Run the optimization benchmark to show same-model and routed pass/fail here." />
+            )}
           </div>
         </Panel>
 
@@ -2323,7 +2363,8 @@ export function RequestsView() {
               { key: "id", header: "ID", render: (row: RequestSummary) => <button className="font-mono text-xs text-accent" onClick={() => void detail(row.id)}>{row.id.slice(0, 12)}</button> },
               { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
               { key: "model", header: "Model", render: (row) => row.model ?? "not recorded" },
-              { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.triad_win ? "Won" : row.triad_state || "not measured"} /> },
+              { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
+              { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
               { key: "latency", header: "Latency", align: "right", render: (row) => ms(row.latency_ms) },
               { key: "cost", header: "Cost", align: "right", render: (row) => currency(row.cost_usd) },
               { key: "time", header: "Time", render: (row) => dateTime(row.created_at) },

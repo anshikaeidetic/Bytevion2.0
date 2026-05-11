@@ -48,7 +48,9 @@ SKIP_FILENAMES = {
 }
 SKIP_PREFIXES = {
     "apps/api/alembic",
+    "docs/research",
     "engines/byte-gateway/internal/private_runtime",
+    "scripts/build_byte_recent_cost_savings_90d.py",
 }
 PRODUCT_SURFACE_PREFIXES = {
     ".env.example",

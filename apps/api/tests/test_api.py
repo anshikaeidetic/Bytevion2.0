@@ -127,14 +127,17 @@ def test_router_profile_decision_calibration_and_evaluation() -> None:
         )
         assert chat.status_code == 200
         assert chat.json()["byte"]["metrics"]["router_profile"] == "runtime-default"
-        assert chat.json()["byte"]["metrics"]["compressor_profile"] == ""
-        assert chat.json()["byte"]["metrics"]["compression_status"] == "disabled"
+        assert chat.json()["byte"]["metrics"]["compressor_profile"] in {"", "default"}
+        assert chat.json()["byte"]["metrics"]["compression_status"] in {"disabled", "break_even_skipped", "eligible", "optimized"}
         assert chat.json()["byte"]["metrics"]["original_tokens"] >= chat.json()["byte"]["metrics"]["compressed_tokens"]
         assert "kv_hit_rate" in chat.json()["byte"]["metrics"]
         assert "native_outcome_status" in chat.json()["byte"]["metrics"]
         assert "context_pressure_score" in chat.json()["byte"]["metrics"]
         assert "provider_cache_state" in chat.json()["byte"]["metrics"]
         assert "dominance_status" in chat.json()["byte"]["metrics"]
+        assert "report_item_ids" in chat.json()["byte"]["metrics"]
+        assert "method_family" in chat.json()["byte"]["metrics"]
+        assert "attribution" in chat.json()["byte"]["metrics"]
 
         trace = client.get("/api/v1/requests")
         assert trace.status_code == 200
@@ -143,6 +146,8 @@ def test_router_profile_decision_calibration_and_evaluation() -> None:
         assert "native_outcome_status" in trace.json()[0]
         assert "provider_cache_state" in trace.json()[0]
         assert "dominance_status" in trace.json()[0]
+        assert "report_item_ids" in trace.json()[0]
+        assert "opportunity_state" in trace.json()[0]
 
 
 def test_kv_cache_policy_plan_and_events() -> None:

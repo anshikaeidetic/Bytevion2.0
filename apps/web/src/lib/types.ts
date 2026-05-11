@@ -151,6 +151,16 @@ export interface RequestSummary {
   actual_tokens_saved?: number;
   signed_cost_delta_usd?: number;
   signed_latency_delta_ms?: number;
+  report_item_ids?: string[];
+  method_family?: string;
+  opportunity_state?: string;
+  attribution?: JsonRecord;
+  cost_reduction_pct?: number;
+  latency_reduction_pct?: number;
+  quality_gate_state?: string;
+  single_model_savings_usd?: number;
+  multi_model_savings_usd?: number;
+  discard_reason?: string;
   tool_contract_status?: string;
   tools_before?: number;
   tools_after?: number;
@@ -243,6 +253,8 @@ export interface OptimizationsResponse {
   cache_policy?: JsonRecord;
   layers: OptimizationLayer[];
   groups?: { key: string; title: string; layers: OptimizationLayer[] }[];
+  preset_mode_gates?: JsonRecord[];
+  ranked_report?: JsonRecord;
 }
 
 export interface BatchJob {

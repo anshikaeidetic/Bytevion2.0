@@ -100,10 +100,16 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
   const latencyMovement = readNumber(proof, "actual_latency_delta_ms", readNumber(proof, "latency_movement_ms", readNumber(proof, "signed_latency_delta_ms")));
   const tokensSaved = readNumber(proof, "actual_tokens_saved", readNumber(proof, "budget_reduced_tokens", readNumber(proof, "compare_tokens_avoided")));
   const reason =
+    readString(proof, "discard_reason") ||
     readString(proof, "no_opportunity_reason") ||
     readString(proof, "triad_reason") ||
     readString(proof, "decision_reason") ||
     readString(proof, "dominance_status");
+  const reportItemIds = proofActionLabels(proof, "report_item_ids");
+  const methodFamily = displayState(readString(proof, "method_family", "not measured"));
+  const opportunityState = displayState(readString(proof, "opportunity_state", "not measured"));
+  const sameModelSavings = readNumber(proof, "single_model_savings_usd");
+  const multiModelSavings = readNumber(proof, "multi_model_savings_usd");
   const activatedActions = proofActionLabels(proof, "activated_actions");
   const activatedDelta = readRecord(proof, "activated_cost_delta");
   const mode = displayState(readString(proof, "triad_mode", readString(proof, "compare_mode", "not measured")));
@@ -168,6 +174,8 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
   const earlyCloseStatus = earlyCloseStatusRaw ? displayState(earlyCloseStatusRaw) : "";
   const cancelledOutputTokens = readNumber(proof, "cancelled_output_tokens");
   const workRows = [
+    { label: "Ranked method", value: methodFamily, detail: reportItemIds.length ? `${compactNumber(reportItemIds.length)} report items` : undefined },
+    { label: "Opportunity", value: opportunityState },
     { label: "Mode", value: mode },
     { label: "Ledger", value: ledgerState },
     { label: "Reused", value: compactNumber(reusedWork) },
@@ -187,6 +195,7 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
     ...(toolCacheStatus ? [{ label: "Tool results", value: toolCacheStatus, detail: `${compactNumber(toolCacheTokens)} tokens saved` }] : []),
     ...(verifierReceiptStatus ? [{ label: "Verifier receipt", value: verifierReceiptStatus, detail: `${compactNumber(verifierReceiptCount)} check${verifierReceiptCount === 1 ? "" : "s"}` }] : []),
     ...(outputContractTokens ? [{ label: "Output contract", value: `${compactNumber(outputContractTokens)} tokens`, detail: "bounded without clipping full artifacts" }] : []),
+    ...(sameModelSavings || multiModelSavings ? [{ label: "Savings split", value: `${currency(sameModelSavings)} same`, detail: `${currency(multiModelSavings)} routed` }] : []),
     ...(capabilityReason ? [{ label: "Capability", value: capabilityReason, detail: capabilityScore ? `${Math.round(capabilityScore * 100)} score` : undefined }] : []),
     ...(calibrationVersion > 1 ? [{ label: "Calibration", value: `v${compactNumber(calibrationVersion)}`, detail: "adaptive policy applied" }] : []),
     ...(reasoningBudgetState ? [{ label: "Reasoning", value: reasoningBudgetState }] : []),

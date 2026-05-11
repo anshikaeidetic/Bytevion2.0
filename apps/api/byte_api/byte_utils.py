@@ -51,14 +51,8 @@ OPTIMIZATION_FIELDS = {
 }
 
 RETIRED_OPTIMIZATION_KEYS = {
-    "compression",
     "dictionary_compression",
     "deep_context",
-    "typed_context",
-    "code_delta",
-    "tool_contract",
-    "output_contract",
-    "reasoning_governor",
     "step_reuse",
     "code_context_optimizer",
 }

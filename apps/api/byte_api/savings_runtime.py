@@ -196,6 +196,7 @@ def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:
     if preset_name not in {"balanced", "max_savings", "lowest_latency", "reliability_first"}:
         return
     for field in (
+        "compression_enabled",
         "routing_enabled",
         "multi_model_routing_enabled",
         "provider_fallback_enabled",
@@ -221,6 +222,10 @@ def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:
         "adaptive_calibration_enabled",
         "capability_route_planner_enabled",
         "output_contract_compiler_enabled",
+        "typed_context_enabled",
+        "tool_contract_enabled",
+        "output_contract_enabled",
+        "reasoning_governor_enabled",
     ):
         setattr(settings, field, True)
     settings.cache_mode = "normal" if preset_name == "reliability_first" else "hybrid"
@@ -229,6 +234,11 @@ def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:
     settings.claim_level_cascade_enabled = preset_name == "max_savings"
     settings.reasoning_budget_gate_enabled = preset_name == "max_savings"
     settings.prediction_prepared_tokens_enabled = preset_name == "max_savings"
+    settings.code_delta_enabled = preset_name == "max_savings"
+    if preset_name == "lowest_latency":
+        settings.output_bound_enabled = True
+        settings.reasoning_governor_enabled = True
+        settings.code_delta_enabled = True
 
 
 def apply_simple_cache_first_path(

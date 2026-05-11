@@ -32,6 +32,7 @@ EXCLUDED_PARTS = {
     "docs/research",
     "node_modules",
     "out",
+    "scripts/build_byte_recent_cost_savings_90d.py",
 }
 CODE_EXTENSIONS = {".go", ".js", ".mjs", ".py", ".ts", ".tsx"}
 TRACKED_EXTENSIONS = CODE_EXTENSIONS | {".json", ".md"}

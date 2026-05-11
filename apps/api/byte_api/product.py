@@ -57,6 +57,7 @@ from .optimization_overview import (
     optimization_activation_conditions,
     optimization_setup_fields,
 )
+from .ranked_report_runtime import implementation_summary
 from .schemas import ChatRequest, OptimizationOverrides, SandboxExecuteCreate, SandboxFile
 from .services import (
     active_provider_fallback_status,
@@ -829,6 +830,16 @@ def _benchmark_out(item: ByteOptimizationBenchmarkRun) -> dict[str, Any]:
         "fallback_attempts": item.fallback_attempts,
         "quality_guard_state": item.quality_guard_state,
         "dominance_status": item.dominance_status,
+        "report_item_ids": metrics.get("report_item_ids", []),
+        "method_family": str(metrics.get("method_family") or ""),
+        "opportunity_state": str(metrics.get("opportunity_state") or ""),
+        "attribution": metrics.get("attribution", {}),
+        "cost_reduction_pct": float(metrics.get("cost_reduction_pct") or 0.0),
+        "latency_reduction_pct": float(metrics.get("latency_reduction_pct") or 0.0),
+        "quality_gate_state": str(metrics.get("quality_gate_state") or item.quality_guard_state),
+        "same_model_savings_usd": float(metrics.get("same_model_savings_usd") or 0.0),
+        "multi_model_savings_usd": float(metrics.get("multi_model_savings_usd") or 0.0),
+        "discard_reason": str(metrics.get("discard_reason") or ""),
         "metrics": metrics,
         "created_at": serialize_dt(item.created_at),
     }
@@ -1316,6 +1327,21 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     latest_result = await session.execute(select(ByteOptimizationBenchmarkRun).where(ByteOptimizationBenchmarkRun.org_id == org_id).order_by(ByteOptimizationBenchmarkRun.id.desc()).limit(5))
     latest = [_benchmark_out(item) for item in latest_result.scalars()]
     latest_gate_metrics = latest[0].get("metrics", {}) if latest and isinstance(latest[0].get("metrics"), dict) else {}
+    preset_mode_gates = [
+        {
+            "preset": str(item.get("preset") or ""),
+            "execution_mode": "same_model" if bool(item.get("same_model")) else "multi_model",
+            "status": "passed" if bool((item.get("gate") or {}).get("passed")) else str(item.get("status") or "failed"),
+            "passed": bool((item.get("gate") or {}).get("passed")),
+            "cost_reduction_pct": float(item.get("cost_reduction_pct") or 0.0),
+            "latency_reduction_pct": float(item.get("latency_reduction_pct") or 0.0),
+            "accuracy_lift_pct": float(item.get("accuracy_lift_pct") or 0.0),
+            "sample_count": int(item.get("sample_count") or 0),
+            "failed": list((item.get("gate") or {}).get("failed") or []),
+        }
+        for item in latest_gate_metrics.get("scenario_results", [])
+        if isinstance(item, dict)
+    ]
     quality_guard_state = "quality_held" if any(row.status == "ok" for row in rows) else "not_measured"
     groups = build_layer_groups(cards)
     return {
@@ -1354,11 +1380,15 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             "dominance_gate_cost_reduction_pct": float(latest_gate_metrics.get("cost_reduction_pct") or 0.0),
             "dominance_gate_latency_reduction_pct": float(latest_gate_metrics.get("latency_reduction_pct") or 0.0),
             "dominance_gate_accuracy_lift_pct": float(latest_gate_metrics.get("accuracy_lift_pct") or 0.0),
+            "preset_mode_gates": preset_mode_gates,
+            "ranked_report": implementation_summary(),
         },
         "cards": cards,
         "layers": cards,
         "groups": groups,
         "benchmarks": latest,
+        "preset_mode_gates": preset_mode_gates,
+        "ranked_report": implementation_summary(),
     }
 
 

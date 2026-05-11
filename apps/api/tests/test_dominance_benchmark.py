@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from byte_api.dominance_benchmark import _benchmark_accuracy_lift_pct, _benchmark_gate_status
+from byte_api.dominance_benchmark import _benchmark_accuracy_lift_pct, _benchmark_attribution, _benchmark_gate_status
 
 
 def test_accuracy_lift_uses_verifier_confidence_when_direct_is_already_high_quality() -> None:
@@ -38,3 +38,20 @@ def test_dominance_gate_requires_cost_latency_accuracy_and_pass_rates() -> None:
     assert failed["passed"] is False
     assert "cost" in failed["failed"]
     assert passed["passed"] is True
+
+
+def test_benchmark_attribution_carries_ranked_report_fields() -> None:
+    attribution = _benchmark_attribution(
+        {
+            "provider_call_skipped": True,
+            "report_item_ids": ["method:verified_output_prediction_response_reuse"],
+            "method_family": "Verified output prediction and response reuse",
+            "opportunity_state": "won",
+            "quality_gate_state": "quality_held",
+        },
+        12,
+    )
+    assert attribution["cache_hit"] is True
+    assert attribution["report_item_ids"] == ["method:verified_output_prediction_response_reuse"]
+    assert attribution["method_family"] == "Verified output prediction and response reuse"
+    assert attribution["opportunity_state"] == "won"

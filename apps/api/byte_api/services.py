@@ -85,6 +85,7 @@ from .native_adapters import (
     url_profile_hint,
 )
 from .request_metrics import build_layer_deltas, build_optimization_layers
+from .ranked_report_runtime import build_ranked_report_trace
 from .route_repair import attempt_verified_efficient_route_repair
 from .single_model_governor import (
     apply_prompt_hints,
@@ -601,14 +602,14 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
     settings = ByteOptimizationSettings(
         org_id=selected_org_id,
         managed_sandbox_enabled=True,
-        compression_enabled=False,
+        compression_enabled=True,
         code_context_optimizer_enabled=False,
         deep_context_enabled=False,
         step_reuse_enabled=False,
         dictionary_compression_enabled=False,
-        code_delta_enabled=False,
-        tool_contract_enabled=False,
-        output_contract_enabled=False,
+        code_delta_enabled=True,
+        tool_contract_enabled=True,
+        output_contract_enabled=True,
         section_reuse_enabled=True,
         context_distill_enabled=True,
         rag_budget_controller_enabled=True,
@@ -629,8 +630,8 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
         adaptive_calibration_enabled=True,
         capability_route_planner_enabled=True,
         output_contract_compiler_enabled=True,
-        reasoning_governor_enabled=False,
-        typed_context_enabled=False,
+        reasoning_governor_enabled=True,
+        typed_context_enabled=True,
         work_graph_enabled=True,
         answer_change_detector_enabled=True,
         deterministic_verifier_enabled=True,
@@ -688,9 +689,9 @@ def _apply_virtual_proof_setting(settings: ByteOptimizationSettings, key: str, e
         settings.routing_enabled = bool(enabled)
         settings.claim_level_cascade_enabled = bool(enabled)
     elif key == "reasoning_budget_gate":
-        settings.reasoning_governor_enabled = False
+        settings.reasoning_governor_enabled = bool(enabled)
     elif key == "prediction_prepared_tokens":
-        settings.code_delta_enabled = False
+        settings.code_delta_enabled = bool(enabled)
 
 
 def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str, Any]:
@@ -702,7 +703,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "default_mode": settings.default_mode,
         "cache_mode": cache_mode,
         "routing": bool(settings.routing_enabled),
-        "compression": False,
+        "compression": bool(settings.compression_enabled),
         "context_reuse": bool(settings.context_reuse_enabled),
         "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
         "native_outcomes": bool(settings.native_outcomes_enabled),
@@ -718,15 +719,15 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "step_reuse": False,
         "dictionary_compression": False,
         "deep_context": False,
-        "code_delta": False,
-        "tool_contract": False,
-        "output_contract": False,
+        "code_delta": bool(getattr(settings, "code_delta_enabled", True)),
+        "tool_contract": bool(getattr(settings, "tool_contract_enabled", True)),
+        "output_contract": bool(getattr(settings, "output_contract_enabled", True)),
         "work_graph": bool(getattr(settings, "work_graph_enabled", False)),
         "answer_change_detector": bool(getattr(settings, "answer_change_detector_enabled", False)),
         "claim_level_cascade": bool(getattr(settings, "claim_level_cascade_enabled", False)),
         "deterministic_verifier": bool(getattr(settings, "deterministic_verifier_enabled", False)),
-        "reasoning_governor": False,
-        "typed_context": False,
+        "reasoning_governor": bool(getattr(settings, "reasoning_governor_enabled", True)),
+        "typed_context": bool(getattr(settings, "typed_context_enabled", True)),
         "section_reuse": _proof_setting_enabled(settings, "section_reuse"),
         "context_distill": _proof_setting_enabled(settings, "context_distill"),
         "rag_budget_controller": _proof_setting_enabled(settings, "rag_budget_controller"),
@@ -6484,7 +6485,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "calibration_only")
         except Exception:
             optimizations["reasoning_budget_state"] = "error"
-    if optimizations.get("reasoning_governor"):
+    if _reasoning_governor_should_cap(request, optimizations):
         try:
             work_graph_claims = optimizations.get("work_graph_claims")
             change_report_obj = optimizations.get("change_report")
@@ -7444,9 +7445,77 @@ async def _record_chat_metrics(
         quality_guard_state=quality_guard_state,
         reason=triad_reason or str(optimizations.get("decision_reason") or ""),
     )
+    ranked_exact_hit_tokens = exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0))
+    ranked_semantic_hit_tokens = max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0)
+    ranked_report_trace = build_ranked_report_trace(
+        {
+            "actual_cost_delta_usd": actual_cost_delta_usd,
+            "actual_latency_delta_ms": actual_latency_delta_ms,
+            "batch_job_id": batch_job_id,
+            "byte_cost_usd": float(billing_summary["byte_cost_usd"]),
+            "cached_input_tokens": cached_input_tokens,
+            "cacheable_prefix_tokens": int(prompt_module.get("cacheable_prefix_tokens") or 0),
+            "cancelled_output_tokens": int(optimizations.get("cancelled_output_tokens") or 0),
+            "capability_route_reason": capability_route_reason,
+            "capability_score": capability_score,
+            "cascade_savings_usd": float(optimizations.get("cascade_savings_usd") or 0.0),
+            "claims_reused": int(optimizations.get("claims_reused") or 0),
+            "coalesced_requests": coalesced_requests, "compression_status": str(compression.get("status", "")), "compression_tokens_saved": prompt_tokens_saved,
+            "context_tokens_saved": context_tokens_saved,
+            "cost_usd": cost,
+            "early_close_status": str(optimizations.get("early_close_status") or ""),
+            "exact_hit_tokens": ranked_exact_hit_tokens,
+            "latency_ms": latency_ms,
+            "no_opportunity_reason": no_opportunity_reason,
+            "optimizations": optimizations,
+            "output_contract_status": output_contract_status,
+            "output_contract_tokens_saved": output_contract_tokens_saved,
+            "output_tokens_avoided": output_tokens_avoided,
+            "payload_tokens_avoided": int(provider_payload_compiler.get("tokens_avoided") or 0),
+            "prediction_accepted_tokens": prediction_accepted_tokens,
+            "prediction_prepared_tokens": prediction_prepared_tokens,
+            "prompt_module": prompt_module,
+            "provider_cached_tokens": provider_cached_tokens,
+            "provider_call_skipped": provider_call_skipped,
+            "provider_payload_compiler_status": str(provider_payload_compiler.get("status") or ""),
+            "quality_fallback_state": str(optimizations.get("quality_fallback_state") or ""),
+            "quality_gate_state": quality_guard_state,
+            "queue_wait_ms": queue_wait_ms,
+            "rag_budget_status": rag_budget_status,
+            "raw_cost_usd": float(billing_summary["raw_cost_usd"]),
+            "reasoning_budget_state": str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or ""),
+            "reasoning_budget_tokens": int(optimizations.get("reasoning_budget_tokens") or 0),
+            "repair_attempts": repair_attempts,
+            "repair_status": repair_status,
+            "response_reuse": response_reuse,
+            "retrieval_tokens_saved": retrieval_tokens_saved,
+            "reused_output_tokens": reused_output_tokens,
+            "routing_savings_usd": float(billing_summary["routing_savings_usd"]),
+            "schema_tokens_avoided": schema_tokens_avoided,
+            "semantic_hit_tokens": ranked_semantic_hit_tokens,
+            "semantic_risk_state": str(response_reuse.get("semantic_risk_state") or ""),
+            "session_memory_status": str(session_memory.get("status") or ""),
+            "session_memory_tokens_saved": int(session_memory.get("tokens_saved") or 0),
+            "single_model_savings_usd": single_model_savings,
+            "slo_class": slo_class,
+            "step_tokens_saved": step_tokens_saved,
+            "stream_coalesced_subscribers": max(0, int(slo_metrics.get("stream_subscribers") or 0)),
+            "tool_result_cache": tool_result_cache,
+            "tool_result_cache_hit": bool(tool_result_cache.get("hit")),
+            "tool_result_tokens_saved": int(tool_result_cache.get("tokens_saved") or 0),
+            "tools_after": tools_after,
+            "tools_before": tools_before,
+            "triad_reason": triad_reason,
+            "triad_state": triad_state,
+            "typed_context_status": str(typed_context.get("status") or ""),
+            "verifier_receipt_count": verifier_receipt_count,
+            "verifier_receipt_status": verifier_receipt_status,
+        }
+    )
     decision_trace = {
         "applied": activated_actions,
         "skipped": skipped_actions,
+        "ranked_report": ranked_report_trace,
         "single_model_governor": single_model_governor,
         "model_capability": model_capability,
         "prompt_module": prompt_module,
@@ -7519,6 +7588,7 @@ async def _record_chat_metrics(
             "capability_route_reason": capability_route_reason,
             "capability_score": capability_score,
             "output_contract_tokens_saved": output_contract_tokens_saved,
+            "ranked_report": ranked_report_trace,
             "action_router": {
                 "state": action_router_state,
                 "activated_actions": activated_actions,
@@ -7548,6 +7618,15 @@ async def _record_chat_metrics(
         runtime_savings_usd=float(billing_summary["runtime_savings_usd"]),
         unattributed_savings_usd=float(billing_summary["unattributed_savings_usd"]),
         single_model_savings_usd=single_model_savings,
+        multi_model_savings_usd=float(ranked_report_trace["multi_model_savings_usd"]),
+        cost_reduction_pct=float(ranked_report_trace["cost_reduction_pct"]),
+        latency_reduction_pct=float(ranked_report_trace["latency_reduction_pct"]),
+        quality_gate_state=str(ranked_report_trace["quality_gate_state"]),
+        method_family=str(ranked_report_trace["method_family"]),
+        opportunity_state=str(ranked_report_trace["opportunity_state"]),
+        discard_reason=str(ranked_report_trace["discard_reason"]),
+        report_item_ids_json=json.dumps(ranked_report_trace["report_item_ids"], sort_keys=True, default=str),
+        attribution_json=json.dumps(ranked_report_trace["attribution"], sort_keys=True, default=str),
         baseline_alias=str(billing_summary["baseline_alias"]),
         byte_alias=str(billing_summary["byte_alias"]),
         ttft_ms=max(0, int(ttft_ms)),
@@ -7848,6 +7927,15 @@ async def _record_chat_metrics(
         "runtime_savings_usd": float(billing_summary["runtime_savings_usd"]),
         "unattributed_savings_usd": float(billing_summary["unattributed_savings_usd"]),
         "single_model_savings_usd": single_model_savings,
+        "multi_model_savings_usd": float(ranked_report_trace["multi_model_savings_usd"]),
+        "report_item_ids": ranked_report_trace["report_item_ids"],
+        "method_family": ranked_report_trace["method_family"],
+        "opportunity_state": ranked_report_trace["opportunity_state"],
+        "attribution": ranked_report_trace["attribution"],
+        "cost_reduction_pct": float(ranked_report_trace["cost_reduction_pct"]),
+        "latency_reduction_pct": float(ranked_report_trace["latency_reduction_pct"]),
+        "quality_gate_state": ranked_report_trace["quality_gate_state"],
+        "discard_reason": ranked_report_trace["discard_reason"],
         "baseline_alias": str(billing_summary["baseline_alias"]),
         "byte_alias": str(billing_summary["byte_alias"]),
         "ttft_ms": max(0, int(ttft_ms)),
@@ -8625,7 +8713,7 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
             yield f"data: {json.dumps(body)}\n\n".encode("utf-8")
             yield b"data: [DONE]\n\n"
 
-
+def _reasoning_governor_should_cap(request: ChatRequest, optimizations: dict[str, Any]) -> bool: return bool(optimizations.get("reasoning_governor")) and not _protected_generation_intent(request)
 async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
     request_query = select(ByteRequest)
     if org_id is not None:

@@ -222,6 +222,15 @@ class RequestOut(BaseModel):
     runtime_savings_usd: float = 0.0
     unattributed_savings_usd: float = 0.0
     single_model_savings_usd: float = 0.0
+    multi_model_savings_usd: float = 0.0
+    report_item_ids: list[str] = Field(default_factory=list)
+    method_family: str = ""
+    opportunity_state: str = ""
+    attribution: dict[str, Any] = Field(default_factory=dict)
+    cost_reduction_pct: float = 0.0
+    latency_reduction_pct: float = 0.0
+    quality_gate_state: str = "not_measured"
+    discard_reason: str = ""
     baseline_alias: str = ""
     byte_alias: str = ""
     ttft_ms: int = 0

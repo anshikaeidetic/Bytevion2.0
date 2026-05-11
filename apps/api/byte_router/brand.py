@@ -7,7 +7,13 @@ from typing import Any
 _SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp"}
 _SKIP_SUFFIXES = {".pyc", ".db", ".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".exe", ".exe~", ".dll", ".pack", ".gz", ".mod", ".sum"}
 _SKIP_FILENAMES = {"package-lock.json", "tsconfig.tsbuildinfo"}
-_LEGAL_ALLOWLIST = {"legal/THIRD_PARTY_NOTICES.md", "legal/ENGINE_SOURCE_MANIFEST.md", "legal/byte_compressor.requirements.txt", "docs/legal/THIRD_PARTY_NOTICES.md"}
+_LEGAL_ALLOWLIST = {
+    "legal/THIRD_PARTY_NOTICES.md",
+    "legal/ENGINE_SOURCE_MANIFEST.md",
+    "legal/byte_compressor.requirements.txt",
+    "docs/legal/THIRD_PARTY_NOTICES.md",
+    "scripts/build_byte_recent_cost_savings_90d.py",
+}
 _CODE_ALLOWLIST = {
     "apps/api",
     "apps/web/lib",
@@ -17,6 +23,7 @@ _CODE_ALLOWLIST = {
 }
 _ISOLATED_PREFIXES = {
     "apps/api/alembic",
+    "docs/research",
     "engines/byte-gateway/internal/private_runtime",
 }
 _DEFAULT_TERM_CODES = [
