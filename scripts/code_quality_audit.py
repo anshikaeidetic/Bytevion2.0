@@ -314,6 +314,11 @@ def build_baseline(audit: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _complexity_identity(key: str) -> str:
+    prefix, sep, suffix = key.rpartition(":")
+    return prefix if sep and suffix.isdigit() else key
+
+
 def check_gate(audit: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
     failures: list[str] = []
     metrics = audit["metrics"]
@@ -325,8 +330,12 @@ def check_gate(audit: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any
         elif int(lines) > old_lines:
             failures.append(f"oversized file grew: {path} {old_lines} -> {lines}")
     old_complexity = baseline.get("python_complexity", {})
+    old_complexity_by_identity = {
+        _complexity_identity(str(key)): max(int(value or 0), int(old_complexity.get(str(key), 0) or 0))
+        for key, value in old_complexity.items()
+    }
     for key, score in metrics["python_complexity"].items():
-        old_score = int(old_complexity.get(key, 0) or 0)
+        old_score = int(old_complexity_by_identity.get(_complexity_identity(key), 0) or 0)
         if old_score == 0:
             failures.append(f"new high-complexity function: {key} score {score}")
         elif int(score) > old_score:

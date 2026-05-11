@@ -270,7 +270,7 @@ export function StatusPill({ status }: { status: StatusValue }) {
       ? "good"
       : normalized.includes("error") || normalized.includes("failed") || normalized.includes("invalid")
         ? "bad"
-        : normalized.includes("pending") || normalized.includes("checking") || normalized.includes("unconfigured") || normalized.includes("needs_setup") || normalized.includes("did not report") || normalized.includes("provider_not_reported")
+        : normalized.includes("pending") || normalized.includes("checking") || normalized.includes("unconfigured") || normalized.includes("needs setup") || normalized.includes("needs model") || normalized.includes("did not report") || normalized.includes("provider not reported")
           ? "warn"
           : "neutral";
   return (

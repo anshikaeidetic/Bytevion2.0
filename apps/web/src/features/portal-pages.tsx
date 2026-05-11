@@ -2540,7 +2540,7 @@ export function OperationsView() {
     }
   };
   const healthKeys = ["status", "database", "gateway", "engine_status", "sandbox_status", "kv_cache_status"];
-  const engineState = readString(health, "engine_status", readString(engine, "status", "checking"));
+  const engineState = readString(engine, "status", readString(health, "engine_status", "checking")), engineNeedsModel = engineState === "needs_model" || readString(engine, "last_error", "") === "BYTE_MODEL_ACCESS_REQUIRED";
   const healthIssues = healthKeys.filter((key) => {
     const value = readString(health ?? {}, key, "checking").toLowerCase();
     return !(value.includes("ready") || value.includes("ok"));
@@ -2645,8 +2645,8 @@ export function OperationsView() {
           <Panel className="xl:col-span-6" title="Engine" eyebrow="runtime">
             <StatusRows rows={[{ label: "State", status: engineState }, { label: "Profiles", status: compactNumber(engineProfiles.length) }]} />
             <div className="mt-4 flex flex-wrap gap-3">
-              <Button onClick={() => void engineAction("start")} busy={busy === "start"}>Start</Button>
-              <Button variant="outline" onClick={() => void engineAction("stop")} busy={busy === "stop"}>Stop</Button>
+              {engineNeedsModel ? <Button onClick={() => (window.location.href = "/setup")}>Setup access</Button> : <Button onClick={() => void engineAction("start")} busy={busy === "start"}>Start</Button>}
+              {engineNeedsModel ? null : <Button variant="outline" onClick={() => void engineAction("stop")} busy={busy === "stop"}>Stop</Button>}
             </div>
           </Panel>
           <Panel className="xl:col-span-6" title="Runtime compiler" eyebrow="request path">

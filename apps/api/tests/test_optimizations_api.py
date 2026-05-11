@@ -1598,6 +1598,11 @@ def test_benchmark_returns_honest_setup_state_and_measured_result(monkeypatch: A
         empty = client.post("/api/v1/optimizations/benchmark", headers=headers, json={"suite": "client_smoke"})
         assert empty.status_code == 200
         assert empty.json()["status"] == "needs_setup"
+        assert empty.json()["metrics"]["gate_status"] == "needs_setup"
+        assert empty.json()["metrics"]["setup_requirements"]["same_model"] == ["one enabled priced model"]
+        assert len(empty.json()["metrics"]["scenario_results"]) == 6
+        assert {item["status"] for item in empty.json()["metrics"]["scenario_results"]} == {"needs_setup"}
+        assert {item["execution_mode"] for item in empty.json().get("preset_mode_gates", [])} == set()
 
     monkeypatch.setattr(services, "native_complete", _fake_complete)
     with TestClient(create_app()) as client:

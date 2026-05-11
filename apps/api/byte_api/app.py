@@ -545,10 +545,10 @@ def create_app() -> FastAPI:
         def module_status(value: Any) -> str:
             if isinstance(value, dict):
                 status = str(value.get("status") or "ready")
-                if status == "unconfigured" and value.get("configured") is not True:
+                if status in {"unconfigured", "needs_model"} and value.get("configured") is not True:
                     return "ready"
                 return status
-            return {"unconfigured": "ready", "not_installed": "ready"}.get(str(value or "ready"), str(value or "ready"))
+            return {"unconfigured": "ready", "needs_model": "ready", "not_installed": "ready"}.get(str(value or "ready"), str(value or "ready"))
 
         top_level = {
             "database": db_status,
@@ -563,16 +563,14 @@ def create_app() -> FastAPI:
             "database": db_status,
             "gateway": str(gateway_status or "ready"),
             "engine": engine_status_value,
+            "execution": sandbox_status_value,
             "sandbox": sandbox_status_value,
             "kv_cache": kv_status_value,
             "engine_status": top_level["engine"],
+            "execution_status": top_level["sandbox"],
             "sandbox_status": top_level["sandbox"],
             "kv_cache_status": top_level["kv_cache"],
-            "details": {
-                "engine": engine_status_value,
-                "sandbox": sandbox_status_value,
-                "kv_cache": kv_status_value,
-            },
+            "details": {"engine": engine_status_value, "execution": sandbox_status_value, "sandbox": sandbox_status_value, "kv_cache": kv_status_value},
         }
 
     @app.get("/api/v1/runtime")

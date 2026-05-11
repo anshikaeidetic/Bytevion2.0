@@ -65,7 +65,7 @@ from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens
 from .config import get_settings
 from .code_context_optimizer import optimize_code_context_messages
 from .crypto import decrypt_text, encrypt_text, hash_client_key, new_client_key, secure_equal
-from .engine_wiring import ensure_provider_fallback_from_enabled_alias, org_fallback_slug
+from .engine_wiring import ensure_provider_fallback_from_enabled_alias, org_fallback_slug, provider_engine_needs_model_status
 from .engine_runtime import engine_alias, engine_configured, engine_model_ref, engine_status, engine_v1_url, start_engine, start_engine_if_configured, stop_engine as stop_byte_engine
 from .native_adapters import (
     BYTE_AUTO,
@@ -1038,6 +1038,8 @@ def _settings_engine_profile() -> dict[str, Any]:
 
 async def ensure_default_engine_profile(session: AsyncSession, org_id: int | None = None) -> ByteEngineProfile | None:
     defaults = _settings_engine_profile()
+    if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and not (defaults["model_ref"] and defaults["secret_key"]):
+        return None
     if get_settings().engine_backend != PROVIDER_FALLBACK_BACKEND and not defaults["model_ref"]:
         return None
     selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
@@ -1285,6 +1287,9 @@ async def stop_engine_profile(session: AsyncSession, slug: str, org_id: int | No
 
 
 async def active_provider_fallback_status(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
+    defaults = _settings_engine_profile()
+    if org_id is None and not (defaults["model_ref"] and defaults["secret_key"]):
+        return provider_engine_needs_model_status()
     selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id; profiles = await list_engine_profiles(session, org_id=org_id)
     ready_active = next(
         (profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]),
@@ -1295,29 +1300,7 @@ async def active_provider_fallback_status(session: AsyncSession, org_id: int | N
         ready_active = next((profile for profile in profiles if profile.enabled and _provider_fallback_plan(profile)["ready"]), None)
     active = ready_active or next((profile for profile in profiles if profile.enabled), profiles[0] if profiles else None)
     if not active:
-        return {
-            "status": "unconfigured",
-            "configured": False,
-            "ready": False,
-            "backend": PROVIDER_FALLBACK_BACKEND,
-            "alias": "",
-            "adapter_profile": BYTE_COMPATIBLE,
-            "base_url_state": "default",
-            "model_state": "not_configured",
-            "plan_kind": "native_provider_fallback",
-            "rank": 100,
-            "reason_policy": "retryable_native_error",
-            "preview_token_cap": 8192,
-            "concurrency_cap": 64,
-            "streaming_enabled": True,
-            "claim_gate": True,
-            "params": {},
-            "fingerprint": "",
-            "uptime_seconds": 0,
-            "pid": None,
-            "managed": False,
-            "last_error": "",
-        }
+        return provider_engine_needs_model_status()
     plan = _provider_fallback_plan(active)
     return {**plan, "uptime_seconds": 0, "pid": None, "managed": False, "last_error": ""}
 

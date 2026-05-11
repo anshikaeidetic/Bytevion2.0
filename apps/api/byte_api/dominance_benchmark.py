@@ -226,7 +226,78 @@ def _scenario_matrix() -> list[tuple[bool, str]]:
 def _needs_multi_model_setup(same_model: bool, pair: dict[str, Any]) -> dict[str, Any] | None:
     if same_model or pair.get("ready"):
         return None
-    return {"same_model": False, "preset": "unavailable", "status": "needs_setup", "reason": "multi-model route requires at least two enabled priced aliases", "sample_count": 0, "gate": {"passed": False, "failed": ["multi_model_setup"]}}
+    return _needs_setup_scenario(
+        same_model=False,
+        preset_name="unavailable",
+        reason="multi-model route requires at least two enabled priced aliases",
+        failed=["multi_model_setup"],
+    )
+
+
+def _needs_setup_scenario(*, same_model: bool, preset_name: str, reason: str, failed: list[str]) -> dict[str, Any]:
+    return {
+        "same_model": same_model,
+        "preset": preset_name,
+        "status": "needs_setup",
+        "reason": reason,
+        "sample_count": 0,
+        "direct_cost_usd": 0.0,
+        "byte_cost_usd": 0.0,
+        "cost_reduction_pct": 0.0,
+        "direct_latency_ms": 0,
+        "byte_latency_ms": 0,
+        "latency_reduction_pct": 0.0,
+        "ttft_reduction_pct": 0.0,
+        "accuracy_lift_pct": 0.0,
+        "dominance_pass_rate": 0.0,
+        "quality_pass_rate": 0.0,
+        "no_opportunity_count": 0,
+        "regressed_families": [],
+        "gate": {"passed": False, "failed": failed},
+    }
+
+
+def _needs_setup_scenarios(reason: str, failed: list[str]) -> list[dict[str, Any]]:
+    return [
+        _needs_setup_scenario(same_model=same_model, preset_name=preset_name, reason=reason, failed=failed)
+        for same_model, preset_name in _scenario_matrix()
+    ]
+
+
+def _needs_setup_metrics(*, reason: str, failed: list[str], cache_mode: str, replicates: int, payload: Any) -> dict[str, Any]:
+    scenarios = _needs_setup_scenarios(reason, failed)
+    return {
+        "reason": reason,
+        "setup_requirements": {
+            "same_model": ["one enabled priced model"],
+            "multi_model": ["two enabled priced models"],
+            "provider_key": "required",
+        },
+        "quality_guard_state": "not_measured",
+        "quality_gate_state": "not_measured",
+        "dominance_status": "neutral",
+        "gate_status": "needs_setup",
+        "gate_failure_reasons": failed,
+        "same_model_passed": False,
+        "multi_model_passed": False,
+        "cache_mode": cache_mode,
+        "replicates": replicates,
+        "judge_mode": getattr(payload, "judge_mode", None),
+        "targets": {"cost_reduction_pct": DOMINANCE_COST_TARGET_PCT, "latency_reduction_pct": DOMINANCE_LATENCY_TARGET_PCT, "accuracy_lift_pct": DOMINANCE_ACCURACY_TARGET_PCT, "pass_rate": DOMINANCE_PASS_RATE_TARGET},
+        "scenario_results": scenarios,
+        "family_results": [],
+        "sample_results": [],
+        "regressed_families": [],
+        "cost_reduction_pct": 0.0,
+        "latency_reduction_pct": 0.0,
+        "accuracy_lift_pct": 0.0,
+        "dominance_pass_rate": 0.0,
+        "quality_pass_rate": 0.0,
+        "no_opportunity_count": 0,
+        "attribution": {"active": [], "method_families": [], "no_opportunity": True},
+        "opportunity_state": "needs_setup",
+        "discard_reason": reason,
+    }
 
 
 async def _run_sample(
@@ -477,7 +548,15 @@ async def run_dominance_optimization_benchmark(session: AsyncSession, org_id: in
     try:
         pair, requested_alias = await _requested_alias(session, org_id, payload)
     except LookupError:
-        return await store_result_fn(session, org_id, suite=payload.suite, status="needs_setup", mode=mode, metrics={"reason": "Connect and enable at least one model before measuring Byte optimizations.", "quality_guard_state": "not_measured"})
+        reason = "Connect and enable at least one priced model before measuring Byte optimizations."
+        return await store_result_fn(
+            session,
+            org_id,
+            suite=payload.suite,
+            status="needs_setup",
+            mode=mode,
+            metrics=_needs_setup_metrics(reason=reason, failed=["model_access_setup"], cache_mode=cache_mode, replicates=replicates, payload=payload),
+        )
 
     scenario_results: list[dict[str, Any]] = []
     sample_results: list[dict[str, Any]] = []

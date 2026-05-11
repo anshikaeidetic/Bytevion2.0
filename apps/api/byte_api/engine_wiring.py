@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +22,33 @@ def _decrypt_config(value: str) -> str:
         return decrypt_text(value) if value else ""
     except Exception:
         return ""
+
+
+def provider_engine_needs_model_status() -> dict[str, Any]:
+    return {
+        "status": "needs_model",
+        "configured": False,
+        "ready": False,
+        "backend": PROVIDER_FALLBACK_BACKEND,
+        "alias": "",
+        "adapter_profile": BYTE_COMPATIBLE,
+        "base_url_state": "default",
+        "model_state": "not_configured",
+        "plan_kind": "native_provider_fallback",
+        "rank": 100,
+        "reason_policy": "retryable_native_error",
+        "preview_token_cap": 8192,
+        "concurrency_cap": 64,
+        "streaming_enabled": True,
+        "claim_gate": True,
+        "params": {},
+        "fingerprint": "",
+        "uptime_seconds": 0,
+        "pid": None,
+        "managed": False,
+        "last_error": "BYTE_MODEL_ACCESS_REQUIRED",
+        "reason": "Connect and enable at least one priced model to activate the Byte provider engine.",
+    }
 
 
 async def ensure_provider_fallback_from_enabled_alias(

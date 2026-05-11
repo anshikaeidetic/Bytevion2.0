@@ -21,8 +21,9 @@ def test_health_runtime_and_router_catalog() -> None:
         health = client.get("/api/v1/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ready"
-        assert health.json()["engine"]["status"] == "unconfigured"
+        assert health.json()["engine"]["status"] == "needs_model"
         assert health.json()["engine_status"] == "ready"
+        assert health.json()["execution_status"] == health.json()["sandbox_status"]
         runtime = client.get("/api/v1/runtime")
         assert runtime.status_code == 200
         assert runtime.json()["logo"] == ">b_"

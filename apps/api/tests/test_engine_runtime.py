@@ -157,6 +157,32 @@ def test_engine_status_bootstraps_authenticated_provider_alias() -> None:
         assert started.json()["status"] == "ready"
 
 
+def test_engine_without_model_access_reports_actionable_setup_state() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        status = client.get("/api/v1/engine/status", headers=headers)
+        assert status.status_code == 200
+        body = status.json()
+        assert body["status"] == "needs_model"
+        assert body["configured"] is False
+        assert body["ready"] is False
+        assert body["last_error"] == "BYTE_MODEL_ACCESS_REQUIRED"
+
+        profiles = client.get("/api/v1/engine/profiles", headers=headers)
+        assert profiles.status_code == 200
+        assert profiles.json() == []
+
+        started = client.post("/api/v1/engine/start", headers=headers)
+        assert started.status_code == 200
+        assert started.json()["status"] == "needs_model"
+
+        health = client.get("/api/v1/health", headers=headers)
+        assert health.status_code == 200
+        assert health.json()["status"] == "ready"
+        assert health.json()["engine_status"] == "ready"
+        assert health.json()["details"]["engine"]["status"] == "needs_model"
+
+
 def test_chat_payload_forwards_byte_generation_fields(monkeypatch) -> None:
     server, url = _server()
     _reset_settings()
