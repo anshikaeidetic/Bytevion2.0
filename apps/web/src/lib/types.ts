@@ -159,6 +159,7 @@ export interface RequestSummary {
   latency_reduction_pct?: number;
   quality_gate_state?: string;
   single_model_savings_usd?: number;
+  same_model_savings_usd?: number;
   multi_model_savings_usd?: number;
   discard_reason?: string;
   tool_contract_status?: string;

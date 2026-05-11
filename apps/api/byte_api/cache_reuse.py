@@ -24,7 +24,7 @@ def response_cache_entry_reusable(row: ByteCacheEntry | None, now: datetime) -> 
 
 
 def exact_response_hit_tokens(kind: str, provider_call_skipped: bool, original_tokens: int, existing_tokens: int) -> int:
-    return max(existing_tokens, original_tokens if provider_call_skipped and kind in {"exact", "route_exact"} else 0)
+    return max(existing_tokens, original_tokens if provider_call_skipped and kind in {"exact", "route_exact", "session_exact"} else 0)
 
 
 def deterministic_prework_status(metrics: dict[str, Any]) -> str:

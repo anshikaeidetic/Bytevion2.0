@@ -222,6 +222,7 @@ class RequestOut(BaseModel):
     runtime_savings_usd: float = 0.0
     unattributed_savings_usd: float = 0.0
     single_model_savings_usd: float = 0.0
+    same_model_savings_usd: float = 0.0
     multi_model_savings_usd: float = 0.0
     report_item_ids: list[str] = Field(default_factory=list)
     method_family: str = ""

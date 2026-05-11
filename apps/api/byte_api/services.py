@@ -61,7 +61,7 @@ from .byte_utils import (
     usage_count,
 )
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
-from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens, lookup_route_response_cache, response_cache_entry_reusable, same_model_savings_value
+from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens, response_cache_entry_reusable, same_model_savings_value
 from .config import get_settings
 from .code_context_optimizer import optimize_code_context_messages
 from .crypto import decrypt_text, encrypt_text, hash_client_key, new_client_key, secure_equal
@@ -87,6 +87,7 @@ from .native_adapters import (
 from .request_metrics import build_layer_deltas, build_optimization_layers
 from .ranked_report_runtime import build_ranked_report_trace
 from .route_repair import attempt_verified_efficient_route_repair
+from .session_replay import lookup_response_shortcut
 from .single_model_governor import (
     apply_prompt_hints,
     build_evidence_sketch,
@@ -4718,8 +4719,9 @@ async def _lookup_response_reuse(
             "completion_tokens": int(exact.completion_tokens or 0),
             "semantic_risk_state": "safe_exact",
         }
-    if (route_hit := await lookup_route_response_cache(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), default={})).get("status") == "hit":
-        return {**base, **route_hit, "semantic_risk_state": "safe_route_exact"}
+    shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens)
+    if shortcut is not None:
+        return {**base, **shortcut}
     if _protected_generation_intent(request):
         return {**base, "reason": "semantic response reuse protected for full generation", "semantic_risk_state": "protected"}
     section_content = str(optimizations.get("section_reuse_content") or "")
@@ -7234,7 +7236,8 @@ async def _record_chat_metrics(
         billing_summary["runtime_savings_usd"] = 0.0
         billing_summary["unattributed_savings_usd"] = 0.0
         cache_savings_usd = raw_cost
-    single_model_savings = same_model_savings_value(str(billing_summary["baseline_alias"]), alias.alias, bool(decision), float(billing_summary["savings_usd"]))
+    routed_to_different_model = str(billing_summary["baseline_alias"]) != alias.alias
+    single_model_savings = same_model_savings_value(str(billing_summary["baseline_alias"]), alias.alias, routed_to_different_model, float(billing_summary["savings_usd"]))
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     finish_reason = str((usage or {}).get("finish_reason") or "").lower()
     required_terms_preserved = _required_terms_preserved(request, output_content, intent_class)
@@ -7910,6 +7913,7 @@ async def _record_chat_metrics(
         "runtime_savings_usd": float(billing_summary["runtime_savings_usd"]),
         "unattributed_savings_usd": float(billing_summary["unattributed_savings_usd"]),
         "single_model_savings_usd": single_model_savings,
+        "same_model_savings_usd": single_model_savings,
         "multi_model_savings_usd": float(ranked_report_trace["multi_model_savings_usd"]),
         "report_item_ids": ranked_report_trace["report_item_ids"],
         "method_family": ranked_report_trace["method_family"],
@@ -8165,7 +8169,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
             optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(content))
             optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
-            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact"}:
+            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact", "session_exact"}:
                 optimizations["triad_mode"] = "full_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
             elif str(reuse.get("kind") or "") == "section":

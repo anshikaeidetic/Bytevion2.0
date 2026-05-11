@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 import byte_api.services as services
 from byte_api.app import create_app
 from byte_api.native_adapters import ByteNativeDelta, ByteNativeResult
+from byte_api.product import _benchmark_out
 from byte_api.schemas import ChatRequest
 from byte_api.single_model_governor import compile_prompt_module
 
@@ -222,6 +224,44 @@ def test_max_savings_single_model_uses_response_cache_without_routing(monkeypatc
         assert detail["byte_alias"] == alias_name
         assert detail["cache_savings_usd"] > 0
         assert detail["routing_savings_usd"] == 0
+        assert detail["same_model_savings_usd"] == detail["single_model_savings_usd"]
+        assert detail["same_model_savings_usd"] > 0
+
+
+def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) -> None:
+    calls = 0
+
+    async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        nonlocal calls
+        calls += 1
+        return ByteNativeResult(
+            content="Byte billing policy summary with stable invoice dispute handling and refund controls.",
+            usage={"prompt_tokens": 18, "completion_tokens": 11},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", counted_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-session-cache-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        chat_session = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "> chat_", "mode": "chat"})
+        body = {
+            "content": "Summarize the Byte billing policy for stable invoice dispute handling and refund controls.",
+            "model": alias_name,
+            "optimization_overrides": {"preset": "max_savings"},
+        }
+
+        first = client.post(f"/api/v1/chat/sessions/{chat_session.json()['id']}/send", headers=headers, json=body)
+        second = client.post(f"/api/v1/chat/sessions/{chat_session.json()['id']}/send", headers=headers, json=body)
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert calls == 1
+        metrics = second.json()["metrics"]
+        assert metrics["provider_call_skipped"] is True
+        assert metrics["response_cache_status"] == "hit"
+        assert metrics["decision_reason"] == "same-session exact turn replay"
+        assert metrics["same_model_savings_usd"] > 0
 
 
 def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch: Any) -> None:
@@ -255,12 +295,57 @@ def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch:
         assert metrics["cache_savings_source"] == "provider_cached_tokens"
         assert metrics["cache_savings_usd"] > 0
         assert metrics["single_model_savings_usd"] > 0
+        assert metrics["same_model_savings_usd"] == metrics["single_model_savings_usd"]
         assert metrics["cache_savings_usd"] >= metrics["single_model_savings_usd"]
         assert abs(metrics["routing_savings_usd"]) < 1e-18
         assert metrics["byte_cost_usd"] < metrics["raw_cost_usd"]
         detail = client.get(f"/api/v1/requests/{metrics['request_id']}", headers=headers).json()
         assert detail["single_model_governor_status"] == "active"
         assert detail["model_capability_profile"]["status"] == "active"
+
+
+def test_precision_route_decision_does_not_hide_same_model_savings(monkeypatch: Any) -> None:
+    async def cached_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        messages = payload.get("messages") or []
+        prompt_tokens = max(24, sum(services.approx_tokens(str(item.get("content") or "")) for item in messages if isinstance(item, dict)))
+        return ByteNativeResult(
+            content="Byte provider-cache savings stayed on the requested model with quality held.",
+            usage={"prompt_tokens": prompt_tokens, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": prompt_tokens // 2}},
+            finish_reason="stop",
+        )
+
+    async def precision_route(**kwargs: Any) -> tuple[Any, str]:
+        return SimpleNamespace(
+            profile_slug="byte-alias-savings",
+            router_kind="byte_matrix",
+            selected_alias=kwargs["selected_model"],
+            decision_score=1.0,
+            threshold=1.0,
+        ), kwargs["selected_model"]
+
+    monkeypatch.setattr(services, "native_complete", cached_complete)
+    monkeypatch.setattr(services, "maybe_apply_alias_savings_route", precision_route)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-precision-same-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        response = client.post(
+            "/api/v1/chat/complete",
+            headers=headers,
+            json={
+                "model": alias_name,
+                "messages": [{"role": "user", "content": "Summarize Byte provider-cache savings while staying on the requested model."}],
+                "optimization_overrides": {"preset": "balanced"},
+            },
+        )
+
+        assert response.status_code == 200
+        metrics = response.json()["byte"]["metrics"]
+        assert metrics["baseline_alias"] == alias_name
+        assert metrics["byte_alias"] == alias_name
+        assert metrics["cache_savings_usd"] > 0
+        assert metrics["single_model_savings_usd"] > 0
+        assert metrics["same_model_savings_usd"] == metrics["single_model_savings_usd"]
 
 
 def test_exact_response_reuse_allows_repeated_code_prompt_without_semantic_reuse(monkeypatch: Any) -> None:
@@ -1627,6 +1712,33 @@ def test_benchmark_returns_honest_setup_state_and_measured_result(monkeypatch: A
         listing = client.get("/api/v1/optimizations/benchmarks", headers=headers)
         assert listing.status_code == 200
         assert listing.json()["benchmarks"][0]["status"] in {"passed", "failed_gate"}
+
+
+def test_benchmark_out_accepts_legacy_runtime_savings_fields() -> None:
+    body = _benchmark_out(
+        SimpleNamespace(
+            id=1,
+            suite="client_smoke",
+            status="passed",
+            mode="balanced",
+            sample_count=3,
+            model_alias="byte-a",
+            baseline_alias="byte-a",
+            byte_alias="byte-a",
+            cost_delta_usd=-0.01,
+            latency_delta_ms=-100,
+            ttft_delta_ms=-10,
+            tokens_saved=42,
+            cached_input_tokens=12,
+            fallback_attempts=0,
+            quality_guard_state="quality_held",
+            dominance_status="dominant",
+            metrics_json=json.dumps({"single_model_savings_usd": 0.01, "routing_savings_usd": 0.004}),
+            created_at="2026-05-11T00:00:00+00:00",
+        )
+    )
+    assert body["same_model_savings_usd"] == 0.01
+    assert body["multi_model_savings_usd"] == 0.004
 
 
 def test_optimization_profile_returns_stage_and_dominance_summaries(monkeypatch: Any) -> None:

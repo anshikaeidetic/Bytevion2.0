@@ -480,7 +480,7 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "cache_savings_usd": row.cache_savings_usd,
         "runtime_savings_usd": row.runtime_savings_usd,
         "unattributed_savings_usd": row.unattributed_savings_usd,
-        "single_model_savings_usd": row.single_model_savings_usd,
+        "single_model_savings_usd": row.single_model_savings_usd, "same_model_savings_usd": row.single_model_savings_usd, "multi_model_savings_usd": row.multi_model_savings_usd,
         "baseline_alias": _safe_visible_ref(row.baseline_alias),
         "byte_alias": _safe_visible_ref(row.byte_alias or row.selected_alias),
         "ttft_ms": row.ttft_ms,
@@ -837,8 +837,8 @@ def _benchmark_out(item: ByteOptimizationBenchmarkRun) -> dict[str, Any]:
         "cost_reduction_pct": float(metrics.get("cost_reduction_pct") or 0.0),
         "latency_reduction_pct": float(metrics.get("latency_reduction_pct") or 0.0),
         "quality_gate_state": str(metrics.get("quality_gate_state") or item.quality_guard_state),
-        "same_model_savings_usd": float(metrics.get("same_model_savings_usd") or 0.0),
-        "multi_model_savings_usd": float(metrics.get("multi_model_savings_usd") or 0.0),
+        "same_model_savings_usd": float(metrics.get("same_model_savings_usd") or metrics.get("single_model_savings_usd") or 0.0),
+        "multi_model_savings_usd": float(metrics.get("multi_model_savings_usd") or metrics.get("routing_savings_usd") or metrics.get("cascade_savings_usd") or 0.0),
         "discard_reason": str(metrics.get("discard_reason") or ""),
         "metrics": metrics,
         "created_at": serialize_dt(item.created_at),
@@ -1923,7 +1923,7 @@ async def _byte_compare_chat(session: AsyncSession, request: CompareRequest, pai
         record.compare_pair_id = pair_id
         record.compare_side = "byte"
         await session.commit()
-        metrics = {**metrics, "raw_cost_usd": record.raw_cost_usd, "byte_cost_usd": record.byte_cost_usd, "savings_usd": record.savings_usd, "single_model_savings_usd": record.single_model_savings_usd, "latency_saved_ms": latency_saved}
+        metrics = {**metrics, "raw_cost_usd": record.raw_cost_usd, "byte_cost_usd": record.byte_cost_usd, "savings_usd": record.savings_usd, "single_model_savings_usd": record.single_model_savings_usd, "same_model_savings_usd": record.single_model_savings_usd, "multi_model_savings_usd": record.multi_model_savings_usd, "latency_saved_ms": latency_saved}
     return content, metrics
 
 
@@ -3060,6 +3060,7 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
                     byte_metrics["savings_usd"] = byte_savings
+                    byte_metrics["single_model_savings_usd"] = byte_savings if direct_alias == byte_alias else float(byte_metrics.get("single_model_savings_usd") or 0.0); byte_metrics["same_model_savings_usd"] = float(byte_metrics.get("single_model_savings_usd") or 0.0); byte_metrics["multi_model_savings_usd"] = byte_savings if direct_alias != byte_alias else float(byte_metrics.get("multi_model_savings_usd") or 0.0)
                     byte_metrics["savings_pct"] = (byte_savings / float(direct_metrics.get("cost_usd") or 0.0) * 100.0) if float(direct_metrics.get("cost_usd") or 0.0) else 0.0
                     byte_metrics["latency_saved_ms"] = latency_saved
                     byte_metrics["compare_mode"] = compare_mode
@@ -3135,8 +3136,7 @@ def register_product_routes(app: FastAPI) -> None:
                             record.raw_cost_usd = byte_metrics["raw_cost_usd"]
                             record.byte_cost_usd = byte_metrics["byte_cost_usd"]
                             record.savings_usd = byte_savings
-                            if record.baseline_alias == record.byte_alias:
-                                record.single_model_savings_usd = byte_savings
+                            record.single_model_savings_usd = byte_savings if record.baseline_alias == record.byte_alias else record.single_model_savings_usd; record.multi_model_savings_usd = byte_savings if record.baseline_alias != record.byte_alias else record.multi_model_savings_usd
                             record.latency_saved_ms = latency_saved
                             record.quality_guard_state = byte_quality_state
                             record.dominance_status = dominance_status

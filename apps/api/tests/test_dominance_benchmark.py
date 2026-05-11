@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from byte_api.dominance_benchmark import _benchmark_accuracy_lift_pct, _benchmark_attribution, _benchmark_gate_status
+from byte_api.dominance_benchmark import _benchmark_accuracy_lift_pct, _benchmark_attribution, _benchmark_gate_status, _measured_sample
 
 
 def test_accuracy_lift_uses_verifier_confidence_when_direct_is_already_high_quality() -> None:
@@ -55,3 +55,26 @@ def test_benchmark_attribution_carries_ranked_report_fields() -> None:
     assert attribution["report_item_ids"] == ["method:verified_output_prediction_response_reuse"]
     assert attribution["method_family"] == "Verified output prediction and response reuse"
     assert attribution["opportunity_state"] == "won"
+
+
+def test_measured_sample_accepts_runtime_same_model_savings_alias() -> None:
+    sample = _measured_sample(
+        "Return JSON with keys summary and risks for Byte cache savings.",
+        '{"summary":"Byte cache saves cost","risks":[]}',
+        {"cost_usd": 0.004, "latency_ms": 120, "tokens_in": 80, "tokens_out": 20, "ttft_ms": 40},
+        '{"summary":"Byte cache saves cost","risks":[]}',
+        {
+            "cost_usd": 0.0,
+            "latency_ms": 20,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "ttft_ms": 5,
+            "single_model_savings_usd": 0.004,
+            "provider_call_skipped": True,
+            "verifier_receipt_status": "held",
+            "output_contract_status": "prepared",
+        },
+    )
+
+    assert sample["same_model_savings_usd"] == 0.004
+    assert sample["multi_model_savings_usd"] == 0.0

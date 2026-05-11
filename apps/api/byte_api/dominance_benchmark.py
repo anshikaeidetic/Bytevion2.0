@@ -334,8 +334,8 @@ def _measured_sample(prompt: str, direct_content: str, direct_metrics: dict[str,
         "cached_tokens": int(byte_metrics.get("cached_input_tokens") or 0), "fallback_attempts": int(byte_metrics.get("fallback_attempts") or 0),
         "last_byte_alias": str(byte_metrics.get("selected_alias") or ""), "accuracy": accuracy, "quality": quality, "dominance": dominance,
         "attribution": _benchmark_attribution(byte_metrics, tokens_saved), "direct_request_id": direct_metrics.get("request_id"), "byte_request_id": byte_metrics.get("request_id"),
-        "same_model_savings_usd": float(byte_metrics.get("same_model_savings_usd") or 0.0),
-        "multi_model_savings_usd": float(byte_metrics.get("multi_model_savings_usd") or 0.0),
+        "same_model_savings_usd": float(byte_metrics.get("same_model_savings_usd") or byte_metrics.get("single_model_savings_usd") or 0.0),
+        "multi_model_savings_usd": float(byte_metrics.get("multi_model_savings_usd") or byte_metrics.get("routing_savings_usd") or byte_metrics.get("cascade_savings_usd") or 0.0),
     }
 
 
