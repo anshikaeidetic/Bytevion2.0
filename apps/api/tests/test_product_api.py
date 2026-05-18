@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import json
@@ -2003,7 +2003,7 @@ def test_settings_lowest_latency_routes_requested_alias_to_verified_cheaper_lane
                 assert latest.byte_alias != latest.baseline_alias
                 assert latest.routing_savings_usd > 0
                 detail = client.get(f"/api/v1/requests/{latest.id}", headers=headers).json()
-                assert detail["decision_trace"]["research_methods"]["byte_step_policy"]["forced_reason"] == "verified_25pct_savings_latency_lane"
+                assert detail["decision_trace"]["byte_method_controls"]["byte_step_policy"]["forced_reason"] == "verified_25pct_savings_latency_lane"
                 assert detail["quality_guard_state"] == "quality_held"
         finally:
             get_settings.cache_clear()

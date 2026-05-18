@@ -281,7 +281,7 @@ class ByteRequest(Base):
     method_family: Mapped[str] = mapped_column(String(160), default="")
     opportunity_state: Mapped[str] = mapped_column(String(40), default="")
     discard_reason: Mapped[str] = mapped_column(String(240), default="")
-    report_item_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    method_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     attribution_json: Mapped[str] = mapped_column(Text, default="{}")
     baseline_alias: Mapped[str] = mapped_column(String(120), default="")
     byte_alias: Mapped[str] = mapped_column(String(120), default="")

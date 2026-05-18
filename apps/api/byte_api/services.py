@@ -85,7 +85,7 @@ from .native_adapters import (
     url_profile_hint,
 )
 from .request_metrics import build_layer_deltas, build_optimization_layers
-from .ranked_report_runtime import build_ranked_report_trace
+from .byte_method_trace import build_byte_method_trace
 from .route_repair import attempt_verified_efficient_route_repair
 from .session_replay import lookup_response_shortcut
 from .single_model_governor import (
@@ -7431,9 +7431,9 @@ async def _record_chat_metrics(
         quality_guard_state=quality_guard_state,
         reason=triad_reason or str(optimizations.get("decision_reason") or ""),
     )
-    ranked_exact_hit_tokens = exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0))
-    ranked_semantic_hit_tokens = max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0)
-    ranked_report_trace = build_ranked_report_trace(
+    method_exact_hit_tokens = exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0))
+    method_semantic_hit_tokens = max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0)
+    byte_method_trace = build_byte_method_trace(
         {
             "actual_cost_delta_usd": actual_cost_delta_usd,
             "actual_latency_delta_ms": actual_latency_delta_ms,
@@ -7450,7 +7450,7 @@ async def _record_chat_metrics(
             "context_tokens_saved": context_tokens_saved,
             "cost_usd": cost,
             "early_close_status": str(optimizations.get("early_close_status") or ""),
-            "exact_hit_tokens": ranked_exact_hit_tokens,
+            "exact_hit_tokens": method_exact_hit_tokens,
             "latency_ms": latency_ms,
             "no_opportunity_reason": no_opportunity_reason,
             "optimizations": optimizations,
@@ -7478,7 +7478,7 @@ async def _record_chat_metrics(
             "reused_output_tokens": reused_output_tokens,
             "routing_savings_usd": float(billing_summary["routing_savings_usd"]),
             "schema_tokens_avoided": schema_tokens_avoided,
-            "semantic_hit_tokens": ranked_semantic_hit_tokens,
+            "semantic_hit_tokens": method_semantic_hit_tokens,
             "semantic_risk_state": str(response_reuse.get("semantic_risk_state") or ""),
             "session_memory_status": str(session_memory.get("status") or ""),
             "session_memory_tokens_saved": int(session_memory.get("tokens_saved") or 0),
@@ -7501,7 +7501,7 @@ async def _record_chat_metrics(
     decision_trace = {
         "applied": activated_actions,
         "skipped": skipped_actions,
-        "ranked_report": ranked_report_trace,
+        "byte_methods": byte_method_trace,
         "single_model_governor": single_model_governor,
         "model_capability": model_capability,
         "prompt_module": prompt_module,
@@ -7516,7 +7516,7 @@ async def _record_chat_metrics(
         "adaptive_policy": {**adaptive_policy, "version": calibration_policy_version},
         "capability": {"reason": capability_route_reason, "score": capability_score},
         "output_contract": output_contract_compiler,
-        "research_methods": {
+        "byte_method_controls": {
             "byte_step_policy": dict(optimizations.get("auto_route_policy") or {}),
             "byte_local_splitter": {
                 "status": str(prompt_module.get("local_splitter_status") or "skipped"),
@@ -7574,7 +7574,7 @@ async def _record_chat_metrics(
             "capability_route_reason": capability_route_reason,
             "capability_score": capability_score,
             "output_contract_tokens_saved": output_contract_tokens_saved,
-            "ranked_report": ranked_report_trace,
+            "byte_methods": byte_method_trace,
             "action_router": {
                 "state": action_router_state,
                 "activated_actions": activated_actions,
@@ -7604,15 +7604,15 @@ async def _record_chat_metrics(
         runtime_savings_usd=float(billing_summary["runtime_savings_usd"]),
         unattributed_savings_usd=float(billing_summary["unattributed_savings_usd"]),
         single_model_savings_usd=single_model_savings,
-        multi_model_savings_usd=float(ranked_report_trace["multi_model_savings_usd"]),
-        cost_reduction_pct=float(ranked_report_trace["cost_reduction_pct"]),
-        latency_reduction_pct=float(ranked_report_trace["latency_reduction_pct"]),
-        quality_gate_state=str(ranked_report_trace["quality_gate_state"]),
-        method_family=str(ranked_report_trace["method_family"]),
-        opportunity_state=str(ranked_report_trace["opportunity_state"]),
-        discard_reason=str(ranked_report_trace["discard_reason"]),
-        report_item_ids_json=json.dumps(ranked_report_trace["report_item_ids"], sort_keys=True, default=str),
-        attribution_json=json.dumps(ranked_report_trace["attribution"], sort_keys=True, default=str),
+        multi_model_savings_usd=float(byte_method_trace["multi_model_savings_usd"]),
+        cost_reduction_pct=float(byte_method_trace["cost_reduction_pct"]),
+        latency_reduction_pct=float(byte_method_trace["latency_reduction_pct"]),
+        quality_gate_state=str(byte_method_trace["quality_gate_state"]),
+        method_family=str(byte_method_trace["method_family"]),
+        opportunity_state=str(byte_method_trace["opportunity_state"]),
+        discard_reason=str(byte_method_trace["discard_reason"]),
+        method_ids_json=json.dumps(byte_method_trace["method_ids"], sort_keys=True, default=str),
+        attribution_json=json.dumps(byte_method_trace["attribution"], sort_keys=True, default=str),
         baseline_alias=str(billing_summary["baseline_alias"]),
         byte_alias=str(billing_summary["byte_alias"]),
         ttft_ms=max(0, int(ttft_ms)),
@@ -7914,15 +7914,15 @@ async def _record_chat_metrics(
         "unattributed_savings_usd": float(billing_summary["unattributed_savings_usd"]),
         "single_model_savings_usd": single_model_savings,
         "same_model_savings_usd": single_model_savings,
-        "multi_model_savings_usd": float(ranked_report_trace["multi_model_savings_usd"]),
-        "report_item_ids": ranked_report_trace["report_item_ids"],
-        "method_family": ranked_report_trace["method_family"],
-        "opportunity_state": ranked_report_trace["opportunity_state"],
-        "attribution": ranked_report_trace["attribution"],
-        "cost_reduction_pct": float(ranked_report_trace["cost_reduction_pct"]),
-        "latency_reduction_pct": float(ranked_report_trace["latency_reduction_pct"]),
-        "quality_gate_state": ranked_report_trace["quality_gate_state"],
-        "discard_reason": ranked_report_trace["discard_reason"],
+        "multi_model_savings_usd": float(byte_method_trace["multi_model_savings_usd"]),
+        "method_ids": byte_method_trace["method_ids"],
+        "method_family": byte_method_trace["method_family"],
+        "opportunity_state": byte_method_trace["opportunity_state"],
+        "attribution": byte_method_trace["attribution"],
+        "cost_reduction_pct": float(byte_method_trace["cost_reduction_pct"]),
+        "latency_reduction_pct": float(byte_method_trace["latency_reduction_pct"]),
+        "quality_gate_state": byte_method_trace["quality_gate_state"],
+        "discard_reason": byte_method_trace["discard_reason"],
         "baseline_alias": str(billing_summary["baseline_alias"]),
         "byte_alias": str(billing_summary["byte_alias"]),
         "ttft_ms": max(0, int(ttft_ms)),

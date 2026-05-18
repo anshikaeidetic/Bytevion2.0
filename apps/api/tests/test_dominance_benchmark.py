@@ -40,11 +40,11 @@ def test_dominance_gate_requires_cost_latency_accuracy_and_pass_rates() -> None:
     assert passed["passed"] is True
 
 
-def test_benchmark_attribution_carries_ranked_report_fields() -> None:
+def test_benchmark_attribution_carries_byte_methods_fields() -> None:
     attribution = _benchmark_attribution(
         {
             "provider_call_skipped": True,
-            "report_item_ids": ["method:verified_output_prediction_response_reuse"],
+            "method_ids": ["method:verified_output_prediction_response_reuse"],
             "method_family": "Verified output prediction and response reuse",
             "opportunity_state": "won",
             "quality_gate_state": "quality_held",
@@ -52,7 +52,7 @@ def test_benchmark_attribution_carries_ranked_report_fields() -> None:
         12,
     )
     assert attribution["cache_hit"] is True
-    assert attribution["report_item_ids"] == ["method:verified_output_prediction_response_reuse"]
+    assert attribution["method_ids"] == ["method:verified_output_prediction_response_reuse"]
     assert attribution["method_family"] == "Verified output prediction and response reuse"
     assert attribution["opportunity_state"] == "won"
 

@@ -180,7 +180,7 @@ async def init_db() -> None:
                 "method_family": "VARCHAR(160) NOT NULL DEFAULT ''",
                 "opportunity_state": "VARCHAR(40) NOT NULL DEFAULT ''",
                 "discard_reason": "VARCHAR(240) NOT NULL DEFAULT ''",
-                "report_item_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+                "method_ids_json": "TEXT NOT NULL DEFAULT '[]'",
                 "attribution_json": "TEXT NOT NULL DEFAULT '{}'",
                 "baseline_alias": "VARCHAR(120) NOT NULL DEFAULT ''",
                 "byte_alias": "VARCHAR(120) NOT NULL DEFAULT ''",

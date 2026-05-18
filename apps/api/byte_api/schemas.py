@@ -224,7 +224,7 @@ class RequestOut(BaseModel):
     single_model_savings_usd: float = 0.0
     same_model_savings_usd: float = 0.0
     multi_model_savings_usd: float = 0.0
-    report_item_ids: list[str] = Field(default_factory=list)
+    method_ids: list[str] = Field(default_factory=list)
     method_family: str = ""
     opportunity_state: str = ""
     attribution: dict[str, Any] = Field(default_factory=dict)

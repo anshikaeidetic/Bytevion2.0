@@ -136,7 +136,7 @@ def test_router_profile_decision_calibration_and_evaluation() -> None:
         assert "context_pressure_score" in chat.json()["byte"]["metrics"]
         assert "provider_cache_state" in chat.json()["byte"]["metrics"]
         assert "dominance_status" in chat.json()["byte"]["metrics"]
-        assert "report_item_ids" in chat.json()["byte"]["metrics"]
+        assert "method_ids" in chat.json()["byte"]["metrics"]
         assert "method_family" in chat.json()["byte"]["metrics"]
         assert "attribution" in chat.json()["byte"]["metrics"]
 
@@ -147,7 +147,7 @@ def test_router_profile_decision_calibration_and_evaluation() -> None:
         assert "native_outcome_status" in trace.json()[0]
         assert "provider_cache_state" in trace.json()[0]
         assert "dominance_status" in trace.json()[0]
-        assert "report_item_ids" in trace.json()[0]
+        assert "method_ids" in trace.json()[0]
         assert "opportunity_state" in trace.json()[0]
 
 

@@ -117,9 +117,9 @@ def _verifier_confidence(byte_metrics: dict[str, Any]) -> float:
 def _benchmark_attribution(byte_metrics: dict[str, Any], sample_tokens_saved: int) -> dict[str, Any]:
     response_reuse = byte_metrics.get("response_reuse") if isinstance(byte_metrics.get("response_reuse"), dict) else {}
     prompt_module = byte_metrics.get("prompt_module") if isinstance(byte_metrics.get("prompt_module"), dict) else {}
-    ranked = byte_metrics.get("attribution") if isinstance(byte_metrics.get("attribution"), dict) else {}
+    method_trace_attr = byte_metrics.get("attribution") if isinstance(byte_metrics.get("attribution"), dict) else {}
     active = set(_attribution_labels(byte_metrics, response_reuse, prompt_module, sample_tokens_saved))
-    active.update(str(item) for item in ranked.get("active", []) if str(item))
+    active.update(str(item) for item in method_trace_attr.get("active", []) if str(item))
     return {
         "active": sorted(active),
         "no_opportunity": not active,
@@ -129,7 +129,7 @@ def _benchmark_attribution(byte_metrics: dict[str, Any], sample_tokens_saved: in
         "output_cap": "output_cap" in active,
         "route_decision": "route_decision" in active,
         "verifier_repair": "verifier_repair" in active,
-        "report_item_ids": [str(item) for item in byte_metrics.get("report_item_ids", []) if str(item)],
+        "method_ids": [str(item) for item in byte_metrics.get("method_ids", []) if str(item)],
         "method_family": str(byte_metrics.get("method_family") or ""),
         "opportunity_state": str(byte_metrics.get("opportunity_state") or ("no_opportunity" if not active else "eligible")),
         "quality_gate_state": str(byte_metrics.get("quality_gate_state") or byte_metrics.get("quality_guard_state") or "not_measured"),
@@ -370,7 +370,7 @@ def _record_sample(family: str, replicate_index: int, same_model: bool, preset_n
         "cost_delta_usd": sample["byte_cost"] - sample["direct_cost"], "latency_delta_ms": sample["byte_latency"] - sample["direct_latency"],
         "tokens_saved": sample["tokens_saved"], "attribution": sample["attribution"], "direct_request_id": sample["direct_request_id"], "byte_request_id": sample["byte_request_id"],
         "byte_alias": sample["last_byte_alias"], "cached_input_tokens": sample["cached_tokens"], "fallback_attempts": sample["fallback_attempts"],
-        "report_item_ids": sample["attribution"].get("report_item_ids", []),
+        "method_ids": sample["attribution"].get("method_ids", []),
         "method_family": sample["attribution"].get("method_family", ""),
         "opportunity_state": sample["attribution"].get("opportunity_state", ""),
         "discard_reason": sample["attribution"].get("discard_reason", ""),
@@ -512,7 +512,7 @@ def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results
     families, regressed = _family_results(family_rollup)
     gate_status, same_passed, multi_passed = _final_gate_status(scenario_results, regressed)
     aggregate_quality = _aggregate_quality(quality_states)
-    report_item_ids = sorted({str(item) for sample in sample_results for item in sample.get("report_item_ids", []) if str(item)})
+    method_ids = sorted({str(item) for sample in sample_results for item in sample.get("method_ids", []) if str(item)})
     active_attributions = sorted({str(item) for sample in sample_results for item in sample.get("attribution", {}).get("active", []) if str(item)})
     method_families = sorted({str(sample.get("method_family") or "") for sample in sample_results if str(sample.get("method_family") or "")})
     same_model_savings = round(sum(float(sample.get("same_model_savings_usd") or 0.0) for sample in sample_results), 8)
@@ -521,10 +521,10 @@ def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results
         "cost_delta_usd": byte_cost - direct_cost, "latency_delta_ms": byte_latency - direct_latency, "ttft_delta_ms": byte_ttft - direct_ttft,
         "tokens_saved": tokens_saved, "cached_input_tokens": cached_tokens, "fallback_attempts": fallback_attempts, "quality_guard_state": aggregate_quality,
         "quality_guard_score": 1.0 if aggregate_quality == "quality_held" else 0.5 if aggregate_quality == "review" else 0.0,
-        "report_item_ids": report_item_ids, "method_family": "ranked_report_matrix", "opportunity_state": "measured" if sample_results else "no_opportunity",
+        "method_ids": method_ids, "method_family": "byte_methods_matrix", "opportunity_state": "measured" if sample_results else "no_opportunity",
         "attribution": {"active": active_attributions, "method_families": method_families, "no_opportunity": not active_attributions},
         "quality_gate_state": aggregate_quality, "same_model_savings_usd": same_model_savings, "multi_model_savings_usd": multi_model_savings,
-        "discard_reason": "" if active_attributions else "No ranked-report optimization opportunity was measured in the benchmark samples.",
+        "discard_reason": "" if active_attributions else "No Byte method optimization opportunity was measured in the benchmark samples.",
         "dominance_status": _aggregate_dominance(dominance_states), "dominant_savings_usd": max(0.0, direct_cost - byte_cost), "cache_mode": cache_mode,
         "same_model": "matrix", "same_model_passed": same_passed, "multi_model_passed": multi_passed, "workload_family": getattr(payload, "workload_family", None) or "dominance_matrix",
         "replicates": replicates, "judge_mode": getattr(payload, "judge_mode", None), "gate_status": gate_status, "gate_failure_reasons": _gate_failure_reasons(scenario_results, regressed),

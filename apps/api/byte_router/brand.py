@@ -12,7 +12,6 @@ _LEGAL_ALLOWLIST = {
     "legal/ENGINE_SOURCE_MANIFEST.md",
     "legal/byte_compressor.requirements.txt",
     "docs/legal/THIRD_PARTY_NOTICES.md",
-    "scripts/build_byte_recent_cost_savings_90d.py",
 }
 _CODE_ALLOWLIST = {
     "apps/api",
@@ -23,7 +22,6 @@ _CODE_ALLOWLIST = {
 }
 _ISOLATED_PREFIXES = {
     "apps/api/alembic",
-    "docs/research",
     "engines/byte-gateway/internal/private_runtime",
 }
 _DEFAULT_TERM_CODES = [

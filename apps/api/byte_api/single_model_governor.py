@@ -514,7 +514,7 @@ def _byte_local_splitter(
             keep.update(range(max(0, index - 1), min(len(lines), index + 2)))
 
     if len(keep) > max_lines:
-        ranked = sorted(
+        selected_indexes = sorted(
             keep,
             key=lambda index: (
                 0 if index < 24 or index >= len(lines) - 16 else 1,
@@ -522,7 +522,7 @@ def _byte_local_splitter(
                 index,
             ),
         )[:max_lines]
-        keep = set(ranked)
+        keep = set(selected_indexes)
     if len(keep) >= len(lines) * 0.82:
         return text, {"status": "within_budget", "tokens_saved": 0}
     selected = [lines[index] for index in sorted(keep)]

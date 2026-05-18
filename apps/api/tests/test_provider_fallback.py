@@ -105,7 +105,7 @@ def test_fallback_descriptive_routes_are_removed() -> None:
         assert client.get("/api/v1/engine/fallback/workflows").status_code == 404
 
 
-def test_retryable_provider_failure_uses_ranked_fallback_and_records_metrics(monkeypatch: Any) -> None:
+def test_retryable_provider_failure_uses_byte_fallback_and_records_metrics(monkeypatch: Any) -> None:
     calls: list[dict[str, Any]] = []
 
     async def fake_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:

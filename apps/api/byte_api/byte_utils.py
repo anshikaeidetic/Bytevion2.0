@@ -170,7 +170,7 @@ def semantic_terms(value: str, *, limit: int = 64, min_length: int = 4) -> list[
     text_value = re.sub(r"\s+", " ", text_value)
     text_value = text_value.strip()
     terms = _SEMANTIC_RE.findall(text_value)
-    ranked: dict[str, int] = {}
+    scored: dict[str, int] = {}
     for term in terms:
         if term in _SEMANTIC_STOP:
             continue
@@ -180,8 +180,8 @@ def semantic_terms(value: str, *, limit: int = 64, min_length: int = 4) -> list[
             term = term[:-2]
         elif len(term) > 4 and term.endswith("s") and not term.endswith("ss"):
             term = term[:-1]
-        ranked[term] = ranked.get(term, 0) + 1
-    ordered = sorted(ranked, key=lambda item: (-ranked[item], item))
+        scored[term] = scored.get(term, 0) + 1
+    ordered = sorted(scored, key=lambda item: (-scored[item], item))
     return ordered[:limit]
 
 

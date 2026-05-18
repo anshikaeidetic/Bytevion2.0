@@ -198,7 +198,7 @@ def request_out(item: ByteRequest) -> RequestOut:
         single_model_savings_usd=getattr(item, "single_model_savings_usd", 0.0),
         same_model_savings_usd=getattr(item, "single_model_savings_usd", 0.0),
         multi_model_savings_usd=getattr(item, "multi_model_savings_usd", 0.0),
-        report_item_ids=[str(value) for value in _json_value(getattr(item, "report_item_ids_json", "[]"), []) if str(value)],
+        method_ids=[str(value) for value in _json_value(getattr(item, "method_ids_json", "[]"), []) if str(value)],
         method_family=getattr(item, "method_family", ""),
         opportunity_state=getattr(item, "opportunity_state", ""),
         attribution=_json_value(getattr(item, "attribution_json", "{}"), {}),

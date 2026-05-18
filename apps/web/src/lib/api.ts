@@ -117,7 +117,7 @@ function normalizeRequestList(payload: unknown): RequestListResponse {
       actual_tokens_saved: Number(row.actual_tokens_saved ?? row.token_delta ?? 0),
       signed_cost_delta_usd: Number(row.signed_cost_delta_usd ?? row.actual_cost_delta_usd ?? row.cost_delta_usd ?? 0),
       signed_latency_delta_ms: Number(row.signed_latency_delta_ms ?? row.actual_latency_delta_ms ?? row.latency_delta_ms ?? 0),
-      report_item_ids: Array.isArray(row.report_item_ids) ? row.report_item_ids.filter((value): value is string => typeof value === "string") : [],
+      method_ids: Array.isArray(row.method_ids) ? row.method_ids.filter((value): value is string => typeof value === "string") : [],
       method_family: typeof row.method_family === "string" ? row.method_family : undefined,
       opportunity_state: typeof row.opportunity_state === "string" ? row.opportunity_state : undefined,
       attribution: row.attribution && typeof row.attribution === "object" && !Array.isArray(row.attribution) ? row.attribution as JsonRecord : undefined,

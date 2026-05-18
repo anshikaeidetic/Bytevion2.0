@@ -151,7 +151,7 @@ export interface RequestSummary {
   actual_tokens_saved?: number;
   signed_cost_delta_usd?: number;
   signed_latency_delta_ms?: number;
-  report_item_ids?: string[];
+  method_ids?: string[];
   method_family?: string;
   opportunity_state?: string;
   attribution?: JsonRecord;
@@ -255,7 +255,7 @@ export interface OptimizationsResponse {
   layers: OptimizationLayer[];
   groups?: { key: string; title: string; layers: OptimizationLayer[] }[];
   preset_mode_gates?: JsonRecord[];
-  ranked_report?: JsonRecord;
+  byte_methods?: JsonRecord;
 }
 
 export interface BatchJob {

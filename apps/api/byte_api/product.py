@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
@@ -57,7 +57,7 @@ from .optimization_overview import (
     optimization_activation_conditions,
     optimization_setup_fields,
 )
-from .ranked_report_runtime import implementation_summary
+from .byte_method_trace import byte_method_summary
 from .schemas import ChatRequest, OptimizationOverrides, SandboxExecuteCreate, SandboxFile
 from .services import (
     active_provider_fallback_status,
@@ -830,7 +830,7 @@ def _benchmark_out(item: ByteOptimizationBenchmarkRun) -> dict[str, Any]:
         "fallback_attempts": item.fallback_attempts,
         "quality_guard_state": item.quality_guard_state,
         "dominance_status": item.dominance_status,
-        "report_item_ids": metrics.get("report_item_ids", []),
+        "method_ids": metrics.get("method_ids", []),
         "method_family": str(metrics.get("method_family") or ""),
         "opportunity_state": str(metrics.get("opportunity_state") or ""),
         "attribution": metrics.get("attribution", {}),
@@ -1381,14 +1381,14 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             "dominance_gate_latency_reduction_pct": float(latest_gate_metrics.get("latency_reduction_pct") or 0.0),
             "dominance_gate_accuracy_lift_pct": float(latest_gate_metrics.get("accuracy_lift_pct") or 0.0),
             "preset_mode_gates": preset_mode_gates,
-            "ranked_report": implementation_summary(),
+            "byte_methods": byte_method_summary(),
         },
         "cards": cards,
         "layers": cards,
         "groups": groups,
         "benchmarks": latest,
         "preset_mode_gates": preset_mode_gates,
-        "ranked_report": implementation_summary(),
+        "byte_methods": byte_method_summary(),
     }
 
 

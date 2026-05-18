@@ -105,7 +105,7 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
     readString(proof, "triad_reason") ||
     readString(proof, "decision_reason") ||
     readString(proof, "dominance_status");
-  const reportItemIds = proofActionLabels(proof, "report_item_ids");
+  const methodIds = proofActionLabels(proof, "method_ids");
   const methodFamily = displayState(readString(proof, "method_family", "not measured"));
   const opportunityState = displayState(readString(proof, "opportunity_state", "not measured"));
   const sameModelSavings = readNumber(proof, "single_model_savings_usd");
@@ -174,7 +174,7 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
   const earlyCloseStatus = earlyCloseStatusRaw ? displayState(earlyCloseStatusRaw) : "";
   const cancelledOutputTokens = readNumber(proof, "cancelled_output_tokens");
   const workRows = [
-    { label: "Ranked method", value: methodFamily, detail: reportItemIds.length ? `${compactNumber(reportItemIds.length)} report items` : undefined },
+    { label: "Byte method", value: methodFamily, detail: methodIds.length ? `${compactNumber(methodIds.length)} method ids` : undefined },
     { label: "Opportunity", value: opportunityState },
     { label: "Mode", value: mode },
     { label: "Ledger", value: ledgerState },

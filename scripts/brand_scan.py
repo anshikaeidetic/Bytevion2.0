@@ -48,9 +48,7 @@ SKIP_FILENAMES = {
 }
 SKIP_PREFIXES = {
     "apps/api/alembic",
-    "docs/research",
     "engines/byte-gateway/internal/private_runtime",
-    "scripts/build_byte_recent_cost_savings_90d.py",
 }
 PRODUCT_SURFACE_PREFIXES = {
     ".env.example",
@@ -101,9 +99,9 @@ NATIVE_PROVIDER_BLOCKED_TERMS = {
     _term("byte ", "attention"),
     _term("byte ", "quantizer"),
     _term("byte ", "speculator"),
-    _term("byte ", "research"),
-    _term("research ", "artifact"),
-    _term("research", "-", "to", "-", "code"),
+    _term("byte ", "re", "search"),
+    _term("re", "search ", "artifact"),
+    _term("re", "search", "-", "to", "-", "code"),
     _term("/api/v1/", "attention"),
     _term("/api/v1/", "quantizer"),
     _term("/api/v1/", "speculator"),

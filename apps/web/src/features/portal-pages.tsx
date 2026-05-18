@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { type ChangeEventHandler, FormEvent, ReactNode, useEffect, useId, useMemo, useState } from "react";
 import {
@@ -1909,7 +1909,7 @@ export function OptimizationsView() {
     : Array.isArray(summary?.preset_mode_gates)
       ? summary?.preset_mode_gates
       : []) as JsonRecord[];
-  const rankedReport = (overview?.ranked_report || summary?.ranked_report || {}) as JsonRecord;
+  const byteMethods = (overview?.byte_methods || summary?.byte_methods || {}) as JsonRecord;
 
   return (
     <div>
@@ -1941,7 +1941,7 @@ export function OptimizationsView() {
                 <SlidersHorizontal size={18} className="text-accent" />
                 <p className="text-sm font-semibold text-foreground">Current state</p>
               </div>
-              <StatusRows rows={[{ label: "Preset", status: activePreset(overview?.settings) }, { label: "Cache mode", status: readString(overview?.settings, "cache_mode", "hybrid") }, { label: "Active runtime actions", status: compactNumber(readNumber(summary, "active_layers")) }, { label: "Needs setup", status: compactNumber(readNumber(summary, "needs_setup")) }, { label: "Dominance gate", status: displayState(readString(summary, "dominance_gate_status", "not measured")), detail: "Requires same-model and multi-model pass." }, { label: "Ranked report items", status: compactNumber(readNumber(rankedReport, "total_items")), detail: `${compactNumber(readNumber(rankedReport, "discarded_with_reason"))} discarded with reason` }]} />
+              <StatusRows rows={[{ label: "Preset", status: activePreset(overview?.settings) }, { label: "Cache mode", status: readString(overview?.settings, "cache_mode", "hybrid") }, { label: "Active runtime actions", status: compactNumber(readNumber(summary, "active_layers")) }, { label: "Needs setup", status: compactNumber(readNumber(summary, "needs_setup")) }, { label: "Dominance gate", status: displayState(readString(summary, "dominance_gate_status", "not measured")), detail: "Requires same-model and multi-model pass." }, { label: "Byte methods", status: compactNumber(readNumber(byteMethods, "total_methods")), detail: `${compactNumber(readNumber(byteMethods, "implemented_methods"))} implemented` }]} />
             </div>
           </div>
         </Panel>
