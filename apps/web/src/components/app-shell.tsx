@@ -52,7 +52,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [runtime, setRuntime] = useState<RuntimeResponse | null>(null);
+  const [_runtime, setRuntime] = useState<RuntimeResponse | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [org, setOrg] = useState<Organization | null>(null);
   const [error, setError] = useState<string | null>(null);
