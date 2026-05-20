@@ -18,7 +18,7 @@ class Settings:
         self.jwt_algorithm = os.getenv("BYTE_JWT_ALGORITHM", "HS256")
         self.access_token_expire_minutes = int(os.getenv("BYTE_ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
         self.refresh_token_expire_days = int(os.getenv("BYTE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
-        self.cookie_secure = os.getenv("BYTE_COOKIE_SECURE", "1" if production else "0") == "1"
+        self.cookie_secure = os.getenv("BYTE_COOKIE_SECURE", str(int(production))) == "1"
         self.cookie_domain = os.getenv("BYTE_COOKIE_DOMAIN", "").strip() or None
         self.margin_pct = float(os.getenv("BYTE_MARGIN_PCT", "0.20"))
         self.provider_cached_input_price_ratio = max(0.0, min(1.0, float(os.getenv("BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO", "0.5"))))
@@ -54,7 +54,7 @@ class Settings:
             for value in os.getenv("BYTE_WEB_ORIGIN", "http://127.0.0.1:3000").split(",")
             if value.strip()
         ]
-        self.hsts_enabled = os.getenv("BYTE_HSTS_ENABLED", "1" if production else "0") == "1"
+        self.hsts_enabled = os.getenv("BYTE_HSTS_ENABLED", str(int(production))) == "1"
         self.router_cache_dir = os.getenv("BYTE_ROUTER_CACHE_DIR", ".byte-router-cache")
         self.router_artifact_config = os.getenv("BYTE_ROUTER_ARTIFACT_CONFIG", "")
         self.router_workflow_dir = os.getenv("BYTE_ROUTER_WORKFLOW_DIR", ".byte-router-workflows")

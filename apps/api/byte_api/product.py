@@ -4,14 +4,13 @@ import asyncio
 from datetime import datetime, timezone
 import json
 from math import ceil
-import re
 from typing import Any, AsyncIterator, Awaitable
 from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -99,14 +98,17 @@ from .services import (
 )
 
 
-_EMAIL_RE = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
-_PASSWORD_RE = re.compile(r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).+$")
-
-
 class AuthCreate(BaseModel):
     email: str = Field(min_length=3, max_length=320, pattern=r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
     password: str = Field(min_length=8, max_length=256)
     org_name: str = Field(default="Byte Workspace", min_length=1, max_length=160)
+
+    @field_validator("password")
+    @classmethod
+    def check_strength(cls, v: str) -> str:
+        if not any(c.islower() for c in v) or not any(c.isupper() for c in v) or not any(c.isdigit() for c in v):
+            raise ValueError("BYTE_PASSWORD_WEAK")
+        return v
 
 
 class AuthLogin(BaseModel):
@@ -2334,8 +2336,6 @@ async def _reset_workspace_rows(session: AsyncSession, current: CurrentUser) -> 
     code_result = await session.execute(delete(ByteCodeProject).where(ByteCodeProject.user_id == current.id))
     deleted["code_projects"] = int(code_result.rowcount or 0)
     for table in RESET_ORG_TABLES:
-        if not re.fullmatch(r"[a-z_]+", table):
-            continue
         result = await session.execute(text(f"DELETE FROM {table} WHERE org_id = :org_id"), {"org_id": current.org_id})
         deleted[table] = int(result.rowcount or 0)
     return deleted
@@ -2344,8 +2344,6 @@ async def _reset_workspace_rows(session: AsyncSession, current: CurrentUser) -> 
 def register_product_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/signup")
     async def auth_signup(payload: AuthCreate, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        if not _PASSWORD_RE.match(payload.password):
-            raise HTTPException(status_code=400, detail="BYTE_PASSWORD_WEAK")
         try:
             user, org = await signup_user(session, email=payload.email, password=payload.password, org_name=payload.org_name)
         except ValueError:
