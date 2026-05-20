@@ -291,9 +291,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </header>
 
       <div className="lg:ml-[84px]">
-        <main id="main-content" className="mx-auto grid max-w-[1500px] gap-4 px-4 py-4 sm:px-5 xl:grid-cols-[minmax(0,1fr)_300px]">
+        <main id="main-content" className={clsx("mx-auto grid max-w-[1500px] gap-4 px-4 py-4 sm:px-5", pathname === "/dashboard" && "xl:grid-cols-[minmax(0,1fr)_300px]")}>
           <div className="min-w-0">{children}</div>
-          <aside className="hidden min-w-0 xl:block">
+          {pathname === "/dashboard" ? (<aside className="hidden min-w-0 xl:block">
             <div className="sticky top-28 grid gap-3">
               <section className="border border-line bg-panel/90 p-3">
                 <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
@@ -357,7 +357,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </IconButton>
               )}
             </div>
-          </aside>
+          </aside>) : null}
         </main>
       </div>
     </div>

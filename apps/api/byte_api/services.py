@@ -329,6 +329,8 @@ def _determinants_match(macro: ByteAnswerMacro | None, determinant_hashes: list[
     stored = sorted(_safe_json_list(getattr(macro, "determinant_hashes_json", None)))
     current = sorted(str(item) for item in determinant_hashes if str(item))
     return stored == current
+
+
 def _assemble_verified_sections(
     rows: list[ByteWorkClaim],
     macro: ByteAnswerMacro | None,

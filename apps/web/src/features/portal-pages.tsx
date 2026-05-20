@@ -618,13 +618,13 @@ export function DashboardView() {
 
         <Panel className="xl:col-span-7" title="Operating snapshot" eyebrow="metrics" density="compact">
           {loading ? (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-6">
+            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-3">
               {[0, 1, 2, 3, 4, 5].map((item) => (
                 <SkeletonBlock key={item} className="h-32" />
               ))}
             </div>
           ) : (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-6">
+            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-3">
               <Metric label="Requests" value={compactNumber(summary?.total_requests)} detail="Total routed traffic" />
               <Metric label="Signed savings" value={currency(summary?.total_savings_usd)} detail="Direct baseline" tone={(summary?.total_savings_usd ?? 0) >= 0 ? "good" : "bad"} />
               <Metric label="Latency" value={ms(summary?.avg_latency_ms)} detail={`p95 ${ms(metrics?.p95_latency_ms)}`} />
@@ -1322,11 +1322,6 @@ export function ChatView() {
                 </div>
               )}
             </div>
-            <RequestMetricsSection
-              proof={latestProof}
-              diagnostics={latestProof ? readRecord(latestProof, "triad_evidence") ?? latestProof : undefined}
-              emptyBody="Send a prompt to inspect request metrics for this session."
-            />
             <form onSubmit={send} className="sticky bottom-0 grid gap-3 border-t border-line bg-panel/95 pt-3">
               <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask for an answer, code review, table, formula, or operational summary." />
               <Button type="submit" busy={streaming} disabled={!prompt.trim()}>
@@ -1335,6 +1330,22 @@ export function ChatView() {
               </Button>
             </form>
             <InlineError message={error} />
+            {latestProof ? (
+              <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
+                  <p className="font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">Request metrics</p>
+                  <StatusPill status="measured" />
+                </div>
+                <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-3 xl:grid-cols-6">
+                  <Metric label="Cost" value={currency(readNumber(latestProof, "cost_usd", readNumber(latestProof, "byte_cost_usd")))} />
+                  <Metric label="Latency" value={ms(readNumber(latestProof, "latency_ms"))} />
+                  <Metric label="Input tokens" value={compactNumber(readNumber(latestProof, "tokens_in"))} />
+                  <Metric label="Output tokens" value={compactNumber(readNumber(latestProof, "tokens_out"))} />
+                  <Metric label="Cache" value={displayState(readString(latestProof, "cache_layer", "none"))} />
+                  <Metric label="Model" value={readString(latestProof, "model_alias", readString(latestProof, "byte_model_alias", "default"))} />
+                </div>
+              </div>
+            ) : null}
           </Panel>
         }
       />
