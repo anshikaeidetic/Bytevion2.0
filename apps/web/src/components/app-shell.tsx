@@ -267,15 +267,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <RuntimeCell label="latency" value={ms(liveStats?.avg_latency_ms)} />
             <RuntimeCell label="cache" value={percent(liveStats?.cache_hit_rate)} />
           </div>
-          {runtime?.modules?.length ? (
-            <div className="hidden min-w-0 flex-wrap gap-1.5 border-t border-line/50 pt-2 md:flex">
-              {runtime.modules.slice(0, 8).map((mod) => (
-                <span key={mod} className="border border-line bg-background/55 px-2 py-1 font-mono text-[0.64rem] uppercase tracking-[0.08em] text-muted">
-                  {mod}
-                </span>
-              ))}
-            </div>
-          ) : null}
         </div>
         {error ? (
           <div className="border-t border-line bg-negative/10 px-4 py-2 text-sm text-negative lg:hidden">{error}</div>

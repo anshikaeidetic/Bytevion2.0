@@ -631,7 +631,15 @@ export function DashboardView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-7" title="Operating snapshot" eyebrow="metrics" density="compact">
+        <Panel className="xl:col-span-4" title="Client workflow" eyebrow="first run" density="compact">
+          <div className="grid gap-3">
+            <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
+            <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
+            <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-8" title="Operating snapshot" eyebrow="metrics" density="compact">
           {loading ? (
             <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line grid-cols-2">
               {[0, 1, 2, 3, 4, 5].map((item) => (
@@ -651,15 +659,7 @@ export function DashboardView() {
           <InlineError message={error} />
         </Panel>
 
-        <Panel className="xl:col-span-6" title="Client workflow" eyebrow="first run" density="compact">
-          <div className="grid gap-3">
-            <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
-            <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
-            <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
-          </div>
-        </Panel>
-
-        <Panel className="xl:col-span-6" title="Cost movement" eyebrow="unit economics" density="compact">
+        <Panel className="xl:col-span-12" title="Cost movement" eyebrow="unit economics" density="compact">
           <div className="grid gap-4">
             <div className="grid gap-3">
               <Metric label="Raw cost" value={currency(readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd")))} detail="without Byte" />
