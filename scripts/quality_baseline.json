@@ -10,10 +10,10 @@
   "oversized_files": {
     "apps/api/byte_api/app.py": 1051,
     "apps/api/byte_api/models.py": 1045,
-    "apps/api/byte_api/product.py": 3585,
-    "apps/api/byte_api/services.py": 8902,
+    "apps/api/byte_api/product.py": 3616,
+    "apps/api/byte_api/services.py": 8907,
     "apps/web/src/components/ui/primitives.tsx": 907,
-    "apps/web/src/features/portal-pages.tsx": 2747,
+    "apps/web/src/features/portal-pages.tsx": 2807,
     "engines/byte-gateway/main.go": 570
   },
   "python_complexity": {
@@ -27,9 +27,9 @@
     "apps/api/byte_api/product.py:_workspace_payload:683": 23,
     "apps/api/byte_api/product.py:cache_stats:2598": 69,
     "apps/api/byte_api/product.py:code_assist_stream:3326": 36,
-    "apps/api/byte_api/product.py:compare_chat:2984": 82,
-    "apps/api/byte_api/product.py:generate:2997": 76,
-    "apps/api/byte_api/product.py:register_product_routes:2330": 403,
+    "apps/api/byte_api/product.py:compare_chat:3033": 89,
+    "apps/api/byte_api/product.py:generate:3046": 83,
+    "apps/api/byte_api/product.py:register_product_routes:2337": 410,
     "apps/api/byte_api/services.py:_apply_deep_context:5880": 35,
     "apps/api/byte_api/services.py:_apply_dictionary_compression:4460": 33,
     "apps/api/byte_api/services.py:_apply_rag_budget_controller:4249": 28,

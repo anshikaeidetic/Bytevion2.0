@@ -1918,7 +1918,14 @@ async def _byte_compare_chat(session: AsyncSession, request: CompareRequest, pai
         record.raw_cost_usd = direct_cost
         record.byte_cost_usd = record.cost_usd
         record.savings_usd = savings
-        record.single_model_savings_usd = savings if record.baseline_alias == record.byte_alias else record.single_model_savings_usd
+        if record.baseline_alias == record.byte_alias:
+            record.single_model_savings_usd = savings
+            record.multi_model_savings_usd = 0.0
+        else:
+            _c = float(record.compression_savings_usd or 0.0)
+            _k = float(record.cache_savings_usd or 0.0)
+            record.single_model_savings_usd = _c + _k
+            record.multi_model_savings_usd = max(0.0, savings - record.single_model_savings_usd)
         record.latency_saved_ms = latency_saved
         record.is_comparison = True
         record.compare_pair_id = pair_id
@@ -3102,7 +3109,16 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
                     byte_metrics["savings_usd"] = byte_savings
-                    byte_metrics["single_model_savings_usd"] = byte_savings if direct_alias == byte_alias else float(byte_metrics.get("single_model_savings_usd") or 0.0); byte_metrics["same_model_savings_usd"] = float(byte_metrics.get("single_model_savings_usd") or 0.0); byte_metrics["multi_model_savings_usd"] = byte_savings if direct_alias != byte_alias else float(byte_metrics.get("multi_model_savings_usd") or 0.0)
+                    _compression = float(byte_metrics.get("compression_savings_usd") or 0.0)
+                    _cache = float(byte_metrics.get("cache_savings_usd") or 0.0)
+                    _honest_single = _compression + _cache
+                    if direct_alias == byte_alias:
+                        byte_metrics["single_model_savings_usd"] = byte_savings
+                        byte_metrics["multi_model_savings_usd"] = 0.0
+                    else:
+                        byte_metrics["single_model_savings_usd"] = _honest_single
+                        byte_metrics["multi_model_savings_usd"] = max(0.0, byte_savings - _honest_single)
+                    byte_metrics["same_model_savings_usd"] = byte_metrics["single_model_savings_usd"]
                     byte_metrics["savings_pct"] = (byte_savings / float(direct_metrics.get("cost_usd") or 0.0) * 100.0) if float(direct_metrics.get("cost_usd") or 0.0) else 0.0
                     byte_metrics["latency_saved_ms"] = latency_saved
                     byte_metrics["compare_mode"] = compare_mode
@@ -3161,6 +3177,14 @@ def register_product_routes(app: FastAPI) -> None:
                         "regenerated_work": int(byte_metrics.get("claims_generated") or 0),
                         "reused_output_tokens": int(byte_metrics.get("reused_output_tokens") or 0),
                         "generated_output_tokens": int(byte_metrics.get("generated_output_tokens") or 0),
+                        "single_model_savings_usd": float(byte_metrics.get("single_model_savings_usd") or 0.0),
+                        "multi_model_savings_usd": float(byte_metrics.get("multi_model_savings_usd") or 0.0),
+                        "compression_savings_usd": float(byte_metrics.get("compression_savings_usd") or 0.0),
+                        "cache_savings_usd": float(byte_metrics.get("cache_savings_usd") or 0.0),
+                        "routing_savings_usd": float(byte_metrics.get("routing_savings_usd") or 0.0),
+                        "method_family": str(byte_metrics.get("method_family") or ""),
+                        "opportunity_state": str(byte_metrics.get("opportunity_state") or ""),
+                        "reasoning_budget_state": str(byte_metrics.get("reasoning_budget_state") or "standard"),
                     }
                     byte_metrics["compare_summary"] = compare_summary
                     direct_metrics["compare_mode"] = compare_mode
@@ -3178,7 +3202,14 @@ def register_product_routes(app: FastAPI) -> None:
                             record.raw_cost_usd = byte_metrics["raw_cost_usd"]
                             record.byte_cost_usd = byte_metrics["byte_cost_usd"]
                             record.savings_usd = byte_savings
-                            record.single_model_savings_usd = byte_savings if record.baseline_alias == record.byte_alias else record.single_model_savings_usd; record.multi_model_savings_usd = byte_savings if record.baseline_alias != record.byte_alias else record.multi_model_savings_usd
+                            if record.baseline_alias == record.byte_alias:
+                                record.single_model_savings_usd = byte_savings
+                                record.multi_model_savings_usd = 0.0
+                            else:
+                                _rc = float(record.compression_savings_usd or 0.0)
+                                _rk = float(record.cache_savings_usd or 0.0)
+                                record.single_model_savings_usd = _rc + _rk
+                                record.multi_model_savings_usd = max(0.0, byte_savings - record.single_model_savings_usd)
                             record.latency_saved_ms = latency_saved
                             record.quality_guard_state = byte_quality_state
                             record.dominance_status = dominance_status

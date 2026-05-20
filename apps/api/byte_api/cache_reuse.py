@@ -37,8 +37,17 @@ def deterministic_prework_status(metrics: dict[str, Any]) -> str:
     return "applied" if active else "observed"
 
 
-def same_model_savings_value(baseline_alias: str, byte_alias: str, routed: bool, savings_usd: float) -> float:
-    return float(savings_usd) if baseline_alias == byte_alias and not routed else 0.0
+def same_model_savings_value(
+    baseline_alias: str,
+    byte_alias: str,
+    routed: bool,
+    savings_usd: float,
+    compression_savings_usd: float = 0.0,
+    cache_savings_usd: float = 0.0,
+) -> float:
+    if baseline_alias == byte_alias and not routed:
+        return float(savings_usd)
+    return float(compression_savings_usd) + float(cache_savings_usd)
 
 
 async def lookup_route_response_cache(

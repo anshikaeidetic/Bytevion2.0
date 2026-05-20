@@ -242,6 +242,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="max-w-[18rem] truncate border border-line bg-background/55 px-3 py-2 font-mono text-xs text-muted">
               {org?.name ?? (user ? "local workspace" : "signed out")}
             </div>
+            {user ? (
+              <div className="max-w-[14rem] truncate border border-line bg-background/55 px-3 py-2 font-mono text-xs text-muted">
+                {user.email}
+              </div>
+            ) : null}
             <IconButton label={resolvedTheme === "dark" ? "Use light theme" : "Use dark theme"} onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>
               {resolvedTheme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
             </IconButton>
@@ -262,6 +267,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <RuntimeCell label="latency" value={ms(liveStats?.avg_latency_ms)} />
             <RuntimeCell label="cache" value={percent(liveStats?.cache_hit_rate)} />
           </div>
+          {runtime?.modules?.length ? (
+            <div className="hidden min-w-0 flex-wrap gap-1.5 border-t border-line/50 pt-2 md:flex">
+              {runtime.modules.slice(0, 8).map((mod) => (
+                <span key={mod} className="border border-line bg-background/55 px-2 py-1 font-mono text-[0.64rem] uppercase tracking-[0.08em] text-muted">
+                  {mod}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
         {error ? (
           <div className="border-t border-line bg-negative/10 px-4 py-2 text-sm text-negative lg:hidden">{error}</div>
@@ -331,31 +345,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <MiniMetric label="tokens/s" value={compactNumber(liveStats?.tokens_per_sec ?? 0)} />
                 </div>
               </section>
-              <section className="border border-line bg-panel/90 p-3">
-                <p className="font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">modules</p>
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  {(runtime?.modules ?? ["router", "native outcomes", "local runner"]).slice(0, 8).map((module) => (
-                    <span key={module} className="border border-line bg-background/55 px-2 py-1 font-mono text-[0.64rem] uppercase tracking-[0.08em] text-muted">
-                      {module}
-                    </span>
-                  ))}
-                </div>
-              </section>
               {error ? (
                 <section className="border border-negative/30 bg-negative/10 p-3 text-sm leading-6 text-negative">
                   {error}
                 </section>
               ) : null}
-              {user ? (
-                <section className="border border-line bg-panel/90 p-3">
-                  <p className="font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">session</p>
-                  <p className="mt-2 truncate font-mono text-xs text-foreground">{user.email}</p>
-                </section>
-              ) : (
-                <IconButton label="Sign in" onClick={() => router.push("/login")}>
-                  <Key size={18} />
-                </IconButton>
-              )}
             </div>
           </aside>) : null}
         </main>

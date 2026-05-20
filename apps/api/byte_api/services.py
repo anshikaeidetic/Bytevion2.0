@@ -7314,7 +7314,12 @@ async def _record_chat_metrics(
         billing_summary["unattributed_savings_usd"] = 0.0
         cache_savings_usd = raw_cost
     routed_to_different_model = str(billing_summary["baseline_alias"]) != alias.alias
-    single_model_savings = same_model_savings_value(str(billing_summary["baseline_alias"]), alias.alias, routed_to_different_model, float(billing_summary["savings_usd"]))
+    single_model_savings = same_model_savings_value(
+        str(billing_summary["baseline_alias"]), alias.alias, routed_to_different_model,
+        float(billing_summary["savings_usd"]),
+        compression_savings_usd=float(billing_summary["compression_savings_usd"]),
+        cache_savings_usd=float(billing_summary["cache_savings_usd"]),
+    )
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     finish_reason = str((usage or {}).get("finish_reason") or "").lower()
     required_terms_preserved = _required_terms_preserved(request, output_content, intent_class)
@@ -7546,7 +7551,7 @@ async def _record_chat_metrics(
             "queue_wait_ms": queue_wait_ms,
             "rag_budget_status": rag_budget_status,
             "raw_cost_usd": float(billing_summary["raw_cost_usd"]),
-            "reasoning_budget_state": str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or ""),
+            "reasoning_budget_state": str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or "standard"),
             "reasoning_budget_tokens": int(optimizations.get("reasoning_budget_tokens") or 0),
             "repair_attempts": repair_attempts,
             "repair_status": repair_status,
@@ -7833,7 +7838,7 @@ async def _record_chat_metrics(
         single_model_governor_status=str(single_model_governor.get("status") or ("active" if single_model_governor else "")),
         model_capability_profile_json=json.dumps(model_capability, sort_keys=True, default=str),
         cacheable_prefix_tokens=int(prompt_module.get("cacheable_prefix_tokens") or 0),
-        reasoning_budget_state=str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or ""),
+        reasoning_budget_state=str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or "standard"),
         evidence_sketch_status=str(evidence_sketch.get("status") or ""),
         evidence_sketch_coverage=float(evidence_sketch.get("coverage") or 0.0),
         deterministic_prework_status=str(deterministic_prework.get("status") or ""),
@@ -8112,7 +8117,7 @@ async def _record_chat_metrics(
         "single_model_governor_status": str(single_model_governor.get("status") or ("active" if single_model_governor else "")),
         "model_capability_profile": model_capability,
         "cacheable_prefix_tokens": int(prompt_module.get("cacheable_prefix_tokens") or 0),
-        "reasoning_budget_state": str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or ""),
+        "reasoning_budget_state": str(reasoning_governor.get("applied") or optimizations.get("reasoning_budget_state") or "standard"),
         "evidence_sketch_status": str(evidence_sketch.get("status") or ""),
         "evidence_sketch_coverage": float(evidence_sketch.get("coverage") or 0.0),
         "deterministic_prework_status": str(deterministic_prework.get("status") or ""),

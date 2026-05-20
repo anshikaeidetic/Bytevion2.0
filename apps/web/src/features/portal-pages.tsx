@@ -248,7 +248,15 @@ function comparePanelKey(panel: string): keyof CompareMetricState {
 
 function compareProofMetrics(state: CompareMetricState): JsonRecord | null {
   const summary = readRecord(state.byte, "compare_summary") ?? readRecord(state.direct, "compare_summary") ?? readRecord(state.latest, "compare_summary");
-  if (summary) return summary;
+  if (summary) {
+    const byte = state.byte ?? {};
+    return {
+      ...summary,
+      method_family: readString(summary, "method_family") || readString(byte, "method_family"),
+      opportunity_state: readString(summary, "opportunity_state") || readString(byte, "opportunity_state"),
+      reasoning_budget_state: readString(summary, "reasoning_budget_state") || readString(byte, "reasoning_budget_state"),
+    };
+  }
   if (!state.direct && !state.byte && !state.latest) return null;
 
   const direct = state.direct ?? {};
@@ -282,6 +290,13 @@ function compareProofMetrics(state: CompareMetricState): JsonRecord | null {
     compare_tokens_avoided: readNumber(byte, "compare_tokens_avoided", directTokens - byteTokens),
     verifier_state: readString(byte, "verifier_state", readString(byte, "quality_guard_state", "not measured")),
     dominance_status: readString(byte, "dominance_status", "not measured"),
+    single_model_savings_usd: readNumber(byte, "single_model_savings_usd"),
+    multi_model_savings_usd: readNumber(byte, "multi_model_savings_usd"),
+    compression_savings_usd: readNumber(byte, "compression_savings_usd"),
+    cache_savings_usd: readNumber(byte, "cache_savings_usd"),
+    routing_savings_usd: readNumber(byte, "routing_savings_usd"),
+    method_family: readString(byte, "method_family"),
+    opportunity_state: readString(byte, "opportunity_state"),
   };
 }
 
@@ -618,13 +633,13 @@ export function DashboardView() {
 
         <Panel className="xl:col-span-7" title="Operating snapshot" eyebrow="metrics" density="compact">
           {loading ? (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line grid-cols-2">
               {[0, 1, 2, 3, 4, 5].map((item) => (
                 <SkeletonBlock key={item} className="h-32" />
               ))}
             </div>
           ) : (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line grid-cols-2">
               <Metric label="Requests" value={compactNumber(summary?.total_requests)} detail="Total routed traffic" />
               <Metric label="Signed savings" value={currency(summary?.total_savings_usd)} detail="Direct baseline" tone={(summary?.total_savings_usd ?? 0) >= 0 ? "good" : "bad"} />
               <Metric label="Latency" value={ms(summary?.avg_latency_ms)} detail={`p95 ${ms(metrics?.p95_latency_ms)}`} />
@@ -636,7 +651,7 @@ export function DashboardView() {
           <InlineError message={error} />
         </Panel>
 
-        <Panel className="xl:col-span-5" title="Client workflow" eyebrow="first run" density="compact">
+        <Panel className="xl:col-span-6" title="Client workflow" eyebrow="first run" density="compact">
           <div className="grid gap-3">
             <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
             <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
@@ -644,12 +659,15 @@ export function DashboardView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Cost movement" eyebrow="unit economics" density="compact">
-          <div className="grid gap-4 lg:grid-cols-[0.9fr_1.1fr]">
+        <Panel className="xl:col-span-6" title="Cost movement" eyebrow="unit economics" density="compact">
+          <div className="grid gap-4">
             <div className="grid gap-3">
-              <Metric label="Raw cost" value={currency(readNumber(costs, "raw_cost_usd"))} />
-              <Metric label="Byte cost" value={currency(readNumber(costs, "byte_cost_usd"))} />
-              <Metric label="Projected monthly" value={currency(readNumber(costs, "monthly_projection"))} />
+              <Metric label="Raw cost" value={currency(readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd")))} detail="without Byte" />
+              <Metric label="Byte cost" value={currency(readNumber(costs, "total_byte_usd", readNumber(costs, "byte_cost_usd")))} detail="actual paid" />
+              <Metric label="Total savings" value={currency(readNumber(costs, "total_savings_usd"))} detail={`${readNumber(costs, "savings_pct").toFixed(1)}%`} tone={readNumber(costs, "total_savings_usd") >= 0 ? "good" : "bad"} />
+              <Metric label="Optimization" value={currency(readNumber(readRecord(costs, "breakdown"), "compression_savings_usd") + readNumber(readRecord(costs, "breakdown"), "cache_savings_usd"))} detail="compression + cache" tone="good" />
+              <Metric label="Routing" value={currency(readNumber(readRecord(costs, "breakdown"), "routing_savings_usd"))} detail="model arbitrage" />
+              <Metric label="Projected monthly" value={currency(readNumber(costs, "monthly_projection_usd", readNumber(costs, "monthly_projection")))} />
             </div>
             <div className="border border-line bg-background/45 p-3">
               <p className="font-mono text-xs uppercase tracking-[0.18em] text-muted">routing distribution</p>
@@ -1130,12 +1148,19 @@ export function ChatView() {
   const sessionEvidence = useMemo(() => {
     const metrics = messages.map((message) => message.byte_metrics).filter(isRecord);
     const cacheHits = metrics.filter((item) => readString(item, "cache_layer") === "hit" || readNumber(item, "provider_call_skipped") > 0).length;
+    const rawCost = metrics.reduce((sum, item) => sum + readNumber(item, "raw_cost_usd"), 0);
+    const byteCost = metrics.reduce((sum, item) => sum + readNumber(item, "cost_usd", readNumber(item, "byte_cost_usd")), 0);
+    const signedSavings = metrics.reduce((sum, item) => sum + readNumber(item, "savings_usd"), 0);
     return {
       requests: metrics.length,
       cacheHits,
       kvTokens: metrics.reduce((sum, item) => sum + readNumber(item, "kv_hit_tokens"), 0),
       contextSaved: metrics.reduce((sum, item) => sum + readNumber(item, "context_tokens_saved"), 0),
-      signedSavings: metrics.reduce((sum, item) => sum + readNumber(item, "savings_usd"), 0),
+      rawCost,
+      byteCost,
+      signedSavings,
+      savingsPct: rawCost > 0 ? (signedSavings / rawCost) * 100 : 0,
+      totalTokensSaved: metrics.reduce((sum, item) => sum + readNumber(item, "prompt_tokens_saved") + readNumber(item, "context_tokens_saved") + readNumber(item, "output_tokens_avoided"), 0),
     };
   }, [messages]);
 
@@ -1289,8 +1314,10 @@ export function ChatView() {
               <div className="grid gap-2">
                 <SignalRow label="Requests" value={compactNumber(sessionEvidence.requests)} />
                 <SignalRow label="Cache hits" value={compactNumber(sessionEvidence.cacheHits)} />
-                <SignalRow label="Context tokens" value={compactNumber(sessionEvidence.kvTokens + sessionEvidence.contextSaved)} />
-                <SignalRow label="Signed savings" value={currency(sessionEvidence.signedSavings)} />
+                <SignalRow label="Raw cost" value={currency(sessionEvidence.rawCost)} detail="without Byte" />
+                <SignalRow label="Byte cost" value={currency(sessionEvidence.byteCost)} />
+                <SignalRow label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}%`} />
+                <SignalRow label="Tokens saved" value={compactNumber(sessionEvidence.kvTokens + sessionEvidence.contextSaved)} />
               </div>
             </div>
           </Panel>
@@ -1334,16 +1361,15 @@ export function ChatView() {
               <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
                   <p className="font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">Request metrics</p>
-                  <StatusPill status="measured" />
+                  <StatusPill status={proofStatusLabel(latestProof)} />
                 </div>
-                <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-3 xl:grid-cols-6">
-                  <Metric label="Cost" value={currency(readNumber(latestProof, "cost_usd", readNumber(latestProof, "byte_cost_usd")))} />
-                  <Metric label="Latency" value={ms(readNumber(latestProof, "latency_ms"))} />
-                  <Metric label="Input tokens" value={compactNumber(readNumber(latestProof, "tokens_in"))} />
-                  <Metric label="Output tokens" value={compactNumber(readNumber(latestProof, "tokens_out"))} />
-                  <Metric label="Cache" value={displayState(readString(latestProof, "cache_layer", "none"))} />
-                  <Metric label="Model" value={readString(latestProof, "model_alias", readString(latestProof, "byte_model_alias", "default"))} />
+                <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-4">
+                  <Metric label="Without Byte" value={currency(sessionEvidence.rawCost)} detail="cumulative" />
+                  <Metric label="Byte cost" value={currency(sessionEvidence.byteCost)} detail="cumulative" />
+                  <Metric label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}% saved`} tone={sessionEvidence.signedSavings >= 0 ? "good" : "bad"} />
+                  <Metric label="Tokens avoided" value={compactNumber(sessionEvidence.totalTokensSaved)} detail={`${sessionEvidence.requests} request${sessionEvidence.requests === 1 ? "" : "s"}`} />
                 </div>
+                <ByteProofPanel proof={latestProof} diagnostics={readRecord(latestProof, "triad_evidence") ?? latestProof} />
               </div>
             ) : null}
           </Panel>
@@ -1351,6 +1377,14 @@ export function ChatView() {
       />
     </div>
   );
+}
+
+function runtimeStatus(value: unknown, fallback = "checking"): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const s = (value as Record<string, unknown>).status;
+    return typeof s === "string" ? s : fallback;
+  }
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : fallback;
 }
 
 export function CompareView() {
@@ -1368,10 +1402,17 @@ export function CompareView() {
   const compareDiagnostics = useMemo(() => compareDiagnosticsValue(compareMetrics, proofMetrics), [compareMetrics, proofMetrics]);
   const directScrollRef = useRef<HTMLDivElement>(null);
   const byteScrollRef = useRef<HTMLDivElement>(null);
+  const [compareHealth, setCompareHealth] = useState<HealthResponse | null>(null);
+  const [compareRuntime, setCompareRuntime] = useState<RuntimeResponse | null>(null);
 
   useEffect(() => {
     let c = false;
     ByteAPI.models.list(true).catch(() => []).then((items) => { if (!c) { setModels(items); setModel(getModelChoice(items)); } });
+    Promise.allSettled([ByteAPI.health.check(), ByteAPI.health.runtime()]).then(([h, r]) => {
+      if (c) return;
+      if (h.status === "fulfilled") setCompareHealth(h.value);
+      if (r.status === "fulfilled") setCompareRuntime(r.value);
+    });
     return () => { c = true; };
   }, []);
 
@@ -1467,6 +1508,25 @@ export function CompareView() {
                 </Button>
               </div>
             </Panel>
+            <section className="mt-3 border border-line bg-panel/90 p-3">
+              <p className="mb-2 font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">runtime</p>
+              <div className="grid gap-2 text-sm">
+                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">database</span><StatusPill status={runtimeStatus(compareHealth?.database)} /></div>
+                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">gateway</span><StatusPill status={runtimeStatus(compareHealth?.gateway)} /></div>
+                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">execution</span><StatusPill status={runtimeStatus(compareHealth?.sandbox)} /></div>
+                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">cache</span><StatusPill status={runtimeStatus(compareHealth?.kv_cache)} /></div>
+              </div>
+            </section>
+            {compareRuntime?.modules?.length ? (
+              <section className="mt-3 border border-line bg-panel/90 p-3">
+                <p className="mb-2 font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">modules</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {compareRuntime.modules.slice(0, 8).map((mod) => (
+                    <span key={mod} className="border border-line bg-background/55 px-2 py-1 font-mono text-[0.64rem] uppercase tracking-[0.08em] text-muted">{mod}</span>
+                  ))}
+                </div>
+              </section>
+            ) : null}
           </div>
           <div className="min-w-0">
             <div className="mb-3 grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
