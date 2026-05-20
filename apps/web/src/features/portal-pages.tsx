@@ -1,6 +1,6 @@
 "use client";
 
-import { type ChangeEventHandler, FormEvent, ReactNode, useEffect, useId, useMemo, useState } from "react";
+import { type ChangeEventHandler, FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Copy,
@@ -1346,9 +1346,8 @@ export function CompareView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [model, setModel] = useState("byte-default");
   const [systemPrompt, setSystemPrompt] = useState("You are precise and concise.");
-  const [prompt, setPrompt] = useState("Compare the cost and latency behavior of a routed Byte request.");
-  const [direct, setDirect] = useState("");
-  const [byte, setByte] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [turns, setTurns] = useState<{ id: string; userContent: string; directContent: string; byteContent: string }[]>([]);
   const [compareMetrics, setCompareMetrics] = useState<CompareMetricState>({});
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1356,124 +1355,125 @@ export function CompareView() {
   const [laneRunning, setLaneRunning] = useState<{ direct: boolean; byte: boolean }>({ direct: false, byte: false });
   const proofMetrics = useMemo(() => compareProofMetrics(compareMetrics), [compareMetrics]);
   const compareDiagnostics = useMemo(() => compareDiagnosticsValue(compareMetrics, proofMetrics), [compareMetrics, proofMetrics]);
+  const directScrollRef = useRef<HTMLDivElement>(null);
+  const byteScrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      const items = await ByteAPI.models.list(true).catch(() => []);
-      if (!cancelled) {
-        setModels(items);
-        setModel(getModelChoice(items));
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
+    let c = false;
+    ByteAPI.models.list(true).catch(() => []).then((items) => { if (!c) { setModels(items); setModel(getModelChoice(items)); } });
+    return () => { c = true; };
   }, []);
+
+  useEffect(() => {
+    if (!running) return;
+    const id = setInterval(() => { directScrollRef.current?.scrollTo({ top: directScrollRef.current.scrollHeight }); byteScrollRef.current?.scrollTo({ top: byteScrollRef.current.scrollHeight }); }, 200);
+    return () => clearInterval(id);
+  }, [running]);
 
   const run = async (event: FormEvent) => {
     event.preventDefault();
-    setDirect("");
-    setByte("");
-    setCompareMetrics({});
-    setLaneErrors({});
-    setLaneRunning({ direct: true, byte: true });
-    setRunning(true);
-    setError(null);
-    const body = {
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: prompt },
-      ],
-    };
+    if (!prompt.trim()) return;
+    const content = prompt;
+    setPrompt(""); setCompareMetrics({}); setLaneErrors({});
+    setLaneRunning({ direct: true, byte: true }); setRunning(true); setError(null);
+    const prevTurns = [...turns];
+    setTurns((prev) => [...prev, { id: crypto.randomUUID(), userContent: content, directContent: "", byteContent: "" }]);
+    const messages = [{ role: "system", content: systemPrompt }, ...prevTurns.flatMap((t) => [{ role: "user", content: t.userContent }, { role: "assistant", content: t.byteContent || t.directContent }]), { role: "user", content }];
+    const appendDelta = (field: "directContent" | "byteContent", delta: string) => setTurns((prev) => { const c = [...prev]; const l = c[c.length - 1]; c[c.length - 1] = { ...l, [field]: l[field] + delta }; return c; });
     try {
-      for await (const item of streamSSE(ByteAPI.compare.streamUrl(), body, getToken())) {
+      for await (const item of streamSSE(ByteAPI.compare.streamUrl(), { model, messages }, getToken())) {
         const parsed = parseDelta(item.data);
         const panelKey = comparePanelKey(parsed.panel);
         if (panelKey === "direct" || panelKey === "byte") {
-          if (parsed.started) {
-            setLaneRunning((value) => ({ ...value, [panelKey]: true }));
-          }
-          if (parsed.done) {
-            setLaneRunning((value) => ({ ...value, [panelKey]: false }));
-          }
+          if (parsed.started) setLaneRunning((v) => ({ ...v, [panelKey]: true }));
+          if (parsed.done) setLaneRunning((v) => ({ ...v, [panelKey]: false }));
         }
         if (parsed.metrics) {
-          setCompareMetrics((value) => ({ ...value, latest: parsed.metrics, [panelKey]: parsed.metrics }));
-          if (panelKey === "direct" || panelKey === "byte") {
-            setLaneRunning((value) => ({ ...value, [panelKey]: false }));
-          }
+          setCompareMetrics((v) => ({ ...v, latest: parsed.metrics, [panelKey]: parsed.metrics }));
+          if (panelKey === "direct" || panelKey === "byte") setLaneRunning((v) => ({ ...v, [panelKey]: false }));
         }
         if (parsed.error) {
-          setLaneErrors((value) => ({ ...value, [panelKey === "direct" ? "direct" : "byte"]: parsed.error }));
-          if (panelKey === "direct" || panelKey === "byte") {
-            setLaneRunning((value) => ({ ...value, [panelKey]: false }));
-          }
+          setLaneErrors((v) => ({ ...v, [panelKey === "direct" ? "direct" : "byte"]: parsed.error }));
+          if (panelKey === "direct" || panelKey === "byte") setLaneRunning((v) => ({ ...v, [panelKey]: false }));
           continue;
         }
-        if (parsed.panel.includes("direct")) {
-          setDirect((value) => value + parsed.delta);
-        } else if (parsed.panel.includes("byte")) {
-          setByte((value) => value + parsed.delta);
-        } else if (parsed.delta) {
-          setByte((value) => value + parsed.delta);
-        }
+        if (parsed.panel.includes("direct")) appendDelta("directContent", parsed.delta);
+        else if (parsed.panel.includes("byte") || parsed.delta) appendDelta("byteContent", parsed.delta);
       }
     } catch (err) {
       setError(asText(err));
     } finally {
-      setRunning(false);
-      setLaneRunning({ direct: false, byte: false });
+      setRunning(false); setLaneRunning({ direct: false, byte: false });
     }
+  };
+
+  const chatLane = (key: "direct" | "byte") => {
+    const accent = key === "byte";
+    return (
+      <div className={`min-w-0 overflow-hidden border bg-background/72 ${accent ? "border-accent/35 shadow-[inset_2px_0_0_hsl(var(--accent))]" : "border-line shadow-[inset_2px_0_0_hsl(var(--muted))]"}`}>
+        <div className="flex min-w-0 items-center justify-between gap-3 border-b border-line/70 bg-panel/78 px-3 py-2">
+          <p className={`font-mono text-[0.68rem] uppercase tracking-[0.14em] ${accent ? "text-accent" : "text-muted"}`}>{accent ? "Byte" : "Direct"}</p>
+          {laneRunning[key] ? <span className={`h-2 w-2 shrink-0 rounded-full breathe ${accent ? "bg-accent" : "bg-muted"}`} /> : null}
+        </div>
+        <div ref={accent ? byteScrollRef : directScrollRef} className="max-h-[56dvh] min-h-[34rem] overflow-auto p-3 scrollbar-thin">
+          {turns.length === 0 ? <EmptyState title="No messages" body="Send a prompt to compare responses side by side." /> : (
+            <div className="grid gap-4">
+              {turns.map((turn) => (
+                <div key={`${turn.id}-${key[0]}`} className="grid gap-3">
+                  <div className={`ml-auto min-w-0 max-w-[94%] overflow-hidden border-l-2 px-4 py-3 ${accent ? "border-accent bg-accent-soft/55" : "border-muted bg-panel/55"}`}>
+                    <p className="mb-3 border-b border-line/60 pb-2 font-mono text-[0.64rem] uppercase tracking-[0.18em] text-muted">Input</p>
+                    <RichText content={turn.userContent} />
+                  </div>
+                  <div className="min-w-0 max-w-full overflow-hidden border-l-2 border-line bg-panel/85 px-4 py-3">
+                    <p className="mb-3 border-b border-line/60 pb-2 font-mono text-[0.64rem] uppercase tracking-[0.18em] text-muted">Output</p>
+                    <RichText content={accent ? turn.byteContent : turn.directContent} placeholder="Generating response..." />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <InlineError message={laneErrors[key] ?? null} />
+        </div>
+      </div>
+    );
   };
 
   return (
     <div>
-      {pageTitle("Compare", "Baseline output, Byte output, request metrics.")}
-      <WorkbenchShell
-        sidebar={
-          <Panel title="Run setup" eyebrow="input" density="compact">
-            <form onSubmit={run} className="grid gap-4">
-              <SelectField label="Model" helper="Auto uses the routed comparison path when enough priced models are available." value={model} onChange={(event) => setModel(event.target.value)}>
-                <option value="byte-router/auto">auto route</option>
-                {models.map((item) => (
-                  <option key={item.id} value={modelRouteValue(item)}>
-                    {nativeModelName(item)}
-                  </option>
-                ))}
-              </SelectField>
-              <TextareaField label="System" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} />
-              <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={5} />
+      {pageTitle("Compare", "Side-by-side comparison with context.")}
+      <div className="grid gap-4">
+        <div className="grid min-w-0 gap-3 xl:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[280px_minmax(0,1fr)]">
+          <div className="min-w-0 xl:sticky xl:top-24 xl:self-start">
+            <Panel title="Controls" eyebrow="setup" density="compact">
+              <div className="grid gap-4">
+                <SelectField label="Model" helper="Auto uses the routed comparison path." value={model} onChange={(event) => setModel(event.target.value)}>
+                  <option value="byte-router/auto">auto route</option>
+                  {models.map((item) => <option key={item.id} value={modelRouteValue(item)}>{nativeModelName(item)}</option>)}
+                </SelectField>
+                <TextareaField label="System" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} />
+                <Button variant="outline" className="w-full" onClick={() => { setTurns([]); setCompareMetrics({}); setLaneErrors({}); setError(null); }} disabled={running || !turns.length}>
+                  Clear conversation
+                </Button>
+              </div>
+            </Panel>
+          </div>
+          <div className="min-w-0">
+            <div className="mb-3 grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+              {chatLane("direct")}
+              {chatLane("byte")}
+            </div>
+            <form onSubmit={run} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border border-line bg-panel/95 p-3">
+              <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Type a message to compare responses..." rows={2} />
               <Button type="submit" busy={running} disabled={!prompt.trim()}>
-                Run compare
+                Send
                 <GitBranch size={18} weight="bold" />
               </Button>
-              <InlineError message={error} />
             </form>
-          </Panel>
-        }
-        main={
-          <Panel title="Output lanes" eyebrow="baseline / byte" density="compact">
-            <CommandBar label="Run state" className="mb-3">
-              <StatusPill status={running ? "running" : direct || byte ? "complete" : "ready"} />
-              <span className="min-w-0 break-words text-xs text-muted">Baseline first, Byte result below.</span>
-            </CommandBar>
-            <div className="grid min-w-0 gap-4">
-              <div className="grid min-w-0 gap-2">
-                <StreamPane title="Baseline" content={direct} placeholder="Baseline output appears here." active={laneRunning.direct} compact expanded accent="baseline" />
-                <InlineError message={laneErrors.direct ?? null} />
-              </div>
-              <div className="grid min-w-0 gap-2">
-                <StreamPane title="Byte" content={byte} placeholder="Byte output appears here." active={laneRunning.byte} compact expanded accent="byte" />
-                <InlineError message={laneErrors.byte ?? null} />
-              </div>
-            </div>
-            <RequestMetricsSection proof={proofMetrics} diagnostics={compareDiagnostics} emptyBody="Run compare to inspect cost, latency, quality, and route metrics." />
-          </Panel>
-        }
-      />
+            <InlineError message={error} />
+          </div>
+        </div>
+        <RequestMetricsSection proof={proofMetrics} diagnostics={compareDiagnostics} emptyBody="Send a prompt to inspect cost, latency, quality, and route metrics." />
+      </div>
     </div>
   );
 }
