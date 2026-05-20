@@ -116,6 +116,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         if (!cancelled) {
           setHealth(healthData);
           setRuntime(runtimeData);
+          setError(null);
         }
       } catch (err) {
         if (!cancelled) setError(asText(err));
