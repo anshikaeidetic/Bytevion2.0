@@ -22,7 +22,7 @@ def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, Any]]:
     suffix = uuid4().hex[:10]
     response = client.post(
         "/api/v1/auth/signup",
-        json={"email": f"owner-{suffix}@byte.local", "password": "byte-password-123", "org_name": f"Byte Org {suffix}"},
+        json={"email": f"owner-{suffix}@byte.local", "password": "Byte-password-123", "org_name": f"Byte Org {suffix}"},
     )
     assert response.status_code == 200
     payload = response.json()

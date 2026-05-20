@@ -22,7 +22,7 @@ import {
   Sun,
 } from "@phosphor-icons/react";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
-import type { HealthResponse, LiveStats, RuntimeResponse, User, Organization } from "@/lib/types";
+import type { HealthResponse, LiveStats, User, Organization } from "@/lib/types";
 import { Button, IconButton, StatusPill } from "@/components/ui/primitives";
 import { asText, compactNumber, ms, percent } from "@/lib/format";
 
@@ -52,7 +52,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [_runtime, setRuntime] = useState<RuntimeResponse | null>(null);
+
   const [user, setUser] = useState<User | null>(null);
   const [org, setOrg] = useState<Organization | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -112,10 +112,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
     const load = async () => {
       try {
-        const [healthData, runtimeData] = await Promise.all([ByteAPI.health.check(), ByteAPI.health.runtime()]);
+        const [healthData] = await Promise.all([ByteAPI.health.check(), ByteAPI.health.runtime()]);
         if (!cancelled) {
           setHealth(healthData);
-          setRuntime(runtimeData);
           setError(null);
         }
       } catch (err) {

@@ -107,7 +107,7 @@ Resources:
 
   Database:
     Type: AWS::RDS::DBInstance
-    DeletionPolicy: Delete
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Snapshot
     Properties:
       DBInstanceIdentifier: !Sub ${ProjectName}-db
@@ -120,7 +120,7 @@ Resources:
       MasterUsername: !Ref DatabaseUsername
       MasterUserPassword: !Ref DatabasePassword
       PubliclyAccessible: false
-      MultiAZ: false
+      MultiAZ: true
       BackupRetentionPeriod: 7
       AutoMinorVersionUpgrade: true
       CopyTagsToSnapshot: true
@@ -128,7 +128,7 @@ Resources:
       EnableCloudwatchLogsExports:
         - postgresql
         - upgrade
-      DeletionProtection: false
+      DeletionProtection: true
       DBSubnetGroupName: !Ref DatabaseSubnetGroup
       VPCSecurityGroups:
         - !Ref DatabaseSecurityGroup
@@ -352,7 +352,7 @@ Resources:
       Protocol: HTTPS
       Certificates:
         - CertificateArn: !Ref CertificateArn
-      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      SslPolicy: ELBSecurityPolicy-TLS13-1-3-2021-06
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref WebTargetGroup

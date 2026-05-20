@@ -19,8 +19,8 @@ def configure_security(app: FastAPI, settings: Settings) -> None:
         CORSMiddleware,
         allow_origins=sorted(set([*settings.cors_origins, *LOCAL_ORIGINS])),
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
     )
 
     @app.middleware("http")

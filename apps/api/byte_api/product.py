@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 from math import ceil
+import re
 from typing import Any, AsyncIterator, Awaitable
 from uuid import uuid4
 
@@ -98,14 +99,18 @@ from .services import (
 )
 
 
+_EMAIL_RE = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+_PASSWORD_RE = re.compile(r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).+$")
+
+
 class AuthCreate(BaseModel):
-    email: str = Field(min_length=3, max_length=320)
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
     password: str = Field(min_length=8, max_length=256)
     org_name: str = Field(default="Byte Workspace", min_length=1, max_length=160)
 
 
 class AuthLogin(BaseModel):
-    email: str = Field(min_length=3, max_length=320)
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
     password: str = Field(min_length=8, max_length=256)
 
 
@@ -2329,6 +2334,8 @@ async def _reset_workspace_rows(session: AsyncSession, current: CurrentUser) -> 
     code_result = await session.execute(delete(ByteCodeProject).where(ByteCodeProject.user_id == current.id))
     deleted["code_projects"] = int(code_result.rowcount or 0)
     for table in RESET_ORG_TABLES:
+        if not re.fullmatch(r"[a-z_]+", table):
+            continue
         result = await session.execute(text(f"DELETE FROM {table} WHERE org_id = :org_id"), {"org_id": current.org_id})
         deleted[table] = int(result.rowcount or 0)
     return deleted
@@ -2337,10 +2344,12 @@ async def _reset_workspace_rows(session: AsyncSession, current: CurrentUser) -> 
 def register_product_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/signup")
     async def auth_signup(payload: AuthCreate, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        if not _PASSWORD_RE.match(payload.password):
+            raise HTTPException(status_code=400, detail="BYTE_PASSWORD_WEAK")
         try:
             user, org = await signup_user(session, email=payload.email, password=payload.password, org_name=payload.org_name)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="BYTE_SIGNUP_FAILED")
         refresh = await issue_refresh_token(session, user)
         set_refresh_cookie(response, refresh)
         return _auth_payload(user, org, refresh)
@@ -2349,8 +2358,8 @@ def register_product_routes(app: FastAPI) -> None:
     async def auth_login(payload: AuthLogin, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         try:
             user, org = await login_user(session, email=payload.email, password=payload.password)
-        except ValueError as exc:
-            raise HTTPException(status_code=401, detail=str(exc))
+        except ValueError:
+            raise HTTPException(status_code=401, detail="BYTE_AUTH_FAILED")
         refresh = await issue_refresh_token(session, user)
         set_refresh_cookie(response, refresh)
         return _auth_payload(user, org, refresh)

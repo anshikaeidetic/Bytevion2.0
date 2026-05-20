@@ -19,7 +19,7 @@ def _signup(client: TestClient) -> dict[str, str]:
     suffix = uuid4().hex[:10]
     response = client.post(
         "/api/v1/auth/signup",
-        json={"email": f"engine-{suffix}@byte.test", "password": "byte-password-123", "org_name": f"Byte Engine {suffix}"},
+        json={"email": f"engine-{suffix}@byte.test", "password": "Byte-password-123", "org_name": f"Byte Engine {suffix}"},
     )
     assert response.status_code == 200
     return {"Authorization": f"Bearer {response.json()['access_token']}"}

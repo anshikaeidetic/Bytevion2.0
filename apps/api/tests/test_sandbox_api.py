@@ -131,7 +131,7 @@ def test_sandbox_requires_signed_user_in_production(monkeypatch: pytest.MonkeyPa
 
             signup = client.post(
                 "/api/v1/auth/signup",
-                json={"email": f"sandbox-{uuid4().hex[:8]}@byte.local", "password": "byte-password-123", "org_name": "Byte Sandbox"},
+                json={"email": f"sandbox-{uuid4().hex[:8]}@byte.local", "password": "Byte-password-123", "org_name": "Byte Sandbox"},
             )
             assert signup.status_code == 200
             headers = {"Authorization": f"Bearer {signup.json()['access_token']}"}

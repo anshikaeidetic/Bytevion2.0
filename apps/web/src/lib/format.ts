@@ -51,6 +51,9 @@ export function asText(error: unknown): string {
       BYTE_REFRESH_REQUIRED: "Sign in to Byte before continuing.",
       BYTE_REFRESH_INVALID: "Your Byte session expired. Sign in again.",
       BYTE_LOGIN_INVALID: "The email or password is incorrect.",
+      BYTE_AUTH_FAILED: "The email or password is incorrect.",
+      BYTE_SIGNUP_FAILED: "Could not create account. Please try a different email.",
+      BYTE_PASSWORD_WEAK: "Password must include uppercase, lowercase, and a digit.",
       BYTE_KEY_REQUIRED: "Use a valid Byte client key for this API route.",
       BYTE_API_OFFLINE: detail,
     };
