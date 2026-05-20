@@ -4699,15 +4699,17 @@ async def _update_cache_threshold(session: AsyncSession, org_id: int, intent_cla
         return
     row = (await session.execute(select(ByteCacheThreshold).where(ByteCacheThreshold.org_id == org_id, ByteCacheThreshold.intent_class == intent_class, ByteCacheThreshold.risk_state == risk_state))).scalar_one_or_none()
     if row is None:
-        row = ByteCacheThreshold(org_id=org_id, intent_class=intent_class, risk_state=risk_state)
+        row = ByteCacheThreshold(org_id=org_id, intent_class=intent_class, risk_state=risk_state, threshold=0.88, token_delta_cap=0.35)
         session.add(row)
     row.sample_count = int(row.sample_count or 0) + 1
+    current_threshold = float(row.threshold or 0.88)
+    current_delta = float(row.token_delta_cap or 0.35)
     if quality_passed:
-        row.threshold = max(0.72, float(row.threshold) - 0.005)
-        row.token_delta_cap = min(0.50, float(row.token_delta_cap) + 0.005)
+        row.threshold = max(0.72, current_threshold - 0.005)
+        row.token_delta_cap = min(0.50, current_delta + 0.005)
     else:
-        row.threshold = min(0.96, float(row.threshold) + 0.02)
-        row.token_delta_cap = max(0.20, float(row.token_delta_cap) - 0.01)
+        row.threshold = min(0.96, current_threshold + 0.02)
+        row.token_delta_cap = max(0.20, current_delta - 0.01)
     row.updated_at = datetime.now(tz=timezone.utc)
 
 
@@ -6386,10 +6388,11 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             else:
                 optimizations["work_graph_status"] = "work_graph_active"
             optimizations["claims_generated"] = len(new_claims)
-            cascade = await _claim_cascade_state(session, selected_org_id)
-            optimizations["claim_level_cascade_state"] = cascade
-            if optimizations.get("claim_level_cascade") and not cascade["active"]:
-                optimizations["claim_level_cascade"] = False
+            if optimizations.get("claim_level_cascade"):
+                cascade = await _claim_cascade_state(session, selected_org_id)
+                optimizations["claim_level_cascade_state"] = cascade
+                if not cascade["active"]:
+                    optimizations["claim_level_cascade"] = False
         except Exception:
             optimizations["work_graph_status"] = "error"
     if optimizations.get("typed_context") and context_kind == "code":

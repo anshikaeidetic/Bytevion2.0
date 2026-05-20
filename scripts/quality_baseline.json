@@ -11,7 +11,7 @@
     "apps/api/byte_api/app.py": 1051,
     "apps/api/byte_api/models.py": 1045,
     "apps/api/byte_api/product.py": 3585,
-    "apps/api/byte_api/services.py": 8897,
+    "apps/api/byte_api/services.py": 8900,
     "apps/web/src/components/ui/primitives.tsx": 907,
     "apps/web/src/features/portal-pages.tsx": 2736,
     "engines/byte-gateway/main.go": 570
