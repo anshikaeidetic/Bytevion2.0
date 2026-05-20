@@ -61,6 +61,8 @@ from .byte_utils import (
     usage_count,
 )
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
+from .byte_cascade import CascadePolicy, score_response_confidence
+from .byte_skeleton import SkeletonPolicy, estimated_output_tokens, generate_skeleton, generate_sections, assemble_response as assemble_skeleton
 from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens, response_cache_entry_reusable, same_model_savings_value
 from .config import get_settings
 from .code_context_optimizer import optimize_code_context_messages
@@ -92,6 +94,7 @@ from .single_model_governor import (
     apply_prompt_hints,
     build_evidence_sketch,
     compile_prompt_module,
+    conciseness_system_prompt,
     govern_output_payload,
     govern_reasoning_payload,
     model_capability_profile,
@@ -103,6 +106,7 @@ from .models import (
     ByteAuditEvent,
     ByteCalibrationRun,
     ByteCacheEntry,
+    ByteCacheThreshold,
     ByteClientKey,
     ByteCompressionRun,
     ByteCompressorProfile,
@@ -409,8 +413,8 @@ def _mark_section_reuse(
 
 def _reuse_manifest(claims: list[ByteClaim], required_work: list[str]) -> str:
     lines = [
-        "Byte verified work manifest.",
-        "Reuse these verified claims as fixed context and do not regenerate them unless a listed determinant conflicts.",
+        "Verified sections below are final. Do not regenerate or paraphrase them.",
+        "Only produce the sections listed under 'Regenerate' below.",
     ]
     for claim in claims[:32]:
         content = (claim.content or claim.claim_id).strip()
@@ -433,9 +437,9 @@ async def _claim_cascade_state(session: AsyncSession, org_id: int) -> dict[str, 
         .where(ByteAlias.output_price_per_million > 0)
     )
     aliases = list(result.scalars().all())
-    if len(aliases) < 2:
-        return {"active": False, "status": "single_model", "alias_count": len(aliases), "reason": "single model mode"}
-    return {"active": True, "status": "ready", "alias_count": len(aliases), "reason": "priced aliases ready"}
+    if not aliases:
+        return {"active": False, "status": "no_alias", "alias_count": 0, "reason": "no priced alias"}
+    return {"active": True, "status": "ready", "alias_count": len(aliases), "reason": "claim reuse ready"}
 
 
 def _apply_triad_plan(optimizations: dict[str, Any], decision: ByteTriadDecision) -> None:
@@ -742,6 +746,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "multi_model_routing": _proof_setting_enabled(settings, "multi_model_routing"),
         "reasoning_budget_gate": _proof_setting_enabled(settings, "reasoning_budget_gate"),
         "prediction_prepared_tokens": _proof_setting_enabled(settings, "prediction_prepared_tokens"),
+        "confidence_cascade": _proof_setting_enabled(settings, "multi_model_routing"),
         "provider_payload_compiler": bool(getattr(settings, "provider_payload_compiler_enabled", True)),
         "session_memory": bool(getattr(settings, "session_memory_enabled", True)),
         "verifier_receipts_v2": bool(getattr(settings, "verifier_receipts_v2_enabled", True)),
@@ -4487,6 +4492,7 @@ def _apply_dictionary_compression(
 
     counts: dict[str, int] = {}
     normalized_to_line: dict[str, str] = {}
+    full_text = "\n".join(_message_text_for_core(item) for item in messages)
     for item in messages:
         for line in _message_text_for_core(item).splitlines():
             normalized = line.strip()
@@ -4497,6 +4503,18 @@ def _apply_dictionary_compression(
                 continue
             counts[key] = counts.get(key, 0) + 1
             normalized_to_line.setdefault(key, normalized)
+    words = full_text.split()
+    for width in range(6, 3, -1):
+        if len(counts) >= 40:
+            break
+        for start in range(len(words) - width + 1):
+            ngram = " ".join(words[start:start + width])
+            if len(ngram) < 20 or ngram in counts:
+                continue
+            occ = full_text.count(ngram)
+            if occ >= 3:
+                counts[ngram] = occ
+                normalized_to_line.setdefault(ngram, ngram)
 
     repeated = [key for key, count in counts.items() if count >= 3]
     if not repeated:
@@ -4509,9 +4527,10 @@ def _apply_dictionary_compression(
         return messages
 
     dictionary: dict[str, str] = {}
-    for index, key in enumerate(sorted(repeated, key=lambda item: (-counts[item], item))[:24], start=1):
+    for index, key in enumerate(sorted(repeated, key=lambda item: (-counts[item] * len(item), item))[:40], start=1):
         dictionary[f"BYTE_DICT_{index}"] = normalized_to_line[key]
     reverse = {_canonical_text(value): key for key, value in dictionary.items()}
+    ngram_subs = [(v, k) for k, v in dictionary.items() if "\n" not in v and len(v) < 120]
     next_messages: list[dict[str, Any]] = []
     for item in messages:
         text_value = _message_text_for_core(item)
@@ -4529,7 +4548,11 @@ def _apply_dictionary_compression(
                 seen_in_message.add(normalized)
                 next_lines.append(line)
             else:
-                next_lines.append(line)
+                replaced = line
+                for original, code in ngram_subs:
+                    if original in replaced:
+                        replaced = replaced.replace(original, code, 1)
+                next_lines.append(replaced)
         next_messages.append({**item, "content": "\n".join(next_lines)})
 
     header = {"role": "system", "content": _dictionary_header(dictionary)}
@@ -4664,6 +4687,30 @@ def byte_quality_gate_v2(
     return {"state": "quality_held", "score": score, "reasons": reasons}
 
 
+async def _learned_cache_threshold(session: AsyncSession, org_id: int, intent_class: str, risk_state: str) -> tuple[float, float]:
+    if risk_state == "strict_match_only":
+        return 0.94, 0.25
+    row = (await session.execute(select(ByteCacheThreshold).where(ByteCacheThreshold.org_id == org_id, ByteCacheThreshold.intent_class == intent_class, ByteCacheThreshold.risk_state == risk_state))).scalar_one_or_none()
+    return (float(row.threshold), float(row.token_delta_cap)) if row else (0.88, 0.35)
+
+
+async def _update_cache_threshold(session: AsyncSession, org_id: int, intent_class: str, risk_state: str, *, quality_passed: bool) -> None:
+    if risk_state == "strict_match_only":
+        return
+    row = (await session.execute(select(ByteCacheThreshold).where(ByteCacheThreshold.org_id == org_id, ByteCacheThreshold.intent_class == intent_class, ByteCacheThreshold.risk_state == risk_state))).scalar_one_or_none()
+    if row is None:
+        row = ByteCacheThreshold(org_id=org_id, intent_class=intent_class, risk_state=risk_state)
+        session.add(row)
+    row.sample_count = int(row.sample_count or 0) + 1
+    if quality_passed:
+        row.threshold = max(0.72, float(row.threshold) - 0.005)
+        row.token_delta_cap = min(0.50, float(row.token_delta_cap) + 0.005)
+    else:
+        row.threshold = min(0.96, float(row.threshold) + 0.02)
+        row.token_delta_cap = max(0.20, float(row.token_delta_cap) - 0.01)
+    row.updated_at = datetime.now(tz=timezone.utc)
+
+
 async def _lookup_response_reuse(
     session: AsyncSession,
     *,
@@ -4750,8 +4797,9 @@ async def _lookup_response_reuse(
         .where(ByteCacheEntry.alias == alias.alias)
         .where(ByteCacheEntry.quality_guard_state.in_(list(QUALITY_GATE_CACHE_STATES)))
         .order_by(ByteCacheEntry.id.desc())
-        .limit(160)
+        .limit(320)
     )
+    learned_threshold, learned_delta_cap = await _learned_cache_threshold(session, org_id, intent_class, semantic_risk_state)
     best_row: ByteCacheEntry | None = None
     best_score = 0.0
     for row in candidate_result.scalars():
@@ -4768,8 +4816,7 @@ async def _lookup_response_reuse(
             row_terms = []
         score = term_similarity(terms, [str(item) for item in row_terms])
         token_delta = abs(int(row.prompt_tokens or 0) - prompt_tokens) / max(prompt_tokens, int(row.prompt_tokens or 0), 1)
-        threshold = 0.94 if semantic_risk_state == "strict_match_only" else 0.88
-        if score > best_score and score >= threshold and token_delta <= 0.35:
+        if score > best_score and score >= learned_threshold and token_delta <= learned_delta_cap:
             best_score = score
             best_row = row
     if best_row is None:
@@ -4836,6 +4883,9 @@ async def _store_response_reuse(
         optimizations["verifier_v2_results"] = receipts
         optimizations["verifier_receipt_status"] = _verifier_receipt_status(receipts)
         if any(not bool(item.get("passed")) for item in receipts):
+            _si = str(optimizations.get("intent_class") or _intent_class(request))
+            _sp = "\n".join(_message_text_for_core(m) for m in messages if str(m.get("role") or "") != "system") or request_prompt(request)
+            await _update_cache_threshold(session, org_id, _si, _semantic_risk_state_for_prompt(_sp, _si), quality_passed=False)
             optimizations["response_reuse"] = {
                 **dict(optimizations.get("response_reuse") or {}),
                 "store_status": "skipped",
@@ -4881,6 +4931,8 @@ async def _store_response_reuse(
         row.completion_tokens = int(completion_tokens or 0)
         row.quality_guard_state = "quality_held"
         row.expires_at = now + timedelta(hours=ttl_hours)
+    semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text, intent_class)
+    await _update_cache_threshold(session, org_id, intent_class, semantic_risk_state, quality_passed=True)
     optimizations["response_reuse"] = {
         **dict(optimizations.get("response_reuse") or {}),
         "store_status": "stored",
@@ -5984,37 +6036,53 @@ def _apply_deep_context(
     return next_messages
 
 
+_SELF_EVIDENT_PARAMS = {"id", "name", "type", "url", "query", "path", "key", "value", "data", "text", "message", "title", "description", "content", "format", "status", "limit", "offset", "page", "sort", "order", "filter", "count", "size", "index", "token", "model", "input", "output"}
+
+
+def _compress_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    tool = json.loads(json.dumps(tool))
+    func = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    params = func.get("parameters") if isinstance(func.get("parameters"), dict) else None
+    if params is None:
+        return tool
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    for pname, pdef in props.items():
+        if not isinstance(pdef, dict):
+            continue
+        if pname.lower() in _SELF_EVIDENT_PARAMS and "description" in pdef:
+            del pdef["description"]
+        enum = pdef.get("enum")
+        if isinstance(enum, list) and len(enum) > 6:
+            pdef["enum"] = enum[:6]
+    return tool
+
+
 def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
     tools = payload.get("tools")
     tools_before = len(tools) if isinstance(tools, list) else 0
     if not bool(optimizations.get("tool_contract_gate", True)):
         optimizations["tool_contract_metrics"] = {"status": "disabled", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
         return
-    if not isinstance(tools, list) or len(tools) <= 6:
+    if not isinstance(tools, list) or not tools:
         optimizations["tool_contract_metrics"] = {"status": "skipped", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
         return
     if request.tool_choice not in (None, "auto"):
         optimizations["tool_contract_metrics"] = {"status": "preserved", "schema_tokens_avoided": 0, "tools_before": len(tools), "tools_after": len(tools)}
         return
-    prompt_terms = set(semantic_terms(request_prompt(request), limit=80))
-    scored: list[tuple[int, dict[str, Any]]] = []
-    for tool in tools:
-        blob = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
-        tool_terms = set(semantic_terms(blob, limit=80))
-        score = len(prompt_terms & tool_terms)
-        if score:
-            scored.append((score, tool))
-    if not scored:
-        kept = tools[:4]
-    else:
-        kept = [tool for _score, tool in sorted(scored, key=lambda item: item[0], reverse=True)[:6]]
-    if len(kept) >= len(tools):
-        optimizations["tool_contract_metrics"] = {"status": "passthrough", "schema_tokens_avoided": 0}
-        return
     before = approx_tokens(json.dumps(tools, ensure_ascii=False, default=str))
+    if len(tools) > 6:
+        prompt_terms = set(semantic_terms(request_prompt(request), limit=80))
+        scored = [(len(prompt_terms & set(semantic_terms(json.dumps(t, ensure_ascii=False, sort_keys=True, default=str), limit=80))), t) for t in tools]
+        kept = [t for _, t in sorted(scored, key=lambda item: -item[0])[:6]] if any(s for s, _ in scored) else tools[:4]
+    else:
+        kept = list(tools)
+    kept = [_compress_tool_schema(t) for t in kept]
     after = approx_tokens(json.dumps(kept, ensure_ascii=False, default=str))
+    if after >= before:
+        optimizations["tool_contract_metrics"] = {"status": "passthrough", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        return
     payload["tools"] = kept
-    optimizations["tool_contract_metrics"] = {"status": "optimized", "schema_tokens_avoided": max(0, before - after), "tools_before": len(tools), "tools_after": len(kept)}
+    optimizations["tool_contract_metrics"] = {"status": "optimized", "schema_tokens_avoided": max(0, before - after), "tools_before": tools_before, "tools_after": len(kept)}
 
 
 def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any], context_kind: str) -> None:
@@ -6337,6 +6405,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     )
     optimizations["code_context_optimizer_metrics"] = context_optimizer.metrics()
     original_messages = context_optimizer.messages
+    _conciseness = conciseness_system_prompt(original_messages, intent_class, str(optimizations.get("preset") or "balanced")) if optimizations.get("reasoning_budget_gate") else None
+    if _conciseness:
+        original_messages = [{"role": "system", "content": _conciseness}] + list(original_messages)
+        optimizations["conciseness_injection"] = True
     prompt_module_metadata = {
         **dict(request.metadata or {}),
         "preset": str(optimizations.get("preset") or "balanced"),
@@ -6467,7 +6539,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             )
             optimizations["reasoning_budget"] = budget
             optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
-            optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "calibration_only")
+            optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "active")
         except Exception:
             optimizations["reasoning_budget_state"] = "error"
     if _reasoning_governor_should_cap(request, optimizations):
@@ -8119,6 +8191,65 @@ async def _record_chat_metrics(
     }
 
 
+async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: ByteAlias, org_id: int, optimizations: dict[str, Any], decision: Any) -> tuple[str, dict[str, Any], ByteAlias] | None:
+    policy = CascadePolicy.for_request(preset=str(optimizations.get("preset") or "balanced"), routing_status=str(optimizations.get("routing_status") or ""), is_stream=bool(request.stream), selected_lane=str(getattr(decision, "selected_lane", "") or "") if decision else "", intent_class=str(optimizations.get("intent_class") or _intent_class(request)))
+    optimizations["cascade_policy"] = policy.as_dict()
+    if not policy.enabled or decision is None:
+        return None
+    try:
+        pair = await auto_pair_status(session, org_id)
+        eff = pair.get("efficiency_alias") if pair.get("ready") else None
+        if eff is None or eff.alias == alias.alias:
+            return None
+        ep = await session.get(ByteEndpoint, int(eff.endpoint_id))
+        if ep is None:
+            return None
+        started = time.perf_counter()
+        result = await native_complete(_direct_payload_for_alias(request, eff, ep), get_settings().request_timeout_seconds)
+        conf, sigs = score_response_confidence(request_prompt(request), result.content, intent_class=str(optimizations.get("intent_class") or _intent_class(request)), finish_reason=str(result.finish_reason or ""))
+        optimizations["cascade_probe"] = {"confidence": round(conf, 4), "signals": {k: round(v, 4) for k, v in sigs.items()}, "threshold": policy.confidence_threshold, "probe_ms": int((time.perf_counter() - started) * 1000), "efficiency_alias": eff.alias}
+        if conf < policy.confidence_threshold:
+            optimizations["cascade_state"] = "rejected"
+            return None
+        tel = dict(result.usage)
+        tel["finish_reason"] = str(result.finish_reason or "")
+        optimizations["cascade_state"] = "accepted"
+        optimizations["routing_status"] = "cascade_efficiency"
+        optimizations["decision_reason"] = "cascade probe accepted"
+        return result.content, tel, eff
+    except Exception:
+        optimizations["cascade_state"] = "error"
+        return None
+
+
+async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], optimizations: dict[str, Any], timeout: float) -> tuple[str, dict[str, Any]] | None:
+    intent = str(optimizations.get("intent_class") or _intent_class(request))
+    preset = str(optimizations.get("preset") or "balanced")
+    prompt_tokens = sum(approx_tokens(_message_text_for_core(m)) for m in payload.get("messages", []) if isinstance(m, dict))
+    est_output = estimated_output_tokens(intent, prompt_tokens, preset)
+    policy = SkeletonPolicy.for_request(intent_class=intent, preset=preset, is_stream=bool(request.stream), prompt_tokens=prompt_tokens, estimated_output=est_output)
+    optimizations["skeleton_policy"] = policy.as_dict()
+    if not policy.enabled:
+        return None
+    try:
+        prompt = request_prompt(request)
+        sections = await generate_skeleton(prompt, payload.get("messages", []), payload, native_complete, timeout)
+        if len(sections) < 2:
+            optimizations["skeleton_state"] = "too_few_sections"
+            return None
+        max_per = max(200, min(1200, est_output // len(sections)))
+        results = await generate_sections(prompt, sections, payload, native_complete, max_tokens_per_section=max_per, timeout=timeout)
+        if not results:
+            optimizations["skeleton_state"] = "generation_failed"
+            return None
+        content, telemetry = assemble_skeleton(results)
+        optimizations["skeleton_state"] = "accepted"
+        optimizations["skeleton_sections"] = len(results)
+        return content, telemetry
+    except Exception:
+        optimizations["skeleton_state"] = "error"
+        return None
+
 
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
     core_started = time.perf_counter()
@@ -8176,18 +8307,19 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                 optimizations["triad_mode"] = "section_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified section reuse")
         else:
-            provider_started = time.perf_counter()
-            content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
-                session,
-                payload=payload,
-                original_alias=alias,
-                org_id=int(org_id or alias.org_id),
-                request=request,
-                surface=surface,
-                optimizations=optimizations,
-                fallback_enabled=bool(optimizations.get("provider_fallback", True)),
-            )
-            optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
+            cascade_hit = await _cascade_probe(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
+            if cascade_hit is not None:
+                content, telemetry, selected_alias = cascade_hit
+            else:
+                skeleton_hit = await _skeleton_generate(request, payload, optimizations, get_settings().request_timeout_seconds)
+                if skeleton_hit is not None:
+                    content, telemetry = skeleton_hit
+                else:
+                    provider_started = time.perf_counter()
+                    content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
+                        session, payload=payload, original_alias=alias, org_id=int(org_id or alias.org_id), request=request, surface=surface, optimizations=optimizations, fallback_enabled=bool(optimizations.get("provider_fallback", True)),
+                    )
+                    optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
             content = _repair_not_retry_content(request, content, telemetry, optimizations)
             if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and content.strip():
                 try:

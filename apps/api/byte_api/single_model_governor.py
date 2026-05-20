@@ -113,11 +113,13 @@ def compile_prompt_module(
     deduped_lines = int(body_metrics.get("deduped_lines") or 0)
     if deduped_lines or compiled_tokens < original_tokens:
         status = "deduped_cache_aligned" if cacheable else "deduped"
+    stable_prefix_boundary = len(system_items) - 1 if system_items else -1
     hints = {
         "cache_key": "byte_" + prompt_hash(cache_key_seed, length=24),
         "cacheable": cacheable,
         "cache_floor_tokens": cache_floor,
         "stable_prefix_hash": hashlib.sha256(cache_key_seed.encode("utf-8")).hexdigest()[:24],
+        "stable_prefix_boundary": stable_prefix_boundary,
     }
     return PromptModuleResult(
         messages=compiled,
@@ -166,6 +168,7 @@ def apply_prompt_hints(payload: dict[str, Any], capability: dict[str, Any], prom
         prompt_metrics["provider_cache_hint"] = "prompt_cache_key"
     elif cacheable_tokens and capability.get("supports_prompt_cache_control"):
         next_payload["prompt_cache_enabled"] = True
+        next_payload["prompt_cache_boundary"] = int(hints.get("stable_prefix_boundary") or -1)
         prompt_metrics["provider_cache_hint"] = "cache_control"
     elif capability.get("supports_implicit_prefix_cache"):
         prompt_metrics["provider_cache_hint"] = "implicit_prefix"
@@ -261,6 +264,7 @@ def build_evidence_sketch(chunks: list[dict[str, str]], query_text: str, *, max_
     if not chunks:
         return [], {"status": "skipped", "coverage": 0.0, "tokens_saved": 0}, ""
     query_terms = set(semantic_terms(query_text, limit=96))
+    per_chunk_budget = max(80, max_tokens // max(1, min(max_chunks, len(chunks))))
     scored: list[tuple[int, int, dict[str, str]]] = []
     for index, chunk in enumerate(chunks):
         text = f"{chunk.get('source', '')} {chunk.get('text', '')}"
@@ -273,14 +277,14 @@ def build_evidence_sketch(chunks: list[dict[str, str]], query_text: str, *, max_
     for score, _index, chunk in sorted(scored, key=lambda item: (-item[0], item[1])):
         if score <= 0 and selected:
             continue
-        sketch = _chunk_sketch(chunk, query_terms)
+        sketch = _chunk_sketch(chunk, query_terms, max_tokens=per_chunk_budget)
         tokens = approx_tokens(sketch["text"])
         if len(selected) >= max_chunks or used + tokens > max_tokens:
             continue
         selected.append(sketch)
         used += tokens
     if not selected:
-        selected = [_chunk_sketch(chunk, query_terms) for chunk in chunks[: max(1, min(max_chunks, len(chunks)))]]
+        selected = [_chunk_sketch(chunk, query_terms, max_tokens=per_chunk_budget) for chunk in chunks[: max(1, min(max_chunks, len(chunks)))]]
         used = sum(approx_tokens(item["text"]) for item in selected)
     text = "\n".join(f"[{index + 1}] id={item['id']} source={item['source']}\n{item['text']}" for index, item in enumerate(selected))
     return selected, {
@@ -737,6 +741,13 @@ def _difficulty(prompt: str, intent_class: str) -> str:
     return "normal"
 
 
+def conciseness_system_prompt(messages: list[dict[str, Any]], intent_class: str, preset: str) -> str | None:
+    if intent_class in {"full_generation", "creative"} or preset not in {"max_savings", "balanced", "lowest_latency"}:
+        return None
+    prompt = "\n".join(_message_text(item) for item in messages if str(item.get("role") or "user") != "system")
+    return "Be concise. Answer directly without preamble, caveats, or unnecessary elaboration." if _difficulty(prompt, intent_class) == "simple" else None
+
+
 def _protected_generation(prompt: str, intent_class: str) -> bool:
     lowered = prompt.lower()
     return intent_class == "full_generation" or any(term in lowered for term in ("complete file", "full code", "entire code", "do not shorten", "verbatim"))
@@ -765,22 +776,25 @@ def _output_cap(intent_class: str, preset: str, has_response_format: bool) -> in
         return 1280
     return 1024
 
+_SALIENCE_RE = re.compile(r"\d+\.?\d*|https?://|[A-Z][a-z]+[A-Z]|`[^`]+`|\$\w+|[A-Z]{2,}")
 
-def _chunk_sketch(chunk: dict[str, str], query_terms: set[str]) -> dict[str, str]:
-    source = str(chunk.get("source") or "")[:160]
-    chunk_id = str(chunk.get("id") or "")[:80]
-    text = str(chunk.get("text") or "")
-    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
-    selected: list[str] = []
-    for sentence in sentences:
-        terms = set(semantic_terms(sentence, limit=48))
-        if query_terms & terms:
-            selected.append(sentence)
-        if len(selected) >= 4:
+def _chunk_sketch(chunk: dict[str, str], query_terms: set[str], *, max_tokens: int = 0) -> dict[str, str]:
+    source, chunk_id, text = str(chunk.get("source") or "")[:160], str(chunk.get("id") or "")[:80], str(chunk.get("text") or "")
+    sentences = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n{2,}", text) if p.strip()]
+    if not sentences:
+        return {"id": chunk_id, "source": source, "text": text[:600].strip()}
+    q_len = max(1, min(len(query_terms), 12)) if query_terms else 1
+    scored = sorted(
+        ((min(1.0, (len(query_terms & set(semantic_terms(s, limit=48))) / q_len if query_terms else 0.0) + min(0.4, 0.08 * len(_SALIENCE_RE.findall(s))) + (0.05 if i == 0 else 0.0)), i, s) for i, s in enumerate(sentences)),
+        key=lambda item: (-item[0], item[1]),
+    )
+    budget, selected, used = max_tokens or 300, [], 0
+    for _sc, idx, s in scored:
+        t = approx_tokens(s)
+        if used + t > budget and selected:
             break
-    if not selected:
-        selected = sentences[:2] if sentences else [text[:600]]
-    compact = " ".join(selected)
-    if len(compact) > 1200:
-        compact = compact[:1200].rsplit(" ", 1)[0]
-    return {"id": chunk_id, "source": source, "text": compact.strip()}
+        selected.append((idx, s))
+        used += t
+    selected = sorted(selected or [(0, sentences[0])])
+    compact = " ".join(s for _, s in selected)
+    return {"id": chunk_id, "source": source, "text": (compact[:1200].rsplit(" ", 1)[0] if len(compact) > 1200 else compact).strip()}

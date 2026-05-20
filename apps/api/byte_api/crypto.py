@@ -3,9 +3,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import secrets
 import time
-import json
+
 from cryptography.fernet import Fernet
 
 from .config import get_settings

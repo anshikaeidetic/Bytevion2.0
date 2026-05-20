@@ -248,11 +248,12 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         "max_tokens": int(generation.get("max_tokens") or 1024),
     }
     if system_parts:
-        system_text = "\n\n".join(part for part in system_parts if part)
         if generation.get("prompt_cache_enabled"):
-            body["system"] = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
+            boundary = min(int(generation.get("prompt_cache_boundary") or len(system_parts) - 1), len(system_parts) - 1)
+            blocks = [{"type": "text", "text": p, **({"cache_control": {"type": "ephemeral"}} if i == boundary else {})} for i, p in enumerate(system_parts) if p]
+            body["system"] = blocks or [{"type": "text", "text": system_parts[0], "cache_control": {"type": "ephemeral"}}]
         else:
-            body["system"] = system_text
+            body["system"] = "\n\n".join(part for part in system_parts if part)
     if generation.get("temperature") is not None:
         body["temperature"] = generation["temperature"]
     if generation.get("top_p") is not None:
@@ -310,7 +311,7 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
     }
     body.update(generation)
-    for unsupported in ("prompt_cache_enabled", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
+    for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
         body.pop(unsupported, None)
     if stream:
         body["stream"] = True

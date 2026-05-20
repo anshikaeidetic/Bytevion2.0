@@ -21,6 +21,7 @@ ACTION_KEYS = (
     "reasoning_budget_gate",
     "claim_level_cascade",
     "prediction_prepared_tokens",
+    "confidence_cascade",
 )
 
 ROUTED_ACTION_KEYS = (
@@ -40,6 +41,7 @@ ALWAYS_CONSIDERED_KEYS = (
     "gateway_slo_scheduler",
     "runtime_evidence",
     "batch_offline",
+    "confidence_cascade",
 )
 
 
@@ -187,9 +189,9 @@ def build_action_router_plan(
         bids.append(ActionBid("repair_not_retry", 34, 60, 35, "bounded repair candidate"))
     if bool(flags.get("reasoning_budget_gate")):
         score = 48 if risk_class == "normal" and not full_generation else 22
-        bids.append(ActionBid("reasoning_budget_gate", score, 180, 30, "calibrated reasoning budget", calibration_only=True))
+        bids.append(ActionBid("reasoning_budget_gate", score, 180, 30, "reasoning budget enforcement"))
     if bool(flags.get("claim_level_cascade")) and structured_output and risk_class in {"normal", "high_precision"}:
-        bids.append(ActionBid("claim_level_cascade", 36, 0, 0, "claim-level calibration candidate", calibration_only=True))
+        bids.append(ActionBid("claim_level_cascade", 36, 0, 0, "claim-level section reuse"))
     active_content = str(metadata.get("active_content") or metadata.get("content") or "")
     if bool(flags.get("prediction_prepared_tokens")) and context_kind == "code" and len(active_content) >= 120:
         bids.append(ActionBid("prediction_prepared_tokens", 42, approx_tokens(active_content[:16000]), 15, "code prediction candidate", calibration_only=True))

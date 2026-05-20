@@ -57,6 +57,7 @@ from .optimization_overview import (
     optimization_activation_conditions,
     optimization_setup_fields,
 )
+from .byte_batch import submit_provider_batch, poll_provider_batch, detect_batch_provider
 from .byte_method_trace import byte_method_summary
 from .schemas import ChatRequest, OptimizationOverrides, SandboxExecuteCreate, SandboxFile
 from .services import (
@@ -2953,6 +2954,47 @@ def register_product_routes(app: FastAPI) -> None:
         await session.commit()
         await session.refresh(job)
         return {"job": _batch_job_out(job)}
+
+    @app.post("/api/v1/batch/submit")
+    async def submit_batch(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        jobs = list((await session.execute(select(ByteBatchJob).where(ByteBatchJob.org_id == current.org_id, ByteBatchJob.status == "queued").order_by(ByteBatchJob.created_at.asc()).limit(50))).scalars())
+        if not jobs:
+            return {"submitted": 0, "batch_id": "", "provider": ""}
+        alias, endpoint = await resolve_alias(session, jobs[0].model or "auto", org_id=current.org_id)
+        ep_url, secret, profile, model_ref = decrypt_text(endpoint.endpoint_cipher), decrypt_text(endpoint.secret_cipher), endpoint.adapter_profile, decrypt_text(alias.model_cipher)
+        payloads = [{"custom_id": j.id, "model_ref": model_ref, "adapter_profile": profile, "messages": json.loads(j.messages_json or "[]")} for j in jobs]
+        submission = await submit_provider_batch(ep_url, secret, profile, payloads)
+        if submission.status == "failed":
+            raise HTTPException(status_code=502, detail=submission.error or "BYTE_BATCH_SUBMIT_FAILED")
+        now = datetime.now(timezone.utc)
+        for job in jobs:
+            job.status, job.updated_at = "running", now
+            meta = _json_dict(job.metadata_json)
+            meta.update({"provider_batch_id": submission.provider_batch_id, "batch_provider": submission.provider})
+            job.metadata_json = json.dumps(meta, sort_keys=True, default=str)
+        await session.commit()
+        return {"submitted": len(jobs), "batch_id": submission.provider_batch_id, "provider": submission.provider}
+
+    @app.post("/api/v1/batch/poll/{batch_id}")
+    async def poll_batch(batch_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        sample = (await session.execute(select(ByteBatchJob).where(ByteBatchJob.org_id == current.org_id, ByteBatchJob.status == "running").limit(1))).scalar_one_or_none()
+        if sample is None:
+            raise HTTPException(status_code=404, detail="BYTE_BATCH_NOT_FOUND")
+        alias, endpoint = await resolve_alias(session, sample.model or "auto", org_id=current.org_id)
+        status, results = await poll_provider_batch(decrypt_text(endpoint.endpoint_cipher), decrypt_text(endpoint.secret_cipher), endpoint.adapter_profile, batch_id)
+        if status in ("in_progress", "validating"):
+            return {"status": status, "completed": 0}
+        completed, now, provider = 0, datetime.now(timezone.utc), _json_dict(sample.metadata_json).get("batch_provider", "")
+        for r in results:
+            job = await session.get(ByteBatchJob, r.custom_id)
+            if job is None or job.org_id != current.org_id:
+                continue
+            job.result_content, job.error_code = r.content, r.error
+            job.metrics_json = json.dumps({"usage": r.usage, "finish_reason": r.finish_reason, "batch_provider": provider, "provider_batch_id": batch_id}, sort_keys=True, default=str)
+            job.status, job.completed_at, job.updated_at = "completed" if not r.error else "failed", now, now
+            completed += 1
+        await session.commit()
+        return {"status": status, "completed": completed}
 
     @app.get("/api/v1/optimization/status")
     async def optimization_status(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:

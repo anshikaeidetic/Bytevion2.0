@@ -597,6 +597,19 @@ class ByteCacheEntry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ByteCacheThreshold(Base):
+    __tablename__ = "byte_cache_thresholds"
+    __table_args__ = (UniqueConstraint("org_id", "intent_class", "risk_state", name="uq_byte_cache_threshold"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    intent_class: Mapped[str] = mapped_column(String(40), default="unknown")
+    risk_state: Mapped[str] = mapped_column(String(40), default="eligible")
+    threshold: Mapped[float] = mapped_column(Float, default=0.88)
+    token_delta_cap: Mapped[float] = mapped_column(Float, default=0.35)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ByteSessionMemory(Base):
     __tablename__ = "byte_session_memory"
     __table_args__ = (UniqueConstraint("org_id", "scope_hash", "fact_key", name="uq_byte_session_memory_fact"),)
