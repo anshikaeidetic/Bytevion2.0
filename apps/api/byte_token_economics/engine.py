@@ -136,7 +136,7 @@ def compute_token_economics(
         return _compute_prefill_strategy(messages, expected_format)
 
     if supports_prediction:
-        return _compute_prediction_strategy(messages, intent_class, expected_format)
+        return _compute_prediction_strategy(messages, intent_class)
 
     return TokenEconomicsResult(
         status="no_strategy",
@@ -185,7 +185,6 @@ def _compute_prefill_strategy(
 def _compute_prediction_strategy(
     messages: list[dict[str, Any]],
     intent_class: str,
-    expected_format: str,
 ) -> TokenEconomicsResult:
     prediction_content = _build_prediction_content(messages, intent_class)
     if not prediction_content:

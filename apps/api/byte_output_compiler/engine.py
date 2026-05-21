@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -228,8 +228,6 @@ def output_compiler_metrics(contract: ByteOutputContract, expansion: dict[str, A
 
 def _strip_preamble(text: str) -> str:
     stripped = _PREAMBLE_PATTERNS.sub("", text, count=1).lstrip()
-    if stripped and not text[0].isupper() and stripped[0].isupper():
-        return stripped
     if len(stripped) > len(text) * 0.5:
         return stripped
     return text
@@ -245,10 +243,6 @@ def _strip_trailing_summary(text: str) -> str:
 
 
 def _strip_hedging_outside_code(text: str, code_blocks: list[re.Match[str]]) -> str:
-    protected: set[int] = set()
-    for block in code_blocks:
-        protected.update(range(block.start(), block.end()))
-
     parts: list[str] = []
     last_end = 0
     for block in code_blocks:

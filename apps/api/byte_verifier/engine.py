@@ -341,7 +341,7 @@ def _sql_verifier(
     if passed and ("SELECT" in found or "WITH" in upper_text):
         try:
             sqlite3.connect(":memory:").execute(f"EXPLAIN {claim_text}")
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, sqlite3.Warning) as exc:
             message = str(exc)
             if "no such table" not in message.lower() and "no such column" not in message.lower():
                 passed = False

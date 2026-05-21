@@ -5,8 +5,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-import hashlib as _hashlib
-
 
 def approx_tokens(text: str) -> int:
     if not text:

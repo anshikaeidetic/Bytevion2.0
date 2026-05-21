@@ -561,10 +561,3 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
-
-func stringValue(value any, fallback string) string {
-	if text, ok := value.(string); ok && text != "" {
-		return text
-	}
-	return fallback
-}

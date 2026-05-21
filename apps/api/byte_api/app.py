@@ -508,14 +508,6 @@ def kv_cache_event_out(item: ByteKVCacheEvent) -> KVCacheEventOut:
     )
 
 
-async def require_key(
-    authorization: str | None = Header(default=None),
-    session: AsyncSession = Depends(get_session),
-) -> None:
-    if not await validate_client_key(session, authorization):
-        raise HTTPException(status_code=401, detail="BYTE_KEY_REQUIRED")
-
-
 async def require_api_key(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),

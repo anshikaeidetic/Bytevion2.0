@@ -210,6 +210,7 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "prompt_cache_key",
         "prompt_cache_retention",
         "prompt_cache_enabled",
+        "prompt_cache_boundary",
         "reasoning_effort",
         "verbosity",
         "thinking_budget",

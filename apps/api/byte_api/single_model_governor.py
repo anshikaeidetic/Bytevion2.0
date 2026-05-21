@@ -189,7 +189,6 @@ def govern_reasoning_payload(
     intent_class: str,
     preset: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    prompt = "\n".join(_message_text(item) for item in messages if str(item.get("role") or "user") != "system")
     score = _difficulty_score(messages, intent_class)
     level = _difficulty_level_from_score(score)
     difficulty = "simple" if level <= 3 else "hard" if level >= 8 else "normal"

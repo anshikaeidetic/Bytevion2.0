@@ -112,7 +112,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
     const load = async () => {
       try {
-        const [healthData] = await Promise.all([ByteAPI.health.check(), ByteAPI.health.runtime()]);
+        const healthData = await ByteAPI.health.check();
         if (!cancelled) {
           setHealth(healthData);
           setError(null);

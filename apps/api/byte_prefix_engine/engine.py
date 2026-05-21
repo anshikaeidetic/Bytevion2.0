@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -50,11 +50,9 @@ def classify_message_stability(
     stable_indexes: list[int] = []
     volatile_indexes: list[int] = []
 
-    system_count = sum(1 for m in messages if str(m.get("role") or "") == "system")
     user_assistant_messages = [
         (i, m) for i, m in enumerate(messages) if str(m.get("role") or "") != "system"
     ]
-    turn_count = sum(1 for _, m in user_assistant_messages if str(m.get("role") or "") == "user")
 
     for i, msg in enumerate(messages):
         role = str(msg.get("role") or "user")

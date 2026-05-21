@@ -181,7 +181,7 @@ def _direct_overrides(cache_mode: str) -> OptimizationOverrides:
         answer_change_detector=False, claim_level_cascade=False, deterministic_verifier=False, reasoning_governor=False, typed_context=False,
         code_delta=False, tool_contract=False, output_contract=False, reasoning_budget_gate=False, prediction_prepared_tokens=False,
         provider_payload_compiler=False, session_memory=False, verifier_receipts_v2=False, streaming_coalescing=False, tool_result_cache=False,
-        adaptive_calibration=False, capability_route_planner=False, output_contract_compiler=False, preset="manual", cache_mode=cache_mode,
+        adaptive_calibration=False, capability_route_planner=False, output_contract_compiler=False, preset="manual", cache_mode=cache_mode if cache_mode in {"normal", "semantic", "hybrid"} else "hybrid",
     )
 
 
@@ -611,5 +611,5 @@ async def _store_unavailable(store_result_fn: StoreBenchmarkFn, session: AsyncSe
     return await store_result_fn(
         session, org_id, suite=payload.suite, status="unavailable", mode=mode, sample_count=len(sample_results), model_alias="dominance_matrix",
         baseline_alias=requested_alias, byte_alias=str(error.get("byte", {}).get("selected_alias") or ""),
-        metrics={"reason": str(error.get("byte", {}).get("error_code") or error.get("direct", {}).get("error_code") or "BYTE_PROVIDER_UNAVAILABLE"), "direct": error.get("direct"), "byte": error.get("byte"), "quality_guard_state": "not_measured", "dominance_status": "neutral", "scenario_results": result.get("scenario", [])},
+        metrics={"reason": str(error.get("byte", {}).get("error_code") or error.get("direct", {}).get("error_code") or "BYTE_PROVIDER_UNAVAILABLE"), "direct": error.get("direct"), "byte": error.get("byte"), "quality_guard_state": "not_measured", "dominance_status": "neutral", "scenario_results": [result["scenario"]] if isinstance(result.get("scenario"), dict) else result.get("scenario", [])},
     )

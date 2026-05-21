@@ -89,27 +89,6 @@ def normalize_config(config: ByteKVCacheConfig) -> ByteKVCacheConfig:
     )
 
 
-_TERM_RE = re.compile(r"[a-z0-9_][a-z0-9_\-.]{2,}")
-_STOP_TERMS = {
-    "the",
-    "and",
-    "for",
-    "from",
-    "with",
-    "this",
-    "that",
-    "into",
-    "about",
-    "have",
-    "will",
-    "should",
-    "would",
-    "there",
-    "their",
-    "your",
-}
-
-
 def cache_chunk_signature(text: str) -> dict[str, Any]:
     terms = semantic_terms(text)
     digest = hashlib.sha256(" ".join(terms).encode("utf-8")).hexdigest()[:24] if terms else ""

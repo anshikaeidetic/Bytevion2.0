@@ -145,9 +145,6 @@ from byte_work_graph.engine import (
     build_claim,
     extract_claims,
     build_work_graph,
-    compute_fingerprint,
-    find_reusable_claims,
-    find_invalidated_claims,
 )
 from byte_answer_change.engine import detect_answer_changes
 from byte_verifier.engine import verify_claim
@@ -3277,9 +3274,6 @@ async def compressor_health(session: AsyncSession) -> dict[str, Any]:
         "asset_state": "configured" if settings.compressor_model_ref else "byte_fallback_ready",
     }
 
-def _state_from_private_ref(value: str) -> str:
-    return "configured" if value else "not_configured"
-
 def kv_cache_config(policy: ByteKVCachePolicy) -> ByteKVCacheConfig:
     settings = get_settings()
     return ByteKVCacheConfig(
@@ -4727,8 +4721,6 @@ async def _store_response_reuse(
     cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
-    if prompt_tokens is None:
-        prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     completion_tokens = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
     now = datetime.now(timezone.utc)
     existing_result = await session.execute(
@@ -5667,7 +5659,6 @@ def _apply_typed_context(
                     continue
                 current_block.append(line)
                 continue
-            remaining_text = line if not in_code else ""
             continue
         remaining.append(message)
     if typed_segments:
@@ -8290,45 +8281,6 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     )
     return content, metrics
 
-def _stream_frame_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-    byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
-    telemetry: dict[str, Any] = {}
-    telemetry.update(usage)
-    telemetry.update(byte)
-    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
-    if not choices:
-        return "", telemetry
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
-    message = first.get("message") if isinstance(first.get("message"), dict) else {}
-    content = ""
-    if isinstance(delta.get("content"), str):
-        content = delta["content"]
-    elif isinstance(message.get("content"), str):
-        content = message["content"]
-    elif isinstance(first.get("text"), str):
-        content = first["text"]
-    return content, telemetry
-
-def _completion_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-    byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
-    telemetry: dict[str, Any] = {}
-    telemetry.update(usage)
-    telemetry.update(byte)
-    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
-    if choices and isinstance(choices[0], dict):
-        first = choices[0]
-        if isinstance(first.get("text"), str):
-            return first["text"], telemetry
-        message = first.get("message") if isinstance(first.get("message"), dict) else {}
-        if isinstance(message.get("content"), str):
-            return message["content"], telemetry
-    if isinstance(payload.get("content"), str):
-        return payload["content"], telemetry
-    return "", telemetry
-
 async def _stream_coalescing_join(key: str, enabled: bool) -> tuple[bool, asyncio.Queue[dict[str, Any]] | None, int]:
     if not enabled:
         return True, None, 0
@@ -8370,6 +8322,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     telemetry: dict[str, Any] = {}
     fallback: dict[str, Any] = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
     content_parts: list[str] = []
+    _si_state: InterceptorState | None = None
     started = time.perf_counter()
     first_delta_at: float | None = None
     status = "ok"
@@ -8430,7 +8383,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
             optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(cached_content))
             optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
-            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact"}:
+            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact", "session_exact"}:
                 optimizations["triad_mode"] = "full_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
             elif str(reuse.get("kind") or "") == "section":

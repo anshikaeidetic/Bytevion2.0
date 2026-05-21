@@ -154,10 +154,7 @@ def interceptor_metrics(result: InterceptorResult) -> dict[str, Any]:
 
 def _track_structure(state: InterceptorState, token: str) -> None:
     for char in token:
-        if state.in_code_block:
-            state.content_chars += 1
-        else:
-            state.content_chars += 1
+        state.content_chars += 1
 
         if char == "{" and not state.in_code_block:
             state.brace_depth += 1

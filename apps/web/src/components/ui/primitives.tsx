@@ -846,7 +846,6 @@ export function StreamPane({
   placeholder,
   active,
   compact = false,
-  expanded = false,
   accent = "neutral",
 }: {
   title: string;
@@ -854,11 +853,10 @@ export function StreamPane({
   placeholder: string;
   active?: boolean;
   compact?: boolean;
-  expanded?: boolean;
   accent?: "neutral" | "baseline" | "byte";
 }) {
-  const paneSize = expanded ? "min-h-[24rem]" : compact ? "min-h-[19rem]" : "min-h-64";
-  const bodySize = expanded ? "max-h-[54dvh] min-h-[20rem]" : compact ? "max-h-[46dvh] min-h-[15rem]" : "max-h-[58dvh] min-h-44";
+  const paneSize = compact ? "min-h-[19rem]" : "min-h-64";
+  const bodySize = compact ? "max-h-[46dvh] min-h-[15rem]" : "max-h-[58dvh] min-h-44";
 
   return (
     <div

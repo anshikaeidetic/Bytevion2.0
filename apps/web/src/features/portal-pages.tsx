@@ -1138,6 +1138,7 @@ export function ChatView() {
   const [streaming, setStreaming] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadedSessionRef = useRef<string>("");
   const latestProof = useMemo(() => {
     for (const message of [...messages].reverse()) {
       const metrics = message.byte_metrics;
@@ -1183,14 +1184,17 @@ export function ChatView() {
   }, []);
 
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionId || sessionId === loadedSessionRef.current) {
       return;
     }
     let cancelled = false;
     const load = async () => {
       try {
         const items = await ByteAPI.chat.messages(sessionId);
-        if (!cancelled) setMessages(items);
+        if (!cancelled) {
+          setMessages(items);
+          loadedSessionRef.current = sessionId;
+        }
       } catch {
         if (!cancelled) setMessages([]);
       }
@@ -1204,6 +1208,7 @@ export function ChatView() {
   const ensureSession = async () => {
     if (sessionId) return sessionId;
     const created = await ByteAPI.chat.createSession({ title: "Client chat", mode: "chat" });
+    loadedSessionRef.current = created.id;
     setSessions((items) => [created, ...items]);
     setSessionId(created.id);
     return created.id;
@@ -1557,7 +1562,6 @@ export function CodeView() {
   const [code, setCode] = useState("print('byte route ready')");
   const [task, setTask] = useState("Review this file and suggest the smallest production-safe improvement.");
   const [assistant, setAssistant] = useState("");
-  const [patches, setPatches] = useState("");
   const [executeResult, setExecuteResult] = useState<JsonRecord | null>(null);
   const [codeProof, setCodeProof] = useState<JsonRecord | null>(null);
   const [projects, setProjects] = useState<JsonRecord[]>([]);
@@ -1592,7 +1596,6 @@ export function CodeView() {
 
   const assist = async () => {
     setAssistant("");
-    setPatches("");
     setCodeProof(null);
     setRunning("assist");
     setError(null);
@@ -1617,11 +1620,7 @@ export function CodeView() {
         if (parsed.metrics) {
           setCodeProof(parsed.metrics);
         }
-        if (parsed.panel.includes("patch") || item.type === "patch") {
-          setPatches((value) => value + parsed.delta);
-        } else {
-          setAssistant((value) => value + parsed.delta);
-        }
+        setAssistant((value) => value + parsed.delta);
       }
     } catch (err) {
       setError(friendlyByteError(asText(err)));
@@ -1727,10 +1726,9 @@ export function CodeView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-5" title="Assistant output" eyebrow="result / patch" density="compact">
+        <Panel className="xl:col-span-5" title="Assistant output" eyebrow="result" density="compact">
           <div className="grid min-w-0 gap-3">
             <StreamPane title="Assistant" content={assistant} placeholder="Run assist to generate review output." active={running === "assist"} compact accent="byte" />
-            <StreamPane title="Patches" content={patches} placeholder="Patch events appear here when returned." compact accent="baseline" />
           </div>
         </Panel>
 
@@ -2369,9 +2367,14 @@ export function RequestsView() {
     const params: Record<string, string> = { page: String(nextPage), limit: "20" };
     if (status) params.status = status;
     if (model) params.model = model;
-    const response = await ByteAPI.requests.list(params);
-    setData(response);
-    setPage(nextPage);
+    try {
+      const response = await ByteAPI.requests.list(params);
+      setData(response);
+      setPage(nextPage);
+      setError(null);
+    } catch (err) {
+      setError(asText(err));
+    }
   };
 
   useEffect(() => {
@@ -2443,7 +2446,7 @@ export function RequestsView() {
           />
           <div className="mt-4 flex gap-3">
             <Button variant="outline" disabled={page <= 1} onClick={() => void load(page - 1)}>Previous</Button>
-            <Button variant="outline" disabled={rows.length < 20} onClick={() => void load(page + 1)}>Next</Button>
+            <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0)} onClick={() => void load(page + 1)}>Next</Button>
           </div>
         </Panel>
         <Panel className="xl:col-span-12" title="Selected request" eyebrow="trace" density="compact">

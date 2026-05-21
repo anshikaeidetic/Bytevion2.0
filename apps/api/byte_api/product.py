@@ -36,7 +36,7 @@ from .auth import (
 from .config import get_settings
 from .crypto import decrypt_text
 from .db import SessionLocal, get_session
-from .dominance_benchmark import _quality_guard_score, run_dominance_optimization_benchmark
+from .dominance_benchmark import run_dominance_optimization_benchmark
 from .models import ByteAlias, ByteBatchJob, ByteChatMessage, ByteChatSession, ByteCodeProject, ByteEndpoint, ByteModelCapabilityObservation, ByteModelConnection, ByteOptimizationBenchmarkRun, ByteOptimizationPolicy, ByteOptimizationSettings, ByteProviderModel, ByteRequest, ByteSessionMemory, ByteToolResultCache, ByteUser, ByteVerificationReceipt, Organization
 from .native_adapters import (
     BYTE_AUTO,
@@ -57,7 +57,7 @@ from .optimization_overview import (
     optimization_activation_conditions,
     optimization_setup_fields,
 )
-from .byte_batch import submit_provider_batch, poll_provider_batch, detect_batch_provider
+from .byte_batch import submit_provider_batch, poll_provider_batch
 from .byte_method_trace import byte_method_summary
 from .schemas import ChatRequest, OptimizationOverrides, SandboxExecuteCreate, SandboxFile
 from .services import (
@@ -78,7 +78,6 @@ from .services import (
     execute_chat_stream_events,
     execute_sandbox,
     fetch_connection_models,
-    first_enabled_alias,
     kv_cache_health,
     list_kv_cache_policies,
     list_model_connections,
@@ -1610,12 +1609,6 @@ async def _setup_optimization(session: AsyncSession, current: CurrentUser, paylo
         "code_delta",
         "tool_contract",
         "output_contract",
-        "work_graph",
-        "answer_change_detector",
-        "claim_level_cascade",
-        "deterministic_verifier",
-        "reasoning_governor",
-        "typed_context",
     }
     if key not in {"routing", "provider_fallback", "managed_sandbox", *local_keys}:
         raise ValueError("BYTE_OPTIMIZATION_KEY_INVALID")
@@ -3100,7 +3093,6 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["compare_tokens_avoided"] = compare_tokens_avoided
                     byte_metrics["budget_reduced_tokens"] = compare_tokens_avoided
                     byte_metrics["token_delta"] = token_delta
-                    byte_metrics["quality_guard_state"] = byte_quality_state
                     byte_metrics["quality_guard_state"] = byte_quality_state
                     byte_metrics["dominance_status"] = dominance_status
                     byte_metrics["triad_win"] = bool(byte_metrics.get("triad_win")) or dominance_status == "dominant"

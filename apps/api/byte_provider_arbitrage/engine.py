@@ -249,7 +249,7 @@ def find_cheapest_channel(
         )
 
     return ByteArbitrageResult(
-        original_alias=best.get("alias") or current_alias,
+        original_alias=current_alias,
         selected_alias=str(best["alias"]),
         canonical_model=canonical,
         original_input_price=current_input_price,

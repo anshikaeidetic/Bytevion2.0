@@ -82,4 +82,4 @@ def score_response_confidence(prompt: str, content: str, *, intent_class: str, f
     if any(t in lowered_prompt for t in ("cite", "citation", "source", "reference")):
         has_citation = bool(re.search(r"\[[0-9]+\]|\[source:|\(source:|https?://", content, re.I))
         signals["citation"] = 0.90 if has_citation else 0.25
-    return (sum(signals.values()) / len(signals), signals) if signals else (0.0, signals)
+    return sum(signals.values()) / len(signals), signals

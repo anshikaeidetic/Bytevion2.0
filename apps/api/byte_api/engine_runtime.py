@@ -98,21 +98,6 @@ async def start_engine() -> dict[str, Any]:
     return await engine_status()
 
 
-async def _wait_until_ready() -> dict[str, Any]:
-    global _last_error
-    deadline = time.monotonic() + get_settings().engine_start_timeout_seconds
-    while time.monotonic() < deadline:
-        if _engine_process and _engine_process.poll() is not None:
-            _last_error = "BYTE_ENGINE_EXITED"
-            return await engine_status()
-        if await probe_engine():
-            _last_error = ""
-            return await engine_status()
-        await asyncio.sleep(0.5)
-    _last_error = "BYTE_ENGINE_READY_TIMEOUT"
-    return await engine_status()
-
-
 async def stop_engine() -> dict[str, Any]:
     global _engine_process, _started_at, _last_error
     if _engine_process and _engine_process.poll() is None:

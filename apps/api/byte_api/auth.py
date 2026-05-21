@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
-from .crypto import create_access_token, decode_access_token, hash_password, hash_secret, secure_equal, verify_password
+from .crypto import create_access_token, decode_access_token, hash_password, hash_secret, verify_password
 from .db import get_session
 from .models import ByteRefreshToken, ByteUser, Organization
 
@@ -182,7 +182,3 @@ async def require_user_or_dev(
 
 async def cookie_refresh_token(byte_refresh: str | None = Cookie(default=None)) -> str | None:
     return byte_refresh
-
-
-def password_digest_matches(left: str, right: str) -> bool:
-    return secure_equal(left, right)
