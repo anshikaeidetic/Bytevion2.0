@@ -1297,6 +1297,28 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             predicate=prediction_seen,
             activation_condition="Requires code requests and provider prediction usage evidence.",
         ),
+        proof_card(
+            key="provider_arbitrage",
+            title="Provider Arbitrage",
+            plain_label="Route to the cheapest provider channel for the same model weights.",
+            help_text="Byte detects when the same model is available through multiple providers and routes to the cheapest channel without changing model weights or accuracy.",
+            enabled=bool(app_settings.provider_arbitrage_enabled),
+            status="measured" if any(reasoning_seen(row) for row in rows) else "ready",
+            reason="arbitrage candidates evaluated" if any(reasoning_seen(row) for row in rows) else "ready for multi-provider aliases",
+            predicate=lambda row: bool(getattr(row, "provider_arbitrage_status", "") or ""),
+            activation_condition="Requires the same canonical model configured through multiple provider endpoints.",
+        ),
+        proof_card(
+            key="reasoning_intelligence",
+            title="Reasoning Token Intelligence",
+            plain_label="Classify prompt difficulty and allocate precise thinking budgets.",
+            help_text="Byte uses a 10-level difficulty classifier to allocate reasoning tokens proportionally, eliminating waste on simple prompts while preserving full budgets for hard problems.",
+            enabled=bool(app_settings.reasoning_governor_enabled),
+            status="measured" if any(reasoning_seen(row) for row in rows) else "ready",
+            reason="difficulty-based budget applied" if any(reasoning_seen(row) for row in rows) else "ready for reasoning-capable models",
+            predicate=reasoning_seen,
+            activation_condition="Requires reasoning-capable models and the reasoning governor enabled.",
+        ),
     ]
     setup_fields = optimization_setup_fields()
     activation_conditions = optimization_activation_conditions()

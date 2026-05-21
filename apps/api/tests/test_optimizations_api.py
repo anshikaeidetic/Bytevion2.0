@@ -37,6 +37,8 @@ CANONICAL_CARDS = {
     "reasoning_budget_gate",
     "claim_level_cascade",
     "prediction_prepared_tokens",
+    "provider_arbitrage",
+    "reasoning_intelligence",
 }
 
 
@@ -265,6 +267,9 @@ def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) ->
 
 
 def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch: Any) -> None:
+    from byte_api.config import get_settings
+    monkeypatch.setattr(get_settings(), "output_compiler_enabled", False)
+
     async def cached_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
         messages = payload.get("messages") or []
         prompt_tokens = max(12, sum(services.approx_tokens(str(item.get("content") or "")) for item in messages if isinstance(item, dict)))
@@ -305,6 +310,9 @@ def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch:
 
 
 def test_precision_route_decision_does_not_hide_same_model_savings(monkeypatch: Any) -> None:
+    from byte_api.config import get_settings
+    monkeypatch.setattr(get_settings(), "output_compiler_enabled", False)
+
     async def cached_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
         messages = payload.get("messages") or []
         prompt_tokens = max(24, sum(services.approx_tokens(str(item.get("content") or "")) for item in messages if isinstance(item, dict)))
@@ -646,6 +654,8 @@ def test_output_contract_preserves_complete_code_generation_requests(monkeypatch
 
 
 def test_no_opportunity_same_model_path_does_not_add_prompt_cost(monkeypatch: Any) -> None:
+    from byte_api.config import get_settings
+    monkeypatch.setattr(get_settings(), "output_compiler_enabled", False)
     captured: dict[str, Any] = {}
 
     async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:

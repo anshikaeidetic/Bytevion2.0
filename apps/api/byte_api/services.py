@@ -152,6 +152,8 @@ from byte_work_graph.engine import (
 from byte_answer_change.engine import detect_answer_changes
 from byte_verifier.engine import verify_claim
 from byte_reasoning.engine import compute_reasoning_budget
+from byte_output_compiler.engine import compile_output_contract, inject_output_contract, expand_compiled_output, output_compiler_metrics
+from byte_provider_arbitrage.engine import build_arbitrage_registry, find_cheapest_channel, canonical_model_name, arbitrage_metrics, detect_provider_channel
 from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
 from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, VERIFIED_ROUTE_SAVINGS_FLOOR, apply_mode_runtime_defaults, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
 
@@ -2716,6 +2718,29 @@ async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteA
     if priced:
         return min(priced, key=lambda item: (item[0], item[1]))[2]
     return await first_enabled_alias(session, org_id)
+
+
+async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> list[dict[str, Any]]:
+    result = await session.execute(
+        select(ByteAlias)
+        .where(ByteAlias.org_id == org_id)
+        .where(ByteAlias.enabled.is_(True))
+    )
+    candidates: list[dict[str, Any]] = []
+    for alias in result.scalars().all():
+        endpoint = alias.endpoint
+        if endpoint is None:
+            continue
+        candidates.append({
+            "alias": alias.alias,
+            "model_ref": decrypt_text(alias.model_cipher),
+            "input_price_per_million": float(alias.input_price_per_million or 0.0),
+            "output_price_per_million": float(alias.output_price_per_million or 0.0),
+            "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
+            "adapter_profile": endpoint.adapter_profile or "",
+            "enabled": True,
+        })
+    return candidates
 
 
 async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
@@ -6213,6 +6238,34 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
+    if get_settings().provider_arbitrage_enabled and decision is None:
+        try:
+            arb_aliases = await _arbitrage_alias_candidates(session, selected_org_id)
+            arb_registry = build_arbitrage_registry(arb_aliases)
+            arb_result = find_cheapest_channel(
+                arb_registry,
+                current_alias=alias.alias,
+                current_model_ref=model_ref,
+                current_input_price=float(alias.input_price_per_million or 0.0),
+                current_output_price=float(alias.output_price_per_million or 0.0),
+                current_endpoint_url=endpoint_url,
+                current_adapter_profile=endpoint.adapter_profile or "",
+                min_savings_pct=get_settings().provider_arbitrage_min_savings_pct,
+            )
+            optimizations["provider_arbitrage_metrics"] = arbitrage_metrics(arb_result)
+            if arb_result.status == "arbitraged" and arb_result.selected_alias != alias.alias:
+                try:
+                    arb_alias, arb_endpoint = await resolve_alias(session, arb_result.selected_alias, org_id=selected_org_id)
+                    alias = arb_alias
+                    endpoint = arb_endpoint
+                    endpoint_url = decrypt_text(arb_endpoint.endpoint_cipher)
+                    secret_key = decrypt_text(arb_endpoint.secret_cipher)
+                    model_ref = decrypt_text(arb_alias.model_cipher)
+                    optimizations["provider_arbitrage_applied"] = True
+                except LookupError:
+                    optimizations["provider_arbitrage_metrics"]["status"] = "resolve_failed"
+        except Exception:
+            optimizations["provider_arbitrage_metrics"] = {"status": "error"}
     capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
     optimizations["model_capability_profile"] = capability_profile
     request_messages = [message.model_dump() for message in request.messages]
@@ -6414,6 +6467,17 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if _conciseness:
         original_messages = [{"role": "system", "content": _conciseness}] + list(original_messages)
         optimizations["conciseness_injection"] = True
+    if get_settings().output_compiler_enabled:
+        output_contract = compile_output_contract(
+            messages=original_messages,
+            intent_class=intent_class,
+            preset=str(optimizations.get("preset") or "balanced"),
+            has_response_format=bool(request.response_format) if hasattr(request, "response_format") else False,
+            context_kind=context_kind,
+        )
+        original_messages = inject_output_contract(original_messages, output_contract)
+        optimizations["output_compiler_contract"] = output_contract
+        optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, {"status": "pending"})
     prompt_module_metadata = {
         **dict(request.metadata or {}),
         "preset": str(optimizations.get("preset") or "balanced"),
@@ -6545,6 +6609,14 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["reasoning_budget"] = budget
             optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
             optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "active")
+            optimizations["reasoning_intelligence_metrics"] = {
+                "status": "active",
+                "difficulty_score": round(budget.difficulty_score, 4),
+                "difficulty_level": max(1, min(10, int(budget.difficulty_score * 10) + 1)),
+                "max_reasoning_tokens": budget.max_reasoning_tokens,
+                "convergence_threshold": round(budget.convergence_threshold, 4),
+                "claim_budgets_count": len(budget.claim_budgets),
+            }
         except Exception:
             optimizations["reasoning_budget_state"] = "error"
     if _reasoning_governor_should_cap(request, optimizations):
@@ -8404,6 +8476,14 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         status = "error"
         error_code = "BYTE_NATIVE_UNAVAILABLE"
         content = "Byte request failed."
+    output_contract = optimizations.get("output_compiler_contract")
+    if output_contract is not None and status == "ok" and content.strip():
+        try:
+            content, expansion_info = expand_compiled_output(content, output_contract)
+            optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
+            optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
+        except Exception:
+            optimizations["output_contract_tokens_saved"] = 0
     latency_ms = int((time.perf_counter() - started) * 1000)
     tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
     metrics = await _record_chat_metrics(
@@ -8793,6 +8873,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         }
         if selected_alias is not None:
             content = "".join(content_parts)
+            output_contract = optimizations.get("output_compiler_contract")
+            if output_contract is not None and status == "ok" and content.strip():
+                try:
+                    _, expansion_info = expand_compiled_output(content, output_contract)
+                    optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
+                    optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
+                except Exception:
+                    optimizations["output_contract_tokens_saved"] = 0
             tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
             metrics = await _record_chat_metrics(
                 session,

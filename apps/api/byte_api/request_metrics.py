@@ -144,6 +144,8 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
     tool_result_cache = _dict(values, "tool_result_cache")
     adaptive_policy = _dict(values, "adaptive_policy")
     output_contract_compiler = _dict(values, "output_contract_compiler")
+    provider_arbitrage_metrics = _dict(optimizations, "provider_arbitrage_metrics")
+    reasoning_intelligence = _dict(optimizations, "reasoning_intelligence_metrics")
     claim_level_cascade = optimizations.get("claim_level_cascade_state")
     claim_level_cascade = claim_level_cascade if isinstance(claim_level_cascade, dict) else {}
     return {
@@ -175,6 +177,8 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "adaptive_calibration": _mapping_status(adaptive_policy, "status", "active"),
         "capability_route_planner": _capability_status(values),
         "output_contract_compiler": _mapping_status(output_contract_compiler, "status", _text(values, "output_contract_status")),
+        "provider_arbitrage": _mapping_status(provider_arbitrage_metrics, "status", "disabled"),
+        "reasoning_intelligence": _mapping_status(reasoning_intelligence, "status", "disabled"),
     }
 
 
@@ -189,6 +193,7 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
     optimizations = _dict(values, "optimizations")
     billing_summary = _dict(values, "billing_summary")
     reasoning_governor = _dict(values, "reasoning_governor")
+    provider_arbitrage_metrics = _dict(optimizations, "provider_arbitrage_metrics")
     return {
         "verified_reuse": _nested_float(values, "billing_summary", "cache_savings_usd") if _bool(values, "provider_call_skipped") else 0.0,
         "section_reuse": max(0, _int(values, "reused_output_tokens")) if _text(values, "triad_mode") == "section_reuse" else 0,
@@ -218,4 +223,6 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "adaptive_calibration": _int(values, "calibration_policy_version"),
         "capability_route_planner": _float(values, "capability_score"),
         "output_contract_compiler": _int(values, "output_contract_tokens_saved"),
+        "provider_arbitrage": _float(optimizations, "provider_arbitrage_savings_pct") if provider_arbitrage_metrics.get("status") == "arbitraged" else 0.0,
+        "reasoning_intelligence": int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0),
     }

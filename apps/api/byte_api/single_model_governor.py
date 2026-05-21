@@ -190,34 +190,47 @@ def govern_reasoning_payload(
     preset: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     prompt = "\n".join(_message_text(item) for item in messages if str(item.get("role") or "user") != "system")
-    difficulty = _difficulty(prompt, intent_class)
+    score = _difficulty_score(messages, intent_class)
+    level = _difficulty_level_from_score(score)
+    difficulty = "simple" if level <= 3 else "hard" if level >= 8 else "normal"
     next_payload = dict(payload)
     applied = "none"
     budget_tokens = 0
     if capability.get("supports_reasoning_effort"):
-        effort = "minimal" if difficulty == "simple" and preset in {"max_savings", "lowest_latency", "balanced"} else "low" if difficulty != "hard" else "medium"
+        effort_map = {1: "minimal", 2: "minimal", 3: "low", 4: "low", 5: "low",
+                      6: "medium", 7: "medium", 8: "medium", 9: "high", 10: "high"}
+        if preset in {"max_savings", "lowest_latency"}:
+            effort_map.update({3: "minimal", 4: "minimal", 5: "low", 6: "low", 7: "medium"})
+        effort = effort_map.get(level, "medium")
         next_payload["reasoning_effort"] = effort
         applied = f"reasoning_effort:{effort}"
     elif capability.get("supports_thinking_budget"):
-        if difficulty == "simple":
-            budget_tokens = 0
-        elif difficulty == "hard":
-            budget_tokens = -1
-        else:
-            budget_tokens = 512 if preset in {"max_savings", "lowest_latency"} else 1024
+        budget_map = {
+            1: 0, 2: 128, 3: 256, 4: 512, 5: 1024,
+            6: 2048, 7: 4096, 8: 8192, 9: -1, 10: -1,
+        }
+        if preset in {"max_savings", "lowest_latency"}:
+            budget_map.update({2: 0, 3: 128, 4: 256, 5: 512, 6: 1024, 7: 2048, 8: 4096})
+        budget_tokens = budget_map.get(level, 1024)
         next_payload["thinking_budget"] = budget_tokens
         applied = f"thinking_budget:{budget_tokens}"
     elif capability.get("supports_thinking_level"):
-        level = "minimal" if difficulty == "simple" else "high" if difficulty == "hard" else "low"
-        next_payload["thinking_level"] = level
-        applied = f"thinking_level:{level}"
-    elif capability.get("supports_adaptive_effort") and difficulty in {"simple", "normal", "hard"}:
-        effort = "low" if difficulty == "simple" else "medium" if difficulty == "normal" else "high"
+        level_map = {1: "minimal", 2: "minimal", 3: "low", 4: "low", 5: "low",
+                     6: "medium", 7: "medium", 8: "high", 9: "high", 10: "high"}
+        thinking_level = level_map.get(level, "medium")
+        next_payload["thinking_level"] = thinking_level
+        applied = f"thinking_level:{thinking_level}"
+    elif capability.get("supports_adaptive_effort"):
+        effort_map = {1: "low", 2: "low", 3: "low", 4: "low", 5: "medium",
+                      6: "medium", 7: "medium", 8: "high", 9: "high", 10: "high"}
+        effort = effort_map.get(level, "medium")
         next_payload["adaptive_effort"] = effort
         applied = f"adaptive_effort:{effort}"
     return next_payload, {
         "status": "applied" if applied != "none" else "observed",
         "difficulty": difficulty,
+        "difficulty_score": round(score, 4),
+        "difficulty_level": level,
         "applied": applied,
         "budget_tokens": budget_tokens,
     }
@@ -730,15 +743,73 @@ def _needs_compiled_prefix(cache_floor: int, stable_tokens: int, compiled_tokens
 
 
 def _difficulty(prompt: str, intent_class: str) -> str:
+    score = _difficulty_score_from_prompt(prompt, intent_class)
+    level = _difficulty_level_from_score(score)
+    return "simple" if level <= 3 else "hard" if level >= 8 else "normal"
+
+
+def _difficulty_score(messages: list[dict[str, Any]], intent_class: str) -> float:
+    prompt = "\n".join(_message_text(item) for item in messages if str(item.get("role") or "user") != "system")
+    return _difficulty_score_from_prompt(prompt, intent_class)
+
+
+def _difficulty_level_from_score(score: float) -> int:
+    return max(1, min(10, int(score * 10) + 1))
+
+
+def _difficulty_score_from_prompt(prompt: str, intent_class: str) -> float:
     lowered = prompt.lower()
     tokens = approx_tokens(prompt)
-    hard_terms = ("proof", "derive", "architecture", "security", "migration", "debug", "fix", "tradeoff", "edge case", "math", "equation")
-    simple_terms = ("summarize", "rewrite", "classify", "extract", "format", "list")
-    if intent_class in {"code_edit", "full_generation"} or tokens > 1600 or any(term in lowered for term in hard_terms):
-        return "hard"
-    if tokens < 220 and any(term in lowered for term in simple_terms):
-        return "simple"
-    return "normal"
+    score = 0.35
+
+    intent_scores = {"full_generation": 0.70, "code_edit": 0.55, "analysis": 0.60,
+                     "code_example": 0.45, "explanation": 0.35, "conversation": 0.20,
+                     "short_answer": 0.15, "structured_output": 0.30, "other": 0.35}
+    score = intent_scores.get(intent_class, 0.35)
+
+    trivial_re = re.compile(r"^(?:hi|hello|hey|thanks|ok|yes|no|sure)\s*[!.?]?\s*$", re.I)
+    if trivial_re.match(prompt.strip()):
+        return 0.05
+
+    if tokens < 60:
+        score -= 0.15
+    elif tokens < 200:
+        score -= 0.05
+    elif tokens > 3000:
+        score += 0.15
+    elif tokens > 1500:
+        score += 0.10
+
+    hard_terms = ("proof", "prove", "derive", "theorem", "algorithm complexity",
+                  "time complexity", "dynamic programming", "concurrent", "deadlock",
+                  "distributed system", "security vulnerability", "cryptographic",
+                  "architecture", "system design", "tradeoff", "edge case",
+                  "mathematical", "equation", "formal verification")
+    hard_count = sum(1 for t in hard_terms if t in lowered)
+    score += min(0.25, 0.06 * hard_count)
+
+    simple_terms = ("summarize", "rewrite", "classify", "extract", "format",
+                    "list", "convert", "translate", "rename", "what is", "define")
+    if any(t in lowered for t in simple_terms) and hard_count == 0:
+        score -= 0.12
+
+    multi_step = sum(1 for p in ("step by step", "first", "then", "finally",
+                                  "compare and contrast", "pros and cons")
+                     if p in lowered)
+    score += min(0.12, 0.04 * multi_step)
+
+    code_blocks = prompt.count("```") // 2
+    score += min(0.12, 0.04 * code_blocks)
+
+    question_count = prompt.count("?")
+    if question_count >= 3:
+        score += min(0.08, 0.02 * question_count)
+
+    constraint_count = sum(1 for t in ("must", "required", "exactly", "precisely",
+                                        "constraint", "strictly") if t in lowered)
+    score += min(0.08, 0.03 * constraint_count)
+
+    return max(0.0, min(1.0, score))
 
 
 def conciseness_system_prompt(messages: list[dict[str, Any]], intent_class: str, preset: str) -> str | None:

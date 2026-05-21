@@ -113,8 +113,11 @@ class Settings:
         self.answer_change_detector_enabled = os.getenv("BYTE_ANSWER_CHANGE_DETECTOR_ENABLED", "0") == "1"
         self.claim_level_cascade_enabled = os.getenv("BYTE_CLAIM_LEVEL_CASCADE_ENABLED", "0") == "1"
         self.deterministic_verifier_enabled = os.getenv("BYTE_DETERMINISTIC_VERIFIER_ENABLED", "0") == "1"
-        self.reasoning_governor_enabled = os.getenv("BYTE_REASONING_GOVERNOR_ENABLED", "0") == "1"
+        self.reasoning_governor_enabled = os.getenv("BYTE_REASONING_GOVERNOR_ENABLED", "1") == "1"
         self.typed_context_enabled = os.getenv("BYTE_TYPED_CONTEXT_ENABLED", "1") == "1"
+        self.output_compiler_enabled = os.getenv("BYTE_OUTPUT_COMPILER_ENABLED", "1") == "1"
+        self.provider_arbitrage_enabled = os.getenv("BYTE_PROVIDER_ARBITRAGE_ENABLED", "1") == "1"
+        self.provider_arbitrage_min_savings_pct = max(0.0, min(1.0, float(os.getenv("BYTE_PROVIDER_ARBITRAGE_MIN_SAVINGS_PCT", "0.05"))))
 
 
 @lru_cache
