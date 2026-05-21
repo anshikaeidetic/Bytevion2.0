@@ -8648,7 +8648,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             "savings_usd": 0.0,
             "status": status,
             "error_code": error_code,
-            "ttft_ms": int(((first_delta_at or time.perf_counter()) - started) * 1000) if first_delta_at is not None else 0,
+            "ttft_ms": int((first_delta_at - started) * 1000) if first_delta_at is not None else 0,
         }
         if selected_alias is not None:
             content = "".join(content_parts)
@@ -8677,7 +8677,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                 kv_cache=kv_cache,
                         usage=telemetry,
                 org_id=org_id,
-                ttft_ms=int(((first_delta_at or time.perf_counter()) - started) * 1000) if first_delta_at is not None else 0,
+                ttft_ms=int((first_delta_at - started) * 1000) if first_delta_at is not None else 0,
                 fallback=fallback,
                 optimizations=optimizations,
                 output_content=content,
