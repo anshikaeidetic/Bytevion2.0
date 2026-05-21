@@ -6410,7 +6410,10 @@ def _record_stream_interceptor(optimizations: dict[str, Any], state: Interceptor
         optimizations["stream_interceptor_metrics"] = {"status": "error"}
 
 def _create_stream_interceptor(optimizations: dict[str, Any]) -> InterceptorState:
-    return create_interceptor(intent_class=str(optimizations.get("intent_class") or ""), preset=str(optimizations.get("preset") or "balanced"), has_code_context=str(optimizations.get("context_kind") or "") == "code", has_json_format=bool(optimizations.get("has_response_format")))
+    state = create_interceptor(intent_class=str(optimizations.get("intent_class") or ""), preset=str(optimizations.get("preset") or "balanced"), has_code_context=str(optimizations.get("context_kind") or "") == "code", has_json_format=bool(optimizations.get("has_response_format")))
+    if not get_settings().stream_interceptor_enabled:
+        state.min_content_chars = 2**31
+    return state
 
 def _apply_prefix_immutability(payload: dict[str, Any], messages: list[dict[str, Any]], capability: dict[str, Any], optimizations: dict[str, Any]) -> list[dict[str, Any]]:
     if not get_settings().prefix_immutability_enabled:
@@ -8408,7 +8411,6 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         )
         optimizations["stage_timings_ms"]["cache_lookup_ms"] = int((time.perf_counter() - cache_started) * 1000)
         optimizations["response_reuse"] = reuse
-        _si_state = None
         if reuse.get("status") == "hit":
             cached_content = str(reuse.get("content") or "")
             telemetry.update(
@@ -8500,7 +8502,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             fallback["attempts"] = int(fallback["attempts"]) + 1
                             fallback["alias"] = current_fallback_alias
                         try:
-                            _si_state = _create_stream_interceptor(optimizations) if get_settings().stream_interceptor_enabled else None
+                            _si_state = _create_stream_interceptor(optimizations)
                             async for event in native_stream(current_payload, get_settings().request_timeout_seconds):
                                 if event.usage:
                                     telemetry.update(event.usage)
@@ -8508,12 +8510,11 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                                     telemetry["finish_reason"] = event.finish_reason
                                 if event.delta:
                                     emitted = True
-                                    if first_delta_at is None:
-                                        first_delta_at = time.perf_counter()
+                                    first_delta_at = first_delta_at or time.perf_counter()
                                     content_parts.append(event.delta)
                                     await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": event.delta}, committed=True)
                                     yield {"done": False, "delta": event.delta}
-                                    if _si_state is not None and feed_token(_si_state, event.delta).should_terminate:
+                                    if feed_token(_si_state, event.delta).should_terminate:
                                         break
                             if not emitted:
                                 repaired = await native_complete({**current_payload, "stream": False, "byte_gateway_url": ""}, get_settings().request_timeout_seconds)

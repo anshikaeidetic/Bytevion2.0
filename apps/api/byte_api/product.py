@@ -828,6 +828,10 @@ def _billing_instrument_cards(app_settings: Any, rows: list, si_seen: Any, pfx_s
         cards.append(proof_card(key=key, title=title, plain_label=label, help_text=help_text, enabled=bool(enabled), status="measured" if seen else "ready", reason=measured_reason if seen else ready_reason, predicate=predicate, activation_condition=condition))
     return cards
 
+_stream_interceptor_seen = lambda row: bool(getattr(row, "stream_interceptor_status", "") or "")
+_prefix_immutability_seen = lambda row: bool(getattr(row, "prefix_immutability_status", "") or "")
+_token_economics_seen = lambda row: bool(getattr(row, "token_economics_status", "") or "")
+
 async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
     settings = await ensure_optimization_settings(session, org_id)
     rows = await _org_rows(session, org_id)
@@ -961,9 +965,6 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     adaptive_calibration_seen = lambda row: int(getattr(row, "calibration_policy_version", 1) or 1) > 1
     capability_route_seen = lambda row: bool(getattr(row, "capability_route_reason", "") or "") or float(getattr(row, "capability_score", 0.0) or 0.0) > 0
     output_contract_compiler_seen = lambda row: int(getattr(row, "output_contract_tokens_saved", 0) or 0) > 0 or str(getattr(row, "output_contract_status", "") or "") in {"prepared", "preserved", "shaped"}
-    stream_interceptor_seen = lambda row: bool(getattr(row, "stream_interceptor_status", "") or "")
-    prefix_immutability_seen = lambda row: bool(getattr(row, "prefix_immutability_status", "") or "")
-    token_economics_seen = lambda row: bool(getattr(row, "token_economics_status", "") or "")
     cards = [
         proof_card(
             key="verified_reuse",
@@ -1289,7 +1290,7 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             predicate=reasoning_seen,
             activation_condition="Requires reasoning-capable models and the reasoning governor enabled.",
         ),
-        *_billing_instrument_cards(app_settings, rows, stream_interceptor_seen, prefix_immutability_seen, token_economics_seen, proof_card),
+        *_billing_instrument_cards(app_settings, rows, _stream_interceptor_seen, _prefix_immutability_seen, _token_economics_seen, proof_card),
     ]
     setup_fields = optimization_setup_fields()
     activation_conditions = optimization_activation_conditions()
