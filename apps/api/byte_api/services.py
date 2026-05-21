@@ -8454,8 +8454,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     if item_type == "delta":
                         delta = str(item.get("delta") or "")
                         if delta:
-                            if first_delta_at is None:
-                                first_delta_at = time.perf_counter()
+                            first_delta_at = first_delta_at or time.perf_counter()
                             content_parts.append(delta)
                             yield {"done": False, "delta": delta}
                     elif item_type == "final":
