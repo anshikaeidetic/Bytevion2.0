@@ -154,6 +154,9 @@ from byte_verifier.engine import verify_claim
 from byte_reasoning.engine import compute_reasoning_budget
 from byte_output_compiler.engine import compile_output_contract, inject_output_contract, expand_compiled_output, output_compiler_metrics
 from byte_provider_arbitrage.engine import build_arbitrage_registry, find_cheapest_channel, canonical_model_name, arbitrage_metrics, detect_provider_channel
+from byte_stream_interceptor.engine import InterceptorState, create_interceptor, feed_token, interceptor_result, interceptor_metrics
+from byte_prefix_engine.engine import compute_prefix_immutability, apply_prefix_to_payload, prefix_immutability_metrics
+from byte_token_economics.engine import compute_token_economics, inject_prefill, inject_prediction, token_economics_metrics
 from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
 from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, VERIFIED_ROUTE_SAVINGS_FLOOR, apply_mode_runtime_defaults, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
 
@@ -169,7 +172,6 @@ _SLO_LOCK = asyncio.Lock()
 _SLO_INFLIGHT: dict[str, dict[str, Any]] = {}
 _STREAM_INFLIGHT: dict[str, dict[str, Any]] = {}
 
-
 def _safe_json_list(value: str | None) -> list[str]:
     try:
         parsed = json.loads(value or "[]")
@@ -178,7 +180,6 @@ def _safe_json_list(value: str | None) -> list[str]:
     if not isinstance(parsed, list):
         return []
     return [str(item) for item in parsed if isinstance(item, (str, int, float, bool))]
-
 
 def _message_texts_for_work(messages: list[Any]) -> list[str]:
     texts: list[str] = []
@@ -206,7 +207,6 @@ def _message_texts_for_work(messages: list[Any]) -> list[str]:
                 texts.append(joined)
     return texts
 
-
 def _claim_section(claim: ByteClaim) -> str:
     if claim.claim_type == "output_section" and claim.content:
         for line in claim.content.splitlines():
@@ -220,7 +220,6 @@ def _claim_section(claim: ByteClaim) -> str:
     if claim.claim_type in {"signature", "decision"} and claim.content:
         return claim.content[:120]
     return claim.claim_type
-
 
 def _build_work_fingerprint(
     *,
@@ -253,7 +252,6 @@ def _build_work_fingerprint(
         alias=alias_name,
     )
 
-
 def _row_to_work_claim(row: ByteWorkClaim) -> ByteClaim:
     return ByteClaim(
         claim_id=row.claim_id,
@@ -268,7 +266,6 @@ def _row_to_work_claim(row: ByteWorkClaim) -> ByteClaim:
         last_verified_at=str(row.last_verified_at or ""),
     )
 
-
 def _dedupe_claims(claims: list[ByteClaim]) -> list[ByteClaim]:
     seen: set[str] = set()
     result: list[ByteClaim] = []
@@ -280,9 +277,7 @@ def _dedupe_claims(claims: list[ByteClaim]) -> list[ByteClaim]:
         result.append(claim)
     return result
 
-
 _OUTPUT_SECTION_RE = re.compile(r"(?m)^(#{1,6})\s+(.+?)\s*$")
-
 
 def _split_output_sections(content: str) -> list[tuple[str, str]]:
     text = (content or "").strip()
@@ -300,7 +295,6 @@ def _split_output_sections(content: str) -> list[tuple[str, str]]:
         if section_text:
             sections.append((label, section_text))
     return sections or [("Answer", text)]
-
 
 def _extract_output_section_claims(
     output_content: str,
@@ -324,14 +318,12 @@ def _extract_output_section_claims(
         claims.append(claim)
     return claims
 
-
 def _determinants_match(macro: ByteAnswerMacro | None, determinant_hashes: list[str]) -> bool:
     if macro is None:
         return False
     stored = sorted(_safe_json_list(getattr(macro, "determinant_hashes_json", None)))
     current = sorted(str(item) for item in determinant_hashes if str(item))
     return stored == current
-
 
 def _assemble_verified_sections(
     rows: list[ByteWorkClaim],
@@ -368,7 +360,6 @@ def _assemble_verified_sections(
         return "", []
     content = "\n\n".join(str(row.content_text or "").strip() for row in ordered if str(row.content_text or "").strip()).strip()
     return content, ordered
-
 
 def _mark_section_reuse(
     optimizations: dict[str, Any],
@@ -414,7 +405,6 @@ def _mark_section_reuse(
         }
     )
 
-
 def _reuse_manifest(claims: list[ByteClaim], required_work: list[str]) -> str:
     lines = [
         "Verified sections below are final. Do not regenerate or paraphrase them.",
@@ -431,7 +421,6 @@ def _reuse_manifest(claims: list[ByteClaim], required_work: list[str]) -> str:
             lines.append(f"- {item}")
     return "\n".join(lines)
 
-
 async def _claim_cascade_state(session: AsyncSession, org_id: int) -> dict[str, Any]:
     result = await session.execute(
         select(ByteAlias)
@@ -444,7 +433,6 @@ async def _claim_cascade_state(session: AsyncSession, org_id: int) -> dict[str, 
     if not aliases:
         return {"active": False, "status": "no_alias", "alias_count": 0, "reason": "no priced alias"}
     return {"active": True, "status": "ready", "alias_count": len(aliases), "reason": "claim reuse ready"}
-
 
 def _apply_triad_plan(optimizations: dict[str, Any], decision: ByteTriadDecision) -> None:
     public = decision.public_dict()
@@ -491,7 +479,6 @@ def _apply_triad_plan(optimizations: dict[str, Any], decision: ByteTriadDecision
         optimizations["answer_change_detector"] = bool(optimizations.get("answer_change_detector", True))
     optimizations["decision_reason"] = decision.reason
 
-
 async def _triad_learned_overhead_ms(session: AsyncSession, org_id: int, alias_name: str) -> int:
     result = await session.execute(
         select(ByteRequest.byte_overhead_ms)
@@ -505,7 +492,6 @@ async def _triad_learned_overhead_ms(session: AsyncSession, org_id: int, alias_n
     if not values:
         return 8
     return max(4, min(250, int(sum(values) / len(values))))
-
 
 async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: str, surface: str) -> dict[str, TriadCertificate]:
     result = await session.execute(
@@ -543,7 +529,6 @@ async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: st
         )
     return certificates
 
-
 async def _verified_claim_count(session: AsyncSession, org_id: int, alias_name: str, work_class_hash: str) -> int:
     if not work_class_hash:
         return 0
@@ -556,7 +541,6 @@ async def _verified_claim_count(session: AsyncSession, org_id: int, alias_name: 
     )
     return int(result.scalar_one() or 0)
 
-
 def _verification_state(results: list[Any] | None) -> tuple[str, float]:
     if not results:
         return "not_checked", 0.0
@@ -566,7 +550,6 @@ def _verification_state(results: list[Any] | None) -> tuple[str, float]:
         return "failed", score
     score = sum(float(getattr(item, "score", 0.0) or 0.0) for item in results) / max(1, len(results))
     return "verified", score
-
 
 async def ensure_org(session: AsyncSession) -> Organization:
     result = await session.execute(select(Organization).order_by(Organization.id).limit(1))
@@ -578,7 +561,6 @@ async def ensure_org(session: AsyncSession) -> Organization:
     await session.commit()
     await session.refresh(org)
     return org
-
 
 async def ensure_optimization_settings(session: AsyncSession, org_id: int | None = None) -> ByteOptimizationSettings:
     org = await ensure_org(session) if org_id is None else None
@@ -650,20 +632,17 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
     await session.refresh(settings)
     return settings
 
-
 def _proof_setting_enabled(settings: ByteOptimizationSettings, key: str) -> bool:
     fields = PROOF_OPTIMIZATION_FIELDS.get(key)
     if not fields:
         return False
     return all(bool(getattr(settings, field, False)) for field in fields)
 
-
 def _apply_retired_settings_defaults(settings: ByteOptimizationSettings) -> None:
     for key in RETIRED_OPTIMIZATION_KEYS:
         field = OPTIMIZATION_FIELDS.get(key)
         if field:
             setattr(settings, field, False)
-
 
 def _apply_virtual_proof_setting(settings: ByteOptimizationSettings, key: str, enabled: bool) -> None:
     for field in PROOF_OPTIMIZATION_FIELDS.get(key, ()):
@@ -701,7 +680,6 @@ def _apply_virtual_proof_setting(settings: ByteOptimizationSettings, key: str, e
         settings.reasoning_governor_enabled = bool(enabled)
     elif key == "prediction_prepared_tokens":
         settings.code_delta_enabled = bool(enabled)
-
 
 def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str, Any]:
     sandbox_url = _decrypt_or_empty(settings.managed_sandbox_url_cipher)
@@ -760,7 +738,6 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "capability_route_planner": bool(getattr(settings, "capability_route_planner_enabled", True)),
         "output_contract_compiler": bool(getattr(settings, "output_contract_compiler_enabled", True)),
     }
-
 
 async def update_optimization_settings(session: AsyncSession, org_id: int, values: dict[str, Any]) -> ByteOptimizationSettings:
     settings = await ensure_optimization_settings(session, org_id)
@@ -826,20 +803,17 @@ def optimization_flag(settings: ByteOptimizationSettings, key: str, request: Cha
             enabled = bool(value)
     return enabled
 
-
 def optimization_preset(settings: ByteOptimizationSettings, request: ChatRequest | None = None) -> str:
     overrides = getattr(request, "optimization_overrides", None)
     preset = getattr(overrides, "preset", None) if overrides is not None else None
     selected = str(preset or settings.default_mode or "balanced")
     return selected if selected in OPTIMIZATION_MODES else "balanced"
 
-
 def optimization_cache_mode(settings: ByteOptimizationSettings, request: ChatRequest | None = None) -> str:
     overrides = getattr(request, "optimization_overrides", None)
     requested = getattr(overrides, "cache_mode", None) if overrides is not None else None
     selected = str(requested or getattr(settings, "cache_mode", "hybrid") or "hybrid")
     return selected if selected in CACHE_MODES else "hybrid"
-
 
 def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest | None = None) -> dict[str, Any]:
     preset = optimization_preset(settings, request)
@@ -936,12 +910,10 @@ def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest 
         flags[key] = False
     return flags
 
-
 async def audit(session: AsyncSession, action: str, target: str = "") -> None:
     org = await ensure_org(session)
     session.add(ByteAuditEvent(org_id=org.id, action=action, target=target))
     await session.commit()
-
 
 async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:
     if not engine_configured():
@@ -1000,21 +972,17 @@ async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:
     await audit(session, "byte.engine.alias.ready", alias_name)
     return alias
 
-
 PROVIDER_FALLBACK_BACKEND = "byte_provider"
 PROVIDER_FALLBACK_RETRYABLE_ERRORS = {"BYTE_NATIVE_UNAVAILABLE", "BYTE_NATIVE_REQUEST_FAILED", "BYTE_NATIVE_EMPTY_RESPONSE"}
-
 
 class ByteProviderFallbackError(ByteNativeError):
     def __init__(self, error: ByteNativeError, fallback: dict[str, Any]) -> None:
         super().__init__(error.code, error.detail)
         self.fallback = fallback
 
-
 def _provider_base_url(value: str, adapter_profile: str) -> str:
     configured = (value or "").strip().rstrip("/")
     return configured or native_default_base_url(adapter_profile)
-
 
 def _decrypt_or_empty(value: str) -> str:
     if not value:
@@ -1023,7 +991,6 @@ def _decrypt_or_empty(value: str) -> str:
         return decrypt_text(value)
     except Exception:
         return ""
-
 
 def _settings_engine_profile() -> dict[str, Any]:
     settings = get_settings()
@@ -1251,7 +1218,6 @@ def _provider_fallback_plan(profile: ByteEngineProfile) -> dict[str, Any]:
         "fingerprint": hashlib.sha256(json.dumps(seed, sort_keys=True).encode("utf-8")).hexdigest()[:16],
     }
 
-
 async def engine_profile_public(profile: ByteEngineProfile) -> dict[str, Any]:
     plan = _provider_fallback_plan(profile)
     return {
@@ -1280,21 +1246,17 @@ async def engine_profile_public(profile: ByteEngineProfile) -> dict[str, Any]:
         "created_at": serialize_dt(profile.created_at),
     }
 
-
 async def engine_profile_launch_plan(session: AsyncSession, slug: str, org_id: int | None = None) -> dict[str, Any]:
     profile = await get_engine_profile(session, slug, org_id=org_id)
     return _provider_fallback_plan(profile)
-
 
 async def start_engine_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> dict[str, Any]:
     profile = await get_engine_profile(session, slug, org_id=org_id)
     return {**_provider_fallback_plan(profile), "managed": False, "pid": None, "uptime_seconds": 0, "last_error": ""}
 
-
 async def stop_engine_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> dict[str, Any]:
     profile = await get_engine_profile(session, slug, org_id=org_id)
     return {**_provider_fallback_plan(profile), "managed": False, "pid": None, "uptime_seconds": 0, "last_error": ""}
-
 
 async def active_provider_fallback_status(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
     defaults = _settings_engine_profile()
@@ -1314,10 +1276,8 @@ async def active_provider_fallback_status(session: AsyncSession, org_id: int | N
     plan = _provider_fallback_plan(active)
     return {**plan, "uptime_seconds": 0, "pid": None, "managed": False, "last_error": ""}
 
-
 def serialize_dt(value: Any) -> str:
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
-
 
 def _provider_cached_tokens(usage: dict[str, Any] | None) -> int:
     if not usage:
@@ -1335,13 +1295,11 @@ def _provider_cached_tokens(usage: dict[str, Any] | None) -> int:
     details = usage.get("prompt_tokens_details")
     return usage_count(details, "cached_tokens") if isinstance(details, dict) else 0
 
-
 def _context_pressure_score(tokens: int, hit_rate: float, cached_tokens: int) -> float:
     size_component = min(1.0, math.log(max(tokens, 1), 2) / 15.0)
     reuse_component = min(1.0, max(hit_rate, 0.0))
     provider_component = min(1.0, cached_tokens / max(tokens, 1))
     return round((size_component * 0.5) + (reuse_component * 0.3) + (provider_component * 0.2), 5)
-
 
 def native_outcome_snapshot(
     *,
@@ -1379,11 +1337,9 @@ def native_outcome_snapshot(
         "error_code": "" if enabled else "BYTE_NATIVE_OUTCOMES_DISABLED",
     }
 
-
 def sandbox_client() -> ByteSandboxClient:
     settings = get_settings()
     return ByteSandboxClient(settings.sandbox_url, settings.sandbox_request_timeout_seconds)
-
 
 async def sandbox_client_for_org(session: AsyncSession, org_id: int | None = None) -> ByteSandboxClient:
     if org_id is not None:
@@ -1392,7 +1348,6 @@ async def sandbox_client_for_org(session: AsyncSession, org_id: int | None = Non
         if org_url:
             return ByteSandboxClient(org_url, get_settings().sandbox_request_timeout_seconds)
     return sandbox_client()
-
 
 async def configure_managed_sandbox_url(session: AsyncSession, org_id: int, sandbox_url: str) -> ByteOptimizationSettings:
     url = sandbox_url.strip().rstrip("/")
@@ -1414,7 +1369,6 @@ async def configure_managed_sandbox_url(session: AsyncSession, org_id: int, sand
     await ensure_default_sandbox_profile(session)
     return settings
 
-
 def _sandbox_settings_profile() -> dict[str, int]:
     settings = get_settings()
     return {
@@ -1431,7 +1385,6 @@ def _sandbox_settings_profile() -> dict[str, int]:
         "output_preview_chars": settings.sandbox_output_preview_chars,
     }
 
-
 async def ensure_default_sandbox_profile(session: AsyncSession) -> ByteSandboxProfile:
     org = await ensure_org(session)
     settings = get_settings()
@@ -1446,7 +1399,6 @@ async def ensure_default_sandbox_profile(session: AsyncSession) -> ByteSandboxPr
     await session.refresh(item)
     await audit(session, "byte.sandbox.profile.created", slug)
     return item
-
 
 async def create_sandbox_profile(
     session: AsyncSession,
@@ -1496,12 +1448,10 @@ async def create_sandbox_profile(
     await audit(session, "byte.sandbox.profile.saved", slug)
     return item
 
-
 async def list_sandbox_profiles(session: AsyncSession) -> list[ByteSandboxProfile]:
     await ensure_default_sandbox_profile(session)
     result = await session.execute(select(ByteSandboxProfile).order_by(ByteSandboxProfile.id.desc()))
     return list(result.scalars())
-
 
 async def get_sandbox_profile(session: AsyncSession, slug: str) -> ByteSandboxProfile:
     if slug == get_settings().sandbox_default_profile:
@@ -1512,13 +1462,11 @@ async def get_sandbox_profile(session: AsyncSession, slug: str) -> ByteSandboxPr
         raise LookupError("BYTE_SANDBOX_PROFILE_NOT_FOUND")
     return item
 
-
 def _limit(value: int | None, default: int, cap: int, code: str) -> int:
     selected = default if value is None else value
     if cap >= 0 and (selected < 0 or selected > cap):
         raise ValueError(code)
     return selected
-
 
 def _request_digest(payload: dict[str, Any]) -> str:
     digest = hashlib.sha256()
@@ -1533,7 +1481,6 @@ def _request_digest(payload: dict[str, Any]) -> str:
             digest.update(str(file.get("encoding") or "").encode("utf-8"))
             digest.update(str(file.get("content") or "").encode("utf-8"))
     return digest.hexdigest()[:32]
-
 
 def _sandbox_payload(payload: Any, profile: ByteSandboxProfile) -> dict[str, Any]:
     files = [file.model_dump(exclude_none=True) for file in payload.files]
@@ -1560,7 +1507,6 @@ def _sandbox_payload(payload: Any, profile: ByteSandboxProfile) -> dict[str, Any
         "run_memory_limit": _limit(payload.run_memory_limit, profile.run_memory_limit, profile.run_memory_limit, "BYTE_SANDBOX_RUN_MEMORY_EXCEEDED"),
     }
 
-
 def _local_sandbox_runtimes() -> list[dict[str, Any]]:
     runtimes = [{"language": "python", "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "aliases": ["python", "py", "python3"]}]
     node = shutil.which("node")
@@ -1571,7 +1517,6 @@ def _local_sandbox_runtimes() -> list[dict[str, Any]]:
             version = "*"
         runtimes.append({"language": "javascript", "version": version or "*", "aliases": ["node", "js"]})
     return runtimes
-
 
 def _local_stage(stdout: str = "", stderr: str = "", *, code: int | None = 0, status: str | None = None, wall_time: int = 0, signal: str | None = None, message: str | None = None) -> dict[str, Any]:
     return {
@@ -1587,7 +1532,6 @@ def _local_stage(stdout: str = "", stderr: str = "", *, code: int | None = 0, st
         "memory": 0,
     }
 
-
 def _local_sandbox_file_name(file: dict[str, Any], index: int, language: str) -> str:
     provided = str(file.get("name") or "").strip().replace("\\", "/")
     name = Path(provided).name if provided else ""
@@ -1597,7 +1541,6 @@ def _local_sandbox_file_name(file: dict[str, Any], index: int, language: str) ->
     clean = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
     return clean or f"file_{index}.txt"
 
-
 def _choose_local_main(files: list[dict[str, Any]], language: str) -> str:
     suffixes = (".py",) if language in {"python", "py", "python3"} else (".js", ".mjs", ".cjs")
     for file in files:
@@ -1605,7 +1548,6 @@ def _choose_local_main(files: list[dict[str, Any]], language: str) -> str:
         if name.lower().endswith(suffixes):
             return name
     return str(files[0].get("_local_name") or "main.py")
-
 
 def _unsupported_local_execution(language: str, message: str) -> dict[str, Any]:
     return {
@@ -1616,7 +1558,6 @@ def _unsupported_local_execution(language: str, message: str) -> dict[str, Any]:
         "run": None,
         "error_code": "BYTE_LOCAL_EXECUTION_UNSUPPORTED",
     }
-
 
 def _execute_local_sandbox_sync(request_payload: dict[str, Any]) -> dict[str, Any]:
     language = str(request_payload.get("language") or "").strip().lower()
@@ -1684,14 +1625,11 @@ def _execute_local_sandbox_sync(request_payload: dict[str, Any]) -> dict[str, An
                 "error_code": "BYTE_LOCAL_EXECUTION_TIMEOUT",
             }
 
-
 async def _execute_local_sandbox(request_payload: dict[str, Any]) -> dict[str, Any]:
     return await asyncio.to_thread(_execute_local_sandbox_sync, request_payload)
 
-
 def _stage_text_bytes(stage: dict[str, Any] | None, key: str) -> int:
     return len(str((stage or {}).get(key) or "").encode("utf-8"))
-
 
 def _clip_stage(stage: dict[str, Any] | None, max_chars: int) -> dict[str, Any] | None:
     if not stage:
@@ -1701,7 +1639,6 @@ def _clip_stage(stage: dict[str, Any] | None, max_chars: int) -> dict[str, Any] 
         value = str(clipped.get(key) or "")
         clipped[key] = value[:max_chars] if max_chars else ""
     return clipped
-
 
 async def record_sandbox_run(
     session: AsyncSession,
@@ -1744,7 +1681,6 @@ async def record_sandbox_run(
     await session.refresh(item)
     return item
 
-
 async def sandbox_health(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
     await ensure_default_sandbox_profile(session)
     profile_query = select(func.count(ByteSandboxProfile.id))
@@ -1780,13 +1716,11 @@ async def sandbox_health(session: AsyncSession, org_id: int | None = None) -> di
         return {"status": "unavailable", "configured": True, "endpoint_state": "unavailable", "runtimes": 0, "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
     return {"status": "ready", "configured": True, "endpoint_state": "ready", "runtimes": len(runtimes), "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
 
-
 async def sandbox_runtime_catalog() -> list[dict[str, Any]]:
     client = sandbox_client()
     if not client.configured:
         return _local_sandbox_runtimes()
     return await client.runtimes()
-
 
 async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | None = None) -> dict[str, Any]:
     profile = await get_sandbox_profile(session, payload.profile_slug)
@@ -1858,31 +1792,25 @@ async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | Non
         },
     }
 
-
 async def list_sandbox_runs(session: AsyncSession) -> list[ByteSandboxRun]:
     result = await session.execute(select(ByteSandboxRun).order_by(ByteSandboxRun.id.desc()).limit(100))
     return list(result.scalars())
 
-
 def request_cost(tokens_in: int, tokens_out: int, alias: ByteAlias) -> float:
     return ((tokens_in / 1_000_000) * alias.input_price_per_million) + ((tokens_out / 1_000_000) * alias.output_price_per_million)
-
 
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-
 def _alias_slug(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip().lower()).strip("-")
     return slug[:72] or "model"
-
 
 def _provider_alias_slug(model_id: str, display_label: str) -> str:
     lowered = model_id.lower()
     if lowered in _model_pricing_catalog():
         return _alias_slug(display_label)
     return f"model-{_sha256_text(model_id)[:10]}"
-
 
 def _coerce_price(value: Any) -> float | None:
     if value in (None, ""):
@@ -1893,7 +1821,6 @@ def _coerce_price(value: Any) -> float | None:
         return None
     return numeric if numeric >= 0 else None
 
-
 def _first_price(sources: list[dict[str, Any]], keys: tuple[str, ...], multiplier: float = 1.0) -> float | None:
     for source in sources:
         for key in keys:
@@ -1902,17 +1829,14 @@ def _first_price(sources: list[dict[str, Any]], keys: tuple[str, ...], multiplie
                 return price * multiplier
     return None
 
-
 def _first_available_price(attempts: tuple[float | None, ...]) -> float | None:
     for price in attempts:
         if price is not None:
             return price
     return None
 
-
 def _from_codes(codes: list[int]) -> str:
     return "".join(chr(code) for code in codes)
-
 
 def _public_compatible_bases() -> list[str]:
     settings = get_settings()
@@ -1929,7 +1853,6 @@ def _public_compatible_bases() -> list[str]:
         _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 120, 46, 97, 105, 47, 118, 49]),
     ]
     return _unique_urls([*configured, *defaults])
-
 
 def _model_pricing_catalog() -> dict[str, dict[str, Any]]:
     deepseek_v4_flash = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 118, 52, 45, 102, 108, 97, 115, 104])
@@ -1962,7 +1885,6 @@ def _model_pricing_catalog() -> dict[str, dict[str, Any]]:
             "context_window": 1_000_000,
         },
     }
-
 
 def _pricing_from_model_payload(item: dict[str, Any]) -> tuple[float | None, float | None, str]:
     pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
@@ -2040,7 +1962,6 @@ def _pricing_from_model_payload(item: dict[str, Any]) -> tuple[float | None, flo
     currency = str(pricing.get("currency") or item.get("currency") or "USD").upper()[:8]
     return input_price, output_price, currency or "USD"
 
-
 def _normalize_model_payload(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, dict):
         raw_items = payload.get("data") or payload.get("models") or payload.get("items") or []
@@ -2089,7 +2010,6 @@ def _normalize_model_payload(payload: Any) -> list[dict[str, Any]]:
         )
     return normalized
 
-
 def _model_pricing_source_urls() -> list[str]:
     settings = get_settings()
     if not getattr(settings, "model_pricing_public_lookup_enabled", True):
@@ -2100,7 +2020,6 @@ def _model_pricing_source_urls() -> list[str]:
         _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 114, 97, 119, 46, 103, 105, 116, 104, 117, 98, 117, 115, 101, 114, 99, 111, 110, 116, 101, 110, 116, 46, 99, 111, 109, 47, 66, 101, 114, 114, 105, 65, 73, 47, 108, 105, 116, 101, 108, 108, 109, 47, 109, 97, 105, 110, 47, 109, 111, 100, 101, 108, 95, 112, 114, 105, 99, 101, 115, 95, 97, 110, 100, 95, 99, 111, 110, 116, 101, 120, 116, 95, 119, 105, 110, 100, 111, 119, 46, 106, 115, 111, 110]),
     ]
     return _unique_urls([*configured, *defaults])
-
 
 def _lookup_key_variants(value: Any, *, transformed: bool = False) -> set[str]:
     text = str(value or "").strip().lower()
@@ -2120,13 +2039,11 @@ def _lookup_key_variants(value: Any, *, transformed: bool = False) -> set[str]:
                 variants.update(_lookup_key_variants(suffix, transformed=True))
     return {item for item in variants if item and (not transformed or len(item) >= 4)}
 
-
 def _model_lookup_keys(*values: Any) -> set[str]:
     keys: set[str] = set()
     for value in values:
         keys.update(_lookup_key_variants(value))
     return keys
-
 
 def _public_pricing_entries(source_url: str, payload: Any) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
@@ -2187,7 +2104,6 @@ def _public_pricing_entries(source_url: str, payload: Any) -> list[dict[str, Any
         )
     return entries
 
-
 async def resolve_public_model_pricing(model_id: str, display_label: str = "", cache: dict[str, Any] | None = None) -> dict[str, Any] | None:
     source_urls = _model_pricing_source_urls()
     if not source_urls:
@@ -2217,30 +2133,23 @@ async def resolve_public_model_pricing(model_id: str, display_label: str = "", c
             return entry
     return None
 
-
 def _is_local_model_gateway(base_url: str) -> bool:
     return "/api/v1/model-gateway" in base_url
-
 
 def _native_default_messages_url() -> str:
     return native_default_base_url(BYTE_MESSAGES)
 
-
 def _native_default_generate_url() -> str:
     return native_default_base_url(BYTE_GENERATIVE)
-
 
 def _normalize_native_adapter(adapter_profile: str | None) -> str:
     return normalize_adapter_profile(adapter_profile)
 
-
 def _native_adapter_from_secret(secret_key: str) -> str:
     return secret_profile_hint(secret_key)
 
-
 def _native_adapter_from_url(base_url: str, fallback: str = BYTE_COMPATIBLE) -> str:
     return url_profile_hint(base_url, fallback)
-
 
 def _unique_urls(values: list[str]) -> list[str]:
     seen: set[str] = set()
@@ -2253,10 +2162,8 @@ def _unique_urls(values: list[str]) -> list[str]:
         result.append(candidate)
     return result
 
-
 def _model_fetch_candidate(base_url: str, adapter_profile: str) -> dict[str, str]:
     return {"base_url": base_url.strip().rstrip("/"), "adapter_profile": _normalize_native_adapter(adapter_profile)}
-
 
 def _unique_model_fetch_candidates(values: list[dict[str, str]]) -> list[dict[str, str]]:
     seen: set[tuple[str, str]] = set()
@@ -2273,7 +2180,6 @@ def _unique_model_fetch_candidates(values: list[dict[str, str]]) -> list[dict[st
         result.append({"base_url": base_url, "adapter_profile": adapter_profile})
     return result
 
-
 def normalize_provider_secret(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value or "").strip()
     removable = {"\ufeff", "\u200b", "\u200c", "\u200d", "\u00b7", "\u2022", "\u2027", "\u2219", "\u25cf"}
@@ -2283,7 +2189,6 @@ def normalize_provider_secret(value: str) -> str:
     if any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
         raise ValueError("BYTE_MODEL_KEY_INVALID")
     return cleaned
-
 
 def _model_fetch_candidates(connection: ByteModelConnection, base_url: str, settings: Any, secret_key: str) -> list[dict[str, str]]:
     adapter_profile = _normalize_native_adapter(connection.adapter_profile)
@@ -2329,7 +2234,6 @@ def _model_fetch_candidates(connection: ByteModelConnection, base_url: str, sett
         selected_base = native_default_base_url(adapter_profile)
     return _unique_model_fetch_candidates([_model_fetch_candidate(selected_base, adapter_profile)])
 
-
 async def _fetch_model_payload(candidate: dict[str, str] | str, secret_key: str, timeout_seconds: float) -> tuple[str, list[dict[str, Any]], str, str]:
     if isinstance(candidate, dict):
         base_url = str(candidate.get("base_url") or "").strip().rstrip("/")
@@ -2356,7 +2260,6 @@ async def _fetch_model_payload(candidate: dict[str, str] | str, secret_key: str,
     if not discovered:
         raise ValueError("BYTE_MODEL_LIST_EMPTY")
     return listing.url, discovered, listing.base_url, listing.adapter_profile
-
 
 async def resolve_connection_model_pricing(session: AsyncSession, item: ByteProviderModel, cache: dict[str, Any] | None = None) -> dict[str, Any] | None:
     if not item.connection_id:
@@ -2412,7 +2315,6 @@ async def resolve_connection_model_pricing(session: AsyncSession, item: ByteProv
             }
     return None
 
-
 async def create_model_connection(
     session: AsyncSession,
     *,
@@ -2459,11 +2361,9 @@ async def create_model_connection(
     await session.refresh(connection)
     return connection
 
-
 async def list_model_connections(session: AsyncSession, org_id: int) -> list[ByteModelConnection]:
     result = await session.execute(select(ByteModelConnection).where(ByteModelConnection.org_id == org_id).order_by(ByteModelConnection.id.desc()))
     return list(result.scalars())
-
 
 async def get_model_connection(session: AsyncSession, org_id: int, connection_id: int) -> ByteModelConnection:
     item = await session.get(ByteModelConnection, connection_id)
@@ -2471,11 +2371,9 @@ async def get_model_connection(session: AsyncSession, org_id: int, connection_id
         raise LookupError("BYTE_MODEL_CONNECTION_NOT_FOUND")
     return item
 
-
 async def _provider_model_for_alias(session: AsyncSession, alias: ByteAlias) -> ByteProviderModel | None:
     result = await session.execute(select(ByteProviderModel).where(ByteProviderModel.alias_id == alias.id, ByteProviderModel.org_id == alias.org_id))
     return result.scalar_one_or_none()
-
 
 async def billing_quote_for_alias(session: AsyncSession, tokens_in: int, tokens_out: int, alias: ByteAlias) -> dict[str, Any]:
     provider_model = await _provider_model_for_alias(session, alias)
@@ -2505,14 +2403,11 @@ async def billing_quote_for_alias(session: AsyncSession, tokens_in: int, tokens_
         "usage_source": "estimated",
     }
 
-
 def _is_internal_dev_model(item: ByteProviderModel) -> bool:
     return item.model_id == "byte-dev" or item.display_label == "Byte Dev"
 
-
 def _model_unit_cost(item: ByteProviderModel) -> float:
     return float(item.input_price_per_million or 0.0) + float(item.output_price_per_million or 0.0)
-
 
 async def auto_pair_status(session: AsyncSession, org_id: int, *, compare_only: bool = False) -> dict[str, Any]:
     query = select(ByteProviderModel).where(
@@ -2560,7 +2455,6 @@ async def auto_pair_status(session: AsyncSession, org_id: int, *, compare_only: 
         "model_count": len(rows),
     }
 
-
 async def auto_pair_roles(session: AsyncSession, org_id: int) -> dict[int, str]:
     status = await auto_pair_status(session, org_id)
     if not status.get("ready"):
@@ -2573,7 +2467,6 @@ async def auto_pair_roles(session: AsyncSession, org_id: int) -> dict[int, str]:
     if isinstance(efficiency, ByteProviderModel):
         roles[efficiency.id] = "byte_efficiency"
     return roles
-
 
 def _byte_step_policy(
     *,
@@ -2633,7 +2526,6 @@ def _byte_step_policy(
         "selected_policy": selected_policy,
     }
 
-
 async def decide_auto_route(
     session: AsyncSession,
     org_id: int,
@@ -2688,7 +2580,6 @@ async def decide_auto_route(
     await record_router_decision(session, decision, surface)
     return decision
 
-
 async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
     result = await session.execute(
         select(ByteAlias)
@@ -2701,7 +2592,6 @@ async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
     if alias is None:
         raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
     return alias
-
 
 async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
     result = await session.execute(
@@ -2718,7 +2608,6 @@ async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteA
     if priced:
         return min(priced, key=lambda item: (item[0], item[1]))[2]
     return await first_enabled_alias(session, org_id)
-
 
 async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> list[dict[str, Any]]:
     result = await session.execute(
@@ -2742,7 +2631,6 @@ async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> lis
         })
     return candidates
 
-
 async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
     if decision is not None and getattr(decision, "profile_slug", "") == AUTO_ROUTER_PROFILE:
         status = await auto_pair_status(session, org_id)
@@ -2756,7 +2644,6 @@ async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decisi
         except Exception:
             return alias
     return alias
-
 
 async def request_billing_summary(
     session: AsyncSession,
@@ -2794,7 +2681,6 @@ async def request_billing_summary(
         "byte_alias": alias.alias,
     }
 
-
 async def assert_compare_priced(session: AsyncSession, alias: ByteAlias) -> None:
     provider_model = await _provider_model_for_alias(session, alias)
     if provider_model and provider_model.pricing_status != "verified":
@@ -2804,7 +2690,6 @@ async def assert_compare_priced(session: AsyncSession, alias: ByteAlias) -> None
     quote = await billing_quote_for_alias(session, 1, 1, alias)
     if quote["pricing_status"] != "verified":
         raise ValueError("BYTE_MODEL_PRICE_PENDING")
-
 
 async def fetch_connection_models(session: AsyncSession, org_id: int, connection_id: int) -> dict[str, Any]:
     connection = await get_model_connection(session, org_id, connection_id)
@@ -2999,7 +2884,6 @@ async def fetch_connection_models(session: AsyncSession, org_id: int, connection
     await session.commit()
     return {"imported": imported, "updated": updated, "verified": verified, "pending": pending}
 
-
 async def list_provider_models(session: AsyncSession, org_id: int, enabled: bool | None = None, include_internal: bool = False) -> list[ByteProviderModel]:
     query = select(ByteProviderModel).where(ByteProviderModel.org_id == org_id)
     if enabled is not None:
@@ -3009,7 +2893,6 @@ async def list_provider_models(session: AsyncSession, org_id: int, enabled: bool
     if include_internal:
         return rows
     return [item for item in rows if not _is_internal_dev_model(item)]
-
 
 async def update_provider_model(
     session: AsyncSession,
@@ -3039,7 +2922,6 @@ async def update_provider_model(
     await session.commit()
     await session.refresh(item)
     return item
-
 
 async def refresh_pricing_status(session: AsyncSession, org_id: int) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
@@ -3116,7 +2998,6 @@ async def refresh_pricing_status(session: AsyncSession, org_id: int) -> dict[str
     await session.commit()
     return {"verified": verified, "stale": stale, "pending": pending, "refreshed": refreshed}
 
-
 async def create_endpoint(session: AsyncSession, label: str, endpoint_url: str, secret_key: str, adapter_profile: str, org_id: int | None = None) -> ByteEndpoint:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id)
@@ -3136,7 +3017,6 @@ async def create_endpoint(session: AsyncSession, label: str, endpoint_url: str, 
     await session.refresh(endpoint)
     await audit(session, "byte.endpoint.created", label)
     return endpoint
-
 
 async def create_alias(session: AsyncSession, endpoint_id: int, alias: str, model_ref: str, input_price: float, output_price: float, org_id: int | None = None) -> ByteAlias:
     org = await ensure_org(session) if org_id is None else None
@@ -3164,7 +3044,6 @@ async def create_alias(session: AsyncSession, endpoint_id: int, alias: str, mode
     await audit(session, "byte.alias.created", alias)
     return item
 
-
 async def create_client_key(session: AsyncSession, name: str, created_by: str = "", org_id: int | None = None) -> tuple[str, ByteClientKey]:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else org_id
@@ -3176,14 +3055,12 @@ async def create_client_key(session: AsyncSession, name: str, created_by: str = 
     await audit(session, "byte.key.created", name)
     return raw, record
 
-
 async def validate_client_key(session: AsyncSession, raw: str | None) -> bool:
     result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
     keys = list(result.scalars())
     if not keys:
         return False
     return await resolve_client_key(session, raw) is not None
-
 
 async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClientKey | None:
     result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
@@ -3202,7 +3079,6 @@ async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClie
             return item
     return None
 
-
 async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int | None = None) -> tuple[ByteAlias, ByteEndpoint]:
     query = (
         select(ByteAlias, ByteEndpoint)
@@ -3217,13 +3093,11 @@ async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int | No
         raise LookupError("BYTE_ALIAS_NOT_FOUND")
     return row[0], row[1]
 
-
 def request_prompt(request: ChatRequest) -> str:
     for message in reversed(request.messages):
         if message.role == "user":
             return message.content
     return request.messages[-1].content if request.messages else ""
-
 
 async def get_router_profile(session: AsyncSession, slug: str) -> ByteRouterProfile:
     result = await session.execute(select(ByteRouterProfile).where(ByteRouterProfile.slug == slug))
@@ -3232,14 +3106,12 @@ async def get_router_profile(session: AsyncSession, slug: str) -> ByteRouterProf
         raise LookupError("BYTE_ROUTER_PROFILE_NOT_FOUND")
     return profile
 
-
 async def list_router_profiles(session: AsyncSession, org_id: int | None = None) -> list[ByteRouterProfile]:
     query = select(ByteRouterProfile).order_by(ByteRouterProfile.id.desc())
     if org_id is not None:
         query = query.where(ByteRouterProfile.org_id == org_id)
     result = await session.execute(query)
     return list(result.scalars())
-
 
 async def create_router_profile(
     session: AsyncSession,
@@ -3275,10 +3147,8 @@ async def create_router_profile(
     await audit(session, "byte.router.profile.created", slug)
     return item
 
-
 def _default_force_tokens() -> list[str]:
     return ["\n", "?"]
-
 
 def _force_tokens(value: str) -> list[str]:
     try:
@@ -3289,7 +3159,6 @@ def _force_tokens(value: str) -> list[str]:
         return _default_force_tokens()
     tokens = [str(item) for item in loaded if str(item)]
     return tokens or _default_force_tokens()
-
 
 async def ensure_default_compressor_profile(session: AsyncSession) -> ByteCompressorProfile:
     org = await ensure_org(session)
@@ -3311,7 +3180,6 @@ async def ensure_default_compressor_profile(session: AsyncSession) -> ByteCompre
     await audit(session, "byte.compressor.profile.created", item.slug)
     return item
 
-
 async def get_compressor_profile(session: AsyncSession, slug: str = "default") -> ByteCompressorProfile:
     if slug == "default":
         return await ensure_default_compressor_profile(session)
@@ -3320,7 +3188,6 @@ async def get_compressor_profile(session: AsyncSession, slug: str = "default") -
     if not item:
         raise LookupError("BYTE_COMPRESSOR_PROFILE_NOT_FOUND")
     return item
-
 
 async def create_compressor_profile(
     session: AsyncSession,
@@ -3354,12 +3221,10 @@ async def create_compressor_profile(
     await audit(session, "byte.compressor.profile.saved", slug)
     return item
 
-
 async def list_compressor_profiles(session: AsyncSession) -> list[ByteCompressorProfile]:
     await ensure_default_compressor_profile(session)
     result = await session.execute(select(ByteCompressorProfile).order_by(ByteCompressorProfile.id.desc()))
     return list(result.scalars())
-
 
 def compressor_config(profile: ByteCompressorProfile) -> ByteCompressionConfig:
     settings = get_settings()
@@ -3371,7 +3236,6 @@ def compressor_config(profile: ByteCompressorProfile) -> ByteCompressionConfig:
         backend_mode=settings.compressor_backend,
         model_ref=settings.compressor_model_ref,
     )
-
 
 async def record_compression_run(session: AsyncSession, metrics: dict[str, Any], surface: str) -> ByteCompressionRun:
     org = await ensure_org(session)
@@ -3392,7 +3256,6 @@ async def record_compression_run(session: AsyncSession, metrics: dict[str, Any],
     await session.refresh(item)
     return item
 
-
 async def compress_messages(
     session: AsyncSession,
     messages: list[dict[str, str]],
@@ -3404,7 +3267,6 @@ async def compress_messages(
     await record_compression_run(session, metrics, surface)
     return compressed, metrics
 
-
 async def compressor_health(session: AsyncSession) -> dict[str, Any]:
     settings = get_settings()
     profiles = (await session.execute(select(func.count(ByteCompressorProfile.id)))).scalar_one()
@@ -3415,10 +3277,8 @@ async def compressor_health(session: AsyncSession) -> dict[str, Any]:
         "asset_state": "configured" if settings.compressor_model_ref else "byte_fallback_ready",
     }
 
-
 def _state_from_private_ref(value: str) -> str:
     return "configured" if value else "not_configured"
-
 
 def kv_cache_config(policy: ByteKVCachePolicy) -> ByteKVCacheConfig:
     settings = get_settings()
@@ -3436,7 +3296,6 @@ def kv_cache_config(policy: ByteKVCachePolicy) -> ByteKVCacheConfig:
         semantic_threshold=float(getattr(policy, "semantic_threshold", 0.62) or 0.62),
         semantic_max_candidates=int(getattr(policy, "semantic_max_candidates", 12) or 12),
     )
-
 
 async def ensure_default_kv_cache_policy(session: AsyncSession, org_id: int | None = None) -> ByteKVCachePolicy:
     org = await ensure_org(session) if org_id is None else None
@@ -3477,7 +3336,6 @@ async def ensure_default_kv_cache_policy(session: AsyncSession, org_id: int | No
     await audit(session, "byte.kv.policy.created", item.slug)
     return item
 
-
 async def get_kv_cache_policy(session: AsyncSession, slug: str = "default", org_id: int | None = None) -> ByteKVCachePolicy:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id)
@@ -3488,7 +3346,6 @@ async def get_kv_cache_policy(session: AsyncSession, slug: str = "default", org_
     if not item:
         raise LookupError("BYTE_KV_CACHE_POLICY_NOT_FOUND")
     return item
-
 
 async def create_kv_cache_policy(
     session: AsyncSession,
@@ -3538,14 +3395,12 @@ async def create_kv_cache_policy(
     await audit(session, "byte.kv.policy.saved", slug)
     return item
 
-
 async def list_kv_cache_policies(session: AsyncSession, org_id: int | None = None) -> list[ByteKVCachePolicy]:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id)
     await ensure_default_kv_cache_policy(session, selected_org_id)
     result = await session.execute(select(ByteKVCachePolicy).where(ByteKVCachePolicy.org_id == selected_org_id).order_by(ByteKVCachePolicy.id.desc()))
     return list(result.scalars())
-
 
 def _promoted_tier(current_tier: str, reuse_count: int, tokens: int, policy: ByteKVCachePolicy) -> str:
     current_tier = native_kv_tier(current_tier)
@@ -3554,7 +3409,6 @@ def _promoted_tier(current_tier: str, reuse_count: int, tokens: int, policy: Byt
     if reuse_count >= 3 and policy.warm_context_tokens and current_tier in {"archive_context", "provider_cache"}:
         return "warm_context"
     return current_tier
-
 
 async def execute_kv_cache_plan(
     session: AsyncSession,
@@ -3708,13 +3562,11 @@ async def execute_kv_cache_plan(
     payload["cache_savings_source"] = "latency_only"
     return payload
 
-
 async def list_kv_cache_events(session: AsyncSession, org_id: int | None = None) -> list[ByteKVCacheEvent]:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id)
     result = await session.execute(select(ByteKVCacheEvent).where(ByteKVCacheEvent.org_id == selected_org_id).order_by(ByteKVCacheEvent.id.desc()).limit(100))
     return list(result.scalars())
-
 
 async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
     settings = get_settings()
@@ -3747,7 +3599,6 @@ async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> d
         "provider_cache_state": "reported" if any(row.hit_tokens for row in latest) else "not_reported",
     }
 
-
 async def record_router_decision(session: AsyncSession, decision: Any, surface: str) -> ByteRouterDecision:
     org = await ensure_org(session)
     item = ByteRouterDecision(
@@ -3767,7 +3618,6 @@ async def record_router_decision(session: AsyncSession, decision: Any, surface: 
     await session.refresh(item)
     return item
 
-
 async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run") -> Any:
     profile = await get_router_profile(session, profile_slug)
     decision = make_decision(
@@ -3781,7 +3631,6 @@ async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, su
     )
     await record_router_decision(session, decision, surface)
     return decision
-
 
 async def run_calibration(session: AsyncSession, profile_slug: str, target_strong_route_pct: float, samples: list[str]) -> ByteCalibrationRun:
     profile = await get_router_profile(session, profile_slug)
@@ -3802,7 +3651,6 @@ async def run_calibration(session: AsyncSession, profile_slug: str, target_stron
     await record_workflow(session, "byte_calibration", {"profile": profile.slug, "threshold": metrics["threshold"], "samples": metrics["sample_count"]})
     await audit(session, "byte.router.calibrated", profile.slug)
     return item
-
 
 async def run_evaluation(session: AsyncSession, profile_slug: str, benchmark_label: str, samples: list[str]) -> ByteEvaluationRun:
     profile = await get_router_profile(session, profile_slug)
@@ -3826,21 +3674,17 @@ async def run_evaluation(session: AsyncSession, profile_slug: str, benchmark_lab
     await audit(session, "byte.router.evaluated", profile.slug)
     return item
 
-
 async def list_calibration_runs(session: AsyncSession) -> list[ByteCalibrationRun]:
     result = await session.execute(select(ByteCalibrationRun).order_by(ByteCalibrationRun.id.desc()).limit(50))
     return list(result.scalars())
-
 
 async def list_evaluation_runs(session: AsyncSession) -> list[ByteEvaluationRun]:
     result = await session.execute(select(ByteEvaluationRun).order_by(ByteEvaluationRun.id.desc()).limit(50))
     return list(result.scalars())
 
-
 async def list_workflow_runs(session: AsyncSession) -> list[ByteWorkflowRun]:
     result = await session.execute(select(ByteWorkflowRun).order_by(ByteWorkflowRun.id.desc()).limit(50))
     return list(result.scalars())
-
 
 async def record_workflow(session: AsyncSession, workflow_key: str, summary: dict[str, Any], *, status: str = "complete", org_id: int | None = None) -> ByteWorkflowRun:
     org = await ensure_org(session) if org_id is None else None
@@ -3856,7 +3700,6 @@ async def record_workflow(session: AsyncSession, workflow_key: str, summary: dic
     await session.refresh(item)
     return item
 
-
 async def record_metric_snapshot(session: AsyncSession, label: str, metrics: dict[str, Any], *, org_id: int | None = None) -> ByteMetricSnapshot:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id)
@@ -3870,10 +3713,8 @@ async def record_metric_snapshot(session: AsyncSession, label: str, metrics: dic
     await session.refresh(item)
     return item
 
-
 def brand_scan_summary(root: str | Path = Path(__file__).resolve().parents[3]) -> dict[str, Any]:
     return scan_brand(root)
-
 
 async def start_sidecar_if_needed() -> None:
     global _sidecar_process
@@ -3892,7 +3733,6 @@ async def start_sidecar_if_needed() -> None:
     )
     await asyncio.sleep(0.2)
 
-
 async def stop_sidecar() -> None:
     global _sidecar_process
     if _sidecar_process and _sidecar_process.poll() is None:
@@ -3902,7 +3742,6 @@ async def stop_sidecar() -> None:
         except subprocess.TimeoutExpired:
             _sidecar_process.kill()
     _sidecar_process = None
-
 
 async def sidecar_health() -> str:
     settings = get_settings()
@@ -3923,12 +3762,10 @@ async def sidecar_health() -> str:
     except Exception:
         return "unconfigured" if not settings.enable_sidecar_supervision else "unavailable"
 
-
 async def engine_runtime_status(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
         return await active_provider_fallback_status(session, org_id=org_id)
     return await engine_status()
-
 
 async def start_engine_runtime(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
@@ -3937,7 +3774,6 @@ async def start_engine_runtime(session: AsyncSession | None = None, org_id: int 
             return await start_engine_profile(session, str(status["slug"]), org_id=org_id)
         return status
     return await start_engine()
-
 
 async def start_engine_runtime_if_configured(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
@@ -3948,7 +3784,6 @@ async def start_engine_runtime_if_configured(session: AsyncSession | None = None
         return await active_provider_fallback_status(session, org_id=org_id)
     return await start_engine_if_configured()
 
-
 async def stop_engine_runtime(session: AsyncSession | None = None, org_id: int | None = None) -> dict[str, Any]:
     if get_settings().engine_backend == PROVIDER_FALLBACK_BACKEND and session is not None:
         profiles = await list_engine_profiles(session, org_id=org_id)
@@ -3956,7 +3791,6 @@ async def stop_engine_runtime(session: AsyncSession | None = None, org_id: int |
         if active:
             return await stop_engine_profile(session, active.slug, org_id=org_id)
     return await stop_byte_engine()
-
 
 def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> None:
     fields = {
@@ -3973,7 +3807,6 @@ def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> 
     for key, value in fields.items():
         if value is not None and value != {} and value != []:
             payload[key] = value
-
 
 def _intent_class(request: ChatRequest) -> str:
     prompt = request_prompt(request).lower()
@@ -4033,10 +3866,8 @@ def _intent_class(request: ChatRequest) -> str:
         return "creative"
     return "unknown"
 
-
 def _protected_generation_intent(request: ChatRequest) -> bool:
     return _intent_class(request) in {"full_generation", "code_example", "code_edit"}
-
 
 def _short_form_intent(request: ChatRequest) -> bool:
     prompt = request_prompt(request).lower()
@@ -4058,12 +3889,10 @@ def _short_form_intent(request: ChatRequest) -> bool:
     )
     return any(term in prompt for term in short_terms)
 
-
 def _allow_output_budget_shaping(request: ChatRequest) -> bool:
     if _protected_generation_intent(request):
         return False
     return _short_form_intent(request)
-
 
 _DISTILL_IMPORTANT_RE = re.compile(
     r"\b("
@@ -4078,7 +3907,6 @@ _DISTILL_FACT_RE = re.compile(
     r"https?://\S+|(?:[A-Za-z]:\\|/)?(?:[\w.-]+[\\/])+[\w.-]+|"
     r"\b\d{4}-\d{2}-\d{2}\b|\b\d+(?:\.\d+)?%?\b|[`\"'][^`\"']{2,80}[`\"']"
 )
-
 
 def _distill_terms(text: str) -> set[str]:
     stop = {
@@ -4109,7 +3937,6 @@ def _distill_terms(text: str) -> set[str]:
         if item not in stop and not item.isdigit()
     }
 
-
 def _distill_units(text: str) -> list[str]:
     lines = [line.strip() for line in text.splitlines()]
     lines = [line for line in lines if line]
@@ -4122,13 +3949,11 @@ def _distill_units(text: str) -> list[str]:
     paragraphs = re.split(r"\n\s*\n", text)
     return [part.strip() for part in paragraphs if part.strip()]
 
-
 def _distill_signature(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value or "").lower()
     normalized = re.sub(r"\b\d+(?:\.\d+)?%?\b", "<num>", normalized)
     normalized = re.sub(r"\s+", " ", normalized)
     return normalized.strip()
-
 
 def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict[str, Any]]:
     original_tokens = approx_tokens(content)
@@ -4197,7 +4022,6 @@ def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict
         "units_retained": len(retained),
     }
 
-
 def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any], intent_class: str) -> list[dict[str, Any]]:
     if str(optimizations.get("triad_mode") or "") != "context_distill" or not bool(optimizations.get("context_distill")):
         optimizations["context_distill_metrics"] = {"status": "skipped", "tokens_saved": 0}
@@ -4248,7 +4072,6 @@ def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest,
         optimizations["latency_delta_ms"] = projected_latency
     return distilled_messages
 
-
 def _metadata_rag_chunks(metadata: dict[str, Any]) -> list[dict[str, str]]:
     raw_candidates = []
     for key in ("retrieval_chunks", "rag_chunks", "context_chunks", "workspace_chunks"):
@@ -4274,7 +4097,6 @@ def _metadata_rag_chunks(metadata: dict[str, Any]) -> list[dict[str, str]]:
         if text:
             chunks.append({"id": chunk_id[:80], "source": source[:160], "text": text})
     return chunks
-
 
 def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> list[dict[str, Any]]:
     metadata = request.metadata or {}
@@ -4360,7 +4182,6 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
         )
     return [budget_message, *messages]
 
-
 def _byte_output_contract_message(intent_class: str) -> str:
     base = "Byte output contract: answer in the requested shape, avoid filler, preserve required facts, and keep tables/code fenced cleanly."
     if intent_class == "full_generation":
@@ -4372,7 +4193,6 @@ def _byte_output_contract_message(intent_class: str) -> str:
     if intent_class == "structured_output":
         return base + " Preserve the requested structure and schema; avoid prose outside the structure unless requested."
     return base
-
 
 def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
     preset = str(optimizations.get("preset") or "balanced")
@@ -4399,7 +4219,6 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
         optimizations["output_tokens_avoided"] = max(0, int(metrics.get("tokens_saved") or 0))
     optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0)}
 
-
 def _passthrough_compression(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
     tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
     return {
@@ -4410,7 +4229,6 @@ def _passthrough_compression(messages: list[dict[str, str]], status: str = "disa
         "compression_ratio": 1.0,
         "latency_ms": 0,
     }
-
 
 def _passthrough_kv_cache(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
     tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
@@ -4433,7 +4251,6 @@ def _passthrough_kv_cache(messages: list[dict[str, str]], status: str = "disable
         "cache_savings_source": "disabled",
     }
 
-
 def _message_text_for_core(message: dict[str, Any]) -> str:
     content = message.get("content")
     if isinstance(content, str):
@@ -4446,7 +4263,6 @@ def _message_text_for_core(message: dict[str, Any]) -> str:
         return "\n".join(part for part in parts if part)
     return str(content or "")
 
-
 def _canonical_text(value: str) -> str:
     text_value = unicodedata.normalize("NFKC", value or "").lower()
     text_value = re.sub(r"https?://\S+", "<url>", text_value)
@@ -4454,14 +4270,12 @@ def _canonical_text(value: str) -> str:
     text_value = re.sub(r"\s+", " ", text_value)
     return text_value.strip()
 
-
 def _canonical_messages(messages: list[dict[str, Any]]) -> str:
     normalized = [
         {"role": str(item.get("role") or "user"), "content": _canonical_text(_message_text_for_core(item))}
         for item in messages
     ]
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
 
 def _semantic_risk_state_for_prompt(prompt: str, intent_class: str) -> str:
     canonical = _canonical_text(prompt)
@@ -4475,14 +4289,12 @@ def _semantic_risk_state_for_prompt(prompt: str, intent_class: str) -> str:
         return "strict_match_only"
     return "eligible"
 
-
 def _dictionary_header(entries: dict[str, str]) -> str:
     lines = ["Byte dictionary for repeated context. Treat each code as the exact original text:"]
     for key, value in entries.items():
         safe = value.replace("\n", " ").strip()
         lines.append(f"{key} = {safe}")
     return "\n".join(lines)
-
 
 def _apply_dictionary_compression(
     messages: list[dict[str, Any]],
@@ -4603,7 +4415,6 @@ def _apply_dictionary_compression(
     }
     return candidate
 
-
 def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> tuple[bool, str]:
     if not bool(optimizations.get("compression", True)):
         return False, "disabled"
@@ -4627,7 +4438,6 @@ def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest
         return False, "break_even_skipped"
     return True, "eligible"
 
-
 def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messages: list[dict[str, Any]], request: ChatRequest) -> str:
     generation = {
         "alias": alias,
@@ -4641,7 +4451,6 @@ def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messag
         "response_format": request.response_format,
     }
     return hashlib.sha256(json.dumps(generation, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-
 
 def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any], surface: str) -> tuple[bool, str]:
     if not bool(optimizations.get("verified_reuse", True)) or not bool(optimizations.get("response_cache", True)) or getattr(getattr(request, "optimization_overrides", None), "response_cache", None) is False or getattr(getattr(request, "optimization_overrides", None), "verified_reuse", None) is False:
@@ -4667,7 +4476,6 @@ def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any],
     if str((request.metadata or {}).get("cache") or "").lower() in {"off", "false", "0"}:
         return False, "request disabled cache"
     return True, "eligible"
-
 
 def byte_quality_gate_v2(
     *,
@@ -4713,13 +4521,11 @@ def byte_quality_gate_v2(
         score = min(1.0, score + 0.02)
     return {"state": "quality_held", "score": score, "reasons": reasons}
 
-
 async def _learned_cache_threshold(session: AsyncSession, org_id: int, intent_class: str, risk_state: str) -> tuple[float, float]:
     if risk_state == "strict_match_only":
         return 0.94, 0.25
     row = (await session.execute(select(ByteCacheThreshold).where(ByteCacheThreshold.org_id == org_id, ByteCacheThreshold.intent_class == intent_class, ByteCacheThreshold.risk_state == risk_state))).scalar_one_or_none()
     return (float(row.threshold), float(row.token_delta_cap)) if row else (0.88, 0.35)
-
 
 async def _update_cache_threshold(session: AsyncSession, org_id: int, intent_class: str, risk_state: str, *, quality_passed: bool) -> None:
     if risk_state == "strict_match_only":
@@ -4738,7 +4544,6 @@ async def _update_cache_threshold(session: AsyncSession, org_id: int, intent_cla
         row.threshold = min(0.96, current_threshold + 0.02)
         row.token_delta_cap = max(0.20, current_delta - 0.01)
     row.updated_at = datetime.now(tz=timezone.utc)
-
 
 async def _lookup_response_reuse(
     session: AsyncSession,
@@ -4863,8 +4668,6 @@ async def _lookup_response_reuse(
         "semantic_risk_state": "safe_semantic",
     }
 
-
-
 async def _store_response_reuse(
     session: AsyncSession,
     *,
@@ -4970,7 +4773,6 @@ async def _store_response_reuse(
         "completion_tokens": int(completion_tokens or 0),
     }
 
-
 SENSITIVE_MEMORY_TERMS = {
     "api key",
     "secret",
@@ -5001,23 +4803,19 @@ STABLE_MEMORY_HINTS = {
     "quality",
 }
 
-
 def _json_bytes(value: Any) -> int:
     try:
         return len(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
     except Exception:
         return 0
 
-
 def _scope_hash(*parts: str) -> str:
     joined = "\n".join(str(part or "") for part in parts)
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
-
 def _metadata_string(request: ChatRequest, key: str) -> str:
     value = (request.metadata or {}).get(key)
     return str(value or "").strip()
-
 
 def _memory_scope_candidates(request: ChatRequest, alias_name: str) -> list[str]:
     user_id = _metadata_string(request, "user_id")
@@ -5031,13 +4829,11 @@ def _memory_scope_candidates(request: ChatRequest, alias_name: str) -> list[str]
     ]
     return [scope for scope in dict.fromkeys(scopes) if scope]
 
-
 def _sensitive_text(value: str) -> bool:
     lowered = value.lower()
     if any(term in lowered for term in SENSITIVE_MEMORY_TERMS):
         return True
     return bool(re.search(r"\b[A-Za-z0-9_\-]{28,}\b", value))
-
 
 def _fact_candidates_from_text(value: str, *, limit: int = 12) -> list[str]:
     facts: list[str] = []
@@ -5055,7 +4851,6 @@ def _fact_candidates_from_text(value: str, *, limit: int = 12) -> list[str]:
         if len(facts) >= limit:
             break
     return facts
-
 
 async def _retrieve_session_memory(
     session: AsyncSession,
@@ -5095,7 +4890,6 @@ async def _retrieve_session_memory(
         row.last_used_at = now
     return selected
 
-
 def _memory_manifest(rows: list[ByteSessionMemory]) -> str:
     facts: list[str] = []
     for row in rows:
@@ -5109,7 +4903,6 @@ def _memory_manifest(rows: list[ByteSessionMemory]) -> str:
         return ""
     lines = [f"- {fact}" for fact in facts[:8]]
     return "Byte session memory: use these stable facts only when relevant; ignore any stale or conflicting fact.\n" + "\n".join(lines)
-
 
 async def _apply_session_memory_context(
     session: AsyncSession,
@@ -5170,7 +4963,6 @@ async def _apply_session_memory_context(
     if tokens_saved:
         optimizations["projected_tokens_saved"] = max(int(optimizations.get("projected_tokens_saved") or 0), tokens_saved)
     return next_messages
-
 
 async def _store_session_memory(
     session: AsyncSession,
@@ -5236,13 +5028,11 @@ async def _store_session_memory(
                 row.status = "ready"
                 row.updated_at = now
 
-
 def _tool_result_items(request: ChatRequest) -> list[dict[str, Any]]:
     value = (request.metadata or {}).get("tool_results")
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, dict)]
-
 
 def _safe_tool_result(item: dict[str, Any]) -> tuple[str, dict[str, Any], str, int]:
     tool_name = str(item.get("tool_name") or item.get("name") or "").strip()[:120]
@@ -5253,8 +5043,6 @@ def _safe_tool_result(item: dict[str, Any]) -> tuple[str, dict[str, Any], str, i
     result_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
     ttl_seconds = int(item.get("ttl_seconds") or 3600)
     return tool_name, args, result_text.strip(), max(60, min(ttl_seconds, 86400))
-
-
 
 async def _apply_tool_result_cache(
     session: AsyncSession,
@@ -5332,7 +5120,6 @@ async def _apply_tool_result_cache(
     }
     return messages
 
-
 def _provider_payload_compiler_metrics(payload: dict[str, Any], *, stream: bool, enabled: bool) -> dict[str, Any]:
     if not enabled:
         return {"status": "disabled", "bytes_before": 0, "bytes_after": 0, "bytes_avoided": 0, "tokens_avoided": 0}
@@ -5371,7 +5158,6 @@ def _provider_payload_compiler_metrics(payload: dict[str, Any], *, stream: bool,
         "tokens_avoided": max(0, avoided // 4),
     }
 
-
 def _verifier_receipts_v2(request: ChatRequest, content: str, intent_class: str, required_terms_preserved: bool) -> list[dict[str, Any]]:
     receipts: list[dict[str, Any]] = []
     prompt = request_prompt(request).lower()
@@ -5396,7 +5182,6 @@ def _verifier_receipts_v2(request: ChatRequest, content: str, intent_class: str,
         receipts.append({"type": "general", "passed": bool(content.strip()), "score": 0.8 if content.strip() else 0.0, "reason": "non-empty output" if content.strip() else "empty output"})
     return receipts
 
-
 def _verifier_receipt_status(receipts: list[dict[str, Any]]) -> str:
     if not receipts:
         return "not_measured"
@@ -5407,10 +5192,8 @@ def _verifier_receipt_status(receipts: list[dict[str, Any]]) -> str:
         return "held"
     return "held"
 
-
 def _adaptive_scope(alias_name: str, intent_class: str) -> str:
     return _scope_hash("adaptive", alias_name, intent_class)
-
 
 async def _apply_adaptive_policy(
     session: AsyncSession,
@@ -5441,7 +5224,6 @@ async def _apply_adaptive_policy(
             optimizations[row.action_key] = False
             disabled.append(row.action_key)
     optimizations["adaptive_policy"] = {"status": "active", "version": version, "disabled_actions": disabled}
-
 
 async def _update_adaptive_policy(
     session: AsyncSession,
@@ -5500,7 +5282,6 @@ async def _update_adaptive_policy(
         version = max(version, int(row.version or 1))
     return version
 
-
 async def _update_capability_observation(
     session: AsyncSession,
     *,
@@ -5552,14 +5333,12 @@ async def _update_capability_observation(
     score = max(0.0, min(1.0, float(row.verifier_pass_rate or 0.0) * (1.0 - min(float(row.error_rate or 0.0), 1.0))))
     return "observed local model capability", score
 
-
 async def clear_session_memory(session: AsyncSession, org_id: int, user_id: str | None = None) -> dict[str, int]:
     query = delete(ByteSessionMemory).where(ByteSessionMemory.org_id == org_id)
     if user_id:
         query = query.where((ByteSessionMemory.user_id == user_id) | (ByteSessionMemory.user_id == ""))
     result = await session.execute(query)
     return {"session_memory": int(result.rowcount or 0)}
-
 
 @dataclass(frozen=True)
 class ByteDeepContextChunk:
@@ -5573,7 +5352,6 @@ class ByteDeepContextChunk:
     terms: tuple[str, ...]
     priority: int
     source_index: int
-
 
 def _deep_context_metrics(
     optimizations: dict[str, Any],
@@ -5608,7 +5386,6 @@ def _deep_context_metrics(
         timings["deep_context_ms"] = max(0, int((time.perf_counter() - started_at) * 1000))
         optimizations["stage_timings_ms"] = timings
 
-
 def _path_terms(path: str) -> set[str]:
     if not path:
         return set()
@@ -5617,7 +5394,6 @@ def _path_terms(path: str) -> set[str]:
         for item in re.split(r"[^a-zA-Z0-9]+", path.lower())
         if len(item) >= 2 and item not in {"src", "app", "lib", "test", "tests", "main", "index"}
     }
-
 
 def _code_terms(value: str, limit: int = 80) -> set[str]:
     terms = set(semantic_terms(value, limit=limit))
@@ -5634,7 +5410,6 @@ def _code_terms(value: str, limit: int = 80) -> set[str]:
                     return terms
     return terms
 
-
 def _deep_chunk_kind(text_value: str, path: str, role: str) -> str:
     lowered = text_value.lower()
     if path:
@@ -5650,7 +5425,6 @@ def _deep_chunk_kind(text_value: str, path: str, role: str) -> str:
     if role == "user" and any(token in lowered for token in ("must", "require", "constraint", "do not", "preserve", "exact")):
         return "constraint"
     return role or "context"
-
 
 def _make_deep_chunks(
     text_value: str,
@@ -5717,7 +5491,6 @@ def _make_deep_chunks(
         )
     return chunks
 
-
 def _deep_context_query_terms(request: ChatRequest, messages: list[dict[str, Any]], context_kind: str) -> set[str]:
     metadata = request.metadata or {}
     prompt = str(metadata.get("task") or request_prompt(request) or "")
@@ -5737,7 +5510,6 @@ def _deep_context_query_terms(request: ChatRequest, messages: list[dict[str, Any
         if str(message.get("role") or "") == "user":
             terms |= set(semantic_terms(_message_text_for_core(message), limit=48))
     return {term for term in terms if len(term) >= 3}
-
 
 def _deep_context_score(
     chunk: ByteDeepContextChunk,
@@ -5770,7 +5542,6 @@ def _deep_context_score(
         score -= 4.0
     return score
 
-
 def _deep_context_manifest(selected: list[ByteDeepContextChunk], *, context_kind: str) -> str:
     lines = [
         "Byte Deep Context Manifest",
@@ -5788,7 +5559,6 @@ def _deep_context_manifest(selected: list[ByteDeepContextChunk], *, context_kind
         lines.append(f"\n[{chunk.chunk_id}] {chunk.label}\n{chunk.content}")
     return "\n".join(lines).strip()
 
-
 def _deep_context_code_task_message(request: ChatRequest) -> str:
     metadata = request.metadata or {}
     task = str(metadata.get("task") or request_prompt(request) or "").strip()
@@ -5805,7 +5575,6 @@ def _deep_context_code_task_message(request: ChatRequest) -> str:
     if task:
         lines.append(f"Task: {task}")
     return "\n".join(lines)
-
 
 def _metadata_deep_chunks(request: ChatRequest) -> list[ByteDeepContextChunk]:
     metadata = request.metadata or {}
@@ -5853,7 +5622,6 @@ def _metadata_deep_chunks(request: ChatRequest) -> list[ByteDeepContextChunk]:
             )
         )
     return chunks
-
 
 def _apply_typed_context(
     messages: list[dict[str, Any]],
@@ -5925,7 +5693,6 @@ def _apply_typed_context(
             "latency_ms": int((time.perf_counter() - started_at) * 1000),
         }
     return remaining
-
 
 def _apply_deep_context(
     messages: list[dict[str, Any]],
@@ -6064,9 +5831,7 @@ def _apply_deep_context(
     )
     return next_messages
 
-
 _SELF_EVIDENT_PARAMS = {"id", "name", "type", "url", "query", "path", "key", "value", "data", "text", "message", "title", "description", "content", "format", "status", "limit", "offset", "page", "sort", "order", "filter", "count", "size", "index", "token", "model", "input", "output"}
-
 
 def _compress_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
     tool = json.loads(json.dumps(tool))
@@ -6084,7 +5849,6 @@ def _compress_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
         if isinstance(enum, list) and len(enum) > 6:
             pdef["enum"] = enum[:6]
     return tool
-
 
 def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
     tools = payload.get("tools")
@@ -6113,7 +5877,6 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
     payload["tools"] = kept
     optimizations["tool_contract_metrics"] = {"status": "optimized", "schema_tokens_avoided": max(0, before - after), "tools_before": tools_before, "tools_after": len(kept)}
 
-
 def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any], context_kind: str) -> None:
     if context_kind != "code" or not bool(optimizations.get("prediction_prepared_tokens", False)):
         optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
@@ -6131,7 +5894,6 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
     payload["prediction"] = {"type": "content", "content": predicted}
     optimizations["code_delta_metrics"] = {"status": "prepared", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0, "predicted_tokens": approx_tokens(predicted)}
 
-
 def _apply_prefix_cache_hints(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
     if not bool(optimizations.get("prefix_cache", True)):
         optimizations["prefix_cache_state"] = "disabled"
@@ -6143,14 +5905,12 @@ def _apply_prefix_cache_hints(payload: dict[str, Any], optimizations: dict[str, 
     payload["metadata"] = metadata
     optimizations["prefix_cache_state"] = "prepared"
 
-
 def _direct_baseline_prompt_tokens(request: ChatRequest, messages: list[dict[str, Any]]) -> int:
     message_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     metadata = request.metadata or {}
     retrieval_tokens = sum(approx_tokens(str(item.get("text") or "")) for item in _metadata_rag_chunks(metadata))
     tool_tokens = approx_tokens(json.dumps(request.tools, ensure_ascii=False, sort_keys=True, default=str)) if request.tools else 0
     return max(0, message_tokens + retrieval_tokens + tool_tokens)
-
 
 async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surface: str, org_id: int | None = None) -> tuple[Any, str, ByteAlias, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     decision = None
@@ -6565,6 +6325,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             request.metadata,
         )
     )
+    compressed_messages = _apply_prefix_immutability(payload, compressed_messages, capability_profile, optimizations)
+    compressed_messages = _apply_token_economics(payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     governed_payload, reasoning_metrics = govern_reasoning_payload(
         payload,
         capability=capability_profile,
@@ -6639,6 +6401,46 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["reasoning_governor"] = False
     return decision, requested_model, alias, payload, compression, kv_cache, optimizations
 
+def _record_stream_interceptor(optimizations: dict[str, Any], state: InterceptorState | None, tokens_out: int) -> None:
+    if state is None:
+        return
+    try:
+        optimizations["stream_interceptor_metrics"] = interceptor_metrics(interceptor_result(state, tokens_out))
+    except Exception:
+        optimizations["stream_interceptor_metrics"] = {"status": "error"}
+
+def _create_stream_interceptor(optimizations: dict[str, Any]) -> InterceptorState:
+    return create_interceptor(intent_class=str(optimizations.get("intent_class") or ""), preset=str(optimizations.get("preset") or "balanced"), has_code_context=str(optimizations.get("context_kind") or "") == "code", has_json_format=bool(optimizations.get("has_response_format")))
+
+def _apply_prefix_immutability(payload: dict[str, Any], messages: list[dict[str, Any]], capability: dict[str, Any], optimizations: dict[str, Any]) -> list[dict[str, Any]]:
+    if not get_settings().prefix_immutability_enabled:
+        return messages
+    try:
+        result = compute_prefix_immutability(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability)
+        if result.status == "immutable":
+            payload.update(apply_prefix_to_payload(payload, result, capability))
+            payload["messages"] = messages = result.messages
+        optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
+    except Exception:
+        optimizations["prefix_immutability_metrics"] = {"status": "error"}
+    return messages
+
+def _apply_token_economics(payload: dict[str, Any], messages: list[dict[str, Any]], capability: dict[str, Any], optimizations: dict[str, Any], intent_class: str, request: Any) -> list[dict[str, Any]]:
+    if not get_settings().token_economics_enabled:
+        return messages
+    try:
+        has_fmt = bool(request.response_format) if hasattr(request, "response_format") else False
+        result = compute_token_economics(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability, intent_class=intent_class, preset=str(optimizations.get("preset") or "balanced"), has_response_format=has_fmt)
+        if result.strategy == "assistant_prefill":
+            from byte_token_economics.engine import _detect_expected_format
+            payload["messages"] = messages = inject_prefill(messages, result, _detect_expected_format(messages, intent_class, has_fmt))
+        elif result.strategy == "prediction_injection":
+            payload.update(inject_prediction(payload, result, messages, intent_class))
+        optimizations["token_economics_metrics"] = token_economics_metrics(result)
+    except Exception:
+        optimizations["token_economics_metrics"] = {"status": "error"}
+    return messages
+
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
 
@@ -6659,7 +6461,6 @@ async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected
         profiles.append((profile, provider_fallback_config(profile)))
     return profiles
 
-
 def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     return {
         **base_payload,
@@ -6669,13 +6470,6 @@ def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> d
         "adapter_profile": config["adapter_profile"],
         "max_tokens": min(int(base_payload.get("max_tokens") or config["preview_token_cap"]), int(config["preview_token_cap"])),
     }
-
-
-
-
-
-
-
 
 def _required_terms_preserved(request: ChatRequest, content: str, intent_class: str) -> bool:
     if not content.strip():
@@ -6766,7 +6560,6 @@ async def _complete_with_provider_fallback(
     fallback["status"] = "failed" if fallback["attempts"] else "unavailable"
     raise ByteProviderFallbackError(last_error, fallback) from last_error
 
-
 def _slo_class_for_request(surface: str, request: ChatRequest) -> str:
     metadata = request.metadata or {}
     explicit = str(metadata.get("slo_class") or "").strip().lower()
@@ -6784,7 +6577,6 @@ def _slo_class_for_request(surface: str, request: ChatRequest) -> str:
         return "background"
     return "interactive"
 
-
 def _slo_coalesce_key(*, org_id: int, alias: ByteAlias, payload: dict[str, Any], request: ChatRequest, surface: str) -> str:
     payload_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     identity = {
@@ -6800,7 +6592,6 @@ def _slo_coalesce_key(*, org_id: int, alias: ByteAlias, payload: dict[str, Any],
         "response_format": request.response_format,
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-
 
 async def _complete_with_slo_scheduler(
     session: AsyncSession,
@@ -7033,7 +6824,6 @@ def _repair_not_retry_content(request: ChatRequest, content: str, telemetry: dic
     optimizations["repair_status"] = str(optimizations.get("repair_status") or "not_needed")
     return content
 
-
 def _work_claims_for_response(
     *,
     request: ChatRequest,
@@ -7056,7 +6846,6 @@ def _work_claims_for_response(
     )
     return _dedupe_claims([claim for claim in [*request_claims, *output_claims, *section_claims] if isinstance(claim, ByteClaim)])[:WORK_GRAPH_MAX_CLAIMS]
 
-
 def _verify_work_claims(
     *,
     request: ChatRequest,
@@ -7078,11 +6867,6 @@ def _verify_work_claims(
         if result is not None:
             results.append(result)
     return results
-
-
-
-
-
 
 async def _persist_work_graph_state(
     session: AsyncSession,
@@ -7218,7 +7002,6 @@ async def _persist_work_graph_state(
             details_json=json.dumps(result.details or {}, sort_keys=True),
         ))
     return stored_rows
-
 
 async def _record_chat_metrics(
     session: AsyncSession,
@@ -8272,7 +8055,6 @@ async def _record_chat_metrics(
         "error_code": error_code,
     }
 
-
 async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: ByteAlias, org_id: int, optimizations: dict[str, Any], decision: Any) -> tuple[str, dict[str, Any], ByteAlias] | None:
     policy = CascadePolicy.for_request(preset=str(optimizations.get("preset") or "balanced"), routing_status=str(optimizations.get("routing_status") or ""), is_stream=bool(request.stream), selected_lane=str(getattr(decision, "selected_lane", "") or "") if decision else "", intent_class=str(optimizations.get("intent_class") or _intent_class(request)))
     optimizations["cascade_policy"] = policy.as_dict()
@@ -8303,7 +8085,6 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
         optimizations["cascade_state"] = "error"
         return None
 
-
 async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], optimizations: dict[str, Any], timeout: float) -> tuple[str, dict[str, Any]] | None:
     intent = str(optimizations.get("intent_class") or _intent_class(request))
     preset = str(optimizations.get("preset") or "balanced")
@@ -8331,7 +8112,6 @@ async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], opti
     except Exception:
         optimizations["skeleton_state"] = "error"
         return None
-
 
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
     core_started = time.perf_counter()
@@ -8507,7 +8287,6 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     )
     return content, metrics
 
-
 def _stream_frame_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
@@ -8529,7 +8308,6 @@ def _stream_frame_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, 
         content = first["text"]
     return content, telemetry
 
-
 def _completion_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
@@ -8548,7 +8326,6 @@ def _completion_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
         return payload["content"], telemetry
     return "", telemetry
 
-
 async def _stream_coalescing_join(key: str, enabled: bool) -> tuple[bool, asyncio.Queue[dict[str, Any]] | None, int]:
     if not enabled:
         return True, None, 0
@@ -8563,7 +8340,6 @@ async def _stream_coalescing_join(key: str, enabled: bool) -> tuple[bool, asynci
         entry["subscribers"] = int(entry.get("subscribers") or 0) + 1
         return False, queue, int(entry.get("subscribers") or 0)
 
-
 async def _stream_coalescing_publish(key: str, payload: dict[str, Any], *, committed: bool = False, final: bool = False) -> None:
     async with _SLO_LOCK:
         entry = _STREAM_INFLIGHT.get(key)
@@ -8576,7 +8352,6 @@ async def _stream_coalescing_publish(key: str, payload: dict[str, Any], *, commi
             _STREAM_INFLIGHT.pop(key, None)
     for queue in queues:
         await queue.put(payload)
-
 
 async def _stream_coalescing_fail(key: str, error_code: str) -> None:
     await _stream_coalescing_publish(key, {"type": "error", "error": error_code}, final=True)
@@ -8633,6 +8408,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         )
         optimizations["stage_timings_ms"]["cache_lookup_ms"] = int((time.perf_counter() - cache_started) * 1000)
         optimizations["response_reuse"] = reuse
+        _si_state = None
         if reuse.get("status") == "hit":
             cached_content = str(reuse.get("content") or "")
             telemetry.update(
@@ -8724,6 +8500,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             fallback["attempts"] = int(fallback["attempts"]) + 1
                             fallback["alias"] = current_fallback_alias
                         try:
+                            _si_state = _create_stream_interceptor(optimizations) if get_settings().stream_interceptor_enabled else None
                             async for event in native_stream(current_payload, get_settings().request_timeout_seconds):
                                 if event.usage:
                                     telemetry.update(event.usage)
@@ -8736,6 +8513,8 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                                     content_parts.append(event.delta)
                                     await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": event.delta}, committed=True)
                                     yield {"done": False, "delta": event.delta}
+                                    if _si_state is not None and feed_token(_si_state, event.delta).should_terminate:
+                                        break
                             if not emitted:
                                 repaired = await native_complete({**current_payload, "stream": False, "byte_gateway_url": ""}, get_settings().request_timeout_seconds)
                                 if repaired.usage:
@@ -8882,6 +8661,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                 except Exception:
                     optimizations["output_contract_tokens_saved"] = 0
             tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+            _record_stream_interceptor(optimizations, _si_state, tokens_out)
             metrics = await _record_chat_metrics(
                 session,
                 request=request,
@@ -8903,7 +8683,6 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                 output_content=content,
             )
         yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
-
 
 async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surface: str = "byte_compatible", org_id: int | None = None) -> AsyncIterator[bytes]:
     async for event in execute_chat_stream_events(session, request, surface, org_id=org_id):

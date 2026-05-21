@@ -39,6 +39,9 @@ CANONICAL_CARDS = {
     "prediction_prepared_tokens",
     "provider_arbitrage",
     "reasoning_intelligence",
+    "stream_interceptor",
+    "prefix_immutability",
+    "token_economics",
 }
 
 

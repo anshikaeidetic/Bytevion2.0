@@ -179,6 +179,9 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "output_contract_compiler": _mapping_status(output_contract_compiler, "status", _text(values, "output_contract_status")),
         "provider_arbitrage": _mapping_status(provider_arbitrage_metrics, "status", "disabled"),
         "reasoning_intelligence": _mapping_status(reasoning_intelligence, "status", "disabled"),
+        "stream_interceptor": _mapping_status(_dict(optimizations, "stream_interceptor_metrics"), "status", "disabled"),
+        "prefix_immutability": _mapping_status(_dict(optimizations, "prefix_immutability_metrics"), "status", "disabled"),
+        "token_economics": _mapping_status(_dict(optimizations, "token_economics_metrics"), "status", "disabled"),
     }
 
 
@@ -225,4 +228,7 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "output_contract_compiler": _int(values, "output_contract_tokens_saved"),
         "provider_arbitrage": _float(optimizations, "provider_arbitrage_savings_pct") if provider_arbitrage_metrics.get("status") == "arbitraged" else 0.0,
         "reasoning_intelligence": int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0),
+        "stream_interceptor": _nested_int(optimizations, "stream_interceptor_metrics", "estimated_tokens_saved"),
+        "prefix_immutability": _nested_int(optimizations, "prefix_immutability_metrics", "stable_tokens"),
+        "token_economics": _nested_int(optimizations, "token_economics_metrics", "prefill_tokens") + _nested_int(optimizations, "token_economics_metrics", "predicted_tokens"),
     }

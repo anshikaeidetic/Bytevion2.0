@@ -118,6 +118,9 @@ class Settings:
         self.output_compiler_enabled = os.getenv("BYTE_OUTPUT_COMPILER_ENABLED", "1") == "1"
         self.provider_arbitrage_enabled = os.getenv("BYTE_PROVIDER_ARBITRAGE_ENABLED", "1") == "1"
         self.provider_arbitrage_min_savings_pct = max(0.0, min(1.0, float(os.getenv("BYTE_PROVIDER_ARBITRAGE_MIN_SAVINGS_PCT", "0.05"))))
+        self.stream_interceptor_enabled = os.getenv("BYTE_STREAM_INTERCEPTOR_ENABLED", "1") == "1"
+        self.prefix_immutability_enabled = os.getenv("BYTE_PREFIX_IMMUTABILITY_ENABLED", "1") == "1"
+        self.token_economics_enabled = os.getenv("BYTE_TOKEN_ECONOMICS_ENABLED", "1") == "1"
 
 
 @lru_cache
