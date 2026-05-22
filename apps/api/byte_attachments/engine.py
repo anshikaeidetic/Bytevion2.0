@@ -8,6 +8,7 @@ saving lives in the distillation step, not here.
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import io
@@ -18,6 +19,7 @@ from typing import Any
 
 EXTRACTOR_VERSION = "1"
 MAX_SECTION_TOKENS = 600
+IMAGE_CANONICAL_DIM = 1024
 MAX_ARCHIVE_FILES = 50
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 
@@ -120,6 +122,8 @@ class CanonicalDocument:
     token_estimate: int = 0
     error_code: str = ""
     extractor: str = ""
+    image_b64: str = ""
+    image_media_type: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +133,8 @@ class CanonicalDocument:
             "token_estimate": self.token_estimate,
             "error_code": self.error_code,
             "extractor": self.extractor,
+            "image_b64": self.image_b64,
+            "image_media_type": self.image_media_type,
             "sections": [
                 {
                     "section_id": s.section_id,
@@ -164,6 +170,8 @@ def canonical_from_dict(data: dict[str, Any]) -> CanonicalDocument:
         token_estimate=int(data.get("token_estimate") or 0),
         error_code=str(data.get("error_code") or ""),
         extractor=str(data.get("extractor") or ""),
+        image_b64=str(data.get("image_b64") or ""),
+        image_media_type=str(data.get("image_media_type") or ""),
     )
 
 
@@ -506,7 +514,7 @@ def downscale_image(data: bytes, max_dim: int) -> tuple[bytes, str]:
     return buffer.getvalue(), "image/jpeg"
 
 
-def _extract_image(data: bytes) -> list[DocumentSection]:
+def _extract_image(data: bytes) -> tuple[list[DocumentSection], str, str]:
     from PIL import Image, ImageOps
 
     with Image.open(io.BytesIO(data)) as raw:
@@ -542,7 +550,15 @@ def _extract_image(data: bytes) -> list[DocumentSection]:
     ]
     for index, group in enumerate(_group_blocks("\n".join(lines))):
         sections.append(_section(len(sections), "ocr_text", f"Text region {index + 1}", group))
-    return sections
+    image_b64 = ""
+    image_media_type = ""
+    if image_class in ("visual", "mixed"):
+        try:
+            downscaled, image_media_type = downscale_image(data, IMAGE_CANONICAL_DIM)
+            image_b64 = base64.b64encode(downscaled).decode("ascii")
+        except Exception:
+            image_b64, image_media_type = "", ""
+    return sections, image_b64, image_media_type
 
 
 def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocument:
@@ -551,6 +567,8 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
     if file_kind in PENDING_KINDS:
         return _unsupported(file_kind, filename, "BYTE_ATTACHMENT_KIND_PENDING")
     extension = file_extension(filename)
+    image_b64 = ""
+    image_media_type = ""
     try:
         if file_kind == "markdown":
             sections = _extract_markdown(data)
@@ -577,7 +595,7 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
         elif file_kind == "archive":
             sections = _extract_archive(filename, data)
         elif file_kind == "image":
-            sections = _extract_image(data)
+            sections, image_b64, image_media_type = _extract_image(data)
         else:
             return _unsupported(file_kind, filename, "BYTE_ATTACHMENT_FORMAT_UNSUPPORTED")
     except Exception:
@@ -596,6 +614,8 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
         sections=sections,
         token_estimate=token_estimate,
         extractor=f"{file_kind}@{EXTRACTOR_VERSION}",
+        image_b64=image_b64,
+        image_media_type=image_media_type,
     )
 
 

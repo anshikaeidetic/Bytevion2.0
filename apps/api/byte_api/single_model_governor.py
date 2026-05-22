@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .byte_utils import approx_tokens, prompt_hash, semantic_terms
-from .native_adapters import BYTE_COMPATIBLE, BYTE_GENERATIVE, BYTE_MESSAGES, BYTE_PRIVATE, BYTE_REASONING, normalize_adapter_profile
+from .native_adapters import BYTE_COMPATIBLE, BYTE_GENERATIVE, BYTE_MESSAGES, BYTE_PRIVATE, BYTE_REASONING, model_supports_vision, normalize_adapter_profile
 
 
 @dataclass(slots=True)
@@ -61,6 +61,7 @@ def model_capability_profile(adapter_profile: str | None, model_ref: str) -> dic
         "supports_prediction": is_modern_compatible,
         "supports_structured_output": compatible_family or generative_family,
         "supports_stream_usage": compatible_family or reasoning_family or messages_family,
+        "supports_vision": model_supports_vision(adapter_profile, model),
         "unsupported_params": _unsupported_params(profile, lowered),
     }
 

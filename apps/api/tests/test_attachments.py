@@ -460,3 +460,76 @@ def test_downscale_image_caps_dimensions() -> None:
     assert media_type == "image/jpeg"
     with Image.open(io.BytesIO(out)) as result:
         assert max(result.size) == 768
+
+
+def test_model_supports_vision() -> None:
+    from byte_api.native_adapters import BYTE_COMPATIBLE, BYTE_GENERATIVE, BYTE_MESSAGES, model_supports_vision
+
+    assert model_supports_vision(BYTE_MESSAGES, "claude-sonnet") is True
+    assert model_supports_vision(BYTE_GENERATIVE, "gemini-flash") is True
+    assert model_supports_vision(BYTE_COMPATIBLE, "gpt-4o-mini") is True
+    assert model_supports_vision(BYTE_COMPATIBLE, "tiny-text-only-7b") is False
+
+
+def test_request_body_attaches_vision_image() -> None:
+    from byte_api.native_adapters import BYTE_COMPATIBLE, _request_body
+
+    payload = {
+        "adapter_profile": BYTE_COMPATIBLE,
+        "model_ref": "gpt-4o",
+        "messages": [{"role": "user", "content": "What is in this image?"}],
+        "byte_vision_images": [{"b64": "QUJD", "media_type": "image/jpeg"}],
+    }
+    body = _request_body(payload)
+    content = body["messages"][-1]["content"]
+    assert isinstance(content, list)
+    assert any(part.get("type") == "image_url" for part in content)
+    assert any(part.get("type") == "text" for part in content)
+
+
+def test_request_body_skips_image_for_text_only_model() -> None:
+    from byte_api.native_adapters import BYTE_COMPATIBLE, _request_body
+
+    payload = {
+        "adapter_profile": BYTE_COMPATIBLE,
+        "model_ref": "tiny-text-only-7b",
+        "messages": [{"role": "user", "content": "Question."}],
+        "byte_vision_images": [{"b64": "QUJD", "media_type": "image/jpeg"}],
+    }
+    body = _request_body(payload)
+    assert isinstance(body["messages"][-1]["content"], str)
+
+
+def test_expand_request_carries_vision_image() -> None:
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            from PIL import Image
+
+            headers, auth = _signup(client)
+            buffer = io.BytesIO()
+            Image.new("RGB", (300, 300), "darkgreen").save(buffer, format="PNG")
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("photo.png", buffer.getvalue(), "image/png")},
+            ).json()
+            assert created["status"] == "ready"
+            org_id = auth["org"]["id"]
+
+            async def _expand() -> ChatRequest:
+                request = ChatRequest(
+                    model="byte-auto",
+                    messages=[ByteMessage(role="user", content="Describe this image.")],
+                    attachment_ids=[created["id"]],
+                )
+                async with SessionLocal() as session:
+                    return await expand_request_attachments(session, request, org_id)
+
+            expanded = asyncio.run(_expand())
+            images = expanded.metadata.get("byte_vision_images") or []
+            assert len(images) == 1
+            assert images[0]["b64"]
+            assert images[0]["media_type"]
+    finally:
+        get_settings.cache_clear()

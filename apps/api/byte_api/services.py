@@ -5913,6 +5913,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     request = await expand_request_attachments(session, request, selected_org_id)
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
+    optimizations["byte_vision_images"] = list((request.metadata or {}).get("byte_vision_images") or [])
     explicit_overrides: set[str] = set()
     overrides = getattr(request, "optimization_overrides", None)
     if overrides is not None:
@@ -8113,6 +8114,7 @@ async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], opti
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
     core_started = time.perf_counter()
     decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
+    payload["byte_vision_images"] = optimizations.get("byte_vision_images") or []
     optimizations["stage_timings_ms"] = {
         **dict(optimizations.get("stage_timings_ms") or {}),
         "planning_ms": int((time.perf_counter() - core_started) * 1000),
@@ -8333,6 +8335,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     try:
         prepare_started = time.perf_counter()
         decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
+        payload["byte_vision_images"] = optimizations.get("byte_vision_images") or []
         optimizations["stage_timings_ms"] = {
             **dict(optimizations.get("stage_timings_ms") or {}),
             "planning_ms": int((time.perf_counter() - prepare_started) * 1000),

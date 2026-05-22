@@ -1964,6 +1964,7 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
         "messages": direct_messages,
         "adapter_profile": normalize_adapter_profile(endpoint.adapter_profile),
         "stream": True,
+        "byte_vision_images": list((direct_chat.metadata or {}).get("byte_vision_images") or []),
     }
     started = datetime.now(timezone.utc)
     first_delta_at: datetime | None = None

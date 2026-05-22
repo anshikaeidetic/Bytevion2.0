@@ -7,6 +7,7 @@ the prompt; the question-conditioned distillation lands in Phase 1c.
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -22,6 +23,7 @@ from byte_attachments.engine import (
     canonical_from_dict,
     canonical_to_prompt,
     content_sha256,
+    downscale_image,
     extract,
 )
 from byte_attachments.optimizer import distill
@@ -150,6 +152,32 @@ def _inject_context(request: ChatRequest, context: str, extra_metadata: dict[str
     return request.model_copy(update=update)
 
 
+def _vision_dim(question: str) -> int:
+    length = len(question or "")
+    if length < 80:
+        return 640
+    if length > 400:
+        return 1024
+    return 768
+
+
+def _vision_images(documents: list[CanonicalDocument], *, question: str, full: bool) -> list[dict[str, str]]:
+    """Collect image bytes for visual attachments; the byte path downscales per question."""
+    images: list[dict[str, str]] = []
+    for document in documents:
+        if not document.image_b64 or not document.image_media_type:
+            continue
+        if full:
+            images.append({"b64": document.image_b64, "media_type": document.image_media_type})
+            continue
+        try:
+            resized, media_type = downscale_image(base64.b64decode(document.image_b64), _vision_dim(question))
+            images.append({"b64": base64.b64encode(resized).decode("ascii"), "media_type": media_type})
+        except Exception:
+            images.append({"b64": document.image_b64, "media_type": document.image_media_type})
+    return images
+
+
 async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
     """Byte path: distill each attachment against the question, then inject."""
     documents = await _load_documents(session, getattr(request, "attachment_ids", None), org_id)
@@ -171,11 +199,13 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             distilled_tokens += result.distilled_tokens
     if not blocks:
         return request
-    return _inject_context(
-        request,
-        "\n\n".join(blocks),
-        {"byte_attachments": {"count": len(blocks), "full_tokens": full_tokens, "distilled_tokens": distilled_tokens}},
-    )
+    extra_metadata: dict[str, Any] = {
+        "byte_attachments": {"count": len(blocks), "full_tokens": full_tokens, "distilled_tokens": distilled_tokens},
+    }
+    images = _vision_images(documents, question=question, full=False)
+    if images:
+        extra_metadata["byte_vision_images"] = images
+    return _inject_context(request, "\n\n".join(blocks), extra_metadata)
 
 
 async def expand_request_attachments_full(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
@@ -186,7 +216,9 @@ async def expand_request_attachments_full(session: AsyncSession, request: ChatRe
     blocks = [text for text in (canonical_to_prompt(document) for document in documents) if text]
     if not blocks:
         return request
-    return _inject_context(request, "\n\n".join(blocks), {})
+    images = _vision_images(documents, question="", full=True)
+    extra_metadata: dict[str, Any] = {"byte_vision_images": images} if images else {}
+    return _inject_context(request, "\n\n".join(blocks), extra_metadata)
 
 
 def register_attachment_routes(app: FastAPI) -> None:
