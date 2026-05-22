@@ -61,7 +61,7 @@ from .byte_utils import (
     usage_count,
 )
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
-from .byte_cascade import CascadePolicy, score_response_confidence
+from .byte_cascade import CascadePolicy, run_sufficiency_oracle, score_context_sufficiency, score_response_confidence
 from .byte_skeleton import SkeletonPolicy, estimated_output_tokens, generate_skeleton, generate_sections, assemble_response as assemble_skeleton
 from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens, response_cache_entry_reusable, same_model_savings_value
 from .config import get_settings
@@ -8111,6 +8111,103 @@ async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], opti
         optimizations["skeleton_state"] = "error"
         return None
 
+async def _speculative_attachment_cascade(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    alias: ByteAlias,
+    org_id: int,
+    optimizations: dict[str, Any],
+) -> tuple[str, dict[str, Any], ByteAlias] | None:
+    """Cheap-first speculative pass for extraction-over-attachment requests.
+
+    Runs the cheapest configured model on the dense-prefix context. If the
+    deterministic signal and the cheap-model oracle agree the answer is
+    sufficient, the answer is returned and the expensive call is skipped.
+    On any doubt, returns None and the request follows the existing path --
+    so a miss can never silently become the final answer.
+    """
+    if bool(request.stream):
+        return None
+    metadata = request.metadata or {}
+    bundle = metadata.get("byte_attachment_bundle") if isinstance(metadata, dict) else None
+    if not isinstance(bundle, dict) or not str(bundle.get("doc_digest") or "").strip():
+        return None
+    interaction = metadata.get("byte_interaction") if isinstance(metadata, dict) else None
+    if not isinstance(interaction, dict) or str(interaction.get("kind") or "") != "extraction":
+        return None
+    if str(optimizations.get("preset") or "balanced") == "reliability_first":
+        return None
+    try:
+        pair = await auto_pair_status(session, org_id)
+    except Exception:
+        return None
+    if not pair.get("ready"):
+        return None
+    eff = pair.get("efficiency_alias")
+    if eff is None or eff.alias == alias.alias:
+        return None
+    endpoint = await session.get(ByteEndpoint, int(eff.endpoint_id))
+    if endpoint is None:
+        return None
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    timeout = get_settings().request_timeout_seconds
+    started = time.perf_counter()
+    try:
+        result = await native_complete(_direct_payload_for_alias(request, eff, endpoint), timeout)
+    except Exception:
+        optimizations["spec_cascade_state"] = "pass_a_error"
+        return None
+    pass_a_ms = int((time.perf_counter() - started) * 1000)
+    question = request_prompt(request)
+    confidence, signals = score_context_sufficiency(
+        question, result.content, intent_class=intent_class, finish_reason=str(result.finish_reason or ""),
+    )
+    optimizations["spec_cascade_signals"] = {key: round(value, 4) for key, value in signals.items()}
+    optimizations["spec_cascade_pass_a_ms"] = pass_a_ms
+    optimizations["spec_cascade_efficiency_alias"] = eff.alias
+    if confidence < 0.40 or signals.get("abstention", 1.0) == 0.0:
+        optimizations["spec_cascade_state"] = "rejected_signal"
+        return None
+    if confidence >= 0.80:
+        telemetry = dict(result.usage)
+        telemetry["finish_reason"] = str(result.finish_reason or "")
+        optimizations["spec_cascade_state"] = "accepted_signal"
+        optimizations["routing_status"] = "spec_cascade"
+        optimizations["decision_reason"] = "speculative pass accepted on free signal"
+        return result.content, telemetry, eff
+
+    async def _ask(oracle_prompt: str) -> str:
+        oracle_request = ChatRequest(
+            model=request.model,
+            messages=[ByteMessage(role="user", content=oracle_prompt)],
+        )
+        oracle_result = await native_complete(_direct_payload_for_alias(oracle_request, eff, endpoint), timeout)
+        return oracle_result.content
+
+    try:
+        verdict = await run_sufficiency_oracle(
+            ask_fn=_ask,
+            question=question,
+            minimal_answer=result.content,
+            doc_digest=str(bundle.get("doc_digest") or ""),
+            intent_class=intent_class,
+        )
+    except Exception:
+        optimizations["spec_cascade_state"] = "oracle_error"
+        return None
+    optimizations["spec_cascade_oracle"] = verdict.as_dict()
+    if verdict.verdict == "sufficient":
+        telemetry = dict(result.usage)
+        telemetry["finish_reason"] = str(result.finish_reason or "")
+        optimizations["spec_cascade_state"] = "accepted_oracle"
+        optimizations["routing_status"] = "spec_cascade"
+        optimizations["decision_reason"] = "speculative pass accepted by oracle"
+        return result.content, telemetry, eff
+    optimizations["spec_cascade_state"] = "rejected_oracle"
+    return None
+
+
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
     core_started = time.perf_counter()
     decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
@@ -8168,19 +8265,23 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                 optimizations["triad_mode"] = "section_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified section reuse")
         else:
-            cascade_hit = await _cascade_probe(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
-            if cascade_hit is not None:
-                content, telemetry, selected_alias = cascade_hit
+            spec_hit = await _speculative_attachment_cascade(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations)
+            if spec_hit is not None:
+                content, telemetry, selected_alias = spec_hit
             else:
-                skeleton_hit = await _skeleton_generate(request, payload, optimizations, get_settings().request_timeout_seconds)
-                if skeleton_hit is not None:
-                    content, telemetry = skeleton_hit
+                cascade_hit = await _cascade_probe(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
+                if cascade_hit is not None:
+                    content, telemetry, selected_alias = cascade_hit
                 else:
-                    provider_started = time.perf_counter()
-                    content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
-                        session, payload=payload, original_alias=alias, org_id=int(org_id or alias.org_id), request=request, surface=surface, optimizations=optimizations, fallback_enabled=bool(optimizations.get("provider_fallback", True)),
-                    )
-                    optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
+                    skeleton_hit = await _skeleton_generate(request, payload, optimizations, get_settings().request_timeout_seconds)
+                    if skeleton_hit is not None:
+                        content, telemetry = skeleton_hit
+                    else:
+                        provider_started = time.perf_counter()
+                        content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
+                            session, payload=payload, original_alias=alias, org_id=int(org_id or alias.org_id), request=request, surface=surface, optimizations=optimizations, fallback_enabled=bool(optimizations.get("provider_fallback", True)),
+                        )
+                        optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
             content = _repair_not_retry_content(request, content, telemetry, optimizations)
             if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and content.strip():
                 try:

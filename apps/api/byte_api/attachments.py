@@ -233,6 +233,18 @@ async def _store_attachment(
     return record
 
 
+def attachment_context_bundle(documents: list[CanonicalDocument], question: str) -> dict[str, Any]:
+    """A small, serializable handle on the loaded attachments -- carried on
+    request metadata so a later cascade can verify with a digest of every
+    document without re-decrypting the DB rows."""
+    digests = [digest for digest in (dense_to_prompt(document) for document in documents) if digest]
+    return {
+        "question": question,
+        "doc_digest": "\n\n".join(digests).strip(),
+        "kinds": [document.file_kind for document in documents],
+    }
+
+
 async def _load_documents(session: AsyncSession, attachment_ids: list[str] | None, org_id: int) -> list[CanonicalDocument]:
     ids = list(dict.fromkeys(attachment_ids or []))[:MAX_REQUEST_ATTACHMENTS]
     if not ids:
@@ -358,6 +370,7 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
         "anchor_strength": round(interaction.anchor_strength, 4),
         "doc_structure_score": round(interaction.doc_structure_score, 4),
     }
+    extra_metadata["byte_attachment_bundle"] = attachment_context_bundle(documents, question)
     if prefix_hashes:
         extra_metadata["byte_dense_prefix_hash"] = content_sha256("".join(prefix_hashes).encode("utf-8"))
     images = _vision_images(documents, question=question, full=False)
