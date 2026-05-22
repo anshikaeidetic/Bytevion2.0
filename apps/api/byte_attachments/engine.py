@@ -14,10 +14,11 @@ import hashlib
 import io
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 EXTRACTOR_VERSION = "1"
+DENSE_VERSION = "1"
 MAX_SECTION_TOKENS = 600
 IMAGE_CANONICAL_DIM = 1024
 MAX_KEYFRAMES = 8
@@ -115,6 +116,46 @@ class DocumentSection:
 
 
 @dataclass
+class SectionDigest:
+    """L1: a compact, question-independent digest of one section."""
+
+    section_id: str
+    title: str
+    gist: str
+    entities: list[str] = field(default_factory=list)
+    numbers: list[str] = field(default_factory=list)
+    key_claims: list[str] = field(default_factory=list)
+    token_estimate: int = 0
+
+
+@dataclass
+class SectionFacts:
+    """L2: structured facts for a table or record-set section."""
+
+    section_id: str
+    kind: str
+    columns: list[str] = field(default_factory=list)
+    row_count: int = 0
+    aggregates: list[str] = field(default_factory=list)
+    sample_rows: list[str] = field(default_factory=list)
+    token_estimate: int = 0
+
+
+@dataclass
+class DenseRepresentation:
+    """The dense, multi-resolution view of a document: a whole-document gist
+    (L0), per-section digests (L1), and table facts (L2). The raw sections
+    (L3) stay on CanonicalDocument -- the dense levels are purely additive."""
+
+    version: str
+    doc_gist: str = ""
+    section_digests: list[SectionDigest] = field(default_factory=list)
+    section_facts: list[SectionFacts] = field(default_factory=list)
+    dense_token_estimate: int = 0
+    method: str = "extractive"
+
+
+@dataclass
 class CanonicalDocument:
     file_kind: str
     filename: str
@@ -125,6 +166,7 @@ class CanonicalDocument:
     extractor: str = ""
     image_b64: str = ""
     image_media_type: str = ""
+    dense: DenseRepresentation | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +178,7 @@ class CanonicalDocument:
             "extractor": self.extractor,
             "image_b64": self.image_b64,
             "image_media_type": self.image_media_type,
+            "dense": asdict(self.dense) if self.dense is not None else None,
             "sections": [
                 {
                     "section_id": s.section_id,
@@ -148,6 +191,45 @@ class CanonicalDocument:
                 for s in self.sections
             ],
         }
+
+
+def _dense_from_dict(data: Any) -> DenseRepresentation | None:
+    if not isinstance(data, dict):
+        return None
+    digests = [
+        SectionDigest(
+            section_id=str(d.get("section_id") or ""),
+            title=str(d.get("title") or ""),
+            gist=str(d.get("gist") or ""),
+            entities=[str(x) for x in (d.get("entities") or [])],
+            numbers=[str(x) for x in (d.get("numbers") or [])],
+            key_claims=[str(x) for x in (d.get("key_claims") or [])],
+            token_estimate=int(d.get("token_estimate") or 0),
+        )
+        for d in (data.get("section_digests") or [])
+        if isinstance(d, dict)
+    ]
+    facts = [
+        SectionFacts(
+            section_id=str(f.get("section_id") or ""),
+            kind=str(f.get("kind") or ""),
+            columns=[str(x) for x in (f.get("columns") or [])],
+            row_count=int(f.get("row_count") or 0),
+            aggregates=[str(x) for x in (f.get("aggregates") or [])],
+            sample_rows=[str(x) for x in (f.get("sample_rows") or [])],
+            token_estimate=int(f.get("token_estimate") or 0),
+        )
+        for f in (data.get("section_facts") or [])
+        if isinstance(f, dict)
+    ]
+    return DenseRepresentation(
+        version=str(data.get("version") or ""),
+        doc_gist=str(data.get("doc_gist") or ""),
+        section_digests=digests,
+        section_facts=facts,
+        dense_token_estimate=int(data.get("dense_token_estimate") or 0),
+        method=str(data.get("method") or "extractive"),
+    )
 
 
 def canonical_from_dict(data: dict[str, Any]) -> CanonicalDocument:
@@ -173,6 +255,7 @@ def canonical_from_dict(data: dict[str, Any]) -> CanonicalDocument:
         extractor=str(data.get("extractor") or ""),
         image_b64=str(data.get("image_b64") or ""),
         image_media_type=str(data.get("image_media_type") or ""),
+        dense=_dense_from_dict(data.get("dense")),
     )
 
 
@@ -629,6 +712,48 @@ def canonical_to_prompt(doc: CanonicalDocument) -> str:
     for section in doc.sections:
         heading = section.title.strip() or section.kind
         parts.append(f"\n### {heading}\n{section.text.strip()}")
+    return "\n".join(parts).strip()
+
+
+def dense_to_prompt(doc: CanonicalDocument) -> str:
+    """Serialize the dense representation -- a stable, question-independent,
+    provider-cacheable summary of the document. Empty when not yet built."""
+    dense = doc.dense
+    if dense is None or dense.version != DENSE_VERSION:
+        return ""
+    facts_by_id = {facts.section_id: facts for facts in dense.section_facts}
+    parts = [f"[Attached file: {doc.filename} ({doc.file_kind}) - summary]"]
+    if dense.doc_gist:
+        parts.append(dense.doc_gist)
+    for digest in dense.section_digests:
+        block = [f"\n### {digest.title.strip() or 'Section'} [ref: {digest.section_id}]"]
+        if digest.gist:
+            block.append(digest.gist)
+        block.extend(f"- {claim}" for claim in digest.key_claims)
+        if digest.entities:
+            block.append(f"Entities: {', '.join(digest.entities)}")
+        if digest.numbers:
+            block.append(f"Figures: {', '.join(digest.numbers)}")
+        facts = facts_by_id.get(digest.section_id)
+        if facts is not None:
+            if facts.columns:
+                block.append(f"Columns ({facts.row_count} rows): {', '.join(facts.columns)}")
+            block.extend(facts.aggregates)
+            if facts.sample_rows:
+                block.append("Sample rows:")
+                block.extend(facts.sample_rows)
+        parts.append("\n".join(block))
+    return "\n".join(parts).strip()
+
+
+def section_text_to_prompt(doc: CanonicalDocument, section_ids: list[str]) -> str:
+    """Render specific raw sections verbatim -- the L3 escalation text."""
+    wanted = set(section_ids)
+    parts: list[str] = []
+    for section in doc.sections:
+        if section.section_id in wanted:
+            heading = section.title.strip() or section.kind
+            parts.append(f"\n### {heading}\n{section.text.strip()}")
     return "\n".join(parts).strip()
 
 
