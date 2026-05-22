@@ -32,6 +32,7 @@ from byte_attachments.engine import (
     extract,
     transcribe_media,
 )
+from byte_attachments.interaction import classify_interaction
 from byte_attachments.optimizer import distill, plan_dense
 
 from .auth import CurrentUser, require_user
@@ -350,6 +351,12 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             "distilled_tokens": distilled_tokens,
             "levels": levels,
         },
+    }
+    interaction = classify_interaction(question, documents)
+    extra_metadata["byte_interaction"] = {
+        "kind": interaction.kind,
+        "anchor_strength": round(interaction.anchor_strength, 4),
+        "doc_structure_score": round(interaction.doc_structure_score, 4),
     }
     if prefix_hashes:
         extra_metadata["byte_dense_prefix_hash"] = content_sha256("".join(prefix_hashes).encode("utf-8"))

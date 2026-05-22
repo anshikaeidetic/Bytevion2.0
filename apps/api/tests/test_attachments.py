@@ -827,3 +827,43 @@ def test_distill_tiers_get_progressively_larger() -> None:
     }
     assert sizes["T0_minimal"] <= sizes["T1_selected"] <= sizes["T2_broad"] <= sizes["T3_full"]
     assert sizes["T0_minimal"] < sizes["T3_full"]
+
+
+def test_classify_interaction_labels_extraction() -> None:
+    from byte_attachments.interaction import classify_interaction
+
+    table = DocumentSection(
+        section_id="s0",
+        kind="table",
+        title="Sales",
+        text="region,units\nnorth,10\nsouth,20",
+        token_estimate=20,
+        meta={"columns": ["region", "units"], "row_count": 2},
+    )
+    doc = CanonicalDocument(
+        file_kind="table", filename="sales.csv", status="ready", sections=[table], token_estimate=20, extractor="table@1"
+    )
+    assert classify_interaction("What is the units value for north?", [doc]).kind == "extraction"
+
+
+def test_classify_interaction_labels_synthesis() -> None:
+    from byte_attachments.interaction import classify_interaction
+
+    sections = [
+        DocumentSection(section_id=f"s{i}", kind="section", title=f"Topic {i}", text=f"content about topic {i} here", token_estimate=10)
+        for i in range(8)
+    ]
+    doc = CanonicalDocument(
+        file_kind="text", filename="notes.txt", status="ready", sections=sections, token_estimate=80, extractor="text@1"
+    )
+    assert classify_interaction("Summarize the overall implications across all topics.", [doc]).kind == "synthesis"
+
+
+def test_classify_interaction_labels_transformation() -> None:
+    from byte_attachments.interaction import classify_interaction
+
+    table = DocumentSection(section_id="s0", kind="table", title="Data", text="a,b\n1,2", token_estimate=10)
+    doc = CanonicalDocument(
+        file_kind="table", filename="data.csv", status="ready", sections=[table], token_estimate=10, extractor="table@1"
+    )
+    assert classify_interaction("Convert this table to JSON.", [doc]).kind == "transformation"
