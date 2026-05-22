@@ -67,12 +67,26 @@ async def _store_attachment(
             )
         )
     ).scalar_one_or_none()
-    if existing is not None:
+    if existing is not None and existing.status == "ready" and existing.extractor_version == EXTRACTOR_VERSION:
         existing.reuse_count += 1
         existing.last_used_at = datetime.now(timezone.utc)
         await session.commit()
         return existing
     document = extract(filename, data, mime_type)
+    canonical_cipher = encrypt_text(json.dumps(document.to_dict())) if document.status == "ready" else ""
+    if existing is not None:
+        existing.filename = filename[:260]
+        existing.mime_type = mime_type[:160]
+        existing.file_kind = document.file_kind
+        existing.status = document.status
+        existing.error_code = document.error_code
+        existing.canonical_cipher = canonical_cipher
+        existing.token_estimate = document.token_estimate
+        existing.section_count = len(document.sections)
+        existing.extractor_version = EXTRACTOR_VERSION
+        existing.last_used_at = datetime.now(timezone.utc)
+        await session.commit()
+        return existing
     record = ByteAttachment(
         id=str(uuid4()),
         org_id=org_id,
@@ -84,7 +98,7 @@ async def _store_attachment(
         content_sha256=digest,
         status=document.status,
         error_code=document.error_code,
-        canonical_cipher=encrypt_text(json.dumps(document.to_dict())) if document.status == "ready" else "",
+        canonical_cipher=canonical_cipher,
         token_estimate=document.token_estimate,
         section_count=len(document.sections),
         extractor_version=EXTRACTOR_VERSION,

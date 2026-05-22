@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import zipfile
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -66,7 +68,7 @@ def test_extract_csv_records_columns_and_rows() -> None:
 
 
 def test_extract_pending_kind_is_unsupported() -> None:
-    doc = extract("scan.pdf", b"%PDF-1.4 placeholder bytes")
+    doc = extract("photo.png", b"\x89PNG placeholder bytes")
     assert doc.status == "unsupported"
     assert doc.error_code == "BYTE_ATTACHMENT_KIND_PENDING"
 
@@ -150,3 +152,91 @@ def test_expand_request_injects_attachment_content() -> None:
             assert "When is the launch?" in user_text
     finally:
         get_settings.cache_clear()
+
+
+def test_extract_docx_reads_headings_and_tables() -> None:
+    import docx
+
+    document = docx.Document()
+    document.add_heading("Project Scope", level=1)
+    document.add_paragraph("The deliverable must support every file kind.")
+    document.add_heading("Budget", level=1)
+    document.add_paragraph("The budget is fixed for the quarter.")
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Item"
+    table.cell(0, 1).text = "Cost"
+    table.cell(1, 0).text = "Licenses"
+    table.cell(1, 1).text = "1200"
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    doc = extract("scope.docx", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.file_kind == "document"
+    titles = [section.title for section in doc.sections]
+    assert "Project Scope" in titles
+    assert "Budget" in titles
+    assert any(section.kind == "table" for section in doc.sections)
+
+
+def test_extract_pptx_reads_slides() -> None:
+    from pptx import Presentation
+
+    presentation = Presentation()
+    layout = presentation.slide_layouts[5]
+    for caption in ("Roadmap overview", "Launch milestones"):
+        slide = presentation.slides.add_slide(layout)
+        slide.shapes.title.text = caption
+    buffer = io.BytesIO()
+    presentation.save(buffer)
+
+    doc = extract("deck.pptx", buffer.getvalue())
+    assert doc.status == "ready"
+    assert len(doc.sections) == 2
+    assert "Roadmap overview" in doc.sections[0].text
+
+
+def test_extract_xlsx_reads_sheets_with_meta() -> None:
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Scores"
+    sheet.append(["name", "score"])
+    sheet.append(["Ada", 9])
+    sheet.append(["Grace", 8])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    doc = extract("scores.xlsx", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.file_kind == "spreadsheet"
+    section = doc.sections[0]
+    assert section.title == "Scores"
+    assert section.meta["columns"] == ["name", "score"]
+    assert section.meta["row_count"] == 2
+
+
+def test_extract_zip_recurses_into_members() -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("notes.txt", "Release notes for the widget.")
+        archive.writestr("guide.md", "# Guide\n\nInstall steps here.")
+    doc = extract("bundle.zip", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.file_kind == "archive"
+    joined = " ".join(section.title for section in doc.sections)
+    assert "notes.txt" in joined
+    assert "guide.md" in joined
+
+
+def test_extract_bad_pdf_fails_gracefully() -> None:
+    doc = extract("broken.pdf", b"not a pdf at all")
+    assert doc.status == "failed"
+    assert doc.error_code == "BYTE_ATTACHMENT_EXTRACT_FAILED"
+
+
+def test_extract_legacy_office_format_is_unsupported() -> None:
+    doc = extract("legacy.doc", b"old binary word document bytes")
+    assert doc.status == "unsupported"
+    assert doc.error_code == "BYTE_ATTACHMENT_FORMAT_UNSUPPORTED"

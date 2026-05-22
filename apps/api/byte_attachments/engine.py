@@ -18,11 +18,11 @@ from typing import Any
 
 EXTRACTOR_VERSION = "1"
 MAX_SECTION_TOKENS = 600
+MAX_ARCHIVE_FILES = 50
+MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 
-# Kinds Phase 1a extracts without third-party dependencies.
-TEXT_KINDS: frozenset[str] = frozenset({"text", "markdown", "code", "markup", "data", "table", "notebook"})
 # Kinds a later phase will extract -- recognized now, readable soon.
-PENDING_KINDS: frozenset[str] = frozenset({"document", "spreadsheet", "image", "audio", "video", "archive"})
+PENDING_KINDS: frozenset[str] = frozenset({"image", "audio", "video"})
 
 _MARKDOWN_EXT = {"md", "markdown", "mdx"}
 _NOTEBOOK_EXT = {"ipynb"}
@@ -301,25 +301,141 @@ def _extract_notebook(data: bytes) -> list[DocumentSection]:
     return sections
 
 
+def _unsupported(file_kind: str, filename: str, error_code: str) -> CanonicalDocument:
+    return CanonicalDocument(
+        file_kind=file_kind,
+        filename=filename,
+        status="unsupported",
+        error_code=error_code,
+        extractor=f"none@{EXTRACTOR_VERSION}",
+    )
+
+
+def _extract_pdf(data: bytes) -> list[DocumentSection]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    sections: list[DocumentSection] = []
+    for index, page in enumerate(reader.pages):
+        text = (page.extract_text() or "").strip()
+        if text:
+            sections.append(_section(len(sections), "page", f"Page {index + 1}", text))
+    return sections
+
+
+def _extract_docx(data: bytes) -> list[DocumentSection]:
+    import docx
+
+    document = docx.Document(io.BytesIO(data))
+    sections: list[DocumentSection] = []
+    title = "Overview"
+    body: list[str] = []
+
+    def flush() -> None:
+        text = "\n".join(body).strip()
+        if text:
+            sections.append(_section(len(sections), "section", title, text))
+
+    for paragraph in document.paragraphs:
+        text = paragraph.text.strip()
+        if not text:
+            continue
+        style = (paragraph.style.name or "").lower() if paragraph.style is not None else ""
+        if style.startswith("heading") or style == "title":
+            flush()
+            title = text
+            body = []
+        else:
+            body.append(text)
+    flush()
+    for index, table in enumerate(document.tables):
+        rows = [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
+        text = "\n".join(line for line in rows if line.strip())
+        if text:
+            sections.append(_section(len(sections), "table", f"Table {index + 1}", text))
+    return sections
+
+
+def _extract_pptx(data: bytes) -> list[DocumentSection]:
+    from pptx import Presentation
+
+    presentation = Presentation(io.BytesIO(data))
+    sections: list[DocumentSection] = []
+    for index, slide in enumerate(presentation.slides):
+        parts: list[str] = []
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False):
+                text = shape.text_frame.text.strip()
+                if text:
+                    parts.append(text)
+        body = "\n".join(parts).strip()
+        if body:
+            sections.append(_section(len(sections), "slide", f"Slide {index + 1}", body))
+    return sections
+
+
+def _extract_xlsx(data: bytes) -> list[DocumentSection]:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    sections: list[DocumentSection] = []
+    try:
+        for sheet in workbook.worksheets:
+            rows: list[str] = []
+            for row in sheet.iter_rows(values_only=True):
+                cells = ["" if value is None else str(value) for value in row]
+                if any(cell.strip() for cell in cells):
+                    rows.append(",".join(cells))
+            if not rows:
+                continue
+            header = [cell.strip() for cell in rows[0].split(",")]
+            sections.append(
+                _section(
+                    len(sections),
+                    "table",
+                    sheet.title or f"Sheet {len(sections) + 1}",
+                    "\n".join(rows),
+                    {"columns": header, "row_count": max(0, len(rows) - 1)},
+                )
+            )
+    finally:
+        workbook.close()
+    return sections
+
+
+def _extract_archive(filename: str, data: bytes) -> list[DocumentSection]:
+    import zipfile
+
+    buffer = io.BytesIO(data)
+    if not zipfile.is_zipfile(buffer):
+        return []
+    sections: list[DocumentSection] = []
+    consumed = 0
+    with zipfile.ZipFile(buffer) as archive:
+        members = [name for name in archive.namelist() if not name.endswith("/")]
+        for name in members[:MAX_ARCHIVE_FILES]:
+            if detect_file_kind(name) in {"archive", "image", "audio", "video", "binary"}:
+                continue
+            try:
+                inner = archive.read(name)
+            except Exception:
+                continue
+            consumed += len(inner)
+            if consumed > MAX_ARCHIVE_BYTES:
+                break
+            for section in extract(name, inner).sections:
+                sections.append(
+                    _section(len(sections), section.kind, f"{name} - {section.title}", section.text, section.meta)
+                )
+    return sections
+
+
 def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocument:
     """Detect the file type and produce a faithful canonical document model."""
     file_kind = detect_file_kind(filename, mime_type)
     if file_kind in PENDING_KINDS:
-        return CanonicalDocument(
-            file_kind=file_kind,
-            filename=filename,
-            status="unsupported",
-            error_code="BYTE_ATTACHMENT_KIND_PENDING",
-            extractor=f"none@{EXTRACTOR_VERSION}",
-        )
-    if file_kind not in TEXT_KINDS:
-        return CanonicalDocument(
-            file_kind=file_kind,
-            filename=filename,
-            status="unsupported",
-            error_code="BYTE_ATTACHMENT_KIND_UNSUPPORTED",
-            extractor=f"none@{EXTRACTOR_VERSION}",
-        )
+        return _unsupported(file_kind, filename, "BYTE_ATTACHMENT_KIND_PENDING")
+    extension = file_extension(filename)
     try:
         if file_kind == "markdown":
             sections = _extract_markdown(data)
@@ -330,11 +446,23 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
         elif file_kind == "data":
             sections = _extract_data(data)
         elif file_kind == "table":
-            sections = _extract_table(data, tab=file_extension(filename) == "tsv")
+            sections = _extract_table(data, tab=extension == "tsv")
         elif file_kind == "notebook":
             sections = _extract_notebook(data)
-        else:
+        elif file_kind == "text":
             sections = _extract_blocks(data, "paragraph", "Part")
+        elif file_kind == "document" and extension == "pdf":
+            sections = _extract_pdf(data)
+        elif file_kind == "document" and extension == "docx":
+            sections = _extract_docx(data)
+        elif file_kind == "document" and extension == "pptx":
+            sections = _extract_pptx(data)
+        elif file_kind == "spreadsheet" and extension == "xlsx":
+            sections = _extract_xlsx(data)
+        elif file_kind == "archive":
+            sections = _extract_archive(filename, data)
+        else:
+            return _unsupported(file_kind, filename, "BYTE_ATTACHMENT_FORMAT_UNSUPPORTED")
     except Exception:
         return CanonicalDocument(
             file_kind=file_kind,
@@ -343,7 +471,7 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
             error_code="BYTE_ATTACHMENT_EXTRACT_FAILED",
             extractor=f"{file_kind}@{EXTRACTOR_VERSION}",
         )
-    token_estimate = sum(s.token_estimate for s in sections)
+    token_estimate = sum(section.token_estimate for section in sections)
     return CanonicalDocument(
         file_kind=file_kind,
         filename=filename,
