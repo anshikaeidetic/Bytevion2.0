@@ -1,0 +1,195 @@
+"""File attachment endpoints and chat-time expansion.
+
+Uploads are content-addressed: the same bytes are extracted once and
+reused across requests. Phase 1a injects the full canonical content into
+the prompt; the question-conditioned distillation lands in Phase 1c.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, HTTPException, UploadFile
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from byte_attachments.engine import (
+    EXTRACTOR_VERSION,
+    canonical_from_dict,
+    canonical_to_prompt,
+    content_sha256,
+    extract,
+)
+
+from .auth import CurrentUser, require_user
+from .crypto import decrypt_text, encrypt_text
+from .db import get_session
+from .models import ByteAttachment
+from .schemas import AttachmentOut, ByteMessage, ChatRequest
+
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_REQUEST_ATTACHMENTS = 12
+
+
+def _attachment_out(record: ByteAttachment) -> AttachmentOut:
+    return AttachmentOut(
+        id=record.id,
+        filename=record.filename,
+        mime_type=record.mime_type,
+        file_kind=record.file_kind,
+        size_bytes=record.size_bytes,
+        status=record.status,
+        error_code=record.error_code,
+        token_estimate=record.token_estimate,
+        section_count=record.section_count,
+        created_at=record.created_at.isoformat() if record.created_at else None,
+    )
+
+
+async def _store_attachment(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    user_id: str,
+    filename: str,
+    mime_type: str,
+    data: bytes,
+) -> ByteAttachment:
+    """Store an upload, reusing the extraction if the same bytes already exist."""
+    digest = content_sha256(data)
+    existing = (
+        await session.execute(
+            select(ByteAttachment).where(
+                ByteAttachment.org_id == org_id,
+                ByteAttachment.content_sha256 == digest,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.reuse_count += 1
+        existing.last_used_at = datetime.now(timezone.utc)
+        await session.commit()
+        return existing
+    document = extract(filename, data, mime_type)
+    record = ByteAttachment(
+        id=str(uuid4()),
+        org_id=org_id,
+        user_id=user_id,
+        filename=filename[:260],
+        mime_type=mime_type[:160],
+        file_kind=document.file_kind,
+        size_bytes=len(data),
+        content_sha256=digest,
+        status=document.status,
+        error_code=document.error_code,
+        canonical_cipher=encrypt_text(json.dumps(document.to_dict())) if document.status == "ready" else "",
+        token_estimate=document.token_estimate,
+        section_count=len(document.sections),
+        extractor_version=EXTRACTOR_VERSION,
+    )
+    session.add(record)
+    await session.commit()
+    return record
+
+
+async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
+    """Inject the canonical content of referenced attachments into the prompt."""
+    ids = list(dict.fromkeys(getattr(request, "attachment_ids", None) or []))[:MAX_REQUEST_ATTACHMENTS]
+    if not ids:
+        return request
+    rows = (
+        await session.execute(
+            select(ByteAttachment).where(
+                ByteAttachment.org_id == org_id,
+                ByteAttachment.id.in_(ids),
+            )
+        )
+    ).scalars().all()
+    by_id = {row.id: row for row in rows}
+    blocks: list[str] = []
+    for attachment_id in ids:
+        record = by_id.get(attachment_id)
+        if record is None or record.status != "ready" or not record.canonical_cipher:
+            continue
+        try:
+            document = canonical_from_dict(json.loads(decrypt_text(record.canonical_cipher)))
+        except (ValueError, json.JSONDecodeError):
+            continue
+        rendered = canonical_to_prompt(document)
+        if rendered:
+            blocks.append(rendered)
+    if not blocks:
+        return request
+    context = "\n\n".join(blocks)
+    messages = [ByteMessage(role=message.role, content=message.content) for message in request.messages]
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].role == "user":
+            messages[index] = ByteMessage(role="user", content=f"{context}\n\n{messages[index].content}")
+            break
+    else:
+        messages.append(ByteMessage(role="user", content=context))
+    return request.model_copy(update={"messages": messages})
+
+
+def register_attachment_routes(app: FastAPI) -> None:
+    @app.post("/api/v1/attachments", response_model=AttachmentOut)
+    async def upload_attachment(
+        file: UploadFile,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> AttachmentOut:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="BYTE_ATTACHMENT_EMPTY")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise HTTPException(status_code=413, detail="BYTE_ATTACHMENT_TOO_LARGE")
+        record = await _store_attachment(
+            session,
+            org_id=current.org_id,
+            user_id=str(current.id),
+            filename=file.filename or "file",
+            mime_type=file.content_type or "",
+            data=data,
+        )
+        return _attachment_out(record)
+
+    @app.get("/api/v1/attachments")
+    async def list_attachments(
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, list[AttachmentOut]]:
+        rows = (
+            await session.execute(
+                select(ByteAttachment)
+                .where(ByteAttachment.org_id == current.org_id)
+                .order_by(ByteAttachment.created_at.desc())
+                .limit(100)
+            )
+        ).scalars().all()
+        return {"attachments": [_attachment_out(row) for row in rows]}
+
+    @app.get("/api/v1/attachments/{attachment_id}", response_model=AttachmentOut)
+    async def get_attachment(
+        attachment_id: str,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> AttachmentOut:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None or record.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+        return _attachment_out(record)
+
+    @app.delete("/api/v1/attachments/{attachment_id}")
+    async def delete_attachment(
+        attachment_id: str,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, str]:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None or record.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+        await session.delete(record)
+        await session.commit()
+        return {"status": "deleted", "id": attachment_id}

@@ -17,6 +17,7 @@ from .models import ByteAlias, ByteCalibrationRun, ByteClientKey, ByteCompressor
 from .auth import CurrentUser, optional_user, require_user_or_dev
 from byte_api.byte_utils import native_kv_tier
 from .product import register_product_routes
+from .attachments import register_attachment_routes
 from .schemas import (
     AliasCreate,
     AliasOut,
@@ -1037,6 +1038,7 @@ def create_app() -> FastAPI:
         return await metrics_summary(session, org_id=getattr(current, "org_id", None))
 
     register_product_routes(app)
+    register_attachment_routes(app)
     return app
 
 

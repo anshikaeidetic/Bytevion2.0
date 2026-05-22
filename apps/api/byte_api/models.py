@@ -1043,3 +1043,26 @@ class ByteTriadLedger(Base):
     actual_tokens_saved: Mapped[int] = mapped_column(Integer, default=0)
     evidence_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteAttachment(Base):
+    __tablename__ = "byte_attachments"
+    __table_args__ = (UniqueConstraint("org_id", "content_sha256", name="uq_byte_attachment_content"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    filename: Mapped[str] = mapped_column(String(260), default="")
+    mime_type: Mapped[str] = mapped_column(String(160), default="")
+    file_kind: Mapped[str] = mapped_column(String(40), default="binary")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    content_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(40), default="ready")
+    error_code: Mapped[str] = mapped_column(String(80), default="")
+    canonical_cipher: Mapped[str] = mapped_column(Text, default="")
+    token_estimate: Mapped[int] = mapped_column(Integer, default=0)
+    section_count: Mapped[int] = mapped_column(Integer, default=0)
+    extractor_version: Mapped[str] = mapped_column(String(20), default="1")
+    reuse_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

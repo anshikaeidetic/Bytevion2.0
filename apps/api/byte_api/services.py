@@ -5908,6 +5908,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     requested_model = request.model
     selected_model = requested_model
     selected_org_id = int(org_id or (await ensure_org(session)).id)
+    from .attachments import expand_request_attachments
+
+    request = await expand_request_attachments(session, request, selected_org_id)
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
     explicit_overrides: set[str] = set()

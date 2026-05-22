@@ -184,6 +184,19 @@ class OptimizationOverrides(BaseModel):
     output_contract_compiler: bool | None = None
 
 
+class AttachmentOut(BaseModel):
+    id: str
+    filename: str
+    mime_type: str
+    file_kind: str
+    size_bytes: int
+    status: str
+    error_code: str
+    token_estimate: int
+    section_count: int
+    created_at: str | None = None
+
+
 class ChatRequest(BaseModel):
     model: str
     messages: list[ByteMessage]
@@ -197,6 +210,7 @@ class ChatRequest(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     optimization_overrides: OptimizationOverrides | None = None
+    attachment_ids: list[str] = Field(default_factory=list)
 
 
 class ChatCompleteOut(BaseModel):
