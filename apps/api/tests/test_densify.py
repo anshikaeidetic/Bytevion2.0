@@ -126,3 +126,31 @@ def test_section_text_to_prompt_renders_only_requested_sections() -> None:
     rendered = section_text_to_prompt(doc, ["s0", "s2"])
     assert "Topic 0" in rendered and "Topic 2" in rendered
     assert "Topic 1" not in rendered
+
+
+def test_plan_dense_prefix_is_question_independent() -> None:
+    from byte_attachments.optimizer import plan_dense
+
+    doc = _large_doc()
+    doc.dense = densify(doc)
+    first = plan_dense(doc, "What does topic 0 measure?")
+    second = plan_dense(doc, "Summarize topic 3 for me.")
+    assert first.dense_prefix and first.dense_prefix == second.dense_prefix
+
+
+def test_plan_dense_without_dense_falls_back() -> None:
+    from byte_attachments.optimizer import plan_dense
+
+    plan = plan_dense(_large_doc(), "anything at all")
+    assert plan.dense_prefix == ""
+    assert plan.level_used == "none"
+
+
+def test_plan_dense_escalates_an_anchored_question() -> None:
+    from byte_attachments.optimizer import plan_dense
+
+    doc = _large_doc()
+    doc.dense = densify(doc)
+    plan = plan_dense(doc, "Explain rollout metric 40 in measured detail.")
+    assert plan.escalated_section_ids
+    assert plan.escalation_text

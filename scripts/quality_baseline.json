@@ -12,7 +12,7 @@
     "apps/api/byte_api/models.py": 1072,
     "apps/api/byte_api/product.py": 3606,
     "apps/api/byte_api/services.py": 8733,
-    "apps/api/byte_api/single_model_governor.py": 871,
+    "apps/api/byte_api/single_model_governor.py": 875,
     "apps/web/src/components/ui/primitives.tsx": 910,
     "apps/web/src/features/portal-pages.tsx": 2915,
     "engines/byte-gateway/main.go": 522
@@ -61,7 +61,7 @@
     "apps/api/byte_api/services.py:record_sandbox_run:1640": 26,
     "apps/api/byte_api/services.py:refresh_pricing_status:2923": 25,
     "apps/api/byte_api/services.py:update_optimization_settings:739": 24,
-    "apps/api/byte_api/single_model_governor.py:compile_prompt_module:82": 40,
+    "apps/api/byte_api/single_model_governor.py:compile_prompt_module:82": 42,
     "apps/api/byte_api/single_model_governor.py:model_capability_profile:20": 25
   },
   "required_docs": [

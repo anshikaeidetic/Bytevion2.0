@@ -16,7 +16,15 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from .engine import CanonicalDocument, DocumentSection, approx_tokens, canonical_to_prompt
+from .engine import (
+    DENSE_VERSION,
+    CanonicalDocument,
+    DocumentSection,
+    approx_tokens,
+    canonical_to_prompt,
+    dense_to_prompt,
+    section_text_to_prompt,
+)
 
 SMALL_DOC_TOKENS = 1200
 MIN_BUDGET = 1200
@@ -57,6 +65,19 @@ class DistillResult:
     sections_total: int
     sections_selected: int
     coverage: float
+
+
+@dataclass
+class DensePlan:
+    """The cacheable dense prefix for one attachment, plus the raw sections
+    a question needs escalated. An empty dense_prefix means use distill()."""
+
+    dense_prefix: str
+    escalation_text: str
+    escalated_section_ids: list[str]
+    level_used: str
+    dense_tokens: int
+    escalation_tokens: int
 
 
 def _terms(text: str) -> list[str]:
@@ -239,4 +260,49 @@ def distill(doc: CanonicalDocument, question: str) -> DistillResult:
         sections_total=len(doc.sections),
         sections_selected=len(selected),
         coverage=_coverage(selected, query_terms),
+    )
+
+
+def _budget_text(text: str, budget_tokens: int) -> str:
+    limit = budget_tokens * 4
+    return text if len(text) <= limit else text[:limit].rstrip()
+
+
+def plan_dense(doc: CanonicalDocument, question: str) -> DensePlan:
+    """Plan the cacheable dense prefix for one attachment, plus the raw sections
+    the question anchors to. An empty dense_prefix tells the caller to use distill()."""
+    empty = DensePlan("", "", [], "none", 0, 0)
+    dense = doc.dense
+    if dense is None or dense.version != DENSE_VERSION or not dense.section_digests:
+        return empty
+    prefix = dense_to_prompt(doc)
+    if not prefix.strip():
+        return empty
+    query_terms, phrases = _query_signal(question)
+    digest_sections = [
+        DocumentSection(
+            section_id=digest.section_id,
+            kind="digest",
+            title=digest.title,
+            text=" ".join([digest.gist, *digest.key_claims, *digest.entities, *digest.numbers]),
+            token_estimate=digest.token_estimate,
+        )
+        for digest in dense.section_digests
+    ]
+    scores = _score_sections(digest_sections, query_terms, phrases)
+    escalated_ids: list[str] = []
+    if scores and max(scores) > 0.0:
+        floor = max(scores) * RELEVANCE_FLOOR_RATIO
+        order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
+        for index in order[:2]:
+            if scores[index] > 0.0 and scores[index] >= floor:
+                escalated_ids.append(dense.section_digests[index].section_id)
+    escalation_text = _budget_text(section_text_to_prompt(doc, escalated_ids), MIN_BUDGET) if escalated_ids else ""
+    return DensePlan(
+        dense_prefix=prefix,
+        escalation_text=escalation_text,
+        escalated_section_ids=escalated_ids,
+        level_used="dense+escalated" if escalation_text else "dense",
+        dense_tokens=approx_tokens(prefix),
+        escalation_tokens=approx_tokens(escalation_text),
     )

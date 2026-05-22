@@ -136,18 +136,28 @@ def test_empty_upload_is_rejected() -> None:
         get_settings.cache_clear()
 
 
+def _wait_dense(client: TestClient, headers: dict[str, str], attachment_id: str) -> str:
+    for _ in range(60):
+        status = client.get(f"/api/v1/attachments/{attachment_id}", headers=headers).json()["dense_status"]
+        if status in {"ready", "failed"}:
+            return status
+        time.sleep(0.1)
+    return "timeout"
+
+
 def test_expand_request_injects_attachment_content() -> None:
     get_settings.cache_clear()
     try:
         with TestClient(create_app()) as client:
             headers, auth = _signup(client)
-            body = b"The launch date is 2026-09-01 and the budget is fixed."
+            body = b"The launch date is 2026-09-01 and the budget is fixed for the whole quarter."
             created = client.post(
                 "/api/v1/attachments",
                 headers=headers,
                 files={"file": ("brief.txt", body, "text/plain")},
             ).json()
             org_id = auth["org"]["id"]
+            assert _wait_dense(client, headers, created["id"]) == "ready"
 
             async def _expand() -> ChatRequest:
                 request = ChatRequest(
@@ -159,9 +169,9 @@ def test_expand_request_injects_attachment_content() -> None:
                     return await expand_request_attachments(session, request, org_id)
 
             expanded = asyncio.run(_expand())
-            user_text = expanded.messages[-1].content
-            assert "launch date is 2026-09-01" in user_text
-            assert "When is the launch?" in user_text
+            system_text = " ".join(m.content for m in expanded.messages if m.role == "system")
+            assert "2026-09-01" in system_text
+            assert "When is the launch?" in expanded.messages[-1].content
     finally:
         get_settings.cache_clear()
 
@@ -327,6 +337,7 @@ def test_expand_request_distills_large_attachment() -> None:
             ).json()
             assert created["status"] == "ready"
             org_id = auth["org"]["id"]
+            assert _wait_dense(client, headers, created["id"]) == "ready"
 
             async def _expand() -> ChatRequest:
                 request = ChatRequest(
@@ -340,7 +351,8 @@ def test_expand_request_distills_large_attachment() -> None:
             expanded = asyncio.run(_expand())
             stats = expanded.metadata["byte_attachments"]
             assert stats["distilled_tokens"] < stats["full_tokens"]
-            assert "Draining connections before rollback" in expanded.messages[-1].content
+            combined = " ".join(message.content for message in expanded.messages)
+            assert "Draining connections before rollback" in combined
     finally:
         get_settings.cache_clear()
 
@@ -375,6 +387,8 @@ def test_compare_direct_gets_full_byte_gets_distilled() -> None:
             ).json()
             org_id = auth["org"]["id"]
 
+            assert _wait_dense(client, headers, created["id"]) == "ready"
+
             async def _both() -> tuple[str, str]:
                 question = ByteMessage(role="user", content="How does rollback drain connections?")
                 async with SessionLocal() as session:
@@ -389,12 +403,13 @@ def test_compare_direct_gets_full_byte_gets_distilled() -> None:
                         ChatRequest(model="byte-auto", messages=[question], attachment_ids=[created["id"]]),
                         org_id,
                     )
-                return distilled.messages[-1].content, full.messages[-1].content
+                return (
+                    " ".join(message.content for message in distilled.messages),
+                    " ".join(message.content for message in full.messages),
+                )
 
             distilled_text, full_text = asyncio.run(_both())
             assert len(full_text) > len(distilled_text)
-            assert "not shown" in distilled_text
-            assert "not shown" not in full_text
             assert "Draining connections before rollback" in distilled_text
             assert "Draining connections before rollback" in full_text
     finally:
@@ -697,5 +712,62 @@ def test_dense_representation_built_in_background() -> None:
                 time.sleep(0.1)
             assert final["dense_status"] == "ready"
             assert final["dense_token_estimate"] > 0
+    finally:
+        get_settings.cache_clear()
+
+
+def test_dense_prefix_yields_a_stable_provider_cache_key() -> None:
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            from byte_api.native_adapters import BYTE_MESSAGES
+            from byte_api.single_model_governor import compile_prompt_module
+
+            headers, auth = _signup(client)
+            body = "\n\n".join(
+                f"## Topic {i}\n\n"
+                + " ".join(
+                    f"Topic {i} record {n} captures rollout signal {i}{n} from the measured platform trace."
+                    for n in range(14)
+                )
+                for i in range(16)
+            ).encode("utf-8")
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("ops.md", body, "text/markdown")},
+            ).json()
+            org_id = auth["org"]["id"]
+            assert _wait_dense(client, headers, created["id"]) == "ready"
+
+            async def _expand(question: str) -> ChatRequest:
+                async with SessionLocal() as session:
+                    return await expand_request_attachments(
+                        session,
+                        ChatRequest(
+                            model="byte-auto",
+                            messages=[ByteMessage(role="user", content=question)],
+                            attachment_ids=[created["id"]],
+                        ),
+                        org_id,
+                    )
+
+            first = asyncio.run(_expand("What is topic 2 about?"))
+            second = asyncio.run(_expand("Describe topic 9 in full."))
+            module_first = compile_prompt_module(
+                [{"role": message.role, "content": message.content} for message in first.messages],
+                adapter_profile=BYTE_MESSAGES,
+                model_ref="claude-sonnet",
+                metadata=dict(first.metadata or {}),
+            )
+            module_second = compile_prompt_module(
+                [{"role": message.role, "content": message.content} for message in second.messages],
+                adapter_profile=BYTE_MESSAGES,
+                model_ref="claude-sonnet",
+                metadata=dict(second.metadata or {}),
+            )
+            assert module_first.hints["cache_key"] == module_second.hints["cache_key"]
+            assert module_first.metrics["stable_prefix_tokens"] == module_second.metrics["stable_prefix_tokens"] > 0
+            assert module_first.metrics["cacheable_prefix_tokens"] > 0
     finally:
         get_settings.cache_clear()

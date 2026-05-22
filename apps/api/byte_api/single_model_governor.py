@@ -108,7 +108,11 @@ def compile_prompt_module(
         stable_tokens = approx_tokens(stable_prefix)
         stable_source = "compiled_prefix"
     dynamic_tokens = max(0, compiled_tokens - stable_tokens)
-    cache_key_seed = stable_prefix or str(metadata.get("workspace_id") or metadata.get("session_id") or model_ref)
+    cache_key_seed = (
+        str(metadata.get("byte_dense_prefix_hash") or "")
+        or stable_prefix
+        or str(metadata.get("workspace_id") or metadata.get("session_id") or model_ref)
+    )
     cacheable = stable_tokens >= cache_floor if cache_floor else False
     status = "cache_aligned" if cacheable else "aligned_below_cache_floor" if cache_floor else "compiled"
     deduped_lines = int(body_metrics.get("deduped_lines") or 0)

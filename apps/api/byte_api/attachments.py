@@ -32,7 +32,7 @@ from byte_attachments.engine import (
     extract,
     transcribe_media,
 )
-from byte_attachments.optimizer import distill
+from byte_attachments.optimizer import distill, plan_dense
 
 from .auth import CurrentUser, require_user
 from .crypto import decrypt_text, encrypt_text
@@ -297,8 +297,19 @@ def _vision_images(documents: list[CanonicalDocument], *, question: str, full: b
     return images
 
 
+def _inject_dense_prefix(request: ChatRequest, dense_blocks: list[str]) -> ChatRequest:
+    """Prepend the dense attachment blocks as a system message -- a stable,
+    provider-cacheable prefix that does not change between questions."""
+    if not dense_blocks:
+        return request
+    messages = [ByteMessage(role="system", content="\n\n".join(dense_blocks))]
+    messages.extend(ByteMessage(role=message.role, content=message.content) for message in request.messages)
+    return request.model_copy(update={"messages": messages})
+
+
 async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
-    """Byte path: distill each attachment against the question, then inject."""
+    """Byte path: send each attachment's dense, cacheable representation as a
+    stable prefix, escalating to raw sections only where the question needs them."""
     documents = await _load_documents(session, getattr(request, "attachment_ids", None), org_id)
     if not documents:
         return request
@@ -307,24 +318,50 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
         if message.role == "user":
             question = message.content
             break
-    blocks: list[str] = []
+    dense_blocks: list[str] = []
+    suffix_blocks: list[str] = []
+    prefix_hashes: list[str] = []
+    levels: list[str] = []
     full_tokens = 0
     distilled_tokens = 0
     for document in documents:
-        result = distill(document, question)
-        if result.prompt_text:
-            blocks.append(result.prompt_text)
-            full_tokens += result.full_tokens
-            distilled_tokens += result.distilled_tokens
-    if not blocks:
+        plan = plan_dense(document, question)
+        if plan.dense_prefix:
+            dense_blocks.append(plan.dense_prefix)
+            prefix_hashes.append(content_sha256(plan.dense_prefix.encode("utf-8")))
+            if plan.escalation_text:
+                suffix_blocks.append(plan.escalation_text)
+            full_tokens += document.token_estimate
+            distilled_tokens += plan.dense_tokens + plan.escalation_tokens
+            levels.append(plan.level_used)
+        else:
+            result = distill(document, question)
+            if result.prompt_text:
+                suffix_blocks.append(result.prompt_text)
+                full_tokens += result.full_tokens
+                distilled_tokens += result.distilled_tokens
+                levels.append("distill")
+    if not dense_blocks and not suffix_blocks:
         return request
     extra_metadata: dict[str, Any] = {
-        "byte_attachments": {"count": len(blocks), "full_tokens": full_tokens, "distilled_tokens": distilled_tokens},
+        "byte_attachments": {
+            "count": len(documents),
+            "full_tokens": full_tokens,
+            "distilled_tokens": distilled_tokens,
+            "levels": levels,
+        },
     }
+    if prefix_hashes:
+        extra_metadata["byte_dense_prefix_hash"] = content_sha256("".join(prefix_hashes).encode("utf-8"))
     images = _vision_images(documents, question=question, full=False)
     if images:
         extra_metadata["byte_vision_images"] = images
-    return _inject_context(request, "\n\n".join(blocks), extra_metadata)
+    expanded = request
+    if dense_blocks:
+        expanded = _inject_dense_prefix(expanded, dense_blocks)
+    if suffix_blocks:
+        expanded = _inject_context(expanded, "\n\n".join(suffix_blocks), {})
+    return expanded.model_copy(update={"metadata": {**dict(expanded.metadata or {}), **extra_metadata}})
 
 
 async def expand_request_attachments_full(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
