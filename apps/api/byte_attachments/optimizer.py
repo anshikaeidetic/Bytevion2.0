@@ -30,6 +30,8 @@ SMALL_DOC_TOKENS = 1200
 MIN_BUDGET = 1200
 SELECTED_RATIO = 0.5
 BROAD_RATIO = 0.72
+MINIMAL_RATIO = 0.12
+_TIER_LADDER = ("T0_minimal", "T1_selected", "T2_broad", "T3_full")
 RELEVANCE_FLOOR_RATIO = 0.15
 TITLE_TERM_WEIGHT = 2.4
 PHRASE_BONUS = 3.0
@@ -65,6 +67,8 @@ class DistillResult:
     sections_total: int
     sections_selected: int
     coverage: float
+    tier: str = "T1_selected"
+    tier_index: int = 1
 
 
 @dataclass
@@ -237,20 +241,39 @@ def _coverage(selected: list[DocumentSection], query_terms: list[str]) -> float:
     return len(covered) / len(query_set)
 
 
-def distill(doc: CanonicalDocument, question: str) -> DistillResult:
-    """Produce the question-conditioned prompt text for one attachment."""
+def next_tier(tier: str) -> str | None:
+    """The next-deeper tier on the T0..T3 ladder, or None past the bottom."""
+    if tier not in _TIER_LADDER:
+        return None
+    index = _TIER_LADDER.index(tier)
+    return _TIER_LADDER[index + 1] if index + 1 < len(_TIER_LADDER) else None
+
+
+def distill_tier(doc: CanonicalDocument, question: str, tier: str, *, budget_ratio: float | None = None) -> DistillResult:
+    """Distill one attachment at a named tier of the T0..T3 ladder. T0 is the
+    minimal slice, T3 the full document; budget_ratio overrides the T0 budget."""
     full_tokens = doc.token_estimate or sum(section.token_estimate for section in doc.sections)
-    if doc.status != "ready" or not doc.sections or full_tokens <= SMALL_DOC_TOKENS:
+    if doc.status != "ready" or not doc.sections or tier == "T3_full" or (tier == "T1_selected" and full_tokens <= SMALL_DOC_TOKENS):
         text = canonical_to_prompt(doc)
-        return DistillResult(text, "full", full_tokens, approx_tokens(text), len(doc.sections), len(doc.sections), 1.0)
+        return DistillResult(text, "full", full_tokens, approx_tokens(text), len(doc.sections), len(doc.sections), 1.0, "T3_full", 3)
     query_terms, phrases = _query_signal(question)
     scores = _score_sections(doc.sections, query_terms, phrases)
-    if max(scores) <= 0.0:
+    anchored = bool(scores) and max(scores) > 0.0
+    if tier == "T0_minimal":
+        if not anchored:
+            return distill_tier(doc, question, "T2_broad")
+        ratio = MINIMAL_RATIO if budget_ratio is None else max(0.02, min(0.5, budget_ratio))
+        selected = _select_by_score(doc.sections, scores, max(MIN_BUDGET, int(full_tokens * ratio)))
+        mode, tier_index = "minimal", 0
+    elif tier == "T2_broad":
         selected = _select_in_order(doc.sections, max(MIN_BUDGET, int(full_tokens * BROAD_RATIO)))
-        mode = "broad"
-    else:
+        mode, tier_index = "broad", 2
+    elif anchored:
         selected = _select_by_score(doc.sections, scores, max(MIN_BUDGET, int(full_tokens * SELECTED_RATIO)))
-        mode = "selected"
+        mode, tier_index = "selected", 1
+    else:
+        selected = _select_in_order(doc.sections, max(MIN_BUDGET, int(full_tokens * BROAD_RATIO)))
+        mode, tier_index = "broad", 1
     prompt_text = _render(doc, selected, mode)
     return DistillResult(
         prompt_text=prompt_text,
@@ -260,7 +283,14 @@ def distill(doc: CanonicalDocument, question: str) -> DistillResult:
         sections_total=len(doc.sections),
         sections_selected=len(selected),
         coverage=_coverage(selected, query_terms),
+        tier=tier,
+        tier_index=tier_index,
     )
+
+
+def distill(doc: CanonicalDocument, question: str) -> DistillResult:
+    """Question-conditioned distillation -- the default T1 tier."""
+    return distill_tier(doc, question, "T1_selected")
 
 
 def _budget_text(text: str, budget_tokens: int) -> str:

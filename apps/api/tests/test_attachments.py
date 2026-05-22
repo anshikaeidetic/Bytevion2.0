@@ -786,3 +786,44 @@ def test_keyframe_dedup_collapses_identical_frames() -> None:
     assert len(_dedupe_keyframes([_png("white")] * 6)) == 1
     distinct = [_png("white"), _png("black"), _png("red"), _png("blue")]
     assert len(_dedupe_keyframes(distinct)) == 4
+
+
+def test_next_tier_walks_the_ladder() -> None:
+    from byte_attachments.optimizer import next_tier
+
+    assert next_tier("T0_minimal") == "T1_selected"
+    assert next_tier("T1_selected") == "T2_broad"
+    assert next_tier("T2_broad") == "T3_full"
+    assert next_tier("T3_full") is None
+
+
+def test_distill_tiers_get_progressively_larger() -> None:
+    from byte_attachments.optimizer import distill_tier
+
+    sections = []
+    for index in range(10):
+        text = ("rollback drains connections cleanly " if index == 4 else f"background filler topic {index} ") * 80
+        sections.append(
+            DocumentSection(
+                section_id=f"s{index}",
+                kind="section",
+                title=f"Section {index}",
+                text=text,
+                token_estimate=approx_tokens(text),
+            )
+        )
+    doc = CanonicalDocument(
+        file_kind="text",
+        filename="ops.txt",
+        status="ready",
+        sections=sections,
+        token_estimate=sum(section.token_estimate for section in sections),
+        extractor="text@1",
+    )
+    question = "How does rollback drain connections?"
+    sizes = {
+        tier: distill_tier(doc, question, tier).distilled_tokens
+        for tier in ("T0_minimal", "T1_selected", "T2_broad", "T3_full")
+    }
+    assert sizes["T0_minimal"] <= sizes["T1_selected"] <= sizes["T2_broad"] <= sizes["T3_full"]
+    assert sizes["T0_minimal"] < sizes["T3_full"]
