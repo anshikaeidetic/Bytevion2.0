@@ -106,6 +106,7 @@ from .models import (
     ByteAuditEvent,
     ByteCalibrationRun,
     ByteCacheEntry,
+    ByteAttachmentBudget,
     ByteCacheThreshold,
     ByteClientKey,
     ByteCompressionRun,
@@ -4515,6 +4516,41 @@ def byte_quality_gate_v2(
         score = min(1.0, score + 0.02)
     return {"state": "quality_held", "score": score, "reasons": reasons}
 
+async def _learned_minimal_budget(session: AsyncSession, org_id: int, doc_type: str, interaction_class: str) -> tuple[float, float]:
+    row = (await session.execute(
+        select(ByteAttachmentBudget).where(
+            ByteAttachmentBudget.org_id == org_id,
+            ByteAttachmentBudget.doc_type == doc_type,
+            ByteAttachmentBudget.interaction_class == interaction_class,
+        )
+    )).scalar_one_or_none()
+    return (float(row.budget_ratio), float(row.floor_ratio)) if row else (0.13, 0.06)
+
+
+async def _update_minimal_budget(session: AsyncSession, org_id: int, doc_type: str, interaction_class: str, *, escalated: bool) -> None:
+    row = (await session.execute(
+        select(ByteAttachmentBudget).where(
+            ByteAttachmentBudget.org_id == org_id,
+            ByteAttachmentBudget.doc_type == doc_type,
+            ByteAttachmentBudget.interaction_class == interaction_class,
+        )
+    )).scalar_one_or_none()
+    if row is None:
+        row = ByteAttachmentBudget(
+            org_id=org_id, doc_type=doc_type, interaction_class=interaction_class,
+            budget_ratio=0.13, floor_ratio=0.06,
+        )
+        session.add(row)
+    row.sample_count = int(row.sample_count or 0) + 1
+    current = float(row.budget_ratio or 0.13)
+    floor = float(row.floor_ratio or 0.06)
+    if escalated:
+        row.budget_ratio = min(0.30, current + 0.03)
+    else:
+        row.budget_ratio = max(floor, current - 0.005)
+    row.updated_at = datetime.now(tz=timezone.utc)
+
+
 async def _learned_cache_threshold(session: AsyncSession, org_id: int, intent_class: str, risk_state: str) -> tuple[float, float]:
     if risk_state == "strict_match_only":
         return 0.94, 0.25
@@ -8152,6 +8188,8 @@ async def _speculative_attachment_cascade(
         return None
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     timeout = get_settings().request_timeout_seconds
+    kinds = bundle.get("kinds") or []
+    doc_type = str(kinds[0]) if isinstance(kinds, list) and kinds else "binary"
     started = time.perf_counter()
     try:
         result = await native_complete(_direct_payload_for_alias(request, eff, endpoint), timeout)
@@ -8167,9 +8205,11 @@ async def _speculative_attachment_cascade(
     optimizations["spec_cascade_pass_a_ms"] = pass_a_ms
     optimizations["spec_cascade_efficiency_alias"] = eff.alias
     if confidence < 0.40 or signals.get("abstention", 1.0) == 0.0:
+        await _update_minimal_budget(session, org_id, doc_type, "extraction", escalated=True)
         optimizations["spec_cascade_state"] = "rejected_signal"
         return None
     if confidence >= 0.80:
+        await _update_minimal_budget(session, org_id, doc_type, "extraction", escalated=False)
         telemetry = dict(result.usage)
         telemetry["finish_reason"] = str(result.finish_reason or "")
         optimizations["spec_cascade_state"] = "accepted_signal"
@@ -8198,12 +8238,14 @@ async def _speculative_attachment_cascade(
         return None
     optimizations["spec_cascade_oracle"] = verdict.as_dict()
     if verdict.verdict == "sufficient":
+        await _update_minimal_budget(session, org_id, doc_type, "extraction", escalated=False)
         telemetry = dict(result.usage)
         telemetry["finish_reason"] = str(result.finish_reason or "")
         optimizations["spec_cascade_state"] = "accepted_oracle"
         optimizations["routing_status"] = "spec_cascade"
         optimizations["decision_reason"] = "speculative pass accepted by oracle"
         return result.content, telemetry, eff
+    await _update_minimal_budget(session, org_id, doc_type, "extraction", escalated=True)
     optimizations["spec_cascade_state"] = "rejected_oracle"
     return None
 

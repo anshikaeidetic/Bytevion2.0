@@ -1070,3 +1070,17 @@ class ByteAttachment(Base):
     dense_version: Mapped[str] = mapped_column(String(20), default="")
     dense_token_estimate: Mapped[int] = mapped_column(Integer, default=0)
     dense_prefix_hash: Mapped[str] = mapped_column(String(64), default="")
+
+
+class ByteAttachmentBudget(Base):
+    __tablename__ = "byte_attachment_budgets"
+    __table_args__ = (UniqueConstraint("org_id", "doc_type", "interaction_class", name="uq_byte_attachment_budget"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    doc_type: Mapped[str] = mapped_column(String(40), default="unknown")
+    interaction_class: Mapped[str] = mapped_column(String(40), default="unknown")
+    budget_ratio: Mapped[float] = mapped_column(Float, default=0.13)
+    floor_ratio: Mapped[float] = mapped_column(Float, default=0.06)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
