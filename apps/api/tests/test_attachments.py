@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 import zipfile
 from uuid import uuid4
 
@@ -19,6 +20,8 @@ from byte_attachments.engine import (
     canonical_to_prompt,
     detect_file_kind,
     extract,
+    set_transcriber,
+    transcribe_media,
 )
 from byte_attachments.optimizer import distill
 
@@ -565,4 +568,56 @@ def test_compare_direct_lane_carries_full_vision_image() -> None:
             assert len(images) == 1
             assert images[0]["b64"]
     finally:
+        get_settings.cache_clear()
+
+
+def test_transcribe_media_builds_transcript() -> None:
+    set_transcriber(
+        lambda filename, data: [(0.0, 3.0, "First transcript line."), (3.0, 6.0, "Second transcript line.")]
+    )
+    try:
+        doc = transcribe_media("recording.mp3", b"audio-bytes")
+        assert doc.status == "ready"
+        assert doc.file_kind == "audio"
+        assert len(doc.sections) == 3
+        joined = " ".join(section.text for section in doc.sections)
+        assert "First transcript line." in joined
+        assert "Second transcript line." in joined
+    finally:
+        set_transcriber(None)
+
+
+def test_audio_attachment_transcribes_async() -> None:
+    get_settings.cache_clear()
+    set_transcriber(
+        lambda filename, data: [
+            (0.0, 2.5, "Byte attachment async transcript test."),
+            (2.5, 5.0, "The second spoken segment covers the rollout plan."),
+        ]
+    )
+    try:
+        with TestClient(create_app()) as client:
+            headers, _ = _signup(client)
+            response = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("memo.wav", b"byte attachment async pipeline audio payload", "audio/wav")},
+            )
+            assert response.status_code == 200
+            created = response.json()
+            assert created["file_kind"] == "audio"
+            assert created["status"] == "extracting"
+            attachment_id = created["id"]
+
+            final = created
+            for _ in range(60):
+                if final["status"] != "extracting":
+                    break
+                time.sleep(0.1)
+                final = client.get(f"/api/v1/attachments/{attachment_id}", headers=headers).json()
+            assert final["status"] == "ready"
+            assert final["section_count"] >= 2
+            assert final["token_estimate"] > 0
+    finally:
+        set_transcriber(None)
         get_settings.cache_clear()

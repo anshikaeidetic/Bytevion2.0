@@ -15,16 +15,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BYTE_GATEWAY_HOST=127.0.0.1 \
     BYTE_GATEWAY_PORT=8090 \
     BYTE_GATEWAY_URL=http://127.0.0.1:8090 \
-    BYTE_SUPERVISE_GATEWAY=1
+    BYTE_SUPERVISE_GATEWAY=1 \
+    BYTE_WHISPER_DIR=/app/.byte_models
 
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates nodejs npm libgl1 libglib2.0-0 \
+    && apt-get install -y --no-install-recommends ca-certificates nodejs npm libgl1 libglib2.0-0 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY apps/api/requirements.txt /app/apps/api/requirements.txt
 RUN pip install --no-cache-dir -r /app/apps/api/requirements.txt
+
+# Bake the transcription model into the image so no download happens at runtime.
+RUN python -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8', download_root='/app/.byte_models')"
 
 COPY apps/api /app/apps/api
 COPY engines/byte-gateway /app/engines/byte-gateway

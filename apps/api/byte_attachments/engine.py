@@ -629,3 +629,89 @@ def canonical_to_prompt(doc: CanonicalDocument) -> str:
         heading = section.title.strip() or section.kind
         parts.append(f"\n### {heading}\n{section.text.strip()}")
     return "\n".join(parts).strip()
+
+
+_WHISPER_MODEL: Any = None
+_transcriber: Any = None
+WHISPER_MODEL_SIZE = "base"
+
+
+def set_transcriber(transcriber: Any) -> None:
+    """Override the transcription backend -- used by tests to avoid a model load."""
+    global _transcriber
+    _transcriber = transcriber
+
+
+def _whisper_model() -> Any:
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is None:
+        import os
+
+        from faster_whisper import WhisperModel
+
+        _WHISPER_MODEL = WhisperModel(
+            WHISPER_MODEL_SIZE,
+            device="cpu",
+            compute_type="int8",
+            download_root=os.environ.get("BYTE_WHISPER_DIR") or None,
+        )
+    return _WHISPER_MODEL
+
+
+def _format_timestamp(seconds: float) -> str:
+    total = int(max(0.0, seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _run_transcription(filename: str, data: bytes) -> tuple[list[tuple[float, float, str]], float, str]:
+    """Return (segments, duration_seconds, language); each segment is (start, end, text)."""
+    if _transcriber is not None:
+        segments = [(float(start), float(end), str(text)) for start, end, text in _transcriber(filename, data)]
+        return segments, max((end for _, end, _ in segments), default=0.0), ""
+    raw_segments, info = _whisper_model().transcribe(io.BytesIO(data), beam_size=1)
+    segments = [
+        (
+            float(getattr(item, "start", 0.0) or 0.0),
+            float(getattr(item, "end", 0.0) or 0.0),
+            str(getattr(item, "text", "") or "").strip(),
+        )
+        for item in raw_segments
+    ]
+    return segments, float(getattr(info, "duration", 0.0) or 0.0), str(getattr(info, "language", "") or "")
+
+
+def transcribe_media(filename: str, data: bytes) -> CanonicalDocument:
+    """Transcribe audio (or a video's audio track) into a canonical transcript.
+
+    Slow work -- callers run it off the request path.
+    """
+    file_kind = detect_file_kind(filename)
+    try:
+        segments, duration, language = _run_transcription(filename, data)
+    except Exception:
+        return CanonicalDocument(
+            file_kind=file_kind,
+            filename=filename,
+            status="failed",
+            error_code="BYTE_ATTACHMENT_EXTRACT_FAILED",
+            extractor=f"{file_kind}@{EXTRACTOR_VERSION}",
+        )
+    summary = (
+        f"{file_kind.title()} transcript, {_format_timestamp(duration)} long, "
+        f"language {language or 'unknown'}."
+    )
+    sections = [_section(0, "media", "Transcript", summary, {"duration": duration, "language": language})]
+    for start, end, text in segments:
+        clean = text.strip()
+        if clean:
+            sections.append(
+                _section(len(sections), "transcript", _format_timestamp(start), clean, {"start": start, "end": end})
+            )
+    return CanonicalDocument(
+        file_kind=file_kind,
+        filename=filename,
+        status="ready",
+        sections=sections,
+        token_estimate=sum(section.token_estimate for section in sections),
+        extractor=f"{file_kind}@{EXTRACTOR_VERSION}",
+    )

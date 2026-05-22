@@ -7,6 +7,7 @@ the prompt; the question-conditioned distillation lands in Phase 1c.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from datetime import datetime, timezone
@@ -23,19 +24,23 @@ from byte_attachments.engine import (
     canonical_from_dict,
     canonical_to_prompt,
     content_sha256,
+    detect_file_kind,
     downscale_image,
     extract,
+    transcribe_media,
 )
 from byte_attachments.optimizer import distill
 
 from .auth import CurrentUser, require_user
 from .crypto import decrypt_text, encrypt_text
-from .db import get_session
+from .db import SessionLocal, get_session
 from .models import ByteAttachment
 from .schemas import AttachmentOut, ByteMessage, ChatRequest
 
-MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_REQUEST_ATTACHMENTS = 12
+# Kinds whose extraction is too slow for the request path -- transcribed in the background.
+ASYNC_KINDS = frozenset({"audio"})
 
 
 def _attachment_out(record: ByteAttachment) -> AttachmentOut:
@@ -51,6 +56,62 @@ def _attachment_out(record: ByteAttachment) -> AttachmentOut:
         section_count=record.section_count,
         created_at=record.created_at.isoformat() if record.created_at else None,
     )
+
+
+async def _transcribe_background(attachment_id: str, filename: str, data: bytes) -> None:
+    """Transcribe an audio or video attachment off the request path, then mark it ready."""
+    loop = asyncio.get_running_loop()
+    try:
+        document = await loop.run_in_executor(None, transcribe_media, filename, data)
+    except Exception:
+        document = None
+    async with SessionLocal() as session:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None:
+            return
+        if document is not None and document.status == "ready":
+            record.file_kind = document.file_kind
+            record.status = "ready"
+            record.error_code = ""
+            record.canonical_cipher = encrypt_text(json.dumps(document.to_dict()))
+            record.token_estimate = document.token_estimate
+            record.section_count = len(document.sections)
+        else:
+            record.status = "failed"
+            record.error_code = document.error_code if document is not None else "BYTE_ATTACHMENT_EXTRACT_FAILED"
+        record.last_used_at = datetime.now(timezone.utc)
+        await session.commit()
+
+
+async def _store_async_attachment(
+    session: AsyncSession,
+    existing: ByteAttachment | None,
+    *,
+    org_id: int,
+    user_id: str,
+    filename: str,
+    mime_type: str,
+    digest: str,
+    data: bytes,
+) -> ByteAttachment:
+    """Record an audio/video upload as extracting and start background transcription."""
+    record = existing or ByteAttachment(id=str(uuid4()), org_id=org_id, content_sha256=digest)
+    record.user_id = user_id
+    record.filename = filename[:260]
+    record.mime_type = mime_type[:160]
+    record.file_kind = detect_file_kind(filename, mime_type)
+    record.size_bytes = len(data)
+    record.status = "extracting"
+    record.error_code = ""
+    record.canonical_cipher = ""
+    record.token_estimate = 0
+    record.section_count = 0
+    record.extractor_version = EXTRACTOR_VERSION
+    if existing is None:
+        session.add(record)
+    await session.commit()
+    asyncio.create_task(_transcribe_background(record.id, filename, data))
+    return record
 
 
 async def _store_attachment(
@@ -77,6 +138,10 @@ async def _store_attachment(
         existing.last_used_at = datetime.now(timezone.utc)
         await session.commit()
         return existing
+    if detect_file_kind(filename, mime_type) in ASYNC_KINDS:
+        return await _store_async_attachment(
+            session, existing, org_id=org_id, user_id=user_id, filename=filename, mime_type=mime_type, digest=digest, data=data
+        )
     document = extract(filename, data, mime_type)
     canonical_cipher = encrypt_text(json.dumps(document.to_dict())) if document.status == "ready" else ""
     if existing is not None:
