@@ -1773,16 +1773,19 @@ def test_auto_pair_compare_streams_and_persists_signed_savings() -> None:
                     text = "".join(response.iter_text())
                 assert '"panel": "direct"' in text
                 assert '"panel": "byte"' in text
-                assert "baseline " in text and "lane" in text
+                assert '"compare_mode": "routed_auto"' in text
                 assert "efficient" in text
-                _assert_compare_summary_matches_lanes(_final_compare_metrics(text))
+                final = _final_compare_metrics(text)
+                _assert_compare_summary_matches_lanes(final)
+                summary = final["byte"]["compare_summary"]
+                assert summary["direct_model_alias"] == summary["byte_model_alias"]
 
                 latest = asyncio.run(_latest_byte_compare_request(auth["org"]["id"]))
                 assert latest.compare_side == "byte"
-                assert latest.baseline_alias
-                assert latest.byte_alias
-                assert latest.savings_usd > 0
-                assert latest.routing_savings_usd > 0
+                assert latest.baseline_alias == latest.byte_alias
+                assert latest.routing_savings_usd == 0
+                assert latest.multi_model_savings_usd == 0
+                assert isinstance(latest.savings_usd, float)
                 assert latest.dominance_status in {"dominant", "partial", "neutral", "regressed"}
         finally:
             get_settings.cache_clear()

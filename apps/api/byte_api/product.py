@@ -1937,9 +1937,12 @@ async def _consume_byte_compare_stream(
         error_code = str(metrics.get("error_code") or "")
     return content, metrics, error_code
 
-async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRequest, pair_id: str, org_id: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
+async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRequest, pair_id: str, org_id: int, queue: asyncio.Queue[dict[str, Any]], *, alias_override: str = "") -> None:
     try:
-        alias, endpoint = await _compare_alias(session, request, org_id)
+        if alias_override:
+            alias, endpoint = await resolve_alias(session, alias_override, org_id=org_id)
+        else:
+            alias, endpoint = await _compare_alias(session, request, org_id)
     except (LookupError, ValueError) as exc:
         error_code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
         await queue.put({"panel": "direct", "error": error_code})
@@ -3030,10 +3033,10 @@ def register_product_routes(app: FastAPI) -> None:
                     })
 
             async with SessionLocal() as direct_session, SessionLocal() as byte_session:
-                tasks = [
-                    asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue))),
-                    asyncio.create_task(run_lane("byte", _byte_chat_stream_to_queue(byte_session, payload, pair_id, current.org_id, queue))),
-                ]
+                tasks = [asyncio.create_task(run_lane("byte", _byte_chat_stream_to_queue(byte_session, payload, pair_id, current.org_id, queue)))]
+                direct_pending = compare_mode == "routed_auto"
+                if not direct_pending:
+                    tasks.append(asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue))))
                 try:
                     while len(completed) < 2:
                         item = await queue.get()
@@ -3043,6 +3046,10 @@ def register_product_routes(app: FastAPI) -> None:
                             continue
                         if item.get("complete"):
                             completed[panel] = item
+                            if direct_pending and panel == "byte":
+                                direct_pending = False
+                                routed_alias = str((completed["byte"].get("metrics") or {}).get("selected_alias") or "")
+                                tasks.append(asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue, alias_override=routed_alias))))
                             continue
                         if item.get("error"):
                             yield f"data: {json.dumps({'panel': panel, 'error': item['error'], 'done': False})}\n\n".encode("utf-8")
@@ -3076,6 +3083,7 @@ def register_product_routes(app: FastAPI) -> None:
                     if direct_alias == byte_alias:
                         byte_metrics["single_model_savings_usd"] = byte_savings
                         byte_metrics["multi_model_savings_usd"] = 0.0
+                        byte_metrics["routing_savings_usd"] = 0.0
                     else:
                         byte_metrics["single_model_savings_usd"] = _honest_single
                         byte_metrics["multi_model_savings_usd"] = max(0.0, byte_savings - _honest_single)
@@ -3162,9 +3170,11 @@ def register_product_routes(app: FastAPI) -> None:
                             record.raw_cost_usd = byte_metrics["raw_cost_usd"]
                             record.byte_cost_usd = byte_metrics["byte_cost_usd"]
                             record.savings_usd = byte_savings
+                            record.baseline_alias = direct_alias
                             if record.baseline_alias == record.byte_alias:
                                 record.single_model_savings_usd = byte_savings
                                 record.multi_model_savings_usd = 0.0
+                                record.routing_savings_usd = 0.0
                             else:
                                 _rc = float(record.compression_savings_usd or 0.0)
                                 _rk = float(record.cache_savings_usd or 0.0)
