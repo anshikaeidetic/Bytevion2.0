@@ -533,3 +533,36 @@ def test_expand_request_carries_vision_image() -> None:
             assert images[0]["media_type"]
     finally:
         get_settings.cache_clear()
+
+
+def test_compare_direct_lane_carries_full_vision_image() -> None:
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            from PIL import Image
+
+            headers, auth = _signup(client)
+            buffer = io.BytesIO()
+            Image.new("RGB", (300, 300), "indigo").save(buffer, format="PNG")
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("art.png", buffer.getvalue(), "image/png")},
+            ).json()
+            org_id = auth["org"]["id"]
+
+            async def _expand() -> ChatRequest:
+                request = ChatRequest(
+                    model="byte-auto",
+                    messages=[ByteMessage(role="user", content="What is this?")],
+                    attachment_ids=[created["id"]],
+                )
+                async with SessionLocal() as session:
+                    return await expand_request_attachments_full(session, request, org_id)
+
+            expanded = asyncio.run(_expand())
+            images = expanded.metadata.get("byte_vision_images") or []
+            assert len(images) == 1
+            assert images[0]["b64"]
+    finally:
+        get_settings.cache_clear()

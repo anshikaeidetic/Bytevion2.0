@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import type { ChangeEvent, Dispatch, DragEvent, SetStateAction } from "react";
+import Image from "next/image";
 import clsx from "clsx";
 import { File, FileZip, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
 import { ByteAPI } from "@/lib/api";
@@ -39,6 +40,7 @@ export function AttachmentBar({
   const [uploading, setUploading] = useState<UploadingItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [previews, setPreviews] = useState<Record<string, string>>({});
 
   const uploadFiles = async (files: File[]) => {
     if (!files.length) return;
@@ -48,6 +50,10 @@ export function AttachmentBar({
       setUploading((items) => [...items, { key, name: file.name }]);
       try {
         const record = await ByteAPI.attachments.upload(file);
+        if (file.type.startsWith("image/")) {
+          const url = URL.createObjectURL(file);
+          setPreviews((prev) => (prev[record.id] ? prev : { ...prev, [record.id]: url }));
+        }
         setAttachments((prev) => (prev.some((item) => item.id === record.id) ? prev : [...prev, record]));
       } catch (err) {
         setError(asText(err));
@@ -69,7 +75,18 @@ export function AttachmentBar({
     void uploadFiles(Array.from(event.dataTransfer.files ?? []));
   };
 
-  const remove = (id: string) => setAttachments((prev) => prev.filter((item) => item.id !== id));
+  const remove = (id: string) => {
+    const url = previews[id];
+    if (url) URL.revokeObjectURL(url);
+    setPreviews((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  };
+
   const hasItems = attachments.length > 0 || uploading.length > 0;
 
   return (
@@ -101,15 +118,20 @@ export function AttachmentBar({
         {attachments.map((item) => {
           const Icon = kindIcon(item.file_kind);
           const failed = item.status !== "ready";
+          const preview = previews[item.id];
           return (
             <span
               key={item.id}
               className={clsx(
-                "inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
+                "inline-flex max-w-full items-center gap-1.5 rounded-md border py-1 pl-1.5 pr-2 text-xs",
                 failed ? "border-caution/40 bg-caution/10 text-caution" : "border-line bg-panel text-foreground",
               )}
             >
-              <Icon size={14} className="shrink-0" />
+              {preview ? (
+                <Image src={preview} alt="" width={20} height={20} unoptimized className="h-5 w-5 shrink-0 rounded-sm object-cover" />
+              ) : (
+                <Icon size={14} className="shrink-0" />
+              )}
               <span className="truncate">{item.filename}</span>
               <span className="shrink-0 text-subtle">{failed ? item.status : readableSize(item.size_bytes)}</span>
               <button
