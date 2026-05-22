@@ -6,7 +6,6 @@ import { useEffect, useMemo, useState } from "react";
 import { useTheme } from "next-themes";
 import clsx from "clsx";
 import {
-  ChartLineUp,
   ChatCircleText,
   Circuitry,
   Code,
@@ -16,7 +15,6 @@ import {
   Key,
   ListMagnifyingGlass,
   PlugsConnected,
-  Pulse,
   Moon,
   SquaresFour,
   Sun,
@@ -24,7 +22,7 @@ import {
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import type { HealthResponse, LiveStats, User, Organization } from "@/lib/types";
 import { Button, IconButton, StatusPill } from "@/components/ui/primitives";
-import { asText, compactNumber, ms, percent } from "@/lib/format";
+import { asText, ms, percent } from "@/lib/format";
 
 const navItems = [
   { href: "/dashboard", label: "Dashboard", icon: SquaresFour },
@@ -258,7 +256,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
         {error ? (
-          <div className="border-t border-line bg-negative/10 px-4 py-2 text-sm text-negative lg:hidden">{error}</div>
+          <div className="border-t border-line bg-negative/10 px-4 py-2 text-sm text-negative">{error}</div>
         ) : null}
         {mobileOpen ? (
           <nav className="grid grid-cols-2 gap-2 border-t border-line px-4 py-4 sm:grid-cols-3 lg:hidden">
@@ -285,66 +283,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </header>
 
       <div className="lg:ml-[88px]">
-        <main
-          id="main-content"
-          className={clsx("mx-auto grid max-w-[1500px] gap-4 px-4 py-6 sm:px-6", pathname === "/dashboard" && "xl:grid-cols-[minmax(0,1fr)_312px]")}
-        >
-          <div className="min-w-0">{children}</div>
-          {pathname === "/dashboard" ? (
-            <aside className="hidden xl:block">
-              <div className="sticky top-28 grid gap-4">
-                <section className="rounded-lg border border-line bg-panel/90 p-5">
-                  <div className="mb-3 flex items-center justify-between gap-2 border-b border-line/70 pb-2.5">
-                    <p className="eyebrow">Runtime</p>
-                    <Pulse className="text-accent" size={18} />
-                  </div>
-                  <div className="grid gap-2.5 text-sm">
-                    <RailRow label="Database" status={statusValue(health?.database)} />
-                    <RailRow label="Gateway" status={statusValue(health?.gateway)} />
-                    <RailRow label="Execution" status={statusValue(health?.sandbox)} />
-                    <RailRow label="Cache" status={statusValue(health?.kv_cache)} />
-                  </div>
-                </section>
-                <section className="rounded-lg border border-line bg-panel/90 p-5">
-                  <div className="mb-3 flex items-center justify-between gap-2 border-b border-line/70 pb-2.5">
-                    <p className="eyebrow">Live evidence</p>
-                    <ChartLineUp className="text-accent" size={18} />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <MiniMetric label="Cache hit" value={percent(liveStats?.cache_hit_rate)} />
-                    <MiniMetric label="Latency" value={ms(liveStats?.avg_latency_ms)} />
-                    <MiniMetric label="Active" value={compactNumber(liveStats?.active_requests ?? 0)} />
-                    <MiniMetric label="Tokens/s" value={compactNumber(liveStats?.tokens_per_sec ?? 0)} />
-                  </div>
-                </section>
-                {error ? (
-                  <section className="rounded-lg border border-negative/30 bg-negative/10 p-4 text-sm leading-6 text-negative">
-                    {error}
-                  </section>
-                ) : null}
-              </div>
-            </aside>
-          ) : null}
+        <main id="main-content" className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6">
+          {children}
         </main>
       </div>
-    </div>
-  );
-}
-
-function RailRow({ label, status }: { label: string; status: string }) {
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <span className="text-muted">{label}</span>
-      <StatusPill status={status} />
-    </div>
-  );
-}
-
-function MiniMetric({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-md border border-line/80 bg-background/55 p-3">
-      <p className="truncate text-xs text-muted">{label}</p>
-      <p className="mt-1 truncate font-mono text-sm font-semibold tabular text-foreground">{value}</p>
     </div>
   );
 }
