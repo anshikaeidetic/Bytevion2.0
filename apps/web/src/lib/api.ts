@@ -514,6 +514,7 @@ export const ByteAPI = {
   },
   attachments: {
     upload: (file: File) => uploadFile<AttachmentRecord>("/attachments", file),
+    get: (id: string) => request<AttachmentRecord>(`/attachments/${id}`),
     list: async () => unwrapArray<AttachmentRecord>(await request<JsonRecord>("/attachments"), "attachments"),
     remove: (id: string) => request<void>(`/attachments/${id}`, { method: "DELETE" }),
   },

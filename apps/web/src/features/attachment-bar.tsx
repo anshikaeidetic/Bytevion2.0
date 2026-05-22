@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, Dispatch, DragEvent, SetStateAction } from "react";
 import Image from "next/image";
 import clsx from "clsx";
@@ -41,6 +41,27 @@ export function AttachmentBar({
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
+
+  // Audio and video transcribe in the background -- poll until they are ready.
+  useEffect(() => {
+    const pendingIds = attachments.filter((item) => item.status === "extracting").map((item) => item.id);
+    if (pendingIds.length === 0) return;
+    const timer = setInterval(() => {
+      for (const id of pendingIds) {
+        ByteAPI.attachments
+          .get(id)
+          .then((updated) => {
+            setAttachments((prev) => {
+              const current = prev.find((item) => item.id === updated.id);
+              if (!current || current.status === updated.status) return prev;
+              return prev.map((item) => (item.id === updated.id ? updated : item));
+            });
+          })
+          .catch(() => undefined);
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [attachments, setAttachments]);
 
   const uploadFiles = async (files: File[]) => {
     if (!files.length) return;
@@ -117,23 +138,29 @@ export function AttachmentBar({
         ) : null}
         {attachments.map((item) => {
           const Icon = kindIcon(item.file_kind);
-          const failed = item.status !== "ready";
+          const pending = item.status === "extracting";
+          const failed = item.status !== "ready" && !pending;
           const preview = previews[item.id];
           return (
             <span
               key={item.id}
               className={clsx(
                 "inline-flex max-w-full items-center gap-1.5 rounded-md border py-1 pl-1.5 pr-2 text-xs",
-                failed ? "border-caution/40 bg-caution/10 text-caution" : "border-line bg-panel text-foreground",
+                failed ? "border-caution/40 bg-caution/10 text-caution" : "border-line bg-panel",
+                pending ? "text-muted" : failed ? "" : "text-foreground",
               )}
             >
-              {preview ? (
+              {pending ? (
+                <span className="h-2.5 w-2.5 shrink-0 rounded-full breathe bg-accent" />
+              ) : preview ? (
                 <Image src={preview} alt="" width={20} height={20} unoptimized className="h-5 w-5 shrink-0 rounded-sm object-cover" />
               ) : (
                 <Icon size={14} className="shrink-0" />
               )}
               <span className="truncate">{item.filename}</span>
-              <span className="shrink-0 text-subtle">{failed ? item.status : readableSize(item.size_bytes)}</span>
+              <span className="shrink-0 text-subtle">
+                {pending ? "transcribing…" : failed ? item.status : readableSize(item.size_bytes)}
+              </span>
               <button
                 type="button"
                 onClick={() => remove(item.id)}
