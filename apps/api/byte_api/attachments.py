@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
@@ -17,7 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from byte_attachments.engine import (
     EXTRACTOR_VERSION,
+    CanonicalDocument,
     canonical_from_dict,
+    canonical_to_prompt,
     content_sha256,
     extract,
 )
@@ -108,11 +111,10 @@ async def _store_attachment(
     return record
 
 
-async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
-    """Distill referenced attachments against the question and inject them."""
-    ids = list(dict.fromkeys(getattr(request, "attachment_ids", None) or []))[:MAX_REQUEST_ATTACHMENTS]
+async def _load_documents(session: AsyncSession, attachment_ids: list[str] | None, org_id: int) -> list[CanonicalDocument]:
+    ids = list(dict.fromkeys(attachment_ids or []))[:MAX_REQUEST_ATTACHMENTS]
     if not ids:
-        return request
+        return []
     rows = (
         await session.execute(
             select(ByteAttachment).where(
@@ -122,6 +124,37 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
         )
     ).scalars().all()
     by_id = {row.id: row for row in rows}
+    documents: list[CanonicalDocument] = []
+    for attachment_id in ids:
+        record = by_id.get(attachment_id)
+        if record is None or record.status != "ready" or not record.canonical_cipher:
+            continue
+        try:
+            documents.append(canonical_from_dict(json.loads(decrypt_text(record.canonical_cipher))))
+        except (ValueError, json.JSONDecodeError):
+            continue
+    return documents
+
+
+def _inject_context(request: ChatRequest, context: str, extra_metadata: dict[str, Any]) -> ChatRequest:
+    messages = [ByteMessage(role=message.role, content=message.content) for message in request.messages]
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].role == "user":
+            messages[index] = ByteMessage(role="user", content=f"{context}\n\n{messages[index].content}")
+            break
+    else:
+        messages.append(ByteMessage(role="user", content=context))
+    update: dict[str, Any] = {"messages": messages}
+    if extra_metadata:
+        update["metadata"] = {**dict(request.metadata or {}), **extra_metadata}
+    return request.model_copy(update=update)
+
+
+async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
+    """Byte path: distill each attachment against the question, then inject."""
+    documents = await _load_documents(session, getattr(request, "attachment_ids", None), org_id)
+    if not documents:
+        return request
     question = ""
     for message in reversed(request.messages):
         if message.role == "user":
@@ -130,14 +163,7 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
     blocks: list[str] = []
     full_tokens = 0
     distilled_tokens = 0
-    for attachment_id in ids:
-        record = by_id.get(attachment_id)
-        if record is None or record.status != "ready" or not record.canonical_cipher:
-            continue
-        try:
-            document = canonical_from_dict(json.loads(decrypt_text(record.canonical_cipher)))
-        except (ValueError, json.JSONDecodeError):
-            continue
+    for document in documents:
         result = distill(document, question)
         if result.prompt_text:
             blocks.append(result.prompt_text)
@@ -145,21 +171,22 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             distilled_tokens += result.distilled_tokens
     if not blocks:
         return request
-    context = "\n\n".join(blocks)
-    messages = [ByteMessage(role=message.role, content=message.content) for message in request.messages]
-    for index in range(len(messages) - 1, -1, -1):
-        if messages[index].role == "user":
-            messages[index] = ByteMessage(role="user", content=f"{context}\n\n{messages[index].content}")
-            break
-    else:
-        messages.append(ByteMessage(role="user", content=context))
-    metadata = dict(request.metadata or {})
-    metadata["byte_attachments"] = {
-        "count": len(blocks),
-        "full_tokens": full_tokens,
-        "distilled_tokens": distilled_tokens,
-    }
-    return request.model_copy(update={"messages": messages, "metadata": metadata})
+    return _inject_context(
+        request,
+        "\n\n".join(blocks),
+        {"byte_attachments": {"count": len(blocks), "full_tokens": full_tokens, "distilled_tokens": distilled_tokens}},
+    )
+
+
+async def expand_request_attachments_full(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
+    """Direct compare lane: inject the complete attachment content, unoptimized."""
+    documents = await _load_documents(session, getattr(request, "attachment_ids", None), org_id)
+    if not documents:
+        return request
+    blocks = [text for text in (canonical_to_prompt(document) for document in documents) if text]
+    if not blocks:
+        return request
+    return _inject_context(request, "\n\n".join(blocks), {})
 
 
 def register_attachment_routes(app: FastAPI) -> None:

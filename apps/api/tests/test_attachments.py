@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from byte_api.app import create_app
-from byte_api.attachments import expand_request_attachments
+from byte_api.attachments import expand_request_attachments, expand_request_attachments_full
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal
 from byte_api.schemas import ByteMessage, ChatRequest
@@ -337,5 +337,61 @@ def test_expand_request_distills_large_attachment() -> None:
             stats = expanded.metadata["byte_attachments"]
             assert stats["distilled_tokens"] < stats["full_tokens"]
             assert "Draining connections before rollback" in expanded.messages[-1].content
+    finally:
+        get_settings.cache_clear()
+
+
+def test_compare_request_carries_attachment_ids() -> None:
+    from byte_api.product import CompareRequest, _chat_request_for_compare
+
+    payload = CompareRequest(
+        messages=[{"role": "user", "content": "hello"}],
+        attachment_ids=["att-1", "att-2"],
+    )
+    chat = _chat_request_for_compare(payload)
+    assert chat.attachment_ids == ["att-1", "att-2"]
+
+
+def test_compare_direct_gets_full_byte_gets_distilled() -> None:
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            headers, auth = _signup(client)
+            parts = []
+            for index in range(8):
+                if index == 5:
+                    parts.append("## Rollback\n\n" + "Draining connections before rollback is mandatory. " * 30)
+                else:
+                    parts.append(f"## Background {index}\n\n" + "Unrelated narrative filler content here. " * 30)
+            body = "\n\n".join(parts).encode("utf-8")
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("ops.md", body, "text/markdown")},
+            ).json()
+            org_id = auth["org"]["id"]
+
+            async def _both() -> tuple[str, str]:
+                question = ByteMessage(role="user", content="How does rollback drain connections?")
+                async with SessionLocal() as session:
+                    distilled = await expand_request_attachments(
+                        session,
+                        ChatRequest(model="byte-auto", messages=[question], attachment_ids=[created["id"]]),
+                        org_id,
+                    )
+                async with SessionLocal() as session:
+                    full = await expand_request_attachments_full(
+                        session,
+                        ChatRequest(model="byte-auto", messages=[question], attachment_ids=[created["id"]]),
+                        org_id,
+                    )
+                return distilled.messages[-1].content, full.messages[-1].content
+
+            distilled_text, full_text = asyncio.run(_both())
+            assert len(full_text) > len(distilled_text)
+            assert "not shown" in distilled_text
+            assert "not shown" not in full_text
+            assert "Draining connections before rollback" in distilled_text
+            assert "Draining connections before rollback" in full_text
     finally:
         get_settings.cache_clear()

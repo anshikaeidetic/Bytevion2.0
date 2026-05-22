@@ -34,6 +34,7 @@ from .auth import (
     signup_user,
 )
 from .config import get_settings
+from .attachments import expand_request_attachments_full
 from .crypto import decrypt_text
 from .db import SessionLocal, get_session
 from .dominance_benchmark import run_dominance_optimization_benchmark
@@ -141,6 +142,7 @@ class CompareRequest(BaseModel):
     context_kind: str = Field(default="chat", pattern=r"^(chat|code)$")
     workspace_context: WorkspaceContextPayload | None = None
     optimization_overrides: OptimizationOverrides | None = None
+    attachment_ids: list[str] = Field(default_factory=list)
 
 class CodeProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
@@ -720,7 +722,7 @@ def _chat_request_for_compare(payload: CompareRequest, *, byte_side: bool = True
         latest_user = next((str(item.get("content") or "") for item in reversed(payload.messages) if item.get("role") == "user"), "")
         metadata["task"] = latest_user
     messages = [*context_messages, *_messages_from_dicts(payload.messages)]
-    return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides)
+    return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
 
 def _compare_optimization_overrides(overrides: OptimizationOverrides | None, *, routed: bool) -> OptimizationOverrides:
     base: dict[str, Any] = {}
@@ -1952,6 +1954,7 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
     direct_chat = _chat_request_for_compare(request, byte_side=False)
+    direct_chat = await expand_request_attachments_full(session, direct_chat, org_id)
     direct_messages = [message.model_dump() if hasattr(message, "model_dump") else dict(message) for message in direct_chat.messages]
     payload: dict[str, Any] = {
         "endpoint_url": endpoint_url,
