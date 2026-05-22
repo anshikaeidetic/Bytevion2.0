@@ -24,6 +24,19 @@ export interface AuthResponse {
   org: Organization;
 }
 
+export interface AttachmentRecord {
+  id: string;
+  filename: string;
+  mime_type: string;
+  file_kind: string;
+  size_bytes: number;
+  status: string;
+  error_code: string;
+  token_estimate: number;
+  section_count: number;
+  created_at?: string | null;
+}
+
 export interface DashboardSummary {
   total_requests: number;
   cache_hit_rate: number;

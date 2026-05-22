@@ -1,6 +1,7 @@
 import type {
   ApiKeyCreateResponse,
   ApiKeyRecord,
+  AttachmentRecord,
   AuthResponse,
   BatchJob,
   ChatMessage,
@@ -259,6 +260,31 @@ async function request<T>(path: string, init: { method?: Method; body?: unknown;
   return JSON.parse(text) as T;
 }
 
+async function uploadFile<T>(path: string, file: File): Promise<T> {
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const form = new FormData();
+  form.append("file", file);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_PREFIX}${path}`, { method: "POST", headers, credentials: "include", body: form });
+  } catch (error) {
+    normalizeFetchError(error);
+  }
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    const parsed = parseErrorDetail(detail, `BYTE_API_${response.status}`);
+    throw new ByteAPIError({ status: response.status, code: parsed.code, detail: parsed.detail });
+  }
+
+  const text = await response.text();
+  if (!text) return undefined as T;
+  return JSON.parse(text) as T;
+}
+
 export async function* streamSSE(
   url: string,
   body: unknown,
@@ -485,6 +511,11 @@ export const ByteAPI = {
     send: async (id: string, body: JsonRecord) => unwrapRecord<ChatMessage>(await request<JsonRecord>(`/chat/sessions/${id}/send`, { method: "POST", body }), "message"),
     streamUrl: (id: string) => `${API_PREFIX}/chat/sessions/${id}/stream`,
     complete: (body: JsonRecord) => request<JsonRecord>("/chat/complete", { method: "POST", body }),
+  },
+  attachments: {
+    upload: (file: File) => uploadFile<AttachmentRecord>("/attachments", file),
+    list: async () => unwrapArray<AttachmentRecord>(await request<JsonRecord>("/attachments"), "attachments"),
+    remove: (id: string) => request<void>(`/attachments/${id}`, { method: "DELETE" }),
   },
   compare: {
     create: (body: JsonRecord) => request<{ url: string; token: string }>("/compare/chat", { method: "POST", body }),

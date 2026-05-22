@@ -16,6 +16,7 @@ import {
 import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type {
   ApiKeyRecord,
+  AttachmentRecord,
   BatchJob,
   ChatMessage,
   ChatSession,
@@ -33,6 +34,7 @@ import type {
   SandboxRun,
   SandboxRuntime,
 } from "@/lib/types";
+import { AttachmentBar } from "./attachment-bar";
 import {
   Button,
   CommandBar,
@@ -1111,6 +1113,7 @@ export function ChatView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [model, setModel] = useState("byte-default");
   const [prompt, setPrompt] = useState("");
+  const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1212,7 +1215,9 @@ export function ChatView() {
     setStreaming(true);
     setError(null);
     const content = prompt;
+    const attachmentIds = attachments.filter((item) => item.status === "ready").map((item) => item.id);
     setPrompt("");
+    setAttachments([]);
     try {
       const id = await ensureSession();
       setMessages((items) => [
@@ -1222,7 +1227,7 @@ export function ChatView() {
       ]);
       let assistant = "";
       let metrics: JsonRecord | undefined;
-      for await (const eventItem of streamSSE(ByteAPI.chat.streamUrl(id), { content, model, context_kind: "chat" }, getToken())) {
+      for await (const eventItem of streamSSE(ByteAPI.chat.streamUrl(id), { content, model, context_kind: "chat", attachment_ids: attachmentIds }, getToken())) {
         const parsed = parseDelta(eventItem.data);
         if (parsed.error) {
           setError(parsed.error);
@@ -1332,6 +1337,7 @@ export function ChatView() {
             </div>
             <form onSubmit={send} className="sticky bottom-0 grid gap-3 border-t border-line bg-panel/95 pt-3">
               <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask for an answer, code review, table, formula, or operational summary." />
+              <AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={streaming} />
               <Button type="submit" busy={streaming} disabled={!prompt.trim()}>
                 Send
                 <Lightning size={18} weight="bold" />
@@ -1373,6 +1379,7 @@ export function CompareView() {
   const [model, setModel] = useState("byte-default");
   const [systemPrompt, setSystemPrompt] = useState("You are precise and concise.");
   const [prompt, setPrompt] = useState("");
+  const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
   const [turns, setTurns] = useState<{ id: string; userContent: string; directContent: string; byteContent: string }[]>([]);
   const [compareMetrics, setCompareMetrics] = useState<CompareMetricState>({});
   const [running, setRunning] = useState(false);
@@ -1407,14 +1414,15 @@ export function CompareView() {
     event.preventDefault();
     if (!prompt.trim()) return;
     const content = prompt;
-    setPrompt(""); setCompareMetrics({}); setLaneErrors({});
+    const attachmentIds = attachments.filter((item) => item.status === "ready").map((item) => item.id);
+    setPrompt(""); setAttachments([]); setCompareMetrics({}); setLaneErrors({});
     setLaneRunning({ direct: true, byte: true }); setRunning(true); setError(null);
     const prevTurns = [...turns];
     setTurns((prev) => [...prev, { id: crypto.randomUUID(), userContent: content, directContent: "", byteContent: "" }]);
     const messages = [{ role: "system", content: systemPrompt }, ...prevTurns.flatMap((t) => [{ role: "user", content: t.userContent }, { role: "assistant", content: t.byteContent || t.directContent }]), { role: "user", content }];
     const appendDelta = (field: "directContent" | "byteContent", delta: string) => setTurns((prev) => { const c = [...prev]; const l = c[c.length - 1]; c[c.length - 1] = { ...l, [field]: l[field] + delta }; return c; });
     try {
-      for await (const item of streamSSE(ByteAPI.compare.streamUrl(), { model, messages }, getToken())) {
+      for await (const item of streamSSE(ByteAPI.compare.streamUrl(), { model, messages, attachment_ids: attachmentIds }, getToken())) {
         const parsed = parseDelta(item.data);
         const panelKey = comparePanelKey(parsed.panel);
         if (panelKey === "direct" || panelKey === "byte") {
@@ -1515,6 +1523,7 @@ export function CompareView() {
               {chatLane("byte")}
             </div>
             <form onSubmit={run} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border border-line bg-panel/95 p-3">
+              <div className="col-span-2"><AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={running} /></div>
               <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Type a message to compare responses..." rows={2} />
               <Button type="submit" busy={running} disabled={!prompt.trim()}>
                 Send

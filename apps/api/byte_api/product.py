@@ -134,6 +134,7 @@ class ChatSend(BaseModel):
     context_kind: str = Field(default="chat", pattern=r"^(chat|code)$")
     workspace_context: WorkspaceContextPayload | None = None
     optimization_overrides: OptimizationOverrides | None = None
+    attachment_ids: list[str] = Field(default_factory=list)
 
 class CompareRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
@@ -712,7 +713,7 @@ def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]]) -> 
     if payload.context_kind == "code":
         metadata["task"] = payload.content
     messages = [*context_messages, *_messages_from_dicts(history)]
-    return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides)
+    return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
 
 def _chat_request_for_compare(payload: CompareRequest, *, byte_side: bool = True) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
