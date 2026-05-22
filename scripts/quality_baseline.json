@@ -13,15 +13,15 @@
     "apps/api/byte_api/product.py": 3576,
     "apps/api/byte_api/services.py": 8727,
     "apps/api/byte_api/single_model_governor.py": 870,
-    "apps/web/src/components/ui/primitives.tsx": 905,
-    "apps/web/src/features/portal-pages.tsx": 2810,
-    "engines/byte-gateway/main.go": 563
+    "apps/web/src/components/ui/primitives.tsx": 910,
+    "apps/web/src/features/portal-pages.tsx": 2809,
+    "engines/byte-gateway/main.go": 522
   },
   "python_complexity": {
     "apps/api/byte_api/app.py:create_app:521": 107,
     "apps/api/byte_api/app.py:list_requests:980": 24,
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:137": 62,
-    "apps/api/byte_api/native_adapters.py:stream:612": 53,
+    "apps/api/byte_api/native_adapters.py:stream:601": 53,
     "apps/api/byte_api/product.py:_optimization_overview:834": 209,
     "apps/api/byte_api/product.py:_optimization_profile:1435": 50,
     "apps/api/byte_api/product.py:_request_summary:422": 22,

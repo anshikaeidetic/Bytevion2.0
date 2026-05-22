@@ -6,10 +6,6 @@ import { motion } from "framer-motion";
 import type { HTMLMotionProps } from "framer-motion";
 import { ArrowRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 
-export function Eyebrow({ children, className }: { children: ReactNode; className?: string }) {
-  return <p className={clsx("eyebrow", className)}>{children}</p>;
-}
-
 type ButtonVariant = "solid" | "quiet" | "outline" | "danger";
 type ButtonProps = Omit<HTMLMotionProps<"button">, "children"> & {
   children: ReactNode;
