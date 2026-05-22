@@ -8,18 +8,18 @@
     "maintenance_marker_count": 0
   },
   "oversized_files": {
-    "apps/api/byte_api/app.py": 1045,
+    "apps/api/byte_api/app.py": 1054,
     "apps/api/byte_api/models.py": 1068,
     "apps/api/byte_api/product.py": 3606,
     "apps/api/byte_api/services.py": 8733,
     "apps/api/byte_api/single_model_governor.py": 871,
     "apps/web/src/components/ui/primitives.tsx": 910,
-    "apps/web/src/features/portal-pages.tsx": 2870,
+    "apps/web/src/features/portal-pages.tsx": 2897,
     "engines/byte-gateway/main.go": 522
   },
   "python_complexity": {
-    "apps/api/byte_api/app.py:create_app:522": 107,
-    "apps/api/byte_api/app.py:list_requests:981": 24,
+    "apps/api/byte_api/app.py:create_app:522": 110,
+    "apps/api/byte_api/app.py:list_requests:990": 24,
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:137": 62,
     "apps/api/byte_api/native_adapters.py:stream:658": 53,
     "apps/api/byte_api/product.py:_direct_chat_stream_to_queue:1943": 22,

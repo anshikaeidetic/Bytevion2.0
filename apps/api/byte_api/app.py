@@ -827,6 +827,15 @@ def create_app() -> FastAPI:
         result = await session.execute(query)
         return [key_out(item) for item in result.scalars()]
 
+    @app.delete("/api/v1/keys/{key_id}")
+    async def delete_key(key_id: int, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, str]:
+        record = await session.get(ByteClientKey, key_id)
+        if record is None or (current is not None and record.org_id != current.org_id):
+            raise HTTPException(status_code=404, detail="BYTE_KEY_NOT_FOUND")
+        await session.delete(record)
+        await session.commit()
+        return {"status": "deleted", "id": str(key_id)}
+
     @app.get("/api/v1/router/health")
     async def router_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         summary = await metrics_summary(session, org_id=getattr(current, "org_id", None))

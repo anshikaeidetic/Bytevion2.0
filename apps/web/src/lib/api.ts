@@ -455,6 +455,7 @@ export const ByteAPI = {
   keys: {
     list: async () => unwrapArray<ApiKeyRecord>(await request<unknown>("/keys"), "keys"),
     create: (name: string) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body: { name } }),
+    remove: (id: string) => request<void>(`/keys/${id}`, { method: "DELETE" }),
   },
   optimizations: {
     overview: async () => normalizeOptimizations(await request<unknown>("/optimizations")),

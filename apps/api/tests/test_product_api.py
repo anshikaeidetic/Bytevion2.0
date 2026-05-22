@@ -795,6 +795,20 @@ def test_api_keys_are_org_owned_prefixed_and_hashed() -> None:
         assert raw_key not in record.key_hash
 
 
+def test_delete_client_key_removes_it() -> None:
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        created = client.post("/api/v1/keys", headers=headers, json={"name": "retire me"})
+        assert created.status_code == 200
+        key_id = created.json()["record"]["id"]
+        assert any(item["id"] == key_id for item in client.get("/api/v1/keys", headers=headers).json())
+
+        removed = client.delete(f"/api/v1/keys/{key_id}", headers=headers)
+        assert removed.status_code == 200
+        assert all(item["id"] != key_id for item in client.get("/api/v1/keys", headers=headers).json())
+        assert client.delete(f"/api/v1/keys/{key_id}", headers=headers).status_code == 404
+
+
 def test_production_routes_require_signed_access(monkeypatch: Any) -> None:
     monkeypatch.setenv("BYTE_ENV", "production")
     monkeypatch.setenv("BYTE_SECRET", f"prod-secret-{uuid4().hex}")
