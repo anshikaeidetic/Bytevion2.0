@@ -670,3 +670,32 @@ def test_transcribe_media_handles_video() -> None:
         assert "byte" in joined
     finally:
         set_transcriber(None)
+
+
+def test_dense_representation_built_in_background() -> None:
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            headers, _ = _signup(client)
+            body = "\n\n".join(
+                f"Section {index}: this paragraph records rollout metric {index} in measured detail."
+                for index in range(40)
+            ).encode("utf-8")
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("notes.txt", body, "text/plain")},
+            ).json()
+            assert created["status"] == "ready"
+            assert created["dense_status"] in {"pending", "ready"}
+            attachment_id = created["id"]
+            final = created
+            for _ in range(60):
+                final = client.get(f"/api/v1/attachments/{attachment_id}", headers=headers).json()
+                if final["dense_status"] in {"ready", "failed"}:
+                    break
+                time.sleep(0.1)
+            assert final["dense_status"] == "ready"
+            assert final["dense_token_estimate"] > 0
+    finally:
+        get_settings.cache_clear()

@@ -18,12 +18,15 @@ from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from byte_attachments.densify import densify
 from byte_attachments.engine import (
+    DENSE_VERSION,
     EXTRACTOR_VERSION,
     CanonicalDocument,
     canonical_from_dict,
     canonical_to_prompt,
     content_sha256,
+    dense_to_prompt,
     detect_file_kind,
     downscale_image,
     extract,
@@ -54,8 +57,47 @@ def _attachment_out(record: ByteAttachment) -> AttachmentOut:
         error_code=record.error_code,
         token_estimate=record.token_estimate,
         section_count=record.section_count,
+        dense_status=record.dense_status,
+        dense_token_estimate=record.dense_token_estimate,
         created_at=record.created_at.isoformat() if record.created_at else None,
     )
+
+
+def _dense_prefix_hash(document: CanonicalDocument) -> str:
+    """Content address for the document's dense prefix -- stable across questions."""
+    return content_sha256(dense_to_prompt(document).encode("utf-8"))
+
+
+async def _densify_background(attachment_id: str) -> None:
+    """Build the dense representation off the request path, then mark it ready."""
+    async with SessionLocal() as session:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None or record.status != "ready" or not record.canonical_cipher:
+            return
+        if record.dense_status == "ready" and record.dense_version == DENSE_VERSION:
+            return
+        try:
+            document = canonical_from_dict(json.loads(decrypt_text(record.canonical_cipher)))
+        except (ValueError, json.JSONDecodeError):
+            record.dense_status = "failed"
+            await session.commit()
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            dense = await loop.run_in_executor(None, densify, document)
+        except Exception:
+            dense = None
+        if dense is None:
+            record.dense_status = "failed"
+            await session.commit()
+            return
+        document.dense = dense
+        record.canonical_cipher = encrypt_text(json.dumps(document.to_dict()))
+        record.dense_status = "ready"
+        record.dense_version = DENSE_VERSION
+        record.dense_token_estimate = dense.dense_token_estimate
+        record.dense_prefix_hash = _dense_prefix_hash(document)
+        await session.commit()
 
 
 async def _transcribe_background(attachment_id: str, filename: str, data: bytes) -> None:
@@ -81,6 +123,8 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
             record.error_code = document.error_code if document is not None else "BYTE_ATTACHMENT_EXTRACT_FAILED"
         record.last_used_at = datetime.now(timezone.utc)
         await session.commit()
+    if document is not None and document.status == "ready":
+        await _densify_background(attachment_id)
 
 
 async def _store_async_attachment(
@@ -107,6 +151,8 @@ async def _store_async_attachment(
     record.token_estimate = 0
     record.section_count = 0
     record.extractor_version = EXTRACTOR_VERSION
+    record.dense_status = "pending"
+    record.dense_version = ""
     if existing is None:
         session.add(record)
     await session.commit()
@@ -137,6 +183,8 @@ async def _store_attachment(
         existing.reuse_count += 1
         existing.last_used_at = datetime.now(timezone.utc)
         await session.commit()
+        if existing.dense_status != "ready" or existing.dense_version != DENSE_VERSION:
+            asyncio.create_task(_densify_background(existing.id))
         return existing
     if detect_file_kind(filename, mime_type) in ASYNC_KINDS:
         return await _store_async_attachment(
@@ -154,8 +202,12 @@ async def _store_attachment(
         existing.token_estimate = document.token_estimate
         existing.section_count = len(document.sections)
         existing.extractor_version = EXTRACTOR_VERSION
+        existing.dense_status = "pending"
+        existing.dense_version = ""
         existing.last_used_at = datetime.now(timezone.utc)
         await session.commit()
+        if document.status == "ready":
+            asyncio.create_task(_densify_background(existing.id))
         return existing
     record = ByteAttachment(
         id=str(uuid4()),
@@ -175,6 +227,8 @@ async def _store_attachment(
     )
     session.add(record)
     await session.commit()
+    if document.status == "ready":
+        asyncio.create_task(_densify_background(record.id))
     return record
 
 

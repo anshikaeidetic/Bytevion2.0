@@ -1066,3 +1066,7 @@ class ByteAttachment(Base):
     reuse_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dense_status: Mapped[str] = mapped_column(String(20), default="pending")
+    dense_version: Mapped[str] = mapped_column(String(20), default="")
+    dense_token_estimate: Mapped[int] = mapped_column(Integer, default=0)
+    dense_prefix_hash: Mapped[str] = mapped_column(String(64), default="")

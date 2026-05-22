@@ -9,7 +9,7 @@
   },
   "oversized_files": {
     "apps/api/byte_api/app.py": 1054,
-    "apps/api/byte_api/models.py": 1068,
+    "apps/api/byte_api/models.py": 1072,
     "apps/api/byte_api/product.py": 3606,
     "apps/api/byte_api/services.py": 8733,
     "apps/api/byte_api/single_model_governor.py": 871,
