@@ -270,6 +270,29 @@ class _ModelServer:
         self.thread.join(timeout=2)
 
 
+class _NoBalanceModelHandler(_ModelListHandler):
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            self.send_response(404)
+            self.end_headers()
+            return
+        # Provider rejects the call -- e.g. an API key with no balance.
+        self.send_response(402)
+        self.end_headers()
+
+
+class _NoBalanceModelServer:
+    def __enter__(self) -> str:
+        self.server = HTTPServer(("127.0.0.1", 0), _NoBalanceModelHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def __exit__(self, *_args: Any) -> None:
+        self.server.shutdown()
+        self.thread.join(timeout=2)
+
+
 class _EmptyStreamModelListHandler(_ModelListHandler):
     def do_POST(self) -> None:
         if self.path != "/v1/chat/completions":
@@ -1737,6 +1760,38 @@ def test_single_model_auto_compare_streams_same_model_signed_metrics() -> None:
         assert latest.routing_savings_usd == 0
         assert latest.dominance_status in {"dominant", "partial", "neutral", "regressed"}
         assert isinstance(latest.cost_delta_usd, float)
+
+
+def test_compare_does_not_count_failed_lane_as_savings() -> None:
+    with _NoBalanceModelServer() as base_url, TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        created = client.post(
+            "/api/v1/model-connections",
+            headers=headers,
+            json={"label": "byte-no-balance", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+        ).json()
+        client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+        model = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["pricing_status"] == "verified")
+        client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+
+        with client.stream(
+            "POST",
+            "/api/v1/compare/chat",
+            headers=headers,
+            json={"messages": [{"role": "user", "content": "hello"}], "model": "byte-router/auto"},
+        ) as response:
+            assert response.status_code == 200
+            text = "".join(response.iter_text())
+
+        assert '"error"' in text
+        byte = _final_compare_metrics(text)["byte"]
+        # A failed provider call must never be recorded as a saving.
+        assert byte["savings_usd"] == 0
+        assert byte["signed_cost_delta_usd"] == 0
+        assert byte["cost_movement_usd"] == 0
+        assert byte["dominance_status"] == "failed"
+        assert byte["triad_state"] == "failed"
+        assert byte["triad_win"] is False
 
 
 def test_auto_pair_compare_streams_and_persists_signed_savings() -> None:

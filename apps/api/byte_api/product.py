@@ -3079,6 +3079,21 @@ def register_product_routes(app: FastAPI) -> None:
                     signed_cost_delta = float(byte_metrics.get("cost_usd") or 0.0) - float(direct_metrics.get("cost_usd") or 0.0)
                     byte_quality_state = normalize_quality_gate_state(str(byte_metrics.get("quality_guard_state") or "not_measured"))
                     dominance_status = byte_dominance_status(signed_cost_delta, signed_latency_delta, byte_quality_state, token_delta)
+                    compare_failed = (
+                        str(direct_metrics.get("status") or "") == "error"
+                        or bool(direct_metrics.get("error_code"))
+                        or str(byte_metrics.get("status") or "") == "error"
+                        or bool(byte_metrics.get("error_code"))
+                    )
+                    if compare_failed:
+                        # A failed lane never produced a real result -- never count it as savings.
+                        byte_savings = 0.0
+                        signed_cost_delta = 0.0
+                        signed_latency_delta = 0
+                        latency_saved = 0
+                        token_delta = 0
+                        compare_tokens_avoided = 0
+                        dominance_status = "failed"
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
                     byte_metrics["savings_usd"] = byte_savings
@@ -3108,8 +3123,8 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["token_delta"] = token_delta
                     byte_metrics["quality_guard_state"] = byte_quality_state
                     byte_metrics["dominance_status"] = dominance_status
-                    byte_metrics["triad_win"] = bool(byte_metrics.get("triad_win")) or dominance_status == "dominant"
-                    byte_metrics["triad_state"] = "won" if byte_metrics["triad_win"] else str(byte_metrics.get("triad_state") or "no_opportunity")
+                    byte_metrics["triad_win"] = not compare_failed and (bool(byte_metrics.get("triad_win")) or dominance_status == "dominant")
+                    byte_metrics["triad_state"] = "failed" if compare_failed else ("won" if byte_metrics["triad_win"] else str(byte_metrics.get("triad_state") or "no_opportunity"))
                     byte_metrics["actual_cost_delta_usd"] = signed_cost_delta
                     byte_metrics["actual_latency_delta_ms"] = signed_latency_delta
                     byte_metrics["actual_tokens_saved"] = token_delta
