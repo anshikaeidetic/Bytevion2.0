@@ -6,6 +6,10 @@ import { motion } from "framer-motion";
 import type { HTMLMotionProps } from "framer-motion";
 import { ArrowRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 
+export function Eyebrow({ children, className }: { children: ReactNode; className?: string }) {
+  return <p className={clsx("eyebrow", className)}>{children}</p>;
+}
+
 type ButtonVariant = "solid" | "quiet" | "outline" | "danger";
 type ButtonProps = Omit<HTMLMotionProps<"button">, "children"> & {
   children: ReactNode;
@@ -22,10 +26,10 @@ export function Button({
 }: ButtonProps) {
   return (
     <motion.button
-      whileTap={{ scale: 0.985, y: 1 }}
+      whileTap={{ scale: 0.99 }}
       className={clsx(
-        "focus-ring inline-flex min-h-9 min-w-0 max-w-full items-center justify-center gap-2 overflow-hidden rounded-md px-3.5 py-2 text-center font-mono text-xs font-semibold uppercase leading-4 tracking-[0.08em] whitespace-nowrap transition duration-200 disabled:opacity-45",
-        variant === "solid" && "bg-foreground text-background shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] hover:bg-accent",
+        "focus-ring inline-flex min-h-9 min-w-0 max-w-full items-center justify-center gap-2 overflow-hidden rounded-md px-3.5 py-2 text-center text-xs font-semibold leading-5 whitespace-nowrap transition duration-200 disabled:opacity-45",
+        variant === "solid" && "bg-foreground text-background hover:bg-accent",
         variant === "quiet" && "border border-line bg-panel-strong text-foreground hover:border-accent/50 hover:bg-accent-soft hover:text-accent",
         variant === "outline" && "border border-line bg-transparent text-foreground hover:border-accent/70 hover:bg-accent-soft",
         variant === "danger" && "border border-negative/30 bg-negative/10 text-negative hover:bg-negative/15",
@@ -61,6 +65,9 @@ export function IconButton({
   );
 }
 
+const fieldLabelClass = "text-xs font-medium text-muted";
+const controlClass = "focus-ring w-full min-w-0 rounded-md border bg-background/72 text-sm text-foreground placeholder:text-subtle transition duration-200";
+
 export function Field({
   label,
   helper,
@@ -69,18 +76,19 @@ export function Field({
   ...props
 }: InputHTMLAttributes<HTMLInputElement> & { label: string; helper?: string; error?: string }) {
   return (
-    <label className={clsx("grid min-w-0 gap-2 text-sm", className)}>
-      <span className="min-w-0 break-words font-mono text-[0.68rem] font-semibold uppercase tracking-[0.14em] text-muted">{label}</span>
+    <label className={clsx("grid gap-1.5", className)}>
+      <span className={fieldLabelClass}>{label}</span>
       <input
         aria-label={props["aria-label"] ?? label}
         className={clsx(
-          "focus-ring h-10 w-full min-w-0 rounded-md border bg-background/72 px-3 font-mono text-sm leading-10 text-foreground placeholder:text-subtle transition duration-200",
+          controlClass,
+          "h-10 px-3 leading-10",
           error ? "border-negative/70" : "border-line focus:border-accent/70",
         )}
         {...props}
       />
-      {error ? <span className="min-w-0 break-words text-xs text-negative">{error}</span> : null}
-      {!error && helper ? <span className="min-w-0 break-words text-xs leading-5 text-muted">{helper}</span> : null}
+      {error ? <span className="text-xs text-negative">{error}</span> : null}
+      {!error && helper ? <span className="text-xs leading-5 text-muted">{helper}</span> : null}
     </label>
   );
 }
@@ -93,18 +101,19 @@ export function TextareaField({
   ...props
 }: TextareaHTMLAttributes<HTMLTextAreaElement> & { label: string; helper?: string; error?: string }) {
   return (
-    <label className={clsx("grid min-w-0 gap-2 text-sm", className)}>
-      <span className="min-w-0 break-words font-mono text-[0.68rem] font-semibold uppercase tracking-[0.14em] text-muted">{label}</span>
+    <label className={clsx("grid gap-1.5", className)}>
+      <span className={fieldLabelClass}>{label}</span>
       <textarea
         aria-label={props["aria-label"] ?? label}
         className={clsx(
-          "focus-ring min-h-24 w-full min-w-0 resize-y rounded-md border bg-background/72 px-3 py-3 font-mono text-sm leading-6 text-foreground placeholder:text-subtle transition duration-200",
+          controlClass,
+          "min-h-24 resize-y px-3 py-2.5 leading-6",
           error ? "border-negative/70" : "border-line focus:border-accent/70",
         )}
         {...props}
       />
-      {error ? <span className="min-w-0 break-words text-xs text-negative">{error}</span> : null}
-      {!error && helper ? <span className="min-w-0 break-words text-xs leading-5 text-muted">{helper}</span> : null}
+      {error ? <span className="text-xs text-negative">{error}</span> : null}
+      {!error && helper ? <span className="text-xs leading-5 text-muted">{helper}</span> : null}
     </label>
   );
 }
@@ -117,16 +126,16 @@ export function SelectField({
   ...props
 }: SelectHTMLAttributes<HTMLSelectElement> & { label: string; helper?: string; children: ReactNode }) {
   return (
-    <label className={clsx("grid min-w-0 gap-2 text-sm", className)}>
-      <span className="min-w-0 break-words font-mono text-[0.68rem] font-semibold uppercase tracking-[0.14em] text-muted">{label}</span>
+    <label className={clsx("grid gap-1.5", className)}>
+      <span className={fieldLabelClass}>{label}</span>
       <select
         aria-label={props["aria-label"] ?? label}
-        className="focus-ring h-10 w-full min-w-0 rounded-md border border-line bg-background/72 px-3 font-mono text-sm text-foreground transition duration-200 focus:border-accent/70"
+        className={clsx(controlClass, "h-10 border-line px-3 focus:border-accent/70")}
         {...props}
       >
         {children}
       </select>
-      {helper ? <span className="min-w-0 break-words text-xs leading-5 text-muted">{helper}</span> : null}
+      {helper ? <span className="text-xs leading-5 text-muted">{helper}</span> : null}
     </label>
   );
 }
@@ -166,7 +175,7 @@ export function Switch({
           )}
         />
       </span>
-      <span className="min-w-0 break-words font-mono text-xs uppercase tracking-[0.12em] text-foreground">{label}</span>
+      <span className="text-xs font-medium text-foreground">{label}</span>
     </button>
   );
 }
@@ -192,20 +201,20 @@ export function Panel({
     <section
       id={id}
       className={clsx(
-        "surface-in min-w-0 overflow-hidden border border-line bg-panel/94 shadow-[0_24px_70px_-58px_hsl(var(--shadow-hue))] backdrop-blur-xl",
-        density === "compact" && "p-3",
-        density === "normal" && "p-4",
-        density === "comfortable" && "p-5",
+        "surface-in overflow-hidden rounded-lg border border-line bg-panel/94 shadow-[0_24px_70px_-58px_hsl(var(--shadow-hue))] backdrop-blur-xl",
+        density === "compact" && "p-4",
+        density === "normal" && "p-5",
+        density === "comfortable" && "p-6",
         className,
       )}
     >
       {(title || eyebrow || action) && (
-        <div className="mb-4 flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-line/70 pb-3">
+        <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-line/70 pb-3">
           <div className="min-w-0">
-            {eyebrow ? <p className="min-w-0 break-words font-mono text-[0.64rem] uppercase tracking-[0.18em] text-accent">{eyebrow}</p> : null}
-            {title ? <h2 className="mt-1 min-w-0 break-words text-sm font-semibold tracking-tight text-foreground">{title}</h2> : null}
+            {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
+            {title ? <h2 className="mt-1 text-sm font-semibold tracking-tight text-foreground">{title}</h2> : null}
           </div>
-          {action ? <div className="min-w-0 shrink-0">{action}</div> : null}
+          {action ? <div className="shrink-0">{action}</div> : null}
         </div>
       )}
       {children}
@@ -227,11 +236,11 @@ export function Metric({
   compact?: boolean;
 }) {
   return (
-    <div className={clsx("min-w-0 overflow-hidden border border-line/80 bg-background/50", compact ? "p-2.5" : "p-3")}>
-      <p className="min-w-0 truncate font-mono text-[0.66rem] uppercase tracking-[0.1em] text-muted">{label}</p>
+    <div className={clsx("overflow-hidden rounded-md border border-line/80 bg-background/50", compact ? "p-3" : "p-3.5")}>
+      <p className="truncate text-xs text-muted">{label}</p>
       <p
         className={clsx(
-          "mt-2 min-w-0 truncate font-mono font-semibold tabular",
+          "mt-1.5 truncate font-mono font-semibold tabular",
           compact ? "text-base" : "text-lg",
           tone === "good" && "text-positive",
           tone === "warn" && "text-caution",
@@ -241,7 +250,7 @@ export function Metric({
       >
         {value}
       </p>
-      {detail ? <p className="mt-1.5 min-w-0 truncate text-xs leading-5 text-subtle">{detail}</p> : null}
+      {detail ? <p className="mt-1 truncate text-xs leading-5 text-subtle">{detail}</p> : null}
     </div>
   );
 }
@@ -276,7 +285,7 @@ export function StatusPill({ status }: { status: StatusValue }) {
   return (
     <span
       className={clsx(
-        "inline-flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden rounded-sm border px-2 py-1 text-left font-mono text-[0.64rem] uppercase leading-4 tracking-[0.08em] whitespace-nowrap",
+        "inline-flex max-w-full items-center gap-1.5 overflow-hidden rounded-md border px-2 py-1 text-left text-xs font-medium capitalize leading-4 whitespace-nowrap",
         tone === "good" && "border-positive/40 bg-positive/10 text-positive",
         tone === "bad" && "border-negative/40 bg-negative/10 text-negative",
         tone === "warn" && "border-caution/40 bg-caution/10 text-caution",
@@ -284,7 +293,7 @@ export function StatusPill({ status }: { status: StatusValue }) {
       )}
     >
       <span className={clsx("h-1.5 w-1.5 shrink-0 rounded-full", tone === "good" ? "bg-positive" : tone === "bad" ? "bg-negative" : tone === "warn" ? "bg-caution" : "bg-subtle")} />
-      <span className="min-w-0 truncate">{text}</span>
+      <span className="truncate">{text}</span>
     </span>
   );
 }
@@ -292,9 +301,9 @@ export function StatusPill({ status }: { status: StatusValue }) {
 export function InlineError({ message }: { message: string | null }) {
   if (!message) return null;
   return (
-    <div className="flex min-w-0 items-start gap-2 border border-negative/35 bg-negative/10 px-3 py-2 text-sm leading-6 text-negative">
+    <div className="flex items-start gap-2 rounded-md border border-negative/35 bg-negative/10 px-3 py-2 text-sm leading-6 text-negative">
       <WarningCircle className="mt-1 shrink-0" size={16} weight="bold" />
-      <span className="min-w-0 break-words">{message}</span>
+      <span>{message}</span>
     </div>
   );
 }
@@ -302,9 +311,9 @@ export function InlineError({ message }: { message: string | null }) {
 export function SuccessNote({ message }: { message: string | null }) {
   if (!message) return null;
   return (
-    <div className="flex min-w-0 items-start gap-2 border border-positive/35 bg-positive/10 px-3 py-2 text-sm leading-6 text-positive">
+    <div className="flex items-start gap-2 rounded-md border border-positive/35 bg-positive/10 px-3 py-2 text-sm leading-6 text-positive">
       <CheckCircle className="mt-1 shrink-0" size={16} weight="bold" />
-      <span className="min-w-0 break-words">{message}</span>
+      <span>{message}</span>
     </div>
   );
 }
@@ -319,16 +328,16 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="min-w-0 overflow-hidden border border-dashed border-line bg-background/35 p-5">
-      <p className="min-w-0 break-words font-mono text-sm font-semibold uppercase tracking-[0.08em] text-foreground">{title}</p>
-      <p className="mt-2 max-w-[62ch] break-words text-xs leading-5 text-muted">{body}</p>
-      {action ? <div className="mt-5">{action}</div> : null}
+    <div className="overflow-hidden rounded-lg border border-dashed border-line bg-background/35 p-6">
+      <p className="text-sm font-semibold text-foreground">{title}</p>
+      <p className="mt-1.5 max-w-[62ch] text-sm leading-6 text-muted">{body}</p>
+      {action ? <div className="mt-4">{action}</div> : null}
     </div>
   );
 }
 
 export function SkeletonBlock({ className }: { className?: string }) {
-  return <div className={clsx("shimmer", className)} />;
+  return <div className={clsx("shimmer rounded-md", className)} />;
 }
 
 export function DataTable<T>({
@@ -344,13 +353,13 @@ export function DataTable<T>({
     return <EmptyState title="No records yet" body={empty} />;
   }
   return (
-    <div className="min-w-0 overflow-hidden border border-line bg-panel/70">
+    <div className="overflow-hidden rounded-lg border border-line bg-panel/70">
       <div className="overflow-x-auto scrollbar-thin">
         <table className="w-full min-w-[720px] border-collapse text-left text-sm">
-          <thead className="bg-panel-strong font-mono text-[0.66rem] uppercase tracking-[0.12em] text-muted">
+          <thead className="bg-panel-strong text-xs text-muted">
             <tr>
               {columns.map((column) => (
-                <th key={column.key} className="border-b border-line px-3 py-2.5 font-medium break-words">
+                <th key={column.key} className="border-b border-line px-3 py-2.5 font-medium">
                   {column.header}
                 </th>
               ))}
@@ -360,7 +369,7 @@ export function DataTable<T>({
             {rows.map((row, index) => (
               <tr key={index} className="border-b border-line/70 transition duration-150 hover:bg-accent-soft/40 last:border-0">
                 {columns.map((column) => (
-                  <td key={column.key} className="max-w-[24rem] break-words px-3 py-2.5 align-top text-muted">
+                  <td key={column.key} className="max-w-[24rem] px-3 py-2.5 align-top text-muted">
                     {column.render(row)}
                   </td>
                 ))}
@@ -399,13 +408,13 @@ export function TraceTable<T>({
     return <EmptyState title="No records yet" body={empty} />;
   }
   return (
-    <div className="min-w-0 overflow-hidden border-y border-line bg-panel/45">
+    <div className="overflow-hidden rounded-lg border border-line bg-panel/45">
       <div className="overflow-x-auto scrollbar-thin">
         <table className="w-full min-w-[760px] border-collapse text-left text-sm">
-          <thead className="bg-background/65 font-mono text-[0.62rem] uppercase tracking-[0.12em] text-muted">
+          <thead className="bg-background/65 text-xs text-muted">
             <tr>
               {columns.map((column) => (
-                <th key={column.key} className={clsx("border-b border-line px-3 py-2 font-medium break-words", column.align === "right" && "text-right")}>
+                <th key={column.key} className={clsx("border-b border-line px-3 py-2.5 font-medium", column.align === "right" && "text-right")}>
                   {column.header}
                 </th>
               ))}
@@ -426,7 +435,7 @@ export function TraceTable<T>({
                   )}
                 >
                   {columns.map((column) => (
-                    <td key={column.key} className={clsx("max-w-[24rem] break-words px-3 py-2.5 align-top text-muted", column.align === "right" && "text-right font-mono tabular")}>
+                    <td key={column.key} className={clsx("max-w-[24rem] px-3 py-2.5 align-top text-muted", column.align === "right" && "text-right font-mono tabular")}>
                       {column.render(row)}
                     </td>
                   ))}
@@ -454,13 +463,13 @@ export function SignalRow({
   action?: ReactNode;
 }) {
   return (
-    <div className="grid min-w-0 gap-3 border-b border-line/70 px-1 py-3 last:border-b-0 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+    <div className="grid gap-3 border-b border-line/70 px-1 py-3 last:border-b-0 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
       <div className="min-w-0">
-        <p className="min-w-0 break-words text-sm font-medium tracking-tight text-foreground">{label}</p>
-        {detail ? <p className="mt-1 min-w-0 break-words text-xs leading-5 text-muted">{detail}</p> : null}
+        <p className="text-sm font-medium tracking-tight text-foreground">{label}</p>
+        {detail ? <p className="mt-0.5 text-xs leading-5 text-muted">{detail}</p> : null}
       </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-2 sm:justify-end">
-        {value ? <span className="min-w-0 break-words text-right font-mono text-sm font-semibold tabular text-foreground">{value}</span> : null}
+      <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+        {value ? <span className="text-right font-mono text-sm font-semibold tabular text-foreground">{value}</span> : null}
         {status !== undefined ? <StatusPill status={status} /> : null}
         {action}
       </div>
@@ -478,9 +487,9 @@ export function CommandBar({
   className?: string;
 }) {
   return (
-    <div className={clsx("mb-4 min-w-0 overflow-hidden border border-line bg-panel/90 p-2 shadow-[0_18px_60px_-50px_hsl(var(--shadow-hue))]", className)}>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="mr-1 shrink-0 border-r border-line pr-3 font-mono text-[0.62rem] uppercase tracking-[0.16em] text-accent">{label}</span>
+    <div className={clsx("mb-4 overflow-hidden rounded-lg border border-line bg-panel/90 p-2.5 shadow-[0_18px_60px_-50px_hsl(var(--shadow-hue))]", className)}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-1 shrink-0 border-r border-line pr-3 eyebrow">{label}</span>
         {children}
       </div>
     </div>
@@ -497,9 +506,9 @@ export function EvidenceRail({
   children: ReactNode;
 }) {
   return (
-    <aside className="min-w-0 overflow-hidden border border-line bg-panel/90 p-3">
-      <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-        <p className="min-w-0 break-words font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">{title}</p>
+    <aside className="overflow-hidden rounded-lg border border-line bg-panel/90 p-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
+        <p className="eyebrow">{title}</p>
         {status !== undefined ? <StatusPill status={status} /> : null}
       </div>
       {children}
@@ -530,9 +539,9 @@ export function WorkbenchShell({
           : "grid-cols-1";
 
   return (
-    <div className={clsx("grid gap-3", className)}>
+    <div className={clsx("grid gap-4", className)}>
       {command}
-      <div className={clsx("grid min-w-0 gap-3", layoutClass)}>
+      <div className={clsx("grid gap-4", layoutClass)}>
         {sidebar ? <div className="min-w-0 xl:sticky xl:top-24 xl:self-start">{sidebar}</div> : null}
         <div className="min-w-0">{main}</div>
         {rail ? <div className="min-w-0 xl:sticky xl:top-24 xl:self-start">{rail}</div> : null}
@@ -551,16 +560,16 @@ export function ReadinessStepper({
       {steps.map((step, index) => {
         const content = (
           <>
-            <span className={clsx("mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border font-mono text-[0.62rem]", step.complete ? "border-positive bg-positive/10 text-positive" : "border-line bg-background text-muted")}>
+            <span className={clsx("mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-xs", step.complete ? "border-positive bg-positive/10 text-positive" : "border-line bg-background text-muted")}>
               {step.complete ? <CheckCircle size={13} weight="fill" /> : index + 1}
             </span>
             <span className="min-w-0">
               <span className="block text-sm font-medium text-foreground">{step.label}</span>
-              <span className="mt-1 block text-xs leading-5 text-muted">{step.detail}</span>
+              <span className="mt-0.5 block text-xs leading-5 text-muted">{step.detail}</span>
             </span>
           </>
         );
-        const className = "grid min-w-0 grid-cols-[auto_1fr] gap-3 border-b border-line/70 px-1 py-3 text-left transition last:border-b-0 hover:bg-accent-soft/30";
+        const className = "grid grid-cols-[auto_1fr] gap-3 border-b border-line/70 px-1 py-3 text-left transition last:border-b-0 hover:bg-accent-soft/30";
         return step.href ? (
           <a key={step.label} href={step.href} className={className}>
             {content}
@@ -715,7 +724,7 @@ function renderInline(value: string, keyPrefix: string): ReactNode[] {
     if (start > cursor) nodes.push(value.slice(cursor, start));
     if (match[1]) {
       nodes.push(
-        <code key={`${keyPrefix}-code-${start}`} className="rounded-sm border border-line bg-panel-strong px-1.5 py-0.5 font-mono text-[0.92em] text-foreground break-words">
+        <code key={`${keyPrefix}-code-${start}`} className="rounded-sm border border-line bg-panel-strong px-1.5 py-0.5 font-mono text-[0.92em] text-foreground">
           {match[1]}
         </code>,
       );
@@ -756,23 +765,23 @@ export function RichText({
 }) {
   const blocks = parseRichBlocks(content);
   if (!content.trim()) {
-    return <div className={clsx("min-w-0 break-words text-sm leading-6 text-subtle", className)}>{placeholder}</div>;
+    return <div className={clsx("text-sm leading-6 text-subtle", className)}>{placeholder}</div>;
   }
 
   return (
-    <div className={clsx("rich-output min-w-0 max-w-full overflow-hidden space-y-3 text-sm leading-6 text-foreground", className)}>
+    <div className={clsx("rich-output max-w-full overflow-hidden space-y-3 text-sm leading-6 text-foreground", className)}>
       {blocks.map((block, index) => {
         if (block.type === "heading") {
           const HeadingTag = block.level <= 2 ? "h3" : "h4";
           return (
-            <HeadingTag key={index} className="min-w-0 break-words font-mono text-sm font-semibold uppercase tracking-[0.08em] text-foreground">
+            <HeadingTag key={index} className="text-sm font-semibold tracking-tight text-foreground">
               {renderInline(block.value, `h-${index}`)}
             </HeadingTag>
           );
         }
         if (block.type === "paragraph") {
           return (
-            <p key={index} className="whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+            <p key={index} className="whitespace-pre-wrap text-sm leading-6 text-foreground">
               {renderInline(block.value, `p-${index}`)}
             </p>
           );
@@ -780,9 +789,9 @@ export function RichText({
         if (block.type === "list") {
           const ListTag = block.ordered ? "ol" : "ul";
           return (
-            <ListTag key={index} className={clsx("grid min-w-0 gap-1.5 pl-5 text-sm leading-6", block.ordered ? "list-decimal" : "list-disc")}>
+            <ListTag key={index} className={clsx("grid gap-1.5 pl-5 text-sm leading-6", block.ordered ? "list-decimal" : "list-disc")}>
               {block.items.map((item, itemIndex) => (
-                <li key={itemIndex} className="min-w-0 break-words pl-1 text-foreground">
+                <li key={itemIndex} className="pl-1 text-foreground">
                   {renderInline(item, `li-${index}-${itemIndex}`)}
                 </li>
               ))}
@@ -791,9 +800,9 @@ export function RichText({
         }
         if (block.type === "code") {
           return (
-            <div key={index} className="min-w-0 overflow-hidden border border-line bg-background/80 shadow-[inset_2px_0_0_hsl(var(--accent))]">
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-panel-strong px-3 py-2 font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">
-                <span className="min-w-0 break-words">{block.language || "code"}</span>
+            <div key={index} className="overflow-hidden rounded-md border border-line bg-background/80">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-panel-strong px-3 py-2 eyebrow">
+                <span>{block.language || "code"}</span>
                 <span className="shrink-0">{block.value.split("\n").length} lines</span>
               </div>
               <pre className="max-h-[26rem] overflow-auto p-3 font-mono text-xs leading-5 text-foreground scrollbar-thin">
@@ -804,18 +813,18 @@ export function RichText({
         }
         if (block.type === "math") {
           return (
-            <div key={index} className="min-w-0 overflow-x-auto border border-line bg-background/80 p-3 font-mono text-sm leading-6 text-accent scrollbar-thin">
+            <div key={index} className="overflow-x-auto rounded-md border border-line bg-background/80 p-3 font-mono text-sm leading-6 text-accent scrollbar-thin">
               <pre className="min-w-max whitespace-pre">{block.value}</pre>
             </div>
           );
         }
         return (
-          <div key={index} className="min-w-0 overflow-x-auto border border-line bg-background/70 scrollbar-thin">
+          <div key={index} className="overflow-x-auto rounded-md border border-line bg-background/70 scrollbar-thin">
             <table className="w-full min-w-[34rem] border-collapse text-left text-sm">
-              <thead className="bg-panel-strong font-mono text-[0.64rem] uppercase tracking-[0.12em] text-muted">
+              <thead className="bg-panel-strong text-xs text-muted">
                 <tr>
                   {block.rows[0].map((cell, cellIndex) => (
-                    <th key={cellIndex} className="border-b border-line px-3 py-2 align-top font-medium break-words">
+                    <th key={cellIndex} className="border-b border-line px-3 py-2 align-top font-medium">
                       {renderInline(cell, `th-${index}-${cellIndex}`)}
                     </th>
                   ))}
@@ -826,7 +835,7 @@ export function RichText({
                   <tr key={rowIndex} className="border-b border-line/70 last:border-0">
                     {row.map((cell, cellIndex) => (
                       <td key={cellIndex} className="max-w-[24rem] px-3 py-2 align-top text-muted">
-                        <div className="break-words">{renderInline(cell, `td-${index}-${rowIndex}-${cellIndex}`)}</div>
+                        <div>{renderInline(cell, `td-${index}-${rowIndex}-${cellIndex}`)}</div>
                       </td>
                     ))}
                   </tr>
@@ -861,18 +870,18 @@ export function StreamPane({
   return (
     <div
       className={clsx(
-        "min-w-0 overflow-hidden border bg-background/72 shadow-[0_18px_62px_-56px_hsl(var(--shadow-hue))]",
+        "overflow-hidden rounded-lg border bg-background/72 shadow-[0_18px_62px_-56px_hsl(var(--shadow-hue))]",
         paneSize,
-        accent === "baseline" && "border-line shadow-[inset_2px_0_0_hsl(var(--muted))]",
-        accent === "byte" && "border-accent/35 shadow-[inset_2px_0_0_hsl(var(--accent))]",
+        accent === "baseline" && "border-line",
+        accent === "byte" && "border-accent/35",
         accent === "neutral" && "border-line",
       )}
     >
-      <div className="flex min-w-0 items-center justify-between gap-3 border-b border-line/70 bg-panel/78 px-3 py-2">
-        <p className="min-w-0 break-words font-mono text-[0.68rem] uppercase tracking-[0.14em] text-muted">{title}</p>
+      <div className="flex items-center justify-between gap-3 border-b border-line/70 bg-panel/78 px-3 py-2">
+        <p className="eyebrow">{title}</p>
         {active ? <span className="h-2 w-2 shrink-0 rounded-full bg-accent breathe" /> : null}
       </div>
-      <div className={clsx("min-w-0 overflow-auto p-3 scrollbar-thin", bodySize)}>
+      <div className={clsx("overflow-auto p-3 scrollbar-thin", bodySize)}>
         <RichText content={content} placeholder={placeholder} />
       </div>
     </div>
@@ -891,12 +900,12 @@ export function CommandPanel({
   return (
     <a
       href={href}
-      className="group block min-w-0 overflow-hidden border border-line bg-panel/90 p-4 transition duration-300 hover:-translate-y-0.5 hover:border-accent/60 hover:bg-panel-strong"
+      className="group block overflow-hidden rounded-lg border border-line bg-panel/90 p-5 transition duration-300 hover:-translate-y-0.5 hover:border-accent/60 hover:bg-panel-strong"
     >
-      <div className="flex min-w-0 items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
-          <h3 className="min-w-0 break-words font-mono text-sm font-semibold uppercase tracking-[0.08em] text-foreground">{title}</h3>
-          <p className="mt-2 min-w-0 break-words text-xs leading-5 text-muted">{body}</p>
+          <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
+          <p className="mt-1.5 text-sm leading-6 text-muted">{body}</p>
         </div>
         <ArrowRight className="mt-1 shrink-0 text-accent opacity-70 transition duration-200 group-hover:translate-x-1" size={18} weight="bold" />
       </div>

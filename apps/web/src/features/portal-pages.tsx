@@ -77,33 +77,32 @@ type OptimizationLayerState = OptimizationsResponse["layers"][number];
 
 function pageTitle(title: string, body: string, action?: ReactNode) {
   return (
-    <div className="mb-4 grid min-w-0 gap-3 border-b border-line pb-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
+    <div className="mb-5 grid gap-3 border-b border-line pb-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
       <div className="min-w-0">
-        <p className="font-mono text-[0.64rem] uppercase tracking-[0.16em] text-accent">&gt;b_ runtime</p>
-        <h1 className="mt-1 max-w-4xl break-words text-[clamp(1.35rem,2.35vw,2.35rem)] font-semibold leading-[1.04] tracking-tight sm:text-balance">
+        <h1 className="max-w-3xl text-xl font-semibold leading-tight tracking-tight text-foreground sm:text-2xl sm:text-balance">
           {title}
         </h1>
-        <p className="mt-2 max-w-[64ch] break-words text-pretty text-xs leading-5 text-muted">{body}</p>
+        <p className="mt-2 max-w-[64ch] text-pretty text-sm leading-6 text-muted">{body}</p>
       </div>
-      {action ? <div className="min-w-0 lg:justify-self-end">{action}</div> : null}
+      {action ? <div className="lg:justify-self-end">{action}</div> : null}
     </div>
   );
 }
 
 function SectionGrid({ children }: { children: ReactNode }) {
-  return <div className="grid grid-flow-dense grid-cols-1 gap-4 xl:grid-cols-12">{children}</div>;
+  return <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">{children}</div>;
 }
 
 type PortalStatus = string | number | boolean | null | undefined | { status?: unknown; state?: unknown; ready?: unknown };
 
 function StatusRows({ rows }: { rows: { label: string; status: PortalStatus; detail?: string }[] }) {
   return (
-    <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line">
+    <div className="grid gap-px overflow-hidden rounded-lg border border-line bg-line">
       {rows.map((row) => (
-        <div key={row.label} className="grid min-w-0 gap-2 bg-background/52 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+        <div key={row.label} className="grid gap-2 bg-background/52 px-3.5 py-2.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
           <div className="min-w-0">
-            <p className="min-w-0 break-words font-mono text-[0.7rem] font-semibold uppercase tracking-[0.1em] text-foreground">{row.label}</p>
-            {row.detail ? <p className="mt-1 min-w-0 break-words text-xs leading-5 text-muted">{row.detail}</p> : null}
+            <p className="text-sm font-medium text-foreground">{row.label}</p>
+            {row.detail ? <p className="mt-0.5 text-xs leading-5 text-muted">{row.detail}</p> : null}
           </div>
           <div className="min-w-0 sm:justify-self-end">
             <StatusPill status={row.status} />
@@ -369,7 +368,7 @@ function GatewayModeField({
   return (
     <div className="grid min-w-0 gap-2 text-sm">
       <div className="flex min-w-0 items-center justify-between gap-2">
-        <label htmlFor={selectId} className="min-w-0 truncate font-mono text-[0.68rem] font-semibold uppercase tracking-[0.14em] text-muted">
+        <label htmlFor={selectId} className="truncate text-xs font-medium text-muted">
           Gateway mode
         </label>
         <InfoHint
@@ -382,7 +381,7 @@ function GatewayModeField({
         aria-label="Gateway mode"
         value={value}
         onChange={onChange}
-        className="focus-ring h-10 w-full min-w-0 rounded-md border border-line bg-background/72 px-3 font-mono text-sm text-foreground transition duration-200 focus:border-accent/70"
+        className="focus-ring h-10 w-full min-w-0 rounded-md border border-line bg-background/72 px-3 text-sm text-foreground transition duration-200 focus:border-accent/70"
       >
         {children}
       </select>
@@ -670,7 +669,7 @@ export function DashboardView() {
               <Metric label="Projected monthly" value={currency(readNumber(costs, "monthly_projection_usd", readNumber(costs, "monthly_projection")))} />
             </div>
             <div className="border border-line bg-background/45 p-3">
-              <p className="font-mono text-xs uppercase tracking-[0.18em] text-muted">routing distribution</p>
+              <p className="eyebrow">routing distribution</p>
               <div className="mt-4">
                 <Diagnostics value={routing ?? { models: [], total_routes: 0 }} />
               </div>
@@ -829,9 +828,9 @@ export function SetupView() {
     <div>
       {pageTitle("Gateway setup", "Guided model access, inventory, and client route setup.")}
       <CommandBar label="Setup path">
-        <a href="#model-intake" className="font-mono text-xs uppercase tracking-[0.12em] text-foreground hover:text-accent">Model intake</a>
-        <a href="#connection-inventory" className="font-mono text-xs uppercase tracking-[0.12em] text-foreground hover:text-accent">Inventory</a>
-        <a href="#client-surface" className="font-mono text-xs uppercase tracking-[0.12em] text-foreground hover:text-accent">Client surface</a>
+        <a href="#model-intake" className="text-xs font-medium text-foreground hover:text-accent">Model intake</a>
+        <a href="#connection-inventory" className="text-xs font-medium text-foreground hover:text-accent">Inventory</a>
+        <a href="#client-surface" className="text-xs font-medium text-foreground hover:text-accent">Client surface</a>
       </CommandBar>
       <SectionGrid>
         <Panel className="xl:col-span-4" title="Readiness" eyebrow="setup status" density="comfortable">
@@ -1101,7 +1100,7 @@ export function KeysView() {
           </form>
           {revealed ? (
             <div className="mt-5 border border-accent/40 bg-accent-soft p-3">
-              <p className="font-mono text-xs uppercase tracking-[0.24em] text-accent">copy now</p>
+              <p className="text-xs font-semibold text-accent">Copy now</p>
               <code className="mt-3 block break-all border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{revealed}</code>
               <Button className="mt-3" variant="outline" onClick={() => void copyKey()}>
                 <Copy size={18} />
@@ -1315,7 +1314,7 @@ export function ChatView() {
               ))}
             </div>
             <div className="mt-4 border-t border-line pt-3">
-              <p className="mb-2 font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">Session evidence</p>
+              <p className="mb-2 eyebrow text-muted">Session evidence</p>
               <div className="grid gap-2">
                 <SignalRow label="Requests" value={compactNumber(sessionEvidence.requests)} />
                 <SignalRow label="Cache hits" value={compactNumber(sessionEvidence.cacheHits)} />
@@ -1330,7 +1329,7 @@ export function ChatView() {
         main={
           <Panel title="Chat workbench" eyebrow="conversation" density="compact">
             <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-              <span className="font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">Run state</span>
+              <span className="eyebrow text-muted">Run state</span>
               <StatusPill status={streaming ? "running" : "ready"} />
             </div>
             <div className="mb-4 max-h-[64dvh] min-h-[34rem] overflow-auto border-y border-line bg-background/35 p-3 scrollbar-thin">
@@ -1347,7 +1346,7 @@ export function ChatView() {
                           : "min-w-0 max-w-full overflow-hidden border-l-2 border-line bg-panel/85 px-4 py-3 text-foreground"
                       }
                     >
-                      <p className="mb-3 border-b border-line/60 pb-2 font-mono text-[0.64rem] uppercase tracking-[0.18em] text-muted">{message.role === "user" ? "Input" : "Output"}</p>
+                      <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">{message.role === "user" ? "Input" : "Output"}</p>
                       <RichText content={message.content} />
                     </div>
                   ))}
@@ -1365,7 +1364,7 @@ export function ChatView() {
             {latestProof ? (
               <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-                  <p className="font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">Request metrics</p>
+                  <p className="eyebrow text-muted">Request metrics</p>
                   <StatusPill status={proofStatusLabel(latestProof)} />
                 </div>
                 <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-4">
@@ -1469,7 +1468,7 @@ export function CompareView() {
     return (
       <div className={`min-w-0 overflow-hidden border bg-background/72 ${accent ? "border-accent/35 shadow-[inset_2px_0_0_hsl(var(--accent))]" : "border-line shadow-[inset_2px_0_0_hsl(var(--muted))]"}`}>
         <div className="flex min-w-0 items-center justify-between gap-3 border-b border-line/70 bg-panel/78 px-3 py-2">
-          <p className={`font-mono text-[0.68rem] uppercase tracking-[0.14em] ${accent ? "text-accent" : "text-muted"}`}>{accent ? "Byte" : "Direct"}</p>
+          <p className={`eyebrow ${accent ? "text-accent" : "text-muted"}`}>{accent ? "Byte" : "Direct"}</p>
           {laneRunning[key] ? <span className={`h-2 w-2 shrink-0 rounded-full breathe ${accent ? "bg-accent" : "bg-muted"}`} /> : null}
         </div>
         <div ref={accent ? byteScrollRef : directScrollRef} className="max-h-[56dvh] min-h-[34rem] overflow-auto p-3 scrollbar-thin">
@@ -1478,11 +1477,11 @@ export function CompareView() {
               {turns.map((turn) => (
                 <div key={`${turn.id}-${key[0]}`} className="grid gap-3">
                   <div className={`ml-auto min-w-0 max-w-[94%] overflow-hidden border-l-2 px-4 py-3 ${accent ? "border-accent bg-accent-soft/55" : "border-muted bg-panel/55"}`}>
-                    <p className="mb-3 border-b border-line/60 pb-2 font-mono text-[0.64rem] uppercase tracking-[0.18em] text-muted">Input</p>
+                    <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">Input</p>
                     <RichText content={turn.userContent} />
                   </div>
                   <div className="min-w-0 max-w-full overflow-hidden border-l-2 border-line bg-panel/85 px-4 py-3">
-                    <p className="mb-3 border-b border-line/60 pb-2 font-mono text-[0.64rem] uppercase tracking-[0.18em] text-muted">Output</p>
+                    <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">Output</p>
                     <RichText content={accent ? turn.byteContent : turn.directContent} placeholder="Generating response..." />
                   </div>
                 </div>
@@ -1514,7 +1513,7 @@ export function CompareView() {
               </div>
             </Panel>
             <section className="mt-3 border border-line bg-panel/90 p-3">
-              <p className="mb-2 font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">runtime</p>
+              <p className="mb-2 eyebrow text-muted">runtime</p>
               <div className="grid gap-2 text-sm">
                 <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">database</span><StatusPill status={runtimeStatus(compareHealth?.database)} /></div>
                 <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">gateway</span><StatusPill status={runtimeStatus(compareHealth?.gateway)} /></div>
@@ -1524,10 +1523,10 @@ export function CompareView() {
             </section>
             {compareRuntime?.modules?.length ? (
               <section className="mt-3 border border-line bg-panel/90 p-3">
-                <p className="mb-2 font-mono text-[0.64rem] uppercase tracking-[0.16em] text-muted">modules</p>
+                <p className="mb-2 eyebrow text-muted">modules</p>
                 <div className="flex flex-wrap gap-1.5">
                   {compareRuntime.modules.slice(0, 8).map((mod) => (
-                    <span key={mod} className="border border-line bg-background/55 px-2 py-1 font-mono text-[0.64rem] uppercase tracking-[0.08em] text-muted">{mod}</span>
+                    <span key={mod} className="border border-line bg-background/55 px-2 py-1 eyebrow text-muted">{mod}</span>
                   ))}
                 </div>
               </section>
@@ -1708,10 +1707,10 @@ export function CodeView() {
           <div className="overflow-hidden border border-line bg-background/70 shadow-[inset_2px_0_0_hsl(var(--accent))]">
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-panel-strong px-3 py-2">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <span className="truncate font-mono text-[0.66rem] uppercase tracking-[0.1em] text-accent">{activePath}</span>
+                <span className="truncate eyebrow text-accent">{activePath}</span>
                 <StatusPill status={language} />
               </div>
-              <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 font-mono text-[0.64rem] uppercase tracking-[0.1em] text-muted">
+              <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 eyebrow text-muted">
                 <span>{codeLineCount} lines</span>
                 <span>{compactNumber(code.length)} chars</span>
               </div>
@@ -2028,7 +2027,7 @@ export function OptimizationsView() {
             ))}
             {!overview ? <EmptyState title="Runtime data unavailable" body="Start the API and reload to inspect configured runtime controls." /> : null}
             <details className="border border-line bg-background/45 p-3">
-              <summary className="cursor-pointer font-mono text-xs uppercase tracking-[0.18em] text-muted">Advanced runtime controls</summary>
+              <summary className="cursor-pointer eyebrow">Advanced runtime controls</summary>
               <div className="mt-3 grid gap-2">
                 {(overview?.layers ?? []).map((layer) => {
                   const setupAction = layerSetupAction(layer);
@@ -2236,9 +2235,9 @@ export function SettingsView() {
     <div>
       {pageTitle("Settings", "Workspace, access, keys, controls.")}
       <CommandBar label="Quick access">
-        <a href="/setup" className="font-mono text-xs uppercase tracking-[0.12em] text-foreground hover:text-accent">Setup access</a>
-        <a href="/models" className="font-mono text-xs uppercase tracking-[0.12em] text-foreground hover:text-accent">Manage models</a>
-        <a href="/operations" className="font-mono text-xs uppercase tracking-[0.12em] text-foreground hover:text-accent">Operations</a>
+        <a href="/setup" className="text-xs font-medium text-foreground hover:text-accent">Setup access</a>
+        <a href="/models" className="text-xs font-medium text-foreground hover:text-accent">Manage models</a>
+        <a href="/operations" className="text-xs font-medium text-foreground hover:text-accent">Operations</a>
       </CommandBar>
       <SectionGrid>
         <Panel className="xl:col-span-4" title="Workspace" eyebrow="account" density="compact">
@@ -2320,7 +2319,7 @@ export function SettingsView() {
 
         <Panel className="xl:col-span-12" title="Advanced controls" eyebrow="runtime" density="compact">
           <details className="border border-line bg-background/45 p-3">
-            <summary className="cursor-pointer font-mono text-xs uppercase tracking-[0.18em] text-muted">Show wired runtime controls</summary>
+            <summary className="cursor-pointer eyebrow">Show wired runtime controls</summary>
             <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-2">
               {(overview?.layers ?? []).map((layer) => {
                 const setupAction = layerSetupAction(layer);
@@ -2408,7 +2407,7 @@ export function RequestsView() {
     <div>
       {pageTitle("Request log", "Traffic, payloads, runtime states.")}
       <CommandBar label="Trace explorer">
-        <span className="font-mono text-xs uppercase tracking-[0.12em] text-foreground">{compactNumber(data?.total ?? 0)} requests</span>
+        <span className="text-xs font-medium text-foreground">{compactNumber(data?.total ?? 0)} requests</span>
         <span className="text-xs text-muted">Select a row to inspect route evidence and diagnostics.</span>
       </CommandBar>
       <SectionGrid>
@@ -2638,7 +2637,7 @@ export function OperationsView() {
             key={key}
             type="button"
             onClick={() => setActiveTab(key as typeof activeTab)}
-            className={`focus-ring border px-3 py-2 font-mono text-[0.68rem] uppercase tracking-[0.12em] transition ${activeTab === key ? "border-accent bg-accent-soft text-accent" : "border-line bg-background/55 text-muted hover:text-foreground"}`}
+            className={`focus-ring border px-3 py-2 eyebrow transition ${activeTab === key ? "border-accent bg-accent-soft text-accent" : "border-line bg-background/55 text-muted hover:text-foreground"}`}
           >
             {label}
           </button>
@@ -2684,7 +2683,7 @@ export function OperationsView() {
           <Panel className="xl:col-span-4" title="Runtime modules" eyebrow="modules">
             <div className="flex flex-wrap gap-2">
               {(runtime?.modules ?? []).slice(0, 12).map((module) => (
-                <span key={module} className="border border-line bg-background/45 px-2 py-1 font-mono text-[0.64rem] uppercase tracking-[0.08em] text-muted">{module}</span>
+                <span key={module} className="border border-line bg-background/45 px-2 py-1 eyebrow text-muted">{module}</span>
               ))}
             </div>
           </Panel>

@@ -41,7 +41,7 @@ export function proofStatusLabel(value: JsonRecord | null | undefined): string {
 export function Diagnostics({ value, label = "Diagnostics" }: { value: unknown; label?: string }) {
   return (
     <details className="min-w-0 overflow-hidden border border-line bg-background/45 p-3">
-      <summary className="cursor-pointer break-words font-mono text-[0.66rem] uppercase tracking-[0.14em] text-muted">{label}</summary>
+      <summary className="cursor-pointer break-words eyebrow text-muted">{label}</summary>
       <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border border-line bg-panel p-3 font-mono text-xs leading-5 text-muted scrollbar-thin">
         {stringify(value)}
       </pre>
@@ -68,7 +68,7 @@ function EvidenceTile({
         : "border-line bg-panel/72 text-foreground";
   return (
     <div className={`min-w-0 overflow-hidden border px-3 py-2.5 ${toneClass}`}>
-      <p className="truncate font-mono text-[0.62rem] uppercase tracking-[0.12em] text-muted">{label}</p>
+      <p className="truncate eyebrow text-muted">{label}</p>
       <p className="mt-1 min-w-0 truncate font-mono text-lg font-semibold leading-6">{value}</p>
       {detail ? <p className="mt-1 min-w-0 truncate text-xs leading-5 text-muted">{detail}</p> : null}
     </div>
@@ -79,11 +79,11 @@ function EvidenceGroup({ title, rows }: { title: string; rows: { label: string; 
   if (!rows.length) return null;
   return (
     <div className="min-w-0 border-t border-line/70 pt-3">
-      <p className="font-mono text-[0.62rem] uppercase tracking-[0.14em] text-muted">{title}</p>
+      <p className="eyebrow text-muted">{title}</p>
       <div className="mt-2 overflow-hidden border-y border-line/70">
         {rows.map((row) => (
           <div key={`${title}-${row.label}`} className="grid min-w-0 gap-x-3 gap-y-1 border-b border-line/60 py-2 last:border-b-0 md:grid-cols-[minmax(7.5rem,0.55fr)_minmax(0,1.45fr)] md:items-start">
-            <span className="min-w-0 truncate font-mono text-[0.68rem] uppercase tracking-[0.08em] text-muted">{row.label}</span>
+            <span className="min-w-0 truncate eyebrow text-muted">{row.label}</span>
             <span className="min-w-0 break-words text-sm leading-5 text-foreground md:text-right">{row.value}</span>
             {row.detail ? <span className="min-w-0 break-words text-xs leading-5 text-muted md:col-start-2 md:text-right">{row.detail}</span> : null}
           </div>
@@ -211,17 +211,17 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
     ...(repairAttempts || repairStatus !== "not needed" ? [{ label: "Repair", value: repairStatus, detail: `${compactNumber(repairAttempts)} attempt${repairAttempts === 1 ? "" : "s"}` }] : []),
   ];
   return (
-    <div className="signal-scan grid min-w-0 gap-3 overflow-hidden border-t border-line/80 bg-background/20 pt-3">
+    <div className="grid gap-3 overflow-hidden border-t border-line/80 bg-background/20 pt-3">
       <div className="grid min-w-0 gap-2 border-b border-line/70 pb-3">
         <div className="min-w-0">
-          <p className="font-mono text-[0.66rem] uppercase tracking-[0.14em] text-muted">Outcome</p>
+          <p className="eyebrow text-muted">Outcome</p>
           <p className="mt-1 max-w-[72ch] break-words text-xs leading-5 text-muted">{reason ? displayState(reason) : status}</p>
         </div>
       </div>
       {activatedActions.length ? (
         <div className="flex min-w-0 flex-wrap gap-2">
           {activatedActions.slice(0, 8).map((action) => (
-            <span key={action} className="max-w-full rounded-sm border border-accent/25 bg-accent-soft px-2 py-1 font-mono text-[0.62rem] uppercase leading-4 tracking-[0.08em] text-accent">
+            <span key={action} className="max-w-full rounded-md border border-accent/25 bg-accent-soft px-2 py-1 text-xs font-medium leading-4 text-accent">
               {displayState(action)}
             </span>
           ))}
@@ -255,7 +255,7 @@ export function RequestMetricsSection({
   return (
     <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-        <p className="font-mono text-[0.64rem] uppercase tracking-[0.14em] text-muted">Request metrics</p>
+        <p className="eyebrow text-muted">Request metrics</p>
         <StatusPill status={proof ? proofStatusLabel(proof) : "waiting"} />
       </div>
       {proof ? <ByteProofPanel proof={proof} diagnostics={diagnostics} /> : <EmptyState title="No request metrics" body={emptyBody} />}
