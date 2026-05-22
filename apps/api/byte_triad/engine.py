@@ -6,7 +6,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-
 TRIAD_MODES = {
     "passthrough",
     "full_reuse",

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -10,8 +9,8 @@ def approx_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, (len(text) + 3) // 4)
-from byte_work_graph.engine import ByteClaim
 from byte_answer_change.engine import ByteChangeReport
+from byte_work_graph.engine import ByteClaim
 
 _INTENT_BASE_SCORES: dict[str, float] = {
     "full_generation": 0.8,

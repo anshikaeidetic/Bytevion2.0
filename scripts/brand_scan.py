@@ -4,7 +4,6 @@ import os
 import sys
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
@@ -127,9 +126,7 @@ def should_skip(path: Path) -> bool:
         return True
     if path.name in SKIP_FILENAMES:
         return True
-    if path.suffix.lower() in SKIP_SUFFIXES:
-        return True
-    return False
+    return path.suffix.lower() in SKIP_SUFFIXES
 
 
 def is_product_surface(path: Path) -> bool:

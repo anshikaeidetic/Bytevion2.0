@@ -1,5 +1,5 @@
-from alembic import context, op
 import sqlalchemy as sa
+from alembic import context, op
 
 revision = "0026"
 down_revision = "0025"
@@ -75,9 +75,7 @@ def upgrade() -> None:
 
     indexes = _indexes(conn)
     for index in indexes:
-        if index.get("name") in {"ix_byte_kv_cache_policies_slug", "uq_byte_kv_cache_policies_org_slug_idx"}:
-            op.drop_index(str(index["name"]), table_name="byte_kv_cache_policies")
-        elif index.get("unique") and list(index.get("column_names") or []) == ["slug"]:
+        if index.get("name") in {"ix_byte_kv_cache_policies_slug", "uq_byte_kv_cache_policies_org_slug_idx"} or (index.get("unique") and list(index.get("column_names") or []) == ["slug"]):
             op.drop_index(str(index["name"]), table_name="byte_kv_cache_policies")
     op.create_index("ix_byte_kv_cache_policies_slug", "byte_kv_cache_policies", ["slug"], unique=False)
     op.create_index("uq_byte_kv_cache_policies_org_slug_idx", "byte_kv_cache_policies", ["org_id", "slug"], unique=True)

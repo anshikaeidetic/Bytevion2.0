@@ -6,10 +6,11 @@ import time
 import zipfile
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
-
 from byte_api.app import create_app
-from byte_api.attachments import expand_request_attachments, expand_request_attachments_full
+from byte_api.attachments import (
+    expand_request_attachments,
+    expand_request_attachments_full,
+)
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal
 from byte_api.schemas import ByteMessage, ChatRequest
@@ -24,6 +25,7 @@ from byte_attachments.engine import (
     transcribe_media,
 )
 from byte_attachments.optimizer import distill
+from fastapi.testclient import TestClient
 
 
 def _signup(client: TestClient) -> tuple[dict[str, str], dict]:
@@ -469,9 +471,8 @@ def test_image_classified_as_text() -> None:
 
 
 def test_downscale_image_caps_dimensions() -> None:
-    from PIL import Image
-
     from byte_attachments.engine import downscale_image
+    from PIL import Image
 
     source = io.BytesIO()
     Image.new("RGB", (2000, 1500), "white").save(source, format="PNG")
@@ -482,7 +483,12 @@ def test_downscale_image_caps_dimensions() -> None:
 
 
 def test_model_supports_vision() -> None:
-    from byte_api.native_adapters import BYTE_COMPATIBLE, BYTE_GENERATIVE, BYTE_MESSAGES, model_supports_vision
+    from byte_api.native_adapters import (
+        BYTE_COMPATIBLE,
+        BYTE_GENERATIVE,
+        BYTE_MESSAGES,
+        model_supports_vision,
+    )
 
     assert model_supports_vision(BYTE_MESSAGES, "claude-sonnet") is True
     assert model_supports_vision(BYTE_GENERATIVE, "gemini-flash") is True
@@ -663,9 +669,8 @@ def _make_test_video(text: str) -> bytes:
 
 
 def test_video_keyframes_extracted() -> None:
-    from PIL import Image
-
     from byte_attachments.engine import _video_keyframes
+    from PIL import Image
 
     frames = _video_keyframes(_make_test_video("BYTE FRAME"), 4)
     assert len(frames) >= 1
@@ -774,9 +779,8 @@ def test_dense_prefix_yields_a_stable_provider_cache_key() -> None:
 
 
 def test_keyframe_dedup_collapses_identical_frames() -> None:
-    from PIL import Image
-
     from byte_attachments.engine import _dedupe_keyframes
+    from PIL import Image
 
     def _png(color: str) -> bytes:
         buffer = io.BytesIO()

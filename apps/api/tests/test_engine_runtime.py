@@ -5,14 +5,13 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from uuid import uuid4
-
-from fastapi.testclient import TestClient
 
 from byte_api.app import create_app
 from byte_api.config import get_settings
 from byte_router import scan_brand
+from fastapi.testclient import TestClient
 
 
 def _signup(client: TestClient) -> dict[str, str]:
@@ -26,7 +25,7 @@ def _signup(client: TestClient) -> dict[str, str]:
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
-    captured: list[dict[str, Any]] = []
+    captured: ClassVar[list[dict[str, Any]]] = []
 
     def do_POST(self) -> None:
         if self.path != "/v1/chat/completions":

@@ -37,3 +37,23 @@ exclude_also = [
 [tool.coverage.json]
 output = "coverage.json"
 pretty_print = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 200
+extend-exclude = ["apps/api/alembic"]
+
+[tool.ruff.lint]
+# Pyflakes (real errors), import-sort, pyupgrade, bugbear, simplify, ruff-specific.
+select = ["F", "I", "UP", "B", "SIM", "RUF"]
+# B008: FastAPI / Pydantic rely on call-in-default (Depends, Field, ...).
+# B904: stylistic; we don't enforce `raise ... from exc` everywhere.
+# SIM102: nested-if collapse hurts readability when guards are independent.
+# SIM117: combined `with` clauses; keep separate for clarity.
+# UP040: PEP-695 type aliases not yet our baseline.
+# RUF012: ClassVar opt-in (a handful of test helpers covered manually).
+ignore = ["B008", "B904", "SIM102", "SIM117", "UP040", "RUF012"]
+
+[tool.ruff.lint.per-file-ignores]
+"apps/api/tests/*" = ["B011"]
+"apps/api/byte_api/models.py" = ["B007"]

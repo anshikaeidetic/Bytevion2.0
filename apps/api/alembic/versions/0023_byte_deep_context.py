@@ -5,9 +5,8 @@ Revises: 0022_byte_verified_optimization_core
 Create Date: 2026-05-02 00:00:00.000000
 """
 
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = "0023"
 down_revision = "0022"

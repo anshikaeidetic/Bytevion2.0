@@ -10,13 +10,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
-
-from fastapi import Depends, FastAPI, HTTPException, UploadFile
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from byte_attachments.densify import densify
 from byte_attachments.engine import (
@@ -34,6 +30,9 @@ from byte_attachments.engine import (
 )
 from byte_attachments.interaction import classify_interaction
 from byte_attachments.optimizer import distill, plan_dense
+from fastapi import Depends, FastAPI, HTTPException, UploadFile
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import CurrentUser, require_user
 from .crypto import decrypt_text, encrypt_text
@@ -45,6 +44,15 @@ MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_REQUEST_ATTACHMENTS = 12
 # Kinds whose extraction is too slow for the request path -- transcribed in the background.
 ASYNC_KINDS = frozenset({"audio", "video"})
+
+# Strong refs so fire-and-forget background tasks aren't garbage-collected mid-run.
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_background(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
 def _attachment_out(record: ByteAttachment) -> AttachmentOut:
@@ -122,7 +130,7 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
         else:
             record.status = "failed"
             record.error_code = document.error_code if document is not None else "BYTE_ATTACHMENT_EXTRACT_FAILED"
-        record.last_used_at = datetime.now(timezone.utc)
+        record.last_used_at = datetime.now(UTC)
         await session.commit()
     if document is not None and document.status == "ready":
         await _densify_background(attachment_id)
@@ -157,7 +165,7 @@ async def _store_async_attachment(
     if existing is None:
         session.add(record)
     await session.commit()
-    asyncio.create_task(_transcribe_background(record.id, filename, data))
+    _spawn_background(_transcribe_background(record.id, filename, data))
     return record
 
 
@@ -182,10 +190,10 @@ async def _store_attachment(
     ).scalar_one_or_none()
     if existing is not None and existing.status == "ready" and existing.extractor_version == EXTRACTOR_VERSION:
         existing.reuse_count += 1
-        existing.last_used_at = datetime.now(timezone.utc)
+        existing.last_used_at = datetime.now(UTC)
         await session.commit()
         if existing.dense_status != "ready" or existing.dense_version != DENSE_VERSION:
-            asyncio.create_task(_densify_background(existing.id))
+            _spawn_background(_densify_background(existing.id))
         return existing
     if detect_file_kind(filename, mime_type) in ASYNC_KINDS:
         return await _store_async_attachment(
@@ -205,10 +213,10 @@ async def _store_attachment(
         existing.extractor_version = EXTRACTOR_VERSION
         existing.dense_status = "pending"
         existing.dense_version = ""
-        existing.last_used_at = datetime.now(timezone.utc)
+        existing.last_used_at = datetime.now(UTC)
         await session.commit()
         if document.status == "ready":
-            asyncio.create_task(_densify_background(existing.id))
+            _spawn_background(_densify_background(existing.id))
         return existing
     record = ByteAttachment(
         id=str(uuid4()),
@@ -229,7 +237,7 @@ async def _store_attachment(
     session.add(record)
     await session.commit()
     if document.status == "ready":
-        asyncio.create_task(_densify_background(record.id))
+        _spawn_background(_densify_background(record.id))
     return record
 
 

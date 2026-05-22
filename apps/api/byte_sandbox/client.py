@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import httpx
@@ -106,7 +105,7 @@ class ByteSandboxClient:
         try:
             async with httpx.AsyncClient(timeout=timeout, transport=self.transport) as client:
                 response = await client.request(method, f"{self.base_url}{path}", json=json)
-        except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise ByteSandboxTimeout("BYTE_SANDBOX_TIMEOUT") from exc
         except httpx.HTTPError as exc:
             raise ByteSandboxUnavailable("BYTE_SANDBOX_UNAVAILABLE") from exc

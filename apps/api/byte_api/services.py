@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+import contextlib
 import hashlib
 import json
 import math
@@ -13,16 +12,38 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 from uuid import uuid4
-import httpx
-from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from byte_compressor import ByteCompressionConfig, ByteModelAdapter, compress_message_list
+import httpx
+from byte_answer_change.engine import detect_answer_changes
+from byte_compressor import (
+    ByteCompressionConfig,
+    ByteModelAdapter,
+    compress_message_list,
+)
 from byte_kv_cache import ByteKVCacheConfig, build_cache_plan
+from byte_output_compiler.engine import (
+    compile_output_contract,
+    expand_compiled_output,
+    inject_output_contract,
+    output_compiler_metrics,
+)
+from byte_prefix_engine.engine import (
+    apply_prefix_to_payload,
+    compute_prefix_immutability,
+    prefix_immutability_metrics,
+)
+from byte_provider_arbitrage.engine import (
+    arbitrage_metrics,
+    build_arbitrage_registry,
+    find_cheapest_channel,
+)
+from byte_reasoning.engine import compute_reasoning_budget
 from byte_router import (
     ROUTER_KIND_LABELS,
     calibrate_threshold,
@@ -38,6 +59,53 @@ from byte_sandbox import (
     ByteSandboxTimeout,
     ByteSandboxUnavailable,
 )
+from byte_stream_interceptor.engine import (
+    InterceptorState,
+    create_interceptor,
+    feed_token,
+    interceptor_metrics,
+    interceptor_result,
+)
+from byte_token_economics.engine import (
+    compute_token_economics,
+    inject_prediction,
+    inject_prefill,
+    token_economics_metrics,
+)
+from byte_triad.engine import (
+    ByteTriadDecision,
+    TriadCertificate,
+    build_work_identity,
+    estimate_triad_decision,
+)
+from byte_verifier.engine import verify_claim
+from byte_work_graph.engine import (
+    ByteClaim,
+    ByteWorkFingerprint,
+    ByteWorkGraph,
+    build_claim,
+    build_work_graph,
+    extract_claims,
+)
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .byte_action_router import apply_action_router_plan, build_action_router_plan
+from .byte_cascade import (
+    CascadePolicy,
+    run_sufficiency_oracle,
+    score_context_sufficiency,
+    score_response_confidence,
+)
+from .byte_method_trace import build_byte_method_trace
+from .byte_skeleton import (
+    SkeletonPolicy,
+    estimated_output_tokens,
+    generate_sections,
+    generate_skeleton,
+)
+from .byte_skeleton import assemble_response as assemble_skeleton
 from .byte_utils import (
     CACHE_COLLISION_TERMS,
     CACHE_MODES,
@@ -46,9 +114,9 @@ from .byte_utils import (
     OPTIMIZATION_LEGACY_MAP,
     OPTIMIZATION_MODES,
     PROOF_OPTIMIZATION_FIELDS,
-    RETIRED_OPTIMIZATION_KEYS,
     QUALITY_GATE_CACHE_STATES,
     QUALITY_GATE_PASS_STATES,
+    RETIRED_OPTIMIZATION_KEYS,
     VOLATILE_CACHE_TERMS,
     approx_tokens,
     byte_dominance_status,
@@ -60,15 +128,73 @@ from .byte_utils import (
     translate_legacy_flags,
     usage_count,
 )
-from .byte_action_router import apply_action_router_plan, build_action_router_plan
-from .byte_cascade import CascadePolicy, run_sufficiency_oracle, score_context_sufficiency, score_response_confidence
-from .byte_skeleton import SkeletonPolicy, estimated_output_tokens, generate_skeleton, generate_sections, assemble_response as assemble_skeleton
-from .cache_reuse import deterministic_prework_status, exact_response_hit_tokens, response_cache_entry_reusable, same_model_savings_value
-from .config import get_settings
+from .cache_reuse import (
+    deterministic_prework_status,
+    exact_response_hit_tokens,
+    response_cache_entry_reusable,
+    same_model_savings_value,
+)
 from .code_context_optimizer import optimize_code_context_messages
-from .crypto import decrypt_text, encrypt_text, hash_client_key, new_client_key, secure_equal
-from .engine_wiring import ensure_provider_fallback_from_enabled_alias, org_fallback_slug, provider_engine_needs_model_status
-from .engine_runtime import engine_alias, engine_configured, engine_model_ref, engine_status, engine_v1_url, start_engine, start_engine_if_configured, stop_engine as stop_byte_engine
+from .config import get_settings
+from .crypto import (
+    decrypt_text,
+    encrypt_text,
+    hash_client_key,
+    new_client_key,
+    secure_equal,
+)
+from .engine_runtime import (
+    engine_alias,
+    engine_configured,
+    engine_model_ref,
+    engine_status,
+    engine_v1_url,
+    start_engine,
+    start_engine_if_configured,
+)
+from .engine_runtime import stop_engine as stop_byte_engine
+from .engine_wiring import (
+    ensure_provider_fallback_from_enabled_alias,
+    org_fallback_slug,
+    provider_engine_needs_model_status,
+)
+from .models import (
+    ByteAlias,
+    ByteAnswerMacro,
+    ByteAttachmentBudget,
+    ByteAuditEvent,
+    ByteCacheEntry,
+    ByteCacheThreshold,
+    ByteCalibrationRun,
+    ByteClientKey,
+    ByteCompressionRun,
+    ByteCompressorProfile,
+    ByteEndpoint,
+    ByteEngineProfile,
+    ByteEvaluationRun,
+    ByteKVCacheChunk,
+    ByteKVCacheEvent,
+    ByteKVCachePolicy,
+    ByteMetricSnapshot,
+    ByteModelCapabilityObservation,
+    ByteModelConnection,
+    ByteOptimizationPolicy,
+    ByteOptimizationSettings,
+    BytePricingSnapshot,
+    ByteProviderModel,
+    ByteRequest,
+    ByteRouterDecision,
+    ByteRouterProfile,
+    ByteSandboxProfile,
+    ByteSandboxRun,
+    ByteSessionMemory,
+    ByteToolResultCache,
+    ByteTriadLedger,
+    ByteVerificationReceipt,
+    ByteWorkClaim,
+    ByteWorkflowRun,
+    Organization,
+)
 from .native_adapters import (
     BYTE_AUTO,
     BYTE_COMPATIBLE,
@@ -77,18 +203,36 @@ from .native_adapters import (
     BYTE_PRIVATE,
     BYTE_REASONING,
     ByteNativeError,
-    complete as native_complete,
-    default_base_url as native_default_base_url,
-    list_models as native_list_models,
     normalize_adapter_profile,
-    provider_request_body as native_provider_request_body,
     secret_profile_hint,
-    stream as native_stream,
     url_profile_hint,
 )
+from .native_adapters import (
+    complete as native_complete,
+)
+from .native_adapters import (
+    default_base_url as native_default_base_url,
+)
+from .native_adapters import (
+    list_models as native_list_models,
+)
+from .native_adapters import (
+    provider_request_body as native_provider_request_body,
+)
+from .native_adapters import (
+    stream as native_stream,
+)
 from .request_metrics import build_layer_deltas, build_optimization_layers
-from .byte_method_trace import build_byte_method_trace
 from .route_repair import attempt_verified_efficient_route_repair
+from .savings_runtime import (
+    VERIFIED_ROUTE_SAVINGS_FLOOR,
+    apply_mode_runtime_defaults,
+    apply_simple_cache_first_path_for_request,
+    complete_routing_error_fallback,
+    maybe_apply_alias_savings_route,
+    routing_baseline_alias,
+)
+from .schemas import ByteMessage, ChatRequest
 from .session_replay import lookup_response_shortcut
 from .single_model_governor import (
     apply_prompt_hints,
@@ -100,63 +244,6 @@ from .single_model_governor import (
     model_capability_profile,
     verifier_receipts_v3,
 )
-from .models import (
-    ByteAlias,
-    ByteAnswerMacro,
-    ByteAuditEvent,
-    ByteCalibrationRun,
-    ByteCacheEntry,
-    ByteAttachmentBudget,
-    ByteCacheThreshold,
-    ByteClientKey,
-    ByteCompressionRun,
-    ByteCompressorProfile,
-    ByteEndpoint,
-    ByteEngineProfile,
-    ByteEvaluationRun,
-    ByteKVCacheChunk,
-    ByteKVCacheEvent,
-    ByteKVCachePolicy,
-    ByteMetricSnapshot,
-    ByteModelConnection,
-    ByteModelCapabilityObservation,
-    ByteOptimizationBenchmarkRun,
-    ByteOptimizationPolicy,
-    ByteOptimizationSettings,
-    BytePricingSnapshot,
-    ByteProviderModel,
-    ByteRequest,
-    ByteRouterDecision,
-    ByteRouterProfile,
-    ByteSandboxProfile,
-    ByteTriadLedger,
-    ByteSessionMemory,
-    ByteToolResultCache,
-    ByteVerificationReceipt,
-    ByteWorkClaim,
-    ByteSandboxRun,
-    ByteWorkflowRun,
-    Organization,
-)
-from .schemas import ChatRequest
-from byte_work_graph.engine import (
-    ByteClaim,
-    ByteWorkFingerprint,
-    ByteWorkGraph,
-    build_claim,
-    extract_claims,
-    build_work_graph,
-)
-from byte_answer_change.engine import detect_answer_changes
-from byte_verifier.engine import verify_claim
-from byte_reasoning.engine import compute_reasoning_budget
-from byte_output_compiler.engine import compile_output_contract, inject_output_contract, expand_compiled_output, output_compiler_metrics
-from byte_provider_arbitrage.engine import build_arbitrage_registry, find_cheapest_channel, canonical_model_name, arbitrage_metrics, detect_provider_channel
-from byte_stream_interceptor.engine import InterceptorState, create_interceptor, feed_token, interceptor_result, interceptor_metrics
-from byte_prefix_engine.engine import compute_prefix_immutability, apply_prefix_to_payload, prefix_immutability_metrics
-from byte_token_economics.engine import compute_token_economics, inject_prefill, inject_prediction, token_economics_metrics
-from byte_triad.engine import ByteTriadDecision, TriadCertificate, build_work_identity, estimate_triad_decision
-from .savings_runtime import ALIAS_SAVINGS_ROUTER_PROFILE, VERIFIED_ROUTE_SAVINGS_FLOOR, apply_mode_runtime_defaults, apply_simple_cache_first_path_for_request, complete_routing_error_fallback, maybe_apply_alias_savings_route, routing_baseline_alias
 
 _sidecar_process: subprocess.Popen[bytes] | None = None
 _compressor_adapter = ByteModelAdapter()
@@ -177,7 +264,7 @@ def _safe_json_list(value: str | None) -> list[str]:
         return []
     if not isinstance(parsed, list):
         return []
-    return [str(item) for item in parsed if isinstance(item, (str, int, float, bool))]
+    return [str(item) for item in parsed if isinstance(item, str | int | float | bool)]
 
 def _message_texts_for_work(messages: list[Any]) -> list[str]:
     texts: list[str] = []
@@ -227,7 +314,6 @@ def _build_work_fingerprint(
     alias_name: str,
     model_ref: str,
 ) -> ByteWorkFingerprint:
-    output_hashes = sorted(c.content_digest for c in claims if c.claim_type == "output_section")
     determinant_hashes = sorted(
         c.content_digest
         for c in claims
@@ -301,7 +387,7 @@ def _extract_output_section_claims(
     output_contract: str,
     determinant_hashes: list[str] | None = None,
 ) -> list[ByteClaim]:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     source_hash = prompt_hash(output_content or "", length=32)
     claims: list[ByteClaim] = []
     for index, (_label, section_text) in enumerate(_split_output_sections(output_content)):
@@ -369,7 +455,7 @@ def _mark_section_reuse(
 ) -> None:
     if not content.strip() or not rows:
         return
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for row in rows:
         row.reuse_count = int(row.reuse_count or 0) + 1
         row.last_hit_at = now
@@ -584,7 +670,7 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
             settings.prefix_cache_enabled = True
         if bool(getattr(settings, "gateway_slo_scheduler_enabled", True)):
             settings.provider_fallback_enabled = True
-        settings.updated_at = datetime.now(timezone.utc)
+        settings.updated_at = datetime.now(UTC)
         await session.commit()
         await session.refresh(settings)
         return settings
@@ -776,7 +862,7 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
                 if alias_field:
                     setattr(settings, alias_field, bool(values[key]))
     _apply_retired_settings_defaults(settings)
-    settings.updated_at = datetime.now(timezone.utc)
+    settings.updated_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(settings)
     return settings
@@ -1361,7 +1447,7 @@ async def configure_managed_sandbox_url(session: AsyncSession, org_id: int, sand
     settings = await ensure_optimization_settings(session, org_id)
     settings.managed_sandbox_url_cipher = encrypt_text(url)
     settings.managed_sandbox_enabled = True
-    settings.updated_at = datetime.now(timezone.utc)
+    settings.updated_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(settings)
     await ensure_default_sandbox_profile(session)
@@ -2704,7 +2790,7 @@ async def fetch_connection_models(session: AsyncSession, org_id: int, connection
                 endpoint.secret_cipher = encrypt_text(secret_key)
                 endpoint.secret_last4 = connection.secret_last4
     candidates = _model_fetch_candidates(connection, base_url, settings, secret_key)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     models_url = ""
     discovered: list[dict[str, Any]] = []
     selected_adapter = _normalize_native_adapter(connection.adapter_profile)
@@ -2916,13 +3002,13 @@ async def update_provider_model(
         if compare_enabled and item.pricing_status != "verified":
             raise ValueError("BYTE_MODEL_PRICE_PENDING")
         item.compare_enabled = compare_enabled
-    item.updated_at = datetime.now(timezone.utc)
+    item.updated_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(item)
     return item
 
 async def refresh_pricing_status(session: AsyncSession, org_id: int) -> dict[str, Any]:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     result = await session.execute(select(ByteProviderModel).where(ByteProviderModel.org_id == org_id))
     rows = list(result.scalars())
     stale = 0
@@ -2937,7 +3023,7 @@ async def refresh_pricing_status(session: AsyncSession, org_id: int) -> dict[str
             snapshot = await session.get(BytePricingSnapshot, item.price_snapshot_id)
             expires_at = snapshot.expires_at if snapshot else None
             if expires_at and expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
+                expires_at = expires_at.replace(tzinfo=UTC)
             if expires_at and expires_at < now:
                 item.pricing_status = "stale"
                 item.compare_enabled = False
@@ -3053,22 +3139,15 @@ async def create_client_key(session: AsyncSession, name: str, created_by: str = 
     await audit(session, "byte.key.created", name)
     return raw, record
 
-async def validate_client_key(session: AsyncSession, raw: str | None) -> bool:
-    result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
-    keys = list(result.scalars())
-    if not keys:
-        return False
-    return await resolve_client_key(session, raw) is not None
-
 async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClientKey | None:
     result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
     keys = list(result.scalars())
     if not raw:
         return None
     digest = hash_client_key(raw.removeprefix("Bearer ").strip())
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for item in keys:
-        expires_at = item.expires_at.replace(tzinfo=timezone.utc) if item.expires_at and item.expires_at.tzinfo is None else item.expires_at
+        expires_at = item.expires_at.replace(tzinfo=UTC) if item.expires_at and item.expires_at.tzinfo is None else item.expires_at
         if expires_at and expires_at < now:
             continue
         if secure_equal(digest, item.key_hash):
@@ -3461,7 +3540,7 @@ async def execute_kv_cache_plan(
         existing_tiers={key: native_kv_tier(row.tier) for key, row in rows_by_key.items()},
         semantic_candidates=semantic_candidates,
     )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for placement in plan.placement:
         key = str(placement["chunk_key"])
         row = rows_by_key.get(key)
@@ -4548,7 +4627,7 @@ async def _update_minimal_budget(session: AsyncSession, org_id: int, doc_type: s
         row.budget_ratio = min(0.30, current + 0.03)
     else:
         row.budget_ratio = max(floor, current - 0.005)
-    row.updated_at = datetime.now(tz=timezone.utc)
+    row.updated_at = datetime.now(tz=UTC)
 
 
 async def _learned_cache_threshold(session: AsyncSession, org_id: int, intent_class: str, risk_state: str) -> tuple[float, float]:
@@ -4573,7 +4652,7 @@ async def _update_cache_threshold(session: AsyncSession, org_id: int, intent_cla
     else:
         row.threshold = min(0.96, current_threshold + 0.02)
         row.token_delta_cap = max(0.20, current_delta - 0.01)
-    row.updated_at = datetime.now(tz=timezone.utc)
+    row.updated_at = datetime.now(tz=UTC)
 
 async def _lookup_response_reuse(
     session: AsyncSession,
@@ -4608,7 +4687,7 @@ async def _lookup_response_reuse(
     }
     if not allowed:
         return base
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     exact_result = await session.execute(
         select(ByteCacheEntry)
         .where(ByteCacheEntry.org_id == org_id)
@@ -4671,7 +4750,7 @@ async def _lookup_response_reuse(
             continue
         row_expires_at = row.expires_at
         if row_expires_at is not None and row_expires_at.tzinfo is None:
-            row_expires_at = row_expires_at.replace(tzinfo=timezone.utc)
+            row_expires_at = row_expires_at.replace(tzinfo=UTC)
         if row_expires_at is not None and row_expires_at <= now:
             continue
         try:
@@ -4758,7 +4837,7 @@ async def _store_response_reuse(
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     completion_tokens = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     existing_result = await session.execute(
         select(ByteCacheEntry)
         .where(ByteCacheEntry.org_id == org_id)
@@ -4912,7 +4991,7 @@ async def _retrieve_session_memory(
         if score > 0:
             scored.append((score, row))
     selected = [row for _score, row in sorted(scored, key=lambda item: item[0], reverse=True)[:8]]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for row in selected:
         row.reuse_count = int(row.reuse_count or 0) + 1
         row.last_used_at = now
@@ -5018,7 +5097,7 @@ async def _store_session_memory(
     facts = _fact_candidates_from_text(source_text, limit=10)
     if not facts:
         return
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for fact in facts:
         fact_key = hashlib.sha256(_canonical_text(fact).encode("utf-8")).hexdigest()
         terms = semantic_terms(fact, limit=40)
@@ -5087,7 +5166,7 @@ async def _apply_tool_result_cache(
     if not items:
         optimizations["tool_result_cache_metrics"] = {"status": "miss", "hit": False, "tokens_saved": 0}
         return messages
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     reused: list[str] = []
     stored = 0
     tokens_saved = 0
@@ -5109,7 +5188,7 @@ async def _apply_tool_result_cache(
         row = existing.scalar_one_or_none()
         row_expires_at = row.expires_at if row is not None else None
         if row_expires_at is not None and row_expires_at.tzinfo is None:
-            row_expires_at = row_expires_at.replace(tzinfo=timezone.utc)
+            row_expires_at = row_expires_at.replace(tzinfo=UTC)
         if row is not None and (row_expires_at is None or row_expires_at > now):
             try:
                 cached = decrypt_text(row.result_cipher).strip()
@@ -5271,7 +5350,7 @@ async def _update_adaptive_policy(
     if not activated_actions:
         return version
     negative = cost_delta_usd > 0.0000001 or latency_delta_ms > 0 or normalize_quality_gate_state(quality_guard_state) not in QUALITY_GATE_PASS_STATES
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for action in activated_actions:
         if action in {"savings_ledger", "runtime_evidence"}:
             continue
@@ -5357,7 +5436,7 @@ async def _update_capability_observation(
     }
     row.capability_json = json.dumps(capabilities, sort_keys=True)
     row.last_reason = reason[:160]
-    row.updated_at = datetime.now(timezone.utc)
+    row.updated_at = datetime.now(UTC)
     score = max(0.0, min(1.0, float(row.verifier_pass_rate or 0.0) * (1.0 - min(float(row.error_rate or 0.0), 1.0))))
     return "observed local model capability", score
 
@@ -5678,13 +5757,10 @@ def _apply_typed_context(
             if in_code:
                 if line.strip() == "```":
                     in_code = False
-                    block_text = "\n".join(current_block)
                     sig_lines: list[str] = []
                     for bl in current_block:
                         bl_stripped = bl.strip()
-                        if bl_stripped.startswith("def ") or bl_stripped.startswith("function ") or bl_stripped.startswith("class ") or bl_stripped.startswith("async "):
-                            sig_lines.append(bl_stripped)
-                        elif bl_stripped.startswith("import ") or bl_stripped.startswith("from "):
+                        if bl_stripped.startswith("def ") or bl_stripped.startswith("function ") or bl_stripped.startswith("class ") or bl_stripped.startswith("async ") or bl_stripped.startswith("import ") or bl_stripped.startswith("from "):
                             sig_lines.append(bl_stripped)
                         elif ": " in bl_stripped and not bl_stripped.startswith("#") and not bl_stripped.startswith("//"):
                             if any(kw in bl_stripped for kw in ("->", ": int", ": str", ": float", ": bool", ": list", ": dict")):
@@ -6183,12 +6259,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 .order_by(ByteWorkClaim.last_hit_at.desc().nullslast(), ByteWorkClaim.id.desc())
                 .limit(256)
             )
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             existing_claim_rows = []
             for row in existing_claims_result.scalars().all():
                 expires_at = row.expires_at
                 if expires_at is not None and expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                    expires_at = expires_at.replace(tzinfo=UTC)
                 if str(row.verified_state or "") in WORK_GRAPH_REUSE_STATES and (expires_at is None or expires_at > now):
                     existing_claim_rows.append(row)
             existing_graph_claims = [_row_to_work_claim(row) for row in existing_claim_rows]
@@ -6256,7 +6332,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     original_messages = context_optimizer.messages
     _conciseness = conciseness_system_prompt(original_messages, intent_class, str(optimizations.get("preset") or "balanced")) if optimizations.get("reasoning_budget_gate") else None
     if _conciseness:
-        original_messages = [{"role": "system", "content": _conciseness}] + list(original_messages)
+        original_messages = [{"role": "system", "content": _conciseness}, *list(original_messages)]
         optimizations["conciseness_injection"] = True
     if get_settings().output_compiler_enabled:
         output_contract = compile_output_contract(
@@ -6529,10 +6605,7 @@ def _required_terms_preserved(request: ChatRequest, content: str, intent_class: 
             for index, part in enumerate(parts)
             if index % 2 == 1 and 2 <= len(part.strip()) <= 80 and "\n" not in part
         )
-    for term in quoted_terms[:12]:
-        if term and term not in output:
-            return False
-    return True
+    return all(not (term and term not in output) for term in quoted_terms[:12])
 
 async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias) -> ByteAlias:
     if not alias_name:
@@ -6917,7 +6990,7 @@ async def _persist_work_graph_state(
 ) -> list[ByteWorkClaim]:
     if not work_fingerprint or not claims:
         return []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     by_claim = {result.claim_id: [] for result in verification_results or []}
     for result in verification_results or []:
         by_claim.setdefault(result.claim_id, []).append(result)
@@ -7100,10 +7173,8 @@ async def _record_chat_metrics(
     if provider_call_skipped:
         usage_source = "response_cache"
     cost = float(billing["cost_usd"])
-    try:
+    with contextlib.suppress(TypeError, ValueError):
         cost += max(0.0, float((usage or {}).get("byte_extra_cost_usd") or 0.0))
-    except (TypeError, ValueError):
-        pass
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id or alias.org_id)
     direct_baseline_tokens = max(0, int(optimizations.get("direct_baseline_prompt_tokens") or 0))
@@ -7276,7 +7347,7 @@ async def _record_chat_metrics(
     stage_timings = {
         str(key): max(0, int(float(value or 0)))
         for key, value in dict(optimizations.get("stage_timings_ms") or {}).items()
-        if isinstance(value, (int, float)) or str(value).replace(".", "", 1).isdigit()
+        if isinstance(value, int | float) or str(value).replace(".", "", 1).isdigit()
     }
     stage_timings["total_ms"] = max(0, int(latency_ms))
     provider_latency_ms = max(0, int(stage_timings.get("provider_call_ms") or (0 if provider_call_skipped else latency_ms)))
@@ -8795,9 +8866,9 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
                 "model": request.model,
                 "choices": [{"index": 0, "delta": {"content": event["delta"]}, "finish_reason": None}],
             }
-            yield f"data: {json.dumps(body)}\n\n".encode("utf-8")
+            yield f"data: {json.dumps(body)}\n\n".encode()
         elif event.get("error"):
-            yield f"data: {json.dumps({'error': event['error']})}\n\n".encode("utf-8")
+            yield f"data: {json.dumps({'error': event['error']})}\n\n".encode()
         elif event.get("done"):
             metrics = dict(event.get("metrics") or {})
             usage = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}
@@ -8808,7 +8879,7 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 "usage": usage,
             }
-            yield f"data: {json.dumps(body)}\n\n".encode("utf-8")
+            yield f"data: {json.dumps(body)}\n\n".encode()
             yield b"data: [DONE]\n\n"
 
 def _reasoning_governor_should_cap(request: ChatRequest, optimizations: dict[str, Any]) -> bool: return bool(optimizations.get("reasoning_governor")) and not _protected_generation_intent(request)

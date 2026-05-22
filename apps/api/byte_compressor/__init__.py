@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from byte_api.byte_utils import approx_tokens as rough_tokens
+from byte_api.byte_utils import prompt_hash
+
 from .engine import (
     DEFAULT_FORCE_TOKENS,
     DEFAULT_PROFILE_SLUG,
@@ -10,8 +13,6 @@ from .engine import (
     compress_text,
     normalize_config,
 )
-
-from byte_api.byte_utils import approx_tokens as rough_tokens, prompt_hash
 
 __all__ = [
     "DEFAULT_FORCE_TOKENS",

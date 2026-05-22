@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +17,6 @@ from .services import (
     first_enabled_alias,
     resolve_alias,
 )
-
 
 DOMINANCE_BENCHMARK_PRESETS = ("balanced", "max_savings", "lowest_latency")
 DOMINANCE_COST_TARGET_PCT = 25.0

@@ -2,14 +2,13 @@ from __future__ import annotations
 
 from byte_work_graph.engine import (
     ByteClaim,
-    ByteWorkGraph,
+    ByteWorkFingerprint,
     build_claim,
     build_work_graph,
     compute_fingerprint,
     extract_claims,
     find_invalidated_claims,
     find_reusable_claims,
-    ByteWorkFingerprint,
 )
 
 

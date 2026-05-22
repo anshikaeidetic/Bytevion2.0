@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from byte_api.byte_method_trace import (
     METHOD_FAMILY_DEFS,
     build_byte_method_trace,

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
 import json
 import random
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-
 
 BYTE_AUTO = "byte_auto"
 BYTE_COMPATIBLE = "byte_compatible"

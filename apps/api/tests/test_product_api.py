@@ -4,17 +4,25 @@ import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
-from uuid import uuid4
 from typing import Any
-
-from fastapi.testclient import TestClient
+from uuid import uuid4
 
 import byte_api.services as services
 from byte_api.app import create_app
 from byte_api.config import get_settings
 from byte_api.crypto import decrypt_text, encrypt_text
 from byte_api.db import SessionLocal, engine
-from byte_api.models import ByteClientKey, ByteEndpoint, ByteModelConnection, BytePricingSnapshot, ByteProviderModel, ByteRequest, ByteVerificationReceipt, ByteWorkClaim
+from byte_api.models import (
+    ByteClientKey,
+    ByteEndpoint,
+    ByteModelConnection,
+    BytePricingSnapshot,
+    ByteProviderModel,
+    ByteRequest,
+    ByteVerificationReceipt,
+    ByteWorkClaim,
+)
+from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 
@@ -198,7 +206,7 @@ def _send_sse(handler: BaseHTTPRequestHandler, payloads: list[dict[str, Any]]) -
     handler.send_header("Content-Type", "text/event-stream")
     handler.end_headers()
     for payload in payloads:
-        handler.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+        handler.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
     handler.wfile.write(b"data: [DONE]\n\n")
 
 
@@ -684,10 +692,7 @@ class _TwoModelListHandler(BaseHTTPRequestHandler):
         payload = _read_json_body(self)
         model = str(payload.get("model") or "")
         wants_json = isinstance(payload.get("response_format"), dict) and payload["response_format"].get("type") == "json_object"
-        if wants_json and model == "byte-beta-baseline":
-            content = '{"status":"ok","lane":"baseline"}'
-        else:
-            content = "baseline lane" if model == "byte-beta-baseline" else "efficient lane"
+        content = '{"status":"ok","lane":"baseline"}' if wants_json and model == "byte-beta-baseline" else "baseline lane" if model == "byte-beta-baseline" else "efficient lane"
         usage = {"prompt_tokens": 20, "completion_tokens": 20}
         if payload.get("stream"):
             _send_sse(
@@ -1069,7 +1074,7 @@ def test_chat_session_reloads_request_metrics_and_clear_history() -> None:
 
         loaded = client.get(f"/api/v1/chat/sessions/{session_id}/messages", headers=headers)
         assert loaded.status_code == 200
-        assistant = [item for item in loaded.json()["messages"] if item["role"] == "assistant"][0]
+        assistant = next(item for item in loaded.json()["messages"] if item["role"] == "assistant")
         assert assistant["request_id"] == message["request_id"]
         assert assistant["byte_metrics"]["request_id"] == message["request_id"]
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
@@ -93,10 +94,8 @@ def _external_optimize(text: str, binary_path: str, max_chars: int) -> str:
     except Exception:
         return text
     finally:
-        try:
+        with contextlib.suppress(Exception):
             Path(temp_path).unlink(missing_ok=True)
-        except Exception:
-            pass
 
 
 def optimize_code_context_messages(

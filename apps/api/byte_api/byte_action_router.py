@@ -6,7 +6,6 @@ from typing import Any
 from .byte_utils import VOLATILE_CACHE_TERMS, approx_tokens
 from .schemas import ChatRequest
 
-
 ACTION_KEYS = (
     "verified_reuse",
     "context_distill",

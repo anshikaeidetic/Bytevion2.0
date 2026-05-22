@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -10,7 +10,6 @@ from .byte_utils import normalize_quality_gate_state
 from .crypto import decrypt_text
 from .models import ByteCacheEntry
 
-
 CACHE_PASS_STATES = {"quality_held", "quality_improved", "passed_basic", "passed_verification"}
 
 
@@ -19,7 +18,7 @@ def response_cache_entry_reusable(row: ByteCacheEntry | None, now: datetime) -> 
         return False
     expires_at = row.expires_at
     if expires_at is not None and expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expires_at = expires_at.replace(tzinfo=UTC)
     return (expires_at is None or expires_at > now) and normalize_quality_gate_state(row.quality_guard_state) in CACHE_PASS_STATES
 
 
@@ -65,7 +64,7 @@ async def lookup_route_response_cache(
     router_model = requested_model in {"auto", "byte-router/auto"} or requested_model.startswith("byte-router/") or requested_model.startswith("router:")
     if not prompt_hash or not multi_model or (routing_status != "active" and not router_model):
         return fallback
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     result = await session.execute(
         select(ByteCacheEntry)
         .where(ByteCacheEntry.org_id == org_id)
@@ -79,7 +78,7 @@ async def lookup_route_response_cache(
             continue
         expires_at = row.expires_at
         if expires_at is not None and expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+            expires_at = expires_at.replace(tzinfo=UTC)
         if expires_at is not None and expires_at <= now:
             continue
         if normalize_quality_gate_state(row.quality_guard_state) not in CACHE_PASS_STATES:

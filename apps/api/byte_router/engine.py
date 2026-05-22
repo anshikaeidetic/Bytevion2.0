@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass
-from functools import lru_cache
 import importlib
 import json
 import math
 import os
-from pathlib import Path
 import re
-from statistics import mean
 import sys
+from dataclasses import asdict, dataclass
+from functools import lru_cache
+from pathlib import Path
+from statistics import mean
 from typing import Any
 
 
@@ -147,7 +147,7 @@ def _runtime_router_kind(kind: str) -> str | None:
 def _runtime_controller(router_kind: str, efficient_alias: str, strong_alias: str, config_json: str) -> Any:
     _install_runtime_source()
     module = importlib.import_module(_runtime_module_name())
-    controller_cls = getattr(module, "Controller")
+    controller_cls = module.Controller
     runtime_kind = _runtime_router_kind(router_kind)
     if runtime_kind is None:
         raise RuntimeError("BYTE_ROUTER_RUNTIME_KIND_UNSUPPORTED")

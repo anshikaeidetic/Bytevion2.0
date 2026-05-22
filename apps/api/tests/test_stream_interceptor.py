@@ -40,7 +40,7 @@ def test_code_fence_complete_terminates() -> None:
     state = create_interceptor(intent_class="code_edit")
     text = "Here is the fix:\n```python\ndef fixed():\n    return 42\n```\n\nThis should resolve the issue."
     text += " " * 200
-    results = _feed_text(state, text)
+    _feed_text(state, text)
     result = interceptor_result(state)
     assert result.status in ("terminated", "completed")
 
@@ -62,7 +62,7 @@ def test_filler_inside_code_block_ignored() -> None:
     state.min_content_chars = 50
     text = "```python\n# Let me know if you have questions\ndef example():\n    pass\n```"
     text += " " * 200
-    results = _feed_text(state, text)
+    _feed_text(state, text)
     result = interceptor_result(state)
     assert "filler" not in (result.termination_reason or "")
 

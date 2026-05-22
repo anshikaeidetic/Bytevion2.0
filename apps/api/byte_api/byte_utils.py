@@ -5,9 +5,6 @@ import re
 import unicodedata
 from typing import Any
 
-from byte_work_graph.engine import ByteClaim, ByteWorkFingerprint, ByteWorkGraph
-
-
 QUALITY_GATE_PASS_STATES = {"quality_held", "quality_improved", "passed_verification"}
 QUALITY_GATE_CACHE_STATES = {"quality_held", "quality_improved", "passed_basic"}
 

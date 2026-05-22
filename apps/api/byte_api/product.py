@@ -1,21 +1,35 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import json
+from collections.abc import AsyncIterator, Awaitable
+from datetime import UTC, datetime
 from math import ceil
-from typing import Any, AsyncIterator, Awaitable
+from typing import Any
 from uuid import uuid4
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from byte_sandbox import (
+    ByteSandboxRemoteError,
+    ByteSandboxTimeout,
+    ByteSandboxUnavailable,
+)
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout, ByteSandboxUnavailable
-
+from .attachments import expand_request_attachments_full
 from .auth import (
     CurrentUser,
     access_token_for,
@@ -33,12 +47,30 @@ from .auth import (
     set_refresh_cookie,
     signup_user,
 )
+from .byte_batch import poll_provider_batch, submit_provider_batch
+from .byte_method_trace import byte_method_summary
 from .config import get_settings
-from .attachments import expand_request_attachments_full
 from .crypto import decrypt_text
 from .db import SessionLocal, get_session
 from .dominance_benchmark import run_dominance_optimization_benchmark
-from .models import ByteAlias, ByteBatchJob, ByteChatMessage, ByteChatSession, ByteCodeProject, ByteEndpoint, ByteModelCapabilityObservation, ByteModelConnection, ByteOptimizationBenchmarkRun, ByteOptimizationPolicy, ByteOptimizationSettings, ByteProviderModel, ByteRequest, ByteSessionMemory, ByteToolResultCache, ByteUser, ByteVerificationReceipt, Organization
+from .models import (
+    ByteAlias,
+    ByteBatchJob,
+    ByteChatMessage,
+    ByteChatSession,
+    ByteCodeProject,
+    ByteEndpoint,
+    ByteModelCapabilityObservation,
+    ByteModelConnection,
+    ByteOptimizationBenchmarkRun,
+    ByteOptimizationPolicy,
+    ByteOptimizationSettings,
+    ByteProviderModel,
+    ByteRequest,
+    ByteUser,
+    ByteVerificationReceipt,
+    Organization,
+)
 from .native_adapters import (
     BYTE_AUTO,
     BYTE_COMPATIBLE,
@@ -47,9 +79,15 @@ from .native_adapters import (
     BYTE_PRIVATE,
     BYTE_REASONING,
     ByteNativeError,
-    complete as native_complete,
-    default_base_url as native_default_base_url,
     normalize_adapter_profile,
+)
+from .native_adapters import (
+    complete as native_complete,
+)
+from .native_adapters import (
+    default_base_url as native_default_base_url,
+)
+from .native_adapters import (
     stream as native_stream,
 )
 from .optimization_overview import (
@@ -58,11 +96,14 @@ from .optimization_overview import (
     optimization_activation_conditions,
     optimization_setup_fields,
 )
-from .byte_batch import submit_provider_batch, poll_provider_batch
-from .byte_method_trace import byte_method_summary
-from .schemas import ChatRequest, OptimizationOverrides, SandboxExecuteCreate, SandboxFile
+from .schemas import (
+    ChatRequest,
+    OptimizationOverrides,
+    SandboxExecuteCreate,
+    SandboxFile,
+)
 from .services import (
-    active_provider_fallback_status,
+    AUTO_ROUTER_SELECTOR,
     approx_tokens,
     assert_compare_priced,
     auto_pair_roles,
@@ -70,8 +111,8 @@ from .services import (
     billing_quote_for_alias,
     byte_dominance_status,
     clear_session_memory,
-    configure_managed_sandbox_url,
     compressor_health,
+    configure_managed_sandbox_url,
     create_engine_profile,
     create_model_connection,
     ensure_optimization_settings,
@@ -84,18 +125,16 @@ from .services import (
     list_model_connections,
     list_provider_models,
     metrics_summary,
-    normalize_quality_gate_state,
     normalize_provider_secret,
+    normalize_quality_gate_state,
     optimization_settings_public,
-    AUTO_ROUTER_SELECTOR,
-    request_cost,
-    resolve_alias,
     refresh_pricing_status,
-    sandbox_health,
+    resolve_alias,
     serialize_dt,
     update_optimization_settings,
     update_provider_model,
 )
+
 
 class AuthCreate(BaseModel):
     email: str = Field(min_length=3, max_length=320, pattern=r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
@@ -385,7 +424,7 @@ def _auth_payload(user: ByteUser, org: Organization, refresh_token: str) -> dict
 def _row_time(row: ByteRequest) -> datetime:
     value = row.created_at
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
+        return value.replace(tzinfo=UTC)
     return value
 
 def _p95(values: list[int]) -> int:
@@ -838,10 +877,6 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     settings = await ensure_optimization_settings(session, org_id)
     rows = await _org_rows(session, org_id)
     pair = await auto_pair_status(session, org_id)
-    compressor = await compressor_health(session)
-    kv = await kv_cache_health(session, org_id)
-    fallback = await active_provider_fallback_status(session, org_id)
-    sandbox = await sandbox_health(session, org_id)
     app_settings = get_settings()
     receipt_result = await session.execute(select(ByteVerificationReceipt.request_id).where(ByteVerificationReceipt.org_id == org_id))
     verifier_request_ids = {int(request_id or 0) for request_id in receipt_result.scalars() if int(request_id or 0) > 0}
@@ -943,7 +978,6 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             ),
         }
 
-    section_reuse_won = lambda row: bool(getattr(row, "triad_win", False)) and str(getattr(row, "triad_mode", "") or "") == "section_reuse"
     full_reuse_won = lambda row: bool(getattr(row, "triad_win", False)) and bool(getattr(row, "provider_call_skipped", False))
     context_distill_won = lambda row: bool(getattr(row, "triad_win", False)) and str(getattr(row, "triad_mode", "") or "") == "context_distill"
     output_bound_won = lambda row: bool(getattr(row, "triad_win", False)) and str(getattr(row, "triad_mode", "") or "") == "output_bound"
@@ -1706,7 +1740,7 @@ async def _run_batch_job(session: AsyncSession, job: ByteBatchJob, org_id: int) 
     if job.status == "cancelled":
         raise ValueError("BYTE_BATCH_JOB_CANCELLED")
     job.status = "running"
-    job.updated_at = datetime.now(timezone.utc)
+    job.updated_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(job)
     metadata = _json_dict(job.metadata_json)
@@ -1730,7 +1764,7 @@ async def _run_batch_job(session: AsyncSession, job: ByteBatchJob, org_id: int) 
         job.error_code = str(exc) or "BYTE_BATCH_RUN_FAILED"
         job.metrics_json = json.dumps({"status": "error", "error_code": job.error_code}, sort_keys=True)
         job.status = "failed"
-    job.completed_at = datetime.now(timezone.utc)
+    job.completed_at = datetime.now(UTC)
     job.updated_at = job.completed_at
     await session.commit()
     await session.refresh(job)
@@ -1807,7 +1841,7 @@ async def _direct_chat(session: AsyncSession, request: CompareRequest, pair_id: 
         "messages": direct_messages,
         "adapter_profile": normalize_adapter_profile(endpoint.adapter_profile),
     }
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     content = ""
     status = "ok"
     error_code = ""
@@ -1822,7 +1856,7 @@ async def _direct_chat(session: AsyncSession, request: CompareRequest, pair_id: 
     except Exception:
         status = "error"
         error_code = "BYTE_NATIVE_UNAVAILABLE"
-    latency_ms = max(0, int((datetime.now(timezone.utc) - started).total_seconds() * 1000))
+    latency_ms = max(0, int((datetime.now(UTC) - started).total_seconds() * 1000))
     tokens_in = _usage_count(usage, "prompt_tokens", "input_tokens", "tokens_in") or sum(approx_tokens(str(item.get("content") or "")) for item in direct_messages)
     tokens_out = _usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if content else 0)
     billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
@@ -1966,7 +2000,7 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
         "stream": True,
         "byte_vision_images": list((direct_chat.metadata or {}).get("byte_vision_images") or []),
     }
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     first_delta_at: datetime | None = None
     content_parts: list[str] = []
     telemetry: dict[str, Any] = {}
@@ -1978,7 +2012,7 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
                 telemetry.update(event.usage)
             if event.delta:
                 if first_delta_at is None:
-                    first_delta_at = datetime.now(timezone.utc)
+                    first_delta_at = datetime.now(UTC)
                 content_parts.append(event.delta)
                 await queue.put({"panel": "direct", "delta": event.delta})
     except ByteNativeError as exc:
@@ -1989,7 +2023,7 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
         status = "error"
         error_code = "BYTE_NATIVE_UNAVAILABLE"
         await queue.put({"panel": "direct", "error": error_code})
-    latency_ms = max(0, int((datetime.now(timezone.utc) - started).total_seconds() * 1000))
+    latency_ms = max(0, int((datetime.now(UTC) - started).total_seconds() * 1000))
     content = "".join(content_parts)
     tokens_in = _usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in") or sum(approx_tokens(str(item.get("content") or "")) for item in direct_messages)
     tokens_out = _usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if content else 0)
@@ -2086,9 +2120,9 @@ async def _byte_chat_stream_to_queue(session: AsyncSession, request: CompareRequ
 async def _emit_panel(panel: str, content: str, metrics: dict[str, Any]) -> AsyncIterator[bytes]:
     if content:
         for chunk in [content[index : index + 64] for index in range(0, len(content), 64)]:
-            yield f"data: {json.dumps({'panel': panel, 'delta': chunk, 'done': False})}\n\n".encode("utf-8")
+            yield f"data: {json.dumps({'panel': panel, 'delta': chunk, 'done': False})}\n\n".encode()
             await asyncio.sleep(0)
-    yield f"data: {json.dumps({'panel': panel, 'done': True, 'metrics': metrics})}\n\n".encode("utf-8")
+    yield f"data: {json.dumps({'panel': panel, 'done': True, 'metrics': metrics})}\n\n".encode()
 
 def _chat_session_out(item: ByteChatSession) -> dict[str, Any]:
     return {
@@ -2926,7 +2960,7 @@ def register_product_routes(app: FastAPI) -> None:
         if job.status not in {"queued", "failed"}:
             raise HTTPException(status_code=400, detail="BYTE_BATCH_JOB_NOT_CANCELABLE")
         job.status = "cancelled"
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = datetime.now(UTC)
         await session.commit()
         await session.refresh(job)
         return {"job": _batch_job_out(job)}
@@ -2942,7 +2976,7 @@ def register_product_routes(app: FastAPI) -> None:
         submission = await submit_provider_batch(ep_url, secret, profile, payloads)
         if submission.status == "failed":
             raise HTTPException(status_code=502, detail=submission.error or "BYTE_BATCH_SUBMIT_FAILED")
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for job in jobs:
             job.status, job.updated_at = "running", now
             meta = _json_dict(job.metadata_json)
@@ -2960,7 +2994,7 @@ def register_product_routes(app: FastAPI) -> None:
         status, results = await poll_provider_batch(decrypt_text(endpoint.endpoint_cipher), decrypt_text(endpoint.secret_cipher), endpoint.adapter_profile, batch_id)
         if status in ("in_progress", "validating"):
             return {"status": status, "completed": 0}
-        completed, now, provider = 0, datetime.now(timezone.utc), _json_dict(sample.metadata_json).get("batch_provider", "")
+        completed, now, provider = 0, datetime.now(UTC), _json_dict(sample.metadata_json).get("batch_provider", "")
         for r in results:
             job = await session.get(ByteBatchJob, r.custom_id)
             if job is None or job.org_id != current.org_id:
@@ -3047,7 +3081,7 @@ def register_product_routes(app: FastAPI) -> None:
                         item = await queue.get()
                         panel = str(item.get("panel") or "")
                         if item.get("started"):
-                            yield f"data: {json.dumps({'panel': panel, 'started': True, 'done': False})}\n\n".encode("utf-8")
+                            yield f"data: {json.dumps({'panel': panel, 'started': True, 'done': False})}\n\n".encode()
                             continue
                         if item.get("complete"):
                             completed[panel] = item
@@ -3057,10 +3091,10 @@ def register_product_routes(app: FastAPI) -> None:
                                 tasks.append(asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue, alias_override=routed_alias))))
                             continue
                         if item.get("error"):
-                            yield f"data: {json.dumps({'panel': panel, 'error': item['error'], 'done': False})}\n\n".encode("utf-8")
+                            yield f"data: {json.dumps({'panel': panel, 'error': item['error'], 'done': False})}\n\n".encode()
                             continue
                         if "delta" in item:
-                            yield f"data: {json.dumps({'panel': panel, 'delta': item.get('delta') or '', 'done': False})}\n\n".encode("utf-8")
+                            yield f"data: {json.dumps({'panel': panel, 'delta': item.get('delta') or '', 'done': False})}\n\n".encode()
                     direct_metrics = dict((completed.get("direct") or {}).get("metrics") or {})
                     byte_metrics = dict((completed.get("byte") or {}).get("metrics") or {})
                     direct_metrics["compare_pair_id"] = pair_id
@@ -3217,8 +3251,8 @@ def register_product_routes(app: FastAPI) -> None:
                             record.actual_latency_delta_ms = signed_latency_delta
                             record.actual_tokens_saved = token_delta
                             await byte_session.commit()
-                    yield f"data: {json.dumps({'panel': 'direct', 'done': True, 'metrics': direct_metrics})}\n\n".encode("utf-8")
-                    yield f"data: {json.dumps({'panel': 'byte', 'done': True, 'metrics': byte_metrics})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'panel': 'direct', 'done': True, 'metrics': direct_metrics})}\n\n".encode()
+                    yield f"data: {json.dumps({'panel': 'byte', 'done': True, 'metrics': byte_metrics})}\n\n".encode()
                 finally:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -3243,7 +3277,7 @@ def register_product_routes(app: FastAPI) -> None:
         if item is None or item.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
         item.title = payload.title
-        item.updated_at = datetime.now(timezone.utc)
+        item.updated_at = datetime.now(UTC)
         await session.commit()
         await session.refresh(item)
         return _chat_session_out(item)
@@ -3306,7 +3340,7 @@ def register_product_routes(app: FastAPI) -> None:
             request_id=int(metrics.get("request_id") or 0),
             byte_metrics_json=_metrics_json(metrics),
         )
-        chat_session.updated_at = datetime.now(timezone.utc)
+        chat_session.updated_at = datetime.now(UTC)
         session.add(assistant)
         await session.commit()
         await session.refresh(assistant)
@@ -3334,9 +3368,9 @@ def register_product_routes(app: FastAPI) -> None:
             async for event in execute_chat_stream_events(session, chat_request, "byte_chat", org_id=current.org_id):
                 if event.get("delta"):
                     content += str(event["delta"])
-                    yield f"data: {json.dumps({'delta': event['delta'], 'done': False})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'delta': event['delta'], 'done': False})}\n\n".encode()
                 elif event.get("error"):
-                    yield f"data: {json.dumps({'error': event['error'], 'done': False})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'error': event['error'], 'done': False})}\n\n".encode()
                 elif event.get("done"):
                     final_metrics = dict(event.get("metrics") or {})
                     assistant = ByteChatMessage(
@@ -3354,10 +3388,10 @@ def register_product_routes(app: FastAPI) -> None:
                         request_id=int(final_metrics.get("request_id") or 0),
                         byte_metrics_json=_metrics_json(final_metrics),
                     )
-                    chat_session.updated_at = datetime.now(timezone.utc)
+                    chat_session.updated_at = datetime.now(UTC)
                     session.add(assistant)
                     await session.commit()
-                    yield f"data: {json.dumps({'done': True, 'metrics': final_metrics, 'message': _chat_message_out(assistant)})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'done': True, 'metrics': final_metrics, 'message': _chat_message_out(assistant)})}\n\n".encode()
 
         return StreamingResponse(generate(), media_type="text/event-stream")
 
@@ -3457,9 +3491,9 @@ def register_product_routes(app: FastAPI) -> None:
             ):
                 if event.get("delta"):
                     content += str(event["delta"])
-                    yield f"data: {json.dumps({'delta': event['delta'], 'done': False, 'session_id': session_id})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'delta': event['delta'], 'done': False, 'session_id': session_id})}\n\n".encode()
                 elif event.get("error"):
-                    yield f"data: {json.dumps({'error': event['error'], 'done': False, 'session_id': session_id})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'error': event['error'], 'done': False, 'session_id': session_id})}\n\n".encode()
                 elif event.get("done"):
                     final_metrics = dict(event.get("metrics") or {})
                     patch_meta = _assist_patch_metadata(content or str(event.get("content") or ""), active_path)
@@ -3479,10 +3513,10 @@ def register_product_routes(app: FastAPI) -> None:
                         request_id=int(final_metrics.get("request_id") or 0),
                         byte_metrics_json=_metrics_json(final_metrics),
                     )
-                    chat_session.updated_at = datetime.now(timezone.utc)
+                    chat_session.updated_at = datetime.now(UTC)
                     session.add(assistant)
                     await session.commit()
-                    yield f"data: {json.dumps({'done': True, 'metrics': final_metrics, 'session_id': session_id, 'message': _chat_message_out(assistant), 'patch': patch_meta})}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps({'done': True, 'metrics': final_metrics, 'session_id': session_id, 'message': _chat_message_out(assistant), 'patch': patch_meta})}\n\n".encode()
 
         return StreamingResponse(generate(), media_type="text/event-stream")
 
@@ -3534,7 +3568,7 @@ def register_product_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=400, detail=str(exc))
         item.active_path = active_path
         item.files_json = json.dumps(files, sort_keys=True)
-        item.updated_at = datetime.now(timezone.utc)
+        item.updated_at = datetime.now(UTC)
         await session.commit()
         await session.refresh(item)
         return _code_project_out(item)

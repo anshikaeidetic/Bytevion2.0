@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from byte_api.byte_action_router import apply_action_router_plan, build_action_router_plan
-from byte_api.schemas import ChatRequest, ByteMessage
+from byte_api.byte_action_router import (
+    apply_action_router_plan,
+    build_action_router_plan,
+)
+from byte_api.schemas import ByteMessage, ChatRequest
 
 
 def _request(content: str, **overrides):

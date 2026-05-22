@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 import importlib
 import re
 import time
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 from byte_api.byte_utils import approx_tokens, prompt_hash
-
 
 DEFAULT_PROFILE_SLUG = "default"
 DEFAULT_FORCE_TOKENS = ("\n", "?")
@@ -64,7 +63,7 @@ class ByteModelAdapter:
         if self._engine is None or self._model_ref != config.model_ref:
             package = "".join(("llm", "lingua"))
             module = importlib.import_module(package)
-            compressor = getattr(module, "PromptCompressor")
+            compressor = module.PromptCompressor
             flag = "use_" + "llm" + "lingua2"
             self._engine = compressor(model_name=config.model_ref, **{flag: True})
             self._model_ref = config.model_ref

@@ -5,15 +5,13 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
-
 import byte_api.services as services
 from byte_api.app import create_app
 from byte_api.native_adapters import ByteNativeDelta, ByteNativeResult
 from byte_api.product import _benchmark_out
 from byte_api.schemas import ChatRequest
 from byte_api.single_model_governor import compile_prompt_module
-
+from fastapi.testclient import TestClient
 
 CANONICAL_CARDS = {
     "verified_reuse",
@@ -1136,7 +1134,7 @@ def test_optimization_overview_exposes_layers_and_truthful_skipped_compression(m
         assert isinstance(overview["layers"], list)
         keys = {item["key"] for item in overview["layers"]}
         assert "compression" not in keys
-        assert CANONICAL_CARDS == keys
+        assert keys == CANONICAL_CARDS
         assert all(item["activation_condition"] for item in overview["layers"])
 
 

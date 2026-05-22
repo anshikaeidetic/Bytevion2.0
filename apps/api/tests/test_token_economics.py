@@ -3,8 +3,8 @@ from __future__ import annotations
 from byte_token_economics.engine import (
     TokenEconomicsResult,
     compute_token_economics,
-    inject_prefill,
     inject_prediction,
+    inject_prefill,
     token_economics_metrics,
 )
 

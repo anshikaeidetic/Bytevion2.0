@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Awaitable
-
-from .byte_utils import approx_tokens
+from typing import Any
 
 
 @dataclass(slots=True)

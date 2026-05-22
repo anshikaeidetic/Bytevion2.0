@@ -3,15 +3,12 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from .native_adapters import (
-    BYTE_COMPATIBLE,
     BYTE_MESSAGES,
-    ByteNativeError,
     normalize_adapter_profile,
     provider_request_body,
 )

@@ -4,7 +4,6 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-
 _PREAMBLE_PATTERNS: re.Pattern[str] = re.compile(
     r"^(?:Sure[!,.]|Of course[!,.]|Certainly[!,.]|Absolutely[!,.]|Great question[!,.]|"
     r"I'd be happy to|I can help|Let me help|Here(?:'s| is) (?:the|a|an|my)|"
@@ -194,10 +193,7 @@ def expand_compiled_output(
 
     if contract.strip_hedging:
         code_blocks = list(_CODE_FENCE_RE.finditer(expanded))
-        if code_blocks:
-            expanded = _strip_hedging_outside_code(expanded, code_blocks)
-        else:
-            expanded = _HEDGING_PATTERNS.sub("", expanded)
+        expanded = _strip_hedging_outside_code(expanded, code_blocks) if code_blocks else _HEDGING_PATTERNS.sub("", expanded)
 
     expanded = _normalize_whitespace(expanded)
     chars_saved = max(0, original_len - len(expanded))

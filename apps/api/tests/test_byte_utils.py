@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from byte_api.byte_utils import (
+    OPTIMIZATION_FIELDS,
+    OPTIMIZATION_LEGACY_MAP,
     approx_tokens,
     byte_dominance_status,
     normalize_quality_gate_state,
@@ -9,8 +11,6 @@ from byte_api.byte_utils import (
     term_similarity,
     translate_legacy_flags,
     usage_count,
-    OPTIMIZATION_FIELDS,
-    OPTIMIZATION_LEGACY_MAP,
 )
 
 

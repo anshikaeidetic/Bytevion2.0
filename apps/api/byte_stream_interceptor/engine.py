@@ -4,7 +4,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-
 _FILLER_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(?i)\b(?:in\s+summary|to\s+summarize|in\s+conclusion)\b"),
     re.compile(r"(?i)\b(?:let\s+me\s+know\s+if|feel\s+free\s+to|don'?t\s+hesitate\s+to)\b"),

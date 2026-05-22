@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-from byte_work_graph.engine import ByteClaim, ByteWorkGraph, ByteWorkFingerprint, build_claim, build_work_graph
 from byte_answer_change.engine import ByteChangeReport, detect_answer_changes
+from byte_work_graph.engine import (
+    ByteClaim,
+    ByteWorkFingerprint,
+    build_claim,
+    build_work_graph,
+)
 
 
 def _make_claim(claim_type: str, content: str = "test") -> ByteClaim:

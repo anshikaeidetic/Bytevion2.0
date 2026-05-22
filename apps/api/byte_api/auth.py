@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Response
@@ -9,7 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
-from .crypto import create_access_token, decode_access_token, hash_password, hash_secret, verify_password
+from .crypto import (
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    hash_secret,
+    verify_password,
+)
 from .db import get_session
 from .models import ByteRefreshToken, ByteUser, Organization
 
@@ -45,7 +51,7 @@ def access_token_for(user: ByteUser) -> str:
 
 
 def utc_datetime(value: datetime) -> datetime:
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 async def issue_refresh_token(session: AsyncSession, user: ByteUser) -> str:
@@ -56,7 +62,7 @@ async def issue_refresh_token(session: AsyncSession, user: ByteUser) -> str:
         org_id=user.org_id,
         user_id=user.id,
         token_hash=hash_secret(raw),
-        expires_at=datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days),
+        expires_at=datetime.now(UTC) + timedelta(days=settings.refresh_token_expire_days),
     )
     session.add(item)
     await session.commit()
@@ -113,7 +119,7 @@ async def refresh_access_token(session: AsyncSession, token: str | None) -> Byte
     digest = hash_secret(token)
     result = await session.execute(select(ByteRefreshToken).where(ByteRefreshToken.token_hash == digest, ByteRefreshToken.revoked.is_(False)))
     item = result.scalar_one_or_none()
-    if not item or utc_datetime(item.expires_at) < datetime.now(timezone.utc):
+    if not item or utc_datetime(item.expires_at) < datetime.now(UTC):
         raise ValueError("BYTE_REFRESH_INVALID")
     user = await session.get(ByteUser, item.user_id)
     if user is None:

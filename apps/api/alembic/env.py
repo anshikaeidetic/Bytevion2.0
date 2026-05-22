@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 from logging.config import fileConfig
+from pathlib import Path
+
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
@@ -12,9 +13,9 @@ API_DIR = Path(__file__).resolve().parents[1]
 if str(API_DIR) not in sys.path:
     sys.path.insert(0, str(API_DIR))
 
+from byte_api import models
 from byte_api.config import get_settings
 from byte_api.db import Base
-from byte_api import models
 
 config = context.config
 if config.config_file_name is not None:

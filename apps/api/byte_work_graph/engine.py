@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Callable, Coroutine
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
 
 
 @dataclass
@@ -108,7 +108,7 @@ def extract_claims(
 ) -> list[ByteClaim]:
     claims: list[ByteClaim] = []
     source_hashes = [_sha256(msg) for msg in messages]
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     combined = "\n".join(messages)
 
     reference_pattern = re.compile(r"\b(above|previous|earlier)\b", re.IGNORECASE)

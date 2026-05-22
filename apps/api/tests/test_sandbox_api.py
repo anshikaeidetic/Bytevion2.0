@@ -4,14 +4,12 @@ import os
 from typing import Any
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
-import pytest
-
-import byte_api.app as app_module
 import byte_api.services as services
+import pytest
 from byte_api.app import create_app
 from byte_api.config import get_settings
 from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout
+from fastapi.testclient import TestClient
 
 
 class FakeSandboxClient:
@@ -30,12 +28,7 @@ class FakeSandboxClient:
         }
 
 
-async def accept_key(session: Any, raw: str | None) -> bool:
-    return True
-
-
 def test_sandbox_health_uses_local_runner_without_managed_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_module, "validate_client_key", accept_key)
     with TestClient(create_app()) as client:
         health = client.get("/api/v1/sandbox/health")
         assert health.status_code == 200
@@ -51,7 +44,6 @@ def test_sandbox_health_uses_local_runner_without_managed_endpoint(monkeypatch: 
 
 
 def test_sandbox_runtime_execute_and_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_module, "validate_client_key", accept_key)
     monkeypatch.setattr(services, "sandbox_client", lambda: FakeSandboxClient())
 
     with TestClient(create_app()) as client:
@@ -75,11 +67,10 @@ def test_sandbox_runtime_execute_and_telemetry(monkeypatch: pytest.MonkeyPatch) 
         assert row["status"] == "ok"
         assert "content" not in row
         assert "stdin" not in row
-        assert row["output_bytes"] == len("Byte ready\n".encode("utf-8"))
+        assert row["output_bytes"] == len(b"Byte ready\n")
 
 
 def test_sandbox_profile_limits_and_filename_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_module, "validate_client_key", accept_key)
     monkeypatch.setattr(services, "sandbox_client", lambda: FakeSandboxClient())
 
     with TestClient(create_app()) as client:
@@ -150,7 +141,6 @@ def test_sandbox_timeout_and_remote_rejection(monkeypatch: pytest.MonkeyPatch) -
         async def execute(self, payload: dict[str, Any]) -> dict[str, Any]:
             raise ByteSandboxRemoteError(400, "BYTE_SANDBOX_REMOTE_REJECTED")
 
-    monkeypatch.setattr(app_module, "validate_client_key", accept_key)
 
     with TestClient(create_app()) as client:
         monkeypatch.setattr(services, "sandbox_client", lambda: TimeoutClient())

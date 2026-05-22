@@ -1,12 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 import hashlib
 import math
 import re
+from dataclasses import asdict, dataclass
 from typing import Any
 
-from byte_api.byte_utils import approx_tokens, semantic_terms, term_similarity, prompt_hash
+from byte_api.byte_utils import (
+    approx_tokens,
+    prompt_hash,
+    semantic_terms,
+    term_similarity,
+)
 
 BYTE_KV_TIERS = ("hot_context", "warm_context", "archive_context", "provider_cache")
 
@@ -96,7 +101,7 @@ def cache_chunk_signature(text: str) -> dict[str, Any]:
 
 
 def _chunk_key(alias: str, text: str) -> str:
-    payload = f"{alias}\0{re.sub(r'\s+', ' ', text.strip()).lower()}".encode("utf-8")
+    payload = f"{alias}\0{re.sub(r'\s+', ' ', text.strip()).lower()}".encode()
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -190,7 +195,7 @@ def _prefix_similarity(left: list[str], right: list[str]) -> float:
     if not left or not right:
         return 0.0
     common = 0
-    for left_term, right_term in zip(left, right):
+    for left_term, right_term in zip(left, right, strict=False):
         if left_term != right_term:
             break
         common += 1

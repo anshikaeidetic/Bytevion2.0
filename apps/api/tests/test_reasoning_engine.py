@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from byte_work_graph.engine import ByteClaim, build_claim
 from byte_answer_change.engine import ByteChangeReport
-from byte_reasoning.engine import ByteReasoningBudget, compute_reasoning_budget
+from byte_reasoning.engine import compute_reasoning_budget
+from byte_work_graph.engine import ByteClaim, build_claim
 
 
 def _make_claim(claim_type: str, content: str = "test") -> ByteClaim:

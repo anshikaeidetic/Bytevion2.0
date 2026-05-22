@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass
 from typing import Any
 
 from .byte_utils import approx_tokens, prompt_hash, semantic_terms
-from .native_adapters import BYTE_COMPATIBLE, BYTE_GENERATIVE, BYTE_MESSAGES, BYTE_PRIVATE, BYTE_REASONING, model_supports_vision, normalize_adapter_profile
+from .native_adapters import (
+    BYTE_COMPATIBLE,
+    BYTE_GENERATIVE,
+    BYTE_MESSAGES,
+    BYTE_PRIVATE,
+    BYTE_REASONING,
+    model_supports_vision,
+    normalize_adapter_profile,
+)
 
 
 @dataclass(slots=True)

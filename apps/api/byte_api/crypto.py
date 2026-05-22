@@ -11,7 +11,6 @@ from cryptography.fernet import Fernet
 
 from .config import get_settings
 
-
 _JWT_ALGORITHM = "HS256"
 
 

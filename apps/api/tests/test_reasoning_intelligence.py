@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from byte_reasoning.engine import (
-    ByteReasoningBudget,
+    _score_difficulty,
     compute_reasoning_budget,
     difficulty_level,
-    _score_difficulty,
 )
 
 

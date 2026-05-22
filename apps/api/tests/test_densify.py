@@ -64,7 +64,7 @@ def test_densify_reduces_tokens() -> None:
 def test_key_claims_are_verbatim() -> None:
     doc = _large_doc()
     dense = densify(doc)
-    for digest, section in zip(dense.section_digests, doc.sections):
+    for digest, section in zip(dense.section_digests, doc.sections, strict=False):
         assert digest.key_claims
         for claim in digest.key_claims:
             assert claim in section.text

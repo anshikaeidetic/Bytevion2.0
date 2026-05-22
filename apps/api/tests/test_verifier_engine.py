@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from byte_verifier.engine import verify_claim
 from byte_work_graph.engine import ByteClaim, build_claim
-from byte_verifier.engine import ByteVerificationResult, verify_claim
 
 
 def _make_claim(claim_type: str, content: str = "test") -> ByteClaim:

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
 ROOT = Path(__file__).resolve().parents[1]
 VERSIONS_DIR = ROOT / "apps" / "api" / "alembic" / "versions"
 PREFIX_RE = re.compile(r"^(\d{4})_.+\.py$")
@@ -43,7 +42,7 @@ def _normalize_down_revision(value: Any) -> str | None:
         return None
     if isinstance(value, str):
         return value
-    if isinstance(value, (tuple, list)):
+    if isinstance(value, tuple | list):
         raise ValueError(f"merge revisions are not allowed: {value!r}")
     raise ValueError(f"unsupported down_revision value: {value!r}")
 

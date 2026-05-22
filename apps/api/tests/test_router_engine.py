@@ -3,7 +3,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from byte_router import calibrate_threshold, evaluate_samples, make_decision, parse_router_selector, router_runtime_status, scan_brand, score_prompt
+from byte_router import (
+    calibrate_threshold,
+    evaluate_samples,
+    make_decision,
+    parse_router_selector,
+    router_runtime_status,
+    scan_brand,
+    score_prompt,
+)
 from byte_router import engine as router_engine
 
 

@@ -4,7 +4,6 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-
 _PROVIDER_HINTS: dict[str, str] = {
     "anthropic": "anthropic_direct",
     "bedrock": "aws_bedrock",

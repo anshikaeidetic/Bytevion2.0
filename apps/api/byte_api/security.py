@@ -5,7 +5,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import Settings
 
-
 LOCAL_ORIGINS = (
     "http://localhost:3000",
     "http://localhost:3001",

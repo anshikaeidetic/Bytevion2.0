@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from byte_api.optimization_overview import measured_impact
 from byte_api.request_metrics import build_layer_deltas, build_optimization_layers
 
-
 ROOT = Path(__file__).resolve().parents[3]
 
 

@@ -849,7 +849,7 @@ def _frame_fingerprint(data: bytes) -> list[int]:
 def _fingerprint_distance(left: list[int], right: list[int]) -> float:
     if not left or len(left) != len(right):
         return 255.0
-    return sum(abs(a - b) for a, b in zip(left, right)) / len(left)
+    return sum(abs(a - b) for a, b in zip(left, right, strict=False)) / len(left)
 
 
 def _dedupe_keyframes(frames: list[bytes]) -> list[bytes]:

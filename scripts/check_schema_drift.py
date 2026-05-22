@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 API_DIR = ROOT / "apps" / "api"
@@ -67,10 +67,8 @@ def main() -> int:
                     if actual_length and actual_length < int(column.type.length):
                         failures.append(f"{table_name}.{column.name}: length {actual_length} < model length {column.type.length}")
     finally:
-        try:
+        with contextlib.suppress(OSError):
             DATABASE_PATH.unlink()
-        except OSError:
-            pass
 
     if failures:
         print("BYTE_SCHEMA_DRIFT_FAILED")

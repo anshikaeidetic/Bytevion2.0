@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from fastapi.testclient import TestClient
 from uuid import uuid4
 
 from byte_api.app import create_app
+from fastapi.testclient import TestClient
 
 
 def _signup(client: TestClient) -> dict[str, str]:

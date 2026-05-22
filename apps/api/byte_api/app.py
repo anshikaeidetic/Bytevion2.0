@@ -1,23 +1,43 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 import json
+from contextlib import asynccontextmanager
 from typing import Any
+
+from byte_router import ROUTER_KIND_LABELS, router_runtime_status
+from byte_sandbox import (
+    ByteSandboxRemoteError,
+    ByteSandboxTimeout,
+    ByteSandboxUnavailable,
+)
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from byte_router import ROUTER_KIND_LABELS, router_runtime_status
-from byte_sandbox import ByteSandboxRemoteError, ByteSandboxTimeout, ByteSandboxUnavailable
+from byte_api.byte_utils import native_kv_tier
 
+from .attachments import register_attachment_routes
+from .auth import CurrentUser, optional_user, require_user_or_dev
 from .config import get_settings
 from .db import SessionLocal, get_session, init_db
-from .models import ByteAlias, ByteCalibrationRun, ByteClientKey, ByteCompressorProfile, ByteEndpoint, ByteEngineProfile, ByteEvaluationRun, ByteKVCacheEvent, ByteKVCachePolicy, ByteRequest, ByteRouterProfile, ByteSandboxProfile, ByteSandboxRun, ByteWorkflowRun
-from .auth import CurrentUser, optional_user, require_user_or_dev
-from byte_api.byte_utils import native_kv_tier
+from .models import (
+    ByteAlias,
+    ByteCalibrationRun,
+    ByteClientKey,
+    ByteCompressorProfile,
+    ByteEndpoint,
+    ByteEngineProfile,
+    ByteEvaluationRun,
+    ByteKVCacheEvent,
+    ByteKVCachePolicy,
+    ByteRequest,
+    ByteRouterProfile,
+    ByteSandboxProfile,
+    ByteSandboxRun,
+    ByteWorkflowRun,
+)
 from .product import register_product_routes
-from .attachments import register_attachment_routes
 from .schemas import (
     AliasCreate,
     AliasOut,
@@ -61,20 +81,20 @@ from .schemas import (
 from .security import configure_security
 from .services import (
     brand_scan_summary,
-    compressor_health,
     compress_messages,
+    compressor_health,
     create_alias,
     create_client_key,
     create_compressor_profile,
+    create_endpoint,
     create_engine_profile,
     create_kv_cache_policy,
-    create_endpoint,
     create_router_profile,
     create_sandbox_profile,
     decide_route,
-    engine_runtime_status,
     engine_profile_launch_plan,
     engine_profile_public,
+    engine_runtime_status,
     ensure_default_compressor_profile,
     ensure_default_engine_profile,
     ensure_default_sandbox_profile,
@@ -87,29 +107,28 @@ from .services import (
     list_calibration_runs,
     list_compressor_profiles,
     list_engine_profiles,
+    list_evaluation_runs,
     list_kv_cache_events,
     list_kv_cache_policies,
-    list_evaluation_runs,
-    metrics_summary,
     list_router_profiles,
     list_sandbox_profiles,
     list_sandbox_runs,
     list_workflow_runs,
+    metrics_summary,
+    resolve_client_key,
     run_calibration,
     run_evaluation,
-    serialize_dt,
-    sidecar_health,
     sandbox_health,
     sandbox_runtime_catalog,
+    serialize_dt,
+    sidecar_health,
     start_engine_profile,
     start_engine_runtime,
     start_engine_runtime_if_configured,
     start_sidecar_if_needed,
-    stop_engine_runtime,
     stop_engine_profile,
+    stop_engine_runtime,
     stop_sidecar,
-    resolve_client_key,
-    validate_client_key,
 )
 
 

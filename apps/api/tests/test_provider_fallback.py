@@ -4,18 +4,12 @@ import asyncio
 from typing import Any
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
-
-import byte_api.app as app_module
 import byte_api.services as services
 from byte_api.app import create_app
 from byte_api.db import SessionLocal
 from byte_api.native_adapters import ByteNativeDelta, ByteNativeError, ByteNativeResult
 from byte_api.schemas import ChatRequest
-
-
-async def accept_key(session: Any, raw: str | None) -> bool:
-    return True
+from fastapi.testclient import TestClient
 
 
 def _create_alias(client: TestClient, alias_name: str, *, endpoint_url: str = "https://primary.provider.test/v1", model_ref: str = "primary-private-model") -> None:
@@ -118,7 +112,6 @@ def test_retryable_provider_failure_uses_byte_fallback_and_records_metrics(monke
             finish_reason="stop",
         )
 
-    monkeypatch.setattr(app_module, "validate_client_key", accept_key)
     monkeypatch.setattr(services, "native_complete", fake_complete)
 
     with TestClient(create_app()) as client:
@@ -160,7 +153,6 @@ def test_non_retryable_provider_error_does_not_use_fallback(monkeypatch: Any) ->
         calls += 1
         raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
 
-    monkeypatch.setattr(app_module, "validate_client_key", accept_key)
     monkeypatch.setattr(services, "native_complete", fake_complete)
 
     with TestClient(create_app()) as client:

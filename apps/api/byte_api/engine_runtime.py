@@ -7,9 +7,7 @@ from typing import Any
 
 import httpx
 
-
 from .config import get_settings
-
 
 _engine_process: subprocess.Popen[bytes] | None = None
 _started_at: float | None = None

@@ -7,9 +7,9 @@ import json
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
-
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRACKED_DIRS = (
@@ -163,7 +163,7 @@ def python_complexity(path: Path, root: Path, threshold: int) -> dict[str, int]:
         return {}
     result: dict[str, int] = {}
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             score = _complexity_for_function(node)
             if score > threshold:
                 key = f"{_relative(path, root)}:{node.name}:{node.lineno}"

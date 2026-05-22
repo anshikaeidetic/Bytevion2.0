@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-
 METHOD_FAMILY_DEFS: tuple[dict[str, Any], ...] = (
     {
         "id": "method:budget_aware_prompt_context_planning",

@@ -11,7 +11,6 @@ from .byte_utils import approx_tokens, normalize_quality_gate_state
 from .cache_reuse import lookup_route_response_cache
 from .models import ByteChatMessage
 
-
 QUALITY_CACHE_STATES = {"quality_held", "quality_improved", "passed_basic", "passed_verification"}
 
 

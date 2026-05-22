@@ -3,7 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from byte_work_graph.engine import ByteClaim, ByteWorkFingerprint, ByteWorkGraph, extract_claims
+from byte_work_graph.engine import (
+    ByteClaim,
+    ByteWorkFingerprint,
+    ByteWorkGraph,
+    extract_claims,
+)
 
 
 @dataclass

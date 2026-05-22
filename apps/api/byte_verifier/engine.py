@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import re
@@ -113,7 +114,7 @@ def _validate_schema(data: Any, schema: dict) -> bool:
     if schema_type == "string":
         return isinstance(data, str)
     if schema_type == "number":
-        return isinstance(data, (int, float))
+        return isinstance(data, int | float)
     if schema_type == "integer":
         return isinstance(data, int)
     if schema_type == "boolean":
@@ -189,10 +190,8 @@ def _javascript_syntax_verifier(
                 details={"reason": str(exc)[:160]},
             )
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(path)
-            except OSError:
-                pass
         if result.returncode != 0:
             return ByteVerificationResult(
                 verifier_type="js_syntax",

@@ -1,7 +1,18 @@
 from __future__ import annotations
 
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -118,7 +129,7 @@ class ByteEndpoint(Base):
     secret_last4: Mapped[str] = mapped_column(String(8), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    aliases: Mapped[list["ByteAlias"]] = relationship(back_populates="endpoint")
+    aliases: Mapped[list[ByteAlias]] = relationship(back_populates="endpoint")
 
 
 class ByteAlias(Base):

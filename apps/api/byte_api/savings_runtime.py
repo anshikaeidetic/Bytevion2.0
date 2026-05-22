@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from byte_router import is_router_selector, make_decision
 
 from .byte_utils import approx_tokens
 from .models import ByteAlias
-
 
 AUTO_ROUTER_SELECTOR = "byte-router/auto"
 ALIAS_SAVINGS_ROUTER_PROFILE = "byte-alias-savings"
