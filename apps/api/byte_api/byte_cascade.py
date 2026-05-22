@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -83,3 +85,94 @@ def score_response_confidence(prompt: str, content: str, *, intent_class: str, f
         has_citation = bool(re.search(r"\[[0-9]+\]|\[source:|\(source:|https?://", content, re.I))
         signals["citation"] = 0.90 if has_citation else 0.25
     return sum(signals.values()) / len(signals), signals
+
+
+_ABSTENTION_RE = re.compile(
+    r"\b(not (?:in|present|found|mentioned|covered|available|specified|stated|provided|given)"
+    r"|cannot (?:determine|find|answer|tell|locate)"
+    r"|can't (?:determine|find|answer|tell|locate)"
+    r"|no (?:information|mention|details?|data|reference)"
+    r"|(?:isn't|is not|aren't|are not|wasn't|was not) (?:in|provided|included|mentioned|specified)"
+    r"|insufficient (?:context|information)"
+    r"|don't have (?:enough|the) (?:information|context|details?)"
+    r"|unable to (?:find|determine|answer|locate))\b",
+    re.IGNORECASE,
+)
+_HEDGE_RE = re.compile(
+    r"\b(appears?|seems?|seemingly|might|may be|possibly|perhaps|unclear|uncertain|presumably)\b",
+    re.IGNORECASE,
+)
+
+_ORACLE_PROMPT = (
+    "You check whether an answer is complete given a summary of the full document.\n\n"
+    "Question: {question}\n\n"
+    "Proposed answer:\n{answer}\n\n"
+    "Summary of the full document:\n{digest}\n\n"
+    "Reply with exactly one line: SUFFICIENT if the proposed answer is complete and "
+    "consistent with the full document, or INSUFFICIENT if the full document would change "
+    "or extend it. If INSUFFICIENT, add the most relevant missing section title after a "
+    "colon, for example: INSUFFICIENT: Rollback procedure"
+)
+
+
+@dataclass(slots=True)
+class SufficiencyVerdict:
+    verdict: str  # "sufficient" | "insufficient" | "uncertain"
+    confidence: float
+    missing_hint: str = ""
+    signals: dict[str, float] = field(default_factory=dict)
+    oracle_ms: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "confidence": round(self.confidence, 4),
+            "missing_hint": self.missing_hint,
+            "oracle_ms": self.oracle_ms,
+        }
+
+
+def score_context_sufficiency(prompt: str, content: str, *, intent_class: str, finish_reason: str) -> tuple[float, dict[str, float]]:
+    """A free, deterministic estimate that the context was sufficient to answer.
+    Drops to zero when the answer abstains; low when it hedges heavily."""
+    base, signals = score_response_confidence(prompt, content, intent_class=intent_class, finish_reason=finish_reason)
+    if not content.strip():
+        return 0.0, {**signals, "sufficiency": 0.0}
+    if _ABSTENTION_RE.search(content):
+        signals["abstention"] = 0.0
+        return 0.0, signals
+    sentences = max(1, content.count(".") + content.count("!") + content.count("?"))
+    hedge_signal = max(0.0, 1.0 - len(_HEDGE_RE.findall(content)) / sentences)
+    signals["hedge"] = hedge_signal
+    return min(base, hedge_signal), signals
+
+
+async def run_sufficiency_oracle(
+    *,
+    ask_fn: Callable[[str], Awaitable[str]],
+    question: str,
+    minimal_answer: str,
+    doc_digest: str,
+    intent_class: str,
+) -> SufficiencyVerdict:
+    """Verify, with a cheap model, that a minimal-context answer is sufficient --
+    that the full document would not change it. An unparseable or failed reply
+    fails safe to a non-sufficient verdict, so a miss is never served."""
+    started = time.perf_counter()
+    prompt = _ORACLE_PROMPT.format(
+        question=question.strip()[:2000],
+        answer=minimal_answer.strip()[:4000],
+        digest=doc_digest.strip()[:8000],
+    )
+    try:
+        reply = str(await ask_fn(prompt) or "").strip()
+    except Exception:
+        return SufficiencyVerdict("uncertain", 0.0, "", {"oracle": 0.0}, int((time.perf_counter() - started) * 1000))
+    elapsed = int((time.perf_counter() - started) * 1000)
+    upper = reply.upper()
+    if upper.startswith("SUFFICIENT"):
+        return SufficiencyVerdict("sufficient", 1.0, "", {"oracle": 1.0}, elapsed)
+    if "INSUFFICIENT" in upper:
+        hint = reply.split(":", 1)[1].strip()[:120] if ":" in reply else ""
+        return SufficiencyVerdict("insufficient", 1.0, hint, {"oracle": 0.0}, elapsed)
+    return SufficiencyVerdict("uncertain", 0.0, "", {"oracle": 0.0}, elapsed)
