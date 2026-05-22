@@ -12,7 +12,15 @@ from byte_api.attachments import expand_request_attachments
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal
 from byte_api.schemas import ByteMessage, ChatRequest
-from byte_attachments.engine import canonical_to_prompt, detect_file_kind, extract
+from byte_attachments.engine import (
+    CanonicalDocument,
+    DocumentSection,
+    approx_tokens,
+    canonical_to_prompt,
+    detect_file_kind,
+    extract,
+)
+from byte_attachments.optimizer import distill
 
 
 def _signup(client: TestClient) -> tuple[dict[str, str], dict]:
@@ -240,3 +248,94 @@ def test_extract_legacy_office_format_is_unsupported() -> None:
     doc = extract("legacy.doc", b"old binary word document bytes")
     assert doc.status == "unsupported"
     assert doc.error_code == "BYTE_ATTACHMENT_FORMAT_UNSUPPORTED"
+
+
+def _section(section_id: str, title: str, text: str, kind: str = "section", meta: dict | None = None) -> DocumentSection:
+    return DocumentSection(section_id, kind, title, text, approx_tokens(text), meta or {})
+
+
+def _canonical(filename: str, file_kind: str, sections: list[DocumentSection]) -> CanonicalDocument:
+    return CanonicalDocument(
+        file_kind=file_kind,
+        filename=filename,
+        status="ready",
+        sections=sections,
+        token_estimate=sum(section.token_estimate for section in sections),
+        extractor="test",
+    )
+
+
+def test_distill_small_doc_returns_full() -> None:
+    doc = _canonical("note.txt", "text", [_section("s0", "Note", "A short note about the plan.", "paragraph")])
+    result = distill(doc, "what is the plan?")
+    assert result.mode == "full"
+    assert result.distilled_tokens >= result.full_tokens - 4
+
+
+def test_distill_selects_relevant_sections() -> None:
+    filler = "This section covers unrelated background narrative material. " * 40
+    target = "The deployment rollback procedure requires draining connections first. " * 40
+    sections = [
+        _section(f"s{i}", "Rollback procedure" if i == 5 else f"Background {i}", target if i == 5 else filler)
+        for i in range(8)
+    ]
+    doc = _canonical("ops.pdf", "document", sections)
+    result = distill(doc, "How does the deployment rollback procedure drain connections?")
+    assert result.mode == "selected"
+    assert result.distilled_tokens < result.full_tokens
+    assert result.sections_selected < result.sections_total
+    assert "rollback procedure requires draining" in result.prompt_text
+
+
+def test_distill_holistic_question_uses_broad_mode() -> None:
+    filler = "This section covers unrelated background narrative material. " * 40
+    doc = _canonical("ops.pdf", "document", [_section(f"s{i}", f"Part {i}", filler) for i in range(8)])
+    result = distill(doc, "Summarize everything across the document.")
+    assert result.mode == "broad"
+
+
+def test_distill_table_compresses_large_table() -> None:
+    rows = ["name,score"] + [f"user{i},{i}" for i in range(500)]
+    table = _section("s0", "Scores", "\n".join(rows), "table", {"columns": ["name", "score"], "row_count": 500})
+    doc = _canonical("scores.xlsx", "spreadsheet", [table])
+    result = distill(doc, "What does the scores table contain and what is the score range?")
+    assert result.distilled_tokens < result.full_tokens
+    assert "more rows" in result.prompt_text
+    assert "Column summary" in result.prompt_text
+
+
+def test_expand_request_distills_large_attachment() -> None:
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            headers, auth = _signup(client)
+            parts = []
+            for index in range(8):
+                if index == 5:
+                    parts.append("## Rollback procedure\n\n" + "Draining connections before rollback is mandatory. " * 30)
+                else:
+                    parts.append(f"## Background {index}\n\n" + "Unrelated narrative filler content here. " * 30)
+            body = "\n\n".join(parts).encode("utf-8")
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("ops.md", body, "text/markdown")},
+            ).json()
+            assert created["status"] == "ready"
+            org_id = auth["org"]["id"]
+
+            async def _expand() -> ChatRequest:
+                request = ChatRequest(
+                    model="byte-auto",
+                    messages=[ByteMessage(role="user", content="How does the rollback procedure handle connections?")],
+                    attachment_ids=[created["id"]],
+                )
+                async with SessionLocal() as session:
+                    return await expand_request_attachments(session, request, org_id)
+
+            expanded = asyncio.run(_expand())
+            stats = expanded.metadata["byte_attachments"]
+            assert stats["distilled_tokens"] < stats["full_tokens"]
+            assert "Draining connections before rollback" in expanded.messages[-1].content
+    finally:
+        get_settings.cache_clear()

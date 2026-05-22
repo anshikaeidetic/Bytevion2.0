@@ -18,10 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from byte_attachments.engine import (
     EXTRACTOR_VERSION,
     canonical_from_dict,
-    canonical_to_prompt,
     content_sha256,
     extract,
 )
+from byte_attachments.optimizer import distill
 
 from .auth import CurrentUser, require_user
 from .crypto import decrypt_text, encrypt_text
@@ -109,7 +109,7 @@ async def _store_attachment(
 
 
 async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
-    """Inject the canonical content of referenced attachments into the prompt."""
+    """Distill referenced attachments against the question and inject them."""
     ids = list(dict.fromkeys(getattr(request, "attachment_ids", None) or []))[:MAX_REQUEST_ATTACHMENTS]
     if not ids:
         return request
@@ -122,7 +122,14 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
         )
     ).scalars().all()
     by_id = {row.id: row for row in rows}
+    question = ""
+    for message in reversed(request.messages):
+        if message.role == "user":
+            question = message.content
+            break
     blocks: list[str] = []
+    full_tokens = 0
+    distilled_tokens = 0
     for attachment_id in ids:
         record = by_id.get(attachment_id)
         if record is None or record.status != "ready" or not record.canonical_cipher:
@@ -131,9 +138,11 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             document = canonical_from_dict(json.loads(decrypt_text(record.canonical_cipher)))
         except (ValueError, json.JSONDecodeError):
             continue
-        rendered = canonical_to_prompt(document)
-        if rendered:
-            blocks.append(rendered)
+        result = distill(document, question)
+        if result.prompt_text:
+            blocks.append(result.prompt_text)
+            full_tokens += result.full_tokens
+            distilled_tokens += result.distilled_tokens
     if not blocks:
         return request
     context = "\n\n".join(blocks)
@@ -144,7 +153,13 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             break
     else:
         messages.append(ByteMessage(role="user", content=context))
-    return request.model_copy(update={"messages": messages})
+    metadata = dict(request.metadata or {})
+    metadata["byte_attachments"] = {
+        "count": len(blocks),
+        "full_tokens": full_tokens,
+        "distilled_tokens": distilled_tokens,
+    }
+    return request.model_copy(update={"messages": messages, "metadata": metadata})
 
 
 def register_attachment_routes(app: FastAPI) -> None:
