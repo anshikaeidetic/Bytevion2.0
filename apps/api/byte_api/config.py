@@ -15,7 +15,6 @@ class Settings:
         if production and self.secret == "byte-development-secret-change-me":
             raise RuntimeError("BYTE_SECRET_REQUIRED")
         self.require_auth = os.getenv("BYTE_REQUIRE_AUTH", "1" if production else "0") == "1"
-        self.jwt_algorithm = os.getenv("BYTE_JWT_ALGORITHM", "HS256")
         self.access_token_expire_minutes = int(os.getenv("BYTE_ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
         self.refresh_token_expire_days = int(os.getenv("BYTE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
         self.cookie_secure = os.getenv("BYTE_COOKIE_SECURE", str(int(production))) == "1"

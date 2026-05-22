@@ -71,7 +71,10 @@ async def generate_sections(
         result = await complete_fn(section_payload, timeout)
         return section, result.content, dict(result.usage)
     results = await asyncio.gather(*[_gen(i, s) for i, s in enumerate(sections)], return_exceptions=True)
-    return [r for r in results if isinstance(r, tuple)]
+    completed = [r for r in results if isinstance(r, tuple)]
+    if len(completed) != len(sections):
+        return []
+    return completed
 
 
 def assemble_response(sections: list[tuple[str, str, dict[str, Any]]]) -> tuple[str, dict[str, Any]]:

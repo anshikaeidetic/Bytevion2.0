@@ -12,6 +12,9 @@ from cryptography.fernet import Fernet
 from .config import get_settings
 
 
+_JWT_ALGORITHM = "HS256"
+
+
 def _fernet() -> Fernet:
     raw = hashlib.sha256(get_settings().secret.encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(raw))
@@ -69,7 +72,7 @@ def _unb64url(value: str) -> bytes:
 
 
 def create_access_token(payload: dict[str, object], expires_in_seconds: int) -> str:
-    header = {"alg": get_settings().jwt_algorithm, "typ": "JWT"}
+    header = {"alg": _JWT_ALGORITHM, "typ": "JWT"}
     claims = {**payload, "exp": int(time.time()) + expires_in_seconds}
     signing_input = f"{_b64url(json.dumps(header, separators=(',', ':')).encode('utf-8'))}.{_b64url(json.dumps(claims, separators=(',', ':')).encode('utf-8'))}"
     signature = hmac.new(get_settings().secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
@@ -79,6 +82,9 @@ def create_access_token(payload: dict[str, object], expires_in_seconds: int) -> 
 def decode_access_token(token: str) -> dict[str, object] | None:
     try:
         header_b64, claims_b64, signature_b64 = token.split(".", 2)
+        header = json.loads(_unb64url(header_b64).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("alg") != _JWT_ALGORITHM:
+            return None
         signing_input = f"{header_b64}.{claims_b64}"
         expected = hmac.new(get_settings().secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
         if not secure_equal(_b64url(expected), signature_b64):

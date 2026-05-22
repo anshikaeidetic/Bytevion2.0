@@ -46,6 +46,17 @@ def normalize_stage(value: Any) -> dict[str, Any] | None:
     }
 
 
+def _stage_failed(stage: Any) -> bool:
+    if not isinstance(stage, dict):
+        return False
+    if stage.get("code") not in (None, 0):
+        return True
+    if stage.get("signal"):
+        return True
+    status = str(stage.get("status") or "").lower()
+    return status in {"error", "failed", "failure", "timeout", "killed", "compile_error", "runtime_error"}
+
+
 class ByteSandboxClient:
     def __init__(self, base_url: str, timeout_seconds: float = 15.0, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.base_url = base_url.rstrip("/")
@@ -87,9 +98,7 @@ class ByteSandboxClient:
         }
         run_stage = result["run"] or {}
         compile_stage = result["compile"] or {}
-        statuses = [str(stage.get("status") or "") for stage in (compile_stage, run_stage) if isinstance(stage, dict)]
-        codes = [stage.get("code") for stage in (compile_stage, run_stage) if isinstance(stage, dict)]
-        result["status"] = "error" if any(statuses) or any(code not in (None, 0) for code in codes) else "ok"
+        result["status"] = "error" if _stage_failed(compile_stage) or _stage_failed(run_stage) else "ok"
         return result
 
     async def _request(self, method: str, path: str, json: dict[str, Any] | None = None) -> Any:

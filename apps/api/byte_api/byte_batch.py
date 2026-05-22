@@ -168,7 +168,7 @@ async def poll_anthropic_batch(base_url: str, secret_key: str, batch_id: str) ->
         finish = str(msg.get("stop_reason") or "")
         usage = msg.get("usage") or {}
         error = str(result_data.get("error", {}).get("message", "")) if result_data.get("error") else ""
-        results.append(BatchResult(custom_id, content, {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")}, finish, error))
+        results.append(BatchResult(custom_id, content, dict(usage), finish, error))
     return status, results
 
 

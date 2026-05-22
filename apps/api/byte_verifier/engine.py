@@ -178,11 +178,9 @@ def _javascript_syntax_verifier(
             path = handle.name
         try:
             result = subprocess.run(["node", "--check", path], capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            return None
         except Exception as exc:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
             return ByteVerificationResult(
                 verifier_type="js_syntax",
                 claim_id=claim.claim_id,
@@ -190,10 +188,11 @@ def _javascript_syntax_verifier(
                 score=0.0,
                 details={"reason": str(exc)[:160]},
             )
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         if result.returncode != 0:
             return ByteVerificationResult(
                 verifier_type="js_syntax",
@@ -293,9 +292,11 @@ def _diff_verifier(
     if not diff_lines:
         return None
     has_header = any(line.startswith("@@") for line in diff_lines)
+    if not has_header:
+        return None
     has_add = any(line.startswith("+") and not line.startswith("++") for line in diff_lines)
     has_remove = any(line.startswith("-") and not line.startswith("--") for line in diff_lines)
-    valid = has_header and (has_add or has_remove)
+    valid = has_add or has_remove
     return ByteVerificationResult(
         verifier_type="diff",
         claim_id=claim.claim_id,

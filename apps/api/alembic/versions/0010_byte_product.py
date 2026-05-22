@@ -93,3 +93,9 @@ def downgrade() -> None:
     for column in ["raw_cost_usd", "byte_cost_usd", "savings_usd", "is_comparison", "compare_pair_id", "compare_side"]:
         with op.batch_alter_table("byte_requests") as batch:
             batch.drop_column(column)
+    for column in ["created_by", "last_used_at", "expires_at"]:
+        with op.batch_alter_table("byte_client_keys") as batch:
+            batch.drop_column(column)
+    for column in ["slug", "plan", "token_limit"]:
+        with op.batch_alter_table("byte_organizations") as batch:
+            batch.drop_column(column)

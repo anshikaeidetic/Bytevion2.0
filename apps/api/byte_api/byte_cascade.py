@@ -65,7 +65,7 @@ def score_response_confidence(prompt: str, content: str, *, intent_class: str, f
     lowered_prompt = prompt.lower()
     lowered_output = content.lower()
     quoted: list[str] = []
-    for marker in ("`", '"', "'"):
+    for marker in ("`", '"'):
         parts = lowered_prompt.split(marker)
         quoted.extend(p.strip() for i, p in enumerate(parts) if i % 2 == 1 and 2 <= len(p.strip()) <= 80 and "\n" not in p)
     if quoted:

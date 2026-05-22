@@ -1,41 +1,21 @@
 from __future__ import annotations
 
-from alembic import op
-import sqlalchemy as sa
-
+# Revision 0037 adds the method_ids_json column to byte_requests directly,
+# so this revision has no schema work to perform. It is retained as an
+# explicit no-op to keep the migration chain contiguous and to keep any
+# database already stamped at revision 0038 valid. Earlier this file
+# renamed method_ids_json on downgrade, which corrupted 0037's downgrade;
+# that behaviour is removed here.
 
 revision = "0038"
 down_revision = "0037"
 branch_labels = None
 depends_on = None
-OLD_COLUMN = "re" + "port_item_ids_json"
-
-
-def _columns(conn: sa.engine.Connection, table: str) -> set[str]:
-    inspector = sa.inspect(conn)
-    try:
-        return {column["name"] for column in inspector.get_columns(table)}
-    except sa.exc.NoSuchTableError:
-        return set()
 
 
 def upgrade() -> None:
-    conn = op.get_bind()
-    columns = _columns(conn, "byte_requests")
-    if "method_ids_json" in columns:
-        return
-    if OLD_COLUMN in columns:
-        with op.batch_alter_table("byte_requests") as batch:
-            batch.alter_column(OLD_COLUMN, new_column_name="method_ids_json", existing_type=sa.Text(), existing_nullable=False)
-        return
-    with op.batch_alter_table("byte_requests") as batch:
-        batch.add_column(sa.Column("method_ids_json", sa.Text(), nullable=False, server_default="[]"))
+    pass
 
 
 def downgrade() -> None:
-    conn = op.get_bind()
-    columns = _columns(conn, "byte_requests")
-    if OLD_COLUMN in columns or "method_ids_json" not in columns:
-        return
-    with op.batch_alter_table("byte_requests") as batch:
-        batch.alter_column("method_ids_json", new_column_name=OLD_COLUMN, existing_type=sa.Text(), existing_nullable=False)
+    pass

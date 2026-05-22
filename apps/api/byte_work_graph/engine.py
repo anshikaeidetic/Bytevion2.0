@@ -206,7 +206,7 @@ def _build_fingerprint(graph: ByteWorkGraph) -> ByteWorkFingerprint:
     output_claims = [c for c in graph.claims if c.claim_type == "output_section"]
 
     all_other_hashes = fact_hashes + evidence_hashes + signature_hashes
-    all_hashes = constraint_hashes + all_other_hashes
+    all_hashes = constraint_hashes + all_other_hashes + [c.content_digest for c in decision_claims] + [c.content_digest for c in output_claims]
 
     intent_hash = _sha256("".join(c.content_digest for c in decision_claims)) if decision_claims else ""
     output_contract_hash = _sha256("".join(c.content_digest for c in output_claims)) if output_claims else ""

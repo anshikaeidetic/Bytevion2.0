@@ -197,7 +197,8 @@ def compute_reasoning_budget(
         reuse_ratio = len(change_report.safe_to_reuse) / max(
             1, len(change_report.safe_to_reuse) + len(change_report.required_model_work)
         )
-        max_reasoning_tokens = max(512, int(max_reasoning_tokens * (1.0 - reuse_ratio * 0.5)))
+        reduced = int(max_reasoning_tokens * (1.0 - reuse_ratio * 0.5))
+        max_reasoning_tokens = min(max_reasoning_tokens, max(512, reduced))
 
     claim_budgets: list[dict[str, Any]] = []
     if claims:

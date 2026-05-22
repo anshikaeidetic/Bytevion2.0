@@ -394,47 +394,6 @@ func writeCompletionSSE(w http.ResponseWriter, content string, usage map[string]
 	}
 }
 
-func stream(client *http.Client, w http.ResponseWriter, outbound *http.Request) {
-	response, err := client.Do(outbound)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_UNAVAILABLE"})
-		return
-	}
-	defer response.Body.Close()
-	if response.StatusCode >= 400 {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_REJECTED"})
-		return
-	}
-	for key, values := range response.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
-	if w.Header().Get("Content-Type") == "" {
-		w.Header().Set("Content-Type", "text/event-stream")
-	}
-	w.WriteHeader(response.StatusCode)
-	flusher, flushable := w.(http.Flusher)
-	buffer := make([]byte, 32*1024)
-	for {
-		n, readErr := response.Body.Read(buffer)
-		if n > 0 {
-			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
-				return
-			}
-			if flushable {
-				flusher.Flush()
-			}
-		}
-		if readErr != nil {
-			if readErr != io.EOF {
-				return
-			}
-			return
-		}
-	}
-}
-
 func extractContent(raw []byte) (string, map[string]any, map[string]any) {
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {

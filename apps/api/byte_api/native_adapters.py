@@ -74,17 +74,6 @@ def normalize_adapter_profile(adapter_profile: str | None) -> str:
     return BYTE_COMPATIBLE
 
 
-def adapter_capabilities(adapter_profile: str | None) -> list[str]:
-    profile = normalize_adapter_profile(adapter_profile)
-    if profile == BYTE_MESSAGES:
-        return ["list_models", "complete", "stream", "usage", "versioned_headers"]
-    if profile == BYTE_GENERATIVE:
-        return ["list_models", "complete", "stream", "usage", "model_scoped_routes"]
-    if profile == BYTE_AUTO:
-        return ["list_models", "complete", "stream", "usage", "auto_probe"]
-    return ["list_models", "complete", "stream", "usage", "chat_shapes"]
-
-
 def default_base_url(adapter_profile: str | None) -> str:
     profile = normalize_adapter_profile(adapter_profile)
     if profile == BYTE_MESSAGES:
