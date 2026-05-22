@@ -154,3 +154,19 @@ def test_plan_dense_escalates_an_anchored_question() -> None:
     plan = plan_dense(doc, "Explain rollout metric 40 in measured detail.")
     assert plan.escalated_section_ids
     assert plan.escalation_text
+
+
+def test_densify_collapses_repeated_transcript_segments() -> None:
+    sections = [
+        _section(0, "Transcript", "Audio transcript, two minutes long.", kind="media"),
+        _section(1, "00:01", "We are draining the connections now before the rollback.", kind="transcript"),
+        _section(2, "00:03", "We are draining the connections now before the rollback.", kind="transcript"),
+        _section(3, "00:05", "We are draining the connections now before the rollback.", kind="transcript"),
+        _section(4, "00:07", "Then the rollback completes cleanly and traffic resumes.", kind="transcript"),
+    ]
+    doc = _doc(sections, file_kind="audio", filename="call.mp3")
+    dense = densify(doc)
+    assert len(dense.section_digests) < len(sections)
+    gists = [digest.gist.lower() for digest in dense.section_digests]
+    assert any("draining the connections" in gist for gist in gists)
+    assert any("rollback completes" in gist for gist in gists)

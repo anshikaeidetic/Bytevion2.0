@@ -771,3 +771,18 @@ def test_dense_prefix_yields_a_stable_provider_cache_key() -> None:
             assert module_first.metrics["cacheable_prefix_tokens"] > 0
     finally:
         get_settings.cache_clear()
+
+
+def test_keyframe_dedup_collapses_identical_frames() -> None:
+    from PIL import Image
+
+    from byte_attachments.engine import _dedupe_keyframes
+
+    def _png(color: str) -> bytes:
+        buffer = io.BytesIO()
+        Image.new("RGB", (80, 80), color).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    assert len(_dedupe_keyframes([_png("white")] * 6)) == 1
+    distinct = [_png("white"), _png("black"), _png("red"), _png("blue")]
+    assert len(_dedupe_keyframes(distinct)) == 4

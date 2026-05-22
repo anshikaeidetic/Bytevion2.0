@@ -22,6 +22,7 @@ DENSE_VERSION = "1"
 MAX_SECTION_TOKENS = 600
 IMAGE_CANONICAL_DIM = 1024
 MAX_KEYFRAMES = 8
+KEYFRAME_DEDUP_THRESHOLD = 8.0
 MAX_ARCHIVE_FILES = 50
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 
@@ -836,6 +837,39 @@ def _video_keyframes(data: bytes, count: int) -> list[bytes]:
     return images
 
 
+def _frame_fingerprint(data: bytes) -> list[int]:
+    """A tiny grayscale thumbnail -- a cheap perceptual fingerprint of a frame."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as raw:
+        thumb = raw.convert("L").resize((16, 16))
+    return list(thumb.tobytes())
+
+
+def _fingerprint_distance(left: list[int], right: list[int]) -> float:
+    if not left or len(left) != len(right):
+        return 255.0
+    return sum(abs(a - b) for a, b in zip(left, right)) / len(left)
+
+
+def _dedupe_keyframes(frames: list[bytes]) -> list[bytes]:
+    """Drop near-duplicate frames -- adjacent video frames are highly similar,
+    so only novelty-bearing frames (a new slide, a scene change) are kept."""
+    kept: list[bytes] = []
+    fingerprints: list[list[int]] = []
+    for frame in frames:
+        try:
+            fingerprint = _frame_fingerprint(frame)
+        except Exception:
+            kept.append(frame)
+            continue
+        if any(_fingerprint_distance(fingerprint, prior) < KEYFRAME_DEDUP_THRESHOLD for prior in fingerprints):
+            continue
+        kept.append(frame)
+        fingerprints.append(fingerprint)
+    return kept
+
+
 def transcribe_media(filename: str, data: bytes) -> CanonicalDocument:
     """Transcribe audio (or a video's audio track) into a canonical transcript.
 
@@ -864,7 +898,7 @@ def transcribe_media(filename: str, data: bytes) -> CanonicalDocument:
                 _section(len(sections), "transcript", _format_timestamp(start), clean, {"start": start, "end": end})
             )
     if file_kind == "video":
-        for index, frame in enumerate(_video_keyframes(data, MAX_KEYFRAMES)):
+        for index, frame in enumerate(_dedupe_keyframes(_video_keyframes(data, MAX_KEYFRAMES))):
             try:
                 lines = _reading_order(_ocr_regions(frame))
             except Exception:

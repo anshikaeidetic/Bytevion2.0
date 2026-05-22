@@ -195,6 +195,23 @@ def _build_doc_gist(doc: CanonicalDocument, digests: list[SectionDigest]) -> str
     return " ".join([head, *claims]).strip()
 
 
+def _collapse_repeats(doc: CanonicalDocument, digests: list[SectionDigest]) -> list[SectionDigest]:
+    """Drop a transcript or keyframe digest that repeats a recent one verbatim --
+    common in media where a spoken phrase or on-screen line recurs."""
+    kind_by_id = {section.section_id: section.kind for section in doc.sections}
+    kept: list[SectionDigest] = []
+    recent: list[str] = []
+    for digest in digests:
+        if kind_by_id.get(digest.section_id) in {"transcript", "keyframe"}:
+            key = re.sub(r"\s+", " ", digest.gist.strip().lower())
+            if key and key in recent[-4:]:
+                continue
+            if key:
+                recent.append(key)
+        kept.append(digest)
+    return kept
+
+
 def densify(doc: CanonicalDocument) -> DenseRepresentation:
     """Build the dense, multi-resolution representation of a canonical document.
 
@@ -214,6 +231,7 @@ def densify(doc: CanonicalDocument) -> DenseRepresentation:
         section_facts = _build_section_facts(section)
         if section_facts is not None:
             facts.append(section_facts)
+    digests = _collapse_repeats(doc, digests)
     doc_gist = _build_doc_gist(doc, digests)
     dense_tokens = (
         approx_tokens(doc_gist)
