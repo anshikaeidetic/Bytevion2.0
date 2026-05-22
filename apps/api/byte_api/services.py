@@ -7048,15 +7048,15 @@ async def _record_chat_metrics(
     compressed_estimate = int(compression.get("compressed_tokens") or 0)
     if compressed_estimate <= 0:
         compressed_estimate = sum(approx_tokens(item.content) for item in request.messages)
-    tokens_in = reported_in if reported_in is not None else compressed_estimate
-    tokens_out = reported_out if reported_out is not None else tokens_out
+    tokens_in = reported_in if reported_in else compressed_estimate
+    tokens_out = reported_out if reported_out else tokens_out
     response_output_tokens = int(response_reuse.get("completion_tokens") or usage_count(usage, "byte_cached_output_tokens") or 0)
     response_prompt_tokens = int(response_reuse.get("prompt_tokens") or usage_count(usage, "byte_cached_prompt_tokens") or 0)
     if provider_call_skipped:
         tokens_in = 0
         tokens_out = 0
     billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
-    usage_source = "provider" if reported_in is not None or reported_out is not None else str(billing["usage_source"])
+    usage_source = "provider" if reported_in or reported_out else str(billing["usage_source"])
     if provider_call_skipped:
         usage_source = "response_cache"
     cost = float(billing["cost_usd"])
