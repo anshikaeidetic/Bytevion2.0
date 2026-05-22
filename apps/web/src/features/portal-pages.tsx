@@ -56,6 +56,7 @@ import {
   Switch,
   TextareaField,
   TraceTable,
+  type TraceColumn,
   WorkbenchShell,
 } from "@/components/ui/primitives";
 import { asText, compactNumber, currency, dateTime, ms, stringify } from "@/lib/format";
@@ -660,6 +661,75 @@ export function DashboardView() {
   );
 }
 
+function PagedTable<T>({
+  rows,
+  columns,
+  empty,
+  searchText,
+  placeholder,
+  pageSize = 8,
+}: {
+  rows: T[];
+  columns: TraceColumn<T>[];
+  empty: string;
+  searchText: (row: T) => string;
+  placeholder: string;
+  pageSize?: number;
+}) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const trimmed = query.trim().toLowerCase();
+  const filtered = useMemo(
+    () => (trimmed ? rows.filter((row) => searchText(row).toLowerCase().includes(trimmed)) : rows),
+    [rows, trimmed, searchText],
+  );
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const current = Math.min(page, pageCount - 1);
+  const visible = filtered.slice(current * pageSize, current * pageSize + pageSize);
+  return (
+    <div className="grid min-w-0 gap-3">
+      <div className="relative min-w-0">
+        <MagnifyingGlass size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-subtle" />
+        <input
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setPage(0);
+          }}
+          placeholder={placeholder}
+          className="focus-ring h-9 w-full min-w-0 rounded-md border border-line bg-background/72 pl-9 pr-3 text-sm text-foreground placeholder:text-subtle transition duration-200 focus:border-accent/70"
+        />
+      </div>
+      <TraceTable rows={visible} columns={columns} empty={trimmed ? "No models match this search." : empty} />
+      {filtered.length > pageSize ? (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+          <span className="text-xs text-muted">
+            {current * pageSize + 1}–{Math.min(filtered.length, (current + 1) * pageSize)} of {filtered.length}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPage(current - 1)}
+              disabled={current === 0}
+              className="focus-ring rounded-md border border-line px-2.5 py-1 text-xs font-medium text-muted transition duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              onClick={() => setPage(current + 1)}
+              disabled={current >= pageCount - 1}
+              className="focus-ring rounded-md border border-line px-2.5 py-1 text-xs font-medium text-muted transition duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function SetupView() {
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
@@ -907,9 +977,12 @@ export function SetupView() {
 
         <Panel id="client-surface" className="xl:col-span-12" title="Fetched models and aliases" eyebrow="client surface">
           <div className="grid min-w-0 gap-5 lg:grid-cols-2">
-            <TraceTable
-              rows={models.slice(0, 8)}
+            <PagedTable
+              rows={models}
+              searchText={(row) => `${nativeModelName(row)} ${row.model_id} ${row.byte_alias ?? ""}`}
+              placeholder="Search fetched models"
               empty="Models appear here after a fetch."
+              pageSize={6}
               columns={[
                 { key: "label", header: "Model", render: (row) => <span className="text-foreground">{nativeModelName(row)}</span> },
                 { key: "alias", header: "Route", render: (row) => <span className="font-mono text-xs">{row.byte_alias ?? "unmapped"}</span> },
@@ -986,10 +1059,12 @@ export function ModelsView() {
           <SignalRow label="Compare ready" value={compactNumber(models.filter((model) => model.compare_enabled).length)} detail="Eligible for direct-vs-Byte runs." />
         </Panel>
         <Panel className="xl:col-span-8" title="Models" eyebrow="routing candidates">
-          <TraceTable
+          <PagedTable
             rows={models}
-              empty="Fetch models from setup before enabling the client route."
-              columns={[
+            searchText={(row) => `${nativeModelName(row)} ${row.model_id} ${row.byte_alias ?? ""}`}
+            placeholder="Search models by name, provider ID, or route"
+            empty="Fetch models from setup before enabling the client route."
+            columns={[
               { key: "label", header: "Model", render: (row) => <span className="font-medium text-foreground">{nativeModelName(row)}</span> },
               { key: "model", header: "Provider ID", render: (row) => <span className="font-mono text-xs">{row.model_id}</span> },
               { key: "alias", header: "Route ID", render: (row) => <span className="font-mono text-xs text-accent">{row.byte_alias ?? "not assigned"}</span> },
