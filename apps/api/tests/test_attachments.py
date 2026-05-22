@@ -421,3 +421,42 @@ def test_extract_image_reads_text_with_ocr() -> None:
     assert doc.file_kind == "image"
     text = " ".join(section.text for section in doc.sections).lower()
     assert "byte" in text
+
+
+def test_image_classified_as_visual() -> None:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (240, 240), "steelblue").save(buffer, format="PNG")
+    doc = extract("plain.png", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.sections[0].meta["image_class"] == "visual"
+
+
+def test_image_classified_as_text() -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new("RGB", (900, 520), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=40)
+    for index in range(9):
+        draw.text((24, 24 + index * 52), f"Line {index} byte attachment report data", fill="black", font=font)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    doc = extract("report.png", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.sections[0].meta["image_class"] in {"text", "mixed"}
+    assert doc.sections[0].meta["text_coverage"] > 0
+
+
+def test_downscale_image_caps_dimensions() -> None:
+    from PIL import Image
+
+    from byte_attachments.engine import downscale_image
+
+    source = io.BytesIO()
+    Image.new("RGB", (2000, 1500), "white").save(source, format="PNG")
+    out, media_type = downscale_image(source.getvalue(), 768)
+    assert media_type == "image/jpeg"
+    with Image.open(io.BytesIO(out)) as result:
+        assert max(result.size) == 768

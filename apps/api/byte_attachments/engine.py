@@ -442,11 +442,68 @@ def _ocr_engine() -> Any:
     return _OCR_ENGINE
 
 
-def _ocr_lines(data: bytes) -> list[str]:
+def _ocr_regions(data: bytes) -> list[dict[str, Any]]:
+    """OCR with geometry: each region carries its text and bounding box."""
     result, _ = _ocr_engine()(data)
-    if not result:
+    regions: list[dict[str, Any]] = []
+    for row in result or []:
+        try:
+            text = str(row[1]).strip()
+            if not text:
+                continue
+            xs = [float(point[0]) for point in row[0]]
+            ys = [float(point[1]) for point in row[0]]
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        regions.append({"text": text, "left": min(xs), "right": max(xs), "top": min(ys), "bottom": max(ys)})
+    return regions
+
+
+def _reading_order(regions: list[dict[str, Any]]) -> list[str]:
+    """Reconstruct reading order: group regions into lines, top-down then left-right."""
+    if not regions:
         return []
-    return [str(row[1]).strip() for row in result if len(row) >= 2 and str(row[1]).strip()]
+    heights = [region["bottom"] - region["top"] for region in regions if region["bottom"] > region["top"]]
+    band = max(1.0, (sum(heights) / len(heights) * 0.6) if heights else 12.0)
+    ordered = sorted(regions, key=lambda region: (round(region["top"] / band), region["left"]))
+    lines: list[str] = []
+    current_band: int | None = None
+    current: list[str] = []
+    for region in ordered:
+        region_band = round(region["top"] / band)
+        if current_band is not None and region_band != current_band:
+            lines.append(" ".join(current))
+            current = []
+        current.append(region["text"])
+        current_band = region_band
+    if current:
+        lines.append(" ".join(current))
+    return lines
+
+
+def _classify_image(regions: list[dict[str, Any]], width: int, height: int) -> tuple[str, float]:
+    """Decide whether OCR text faithfully represents the image, or pixels are needed."""
+    area = max(1.0, float(width * height))
+    text_area = sum(max(0.0, (r["right"] - r["left"]) * (r["bottom"] - r["top"])) for r in regions)
+    coverage = min(1.0, text_area / area)
+    total_chars = sum(len(region["text"]) for region in regions)
+    if total_chars >= 40 and coverage >= 0.02:
+        return "text", coverage
+    if total_chars < 12:
+        return "visual", coverage
+    return "mixed", coverage
+
+
+def downscale_image(data: bytes, max_dim: int) -> tuple[bytes, str]:
+    """Resize an image so its longest side is at most max_dim; returns JPEG bytes."""
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(data)) as raw:
+        image = ImageOps.exif_transpose(raw).convert("RGB")
+    image.thumbnail((max_dim, max_dim))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=82)
+    return buffer.getvalue(), "image/jpeg"
 
 
 def _extract_image(data: bytes) -> list[DocumentSection]:
@@ -454,15 +511,35 @@ def _extract_image(data: bytes) -> list[DocumentSection]:
 
     with Image.open(io.BytesIO(data)) as raw:
         image_format = (raw.format or "image").upper()
-        image = ImageOps.exif_transpose(raw)
-        width, height = image.size
-        mode = image.mode
-    summary = f"{image_format} image, {width}x{height} pixels, {mode} color."
-    sections = [_section(0, "image", "Image", summary, {"width": width, "height": height, "format": image_format})]
+        image = ImageOps.exif_transpose(raw).convert("RGB")
+    width, height = image.size
     try:
-        lines = _ocr_lines(data)
+        regions = _ocr_regions(data)
     except Exception:
-        lines = []
+        regions = []
+    lines = _reading_order(regions)
+    palette = image.getcolors(maxcolors=4096)
+    color_note = f"{len(palette)} distinct colors" if palette else "a rich color range"
+    image_class, coverage = _classify_image(regions, width, height)
+    summary = (
+        f"{image_format} image, {width}x{height} pixels, {color_note}. "
+        f"Layout reads as {image_class} (recognized text covers {coverage * 100:.0f}% of the frame)."
+    )
+    sections = [
+        _section(
+            0,
+            "image",
+            "Image",
+            summary,
+            {
+                "width": width,
+                "height": height,
+                "format": image_format,
+                "image_class": image_class,
+                "text_coverage": round(coverage, 4),
+            },
+        )
+    ]
     for index, group in enumerate(_group_blocks("\n".join(lines))):
         sections.append(_section(len(sections), "ocr_text", f"Text region {index + 1}", group))
     return sections
