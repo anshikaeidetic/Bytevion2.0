@@ -27,6 +27,10 @@ temp/
 __pycache__/
 .pytest_cache/
 .mypy_cache/
+.coverage
+.coverage.*
+coverage.json
+htmlcov/
 
 engines/byte-gateway/byte-gateway.exe
 engines/byte-gateway/byte-gateway

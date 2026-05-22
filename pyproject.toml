@@ -1,0 +1,39 @@
+[tool.pytest.ini_options]
+pythonpath = ["apps/api"]
+testpaths = ["apps/api/tests"]
+addopts = [
+  "--cov=apps/api",
+  "--cov-branch",
+  "--cov-report=term-missing:skip-covered",
+  "--cov-report=json:coverage.json",
+  "--cov-config=pyproject.toml",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["apps/api"]
+relative_files = true
+parallel = false
+data_file = ".coverage"
+omit = [
+  "apps/api/tests/*",
+  "apps/api/alembic/*",
+  "apps/api/main.py",
+  "apps/api/**/__main__.py",
+  "apps/api/**/conftest.py",
+]
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
+skip_empty = true
+exclude_also = [
+  "raise NotImplementedError",
+  "if __name__ == .__main__.:",
+  "if TYPE_CHECKING:",
+  "\\.\\.\\.",
+]
+
+[tool.coverage.json]
+output = "coverage.json"
+pretty_print = false

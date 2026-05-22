@@ -52,8 +52,17 @@ jobs:
         run: |
           npm run check
           npm run test:api
+          npm run coverage:gate
           npm run validate:native-outcomes
           npm run brand:scan
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-json
+          path: coverage.json
+          if-no-files-found: warn
 
       - name: Audit dependencies
         run: |

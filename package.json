@@ -20,6 +20,11 @@
     "quality:audit": "python -B scripts/code_quality_audit.py",
     "quality:gate": "python -B scripts/code_quality_audit.py --gate",
     "validate:native-outcomes": "python -B scripts/byte_native_outcomes_validate.py",
-    "brand:scan": "python -B scripts/brand_scan.py"
+    "brand:scan": "python -B scripts/brand_scan.py",
+    "coverage:audit": "python -B scripts/coverage_audit.py",
+    "coverage:gate": "python -B scripts/coverage_audit.py --gate",
+    "coverage:html": "python -B -m coverage html -d htmlcov",
+    "check:full": "npm run check && npm run test:api && npm run coverage:gate",
+    "test:api:nocov": "python -B -m pytest apps/api/tests --no-cov"
   }
 }
