@@ -22,7 +22,7 @@ MAX_ARCHIVE_FILES = 50
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 
 # Kinds a later phase will extract -- recognized now, readable soon.
-PENDING_KINDS: frozenset[str] = frozenset({"image", "audio", "video"})
+PENDING_KINDS: frozenset[str] = frozenset({"audio", "video"})
 
 _MARKDOWN_EXT = {"md", "markdown", "mdx"}
 _NOTEBOOK_EXT = {"ipynb"}
@@ -430,6 +430,44 @@ def _extract_archive(filename: str, data: bytes) -> list[DocumentSection]:
     return sections
 
 
+_OCR_ENGINE: Any = None
+
+
+def _ocr_engine() -> Any:
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE
+
+
+def _ocr_lines(data: bytes) -> list[str]:
+    result, _ = _ocr_engine()(data)
+    if not result:
+        return []
+    return [str(row[1]).strip() for row in result if len(row) >= 2 and str(row[1]).strip()]
+
+
+def _extract_image(data: bytes) -> list[DocumentSection]:
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(data)) as raw:
+        image_format = (raw.format or "image").upper()
+        image = ImageOps.exif_transpose(raw)
+        width, height = image.size
+        mode = image.mode
+    summary = f"{image_format} image, {width}x{height} pixels, {mode} color."
+    sections = [_section(0, "image", "Image", summary, {"width": width, "height": height, "format": image_format})]
+    try:
+        lines = _ocr_lines(data)
+    except Exception:
+        lines = []
+    for index, group in enumerate(_group_blocks("\n".join(lines))):
+        sections.append(_section(len(sections), "ocr_text", f"Text region {index + 1}", group))
+    return sections
+
+
 def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocument:
     """Detect the file type and produce a faithful canonical document model."""
     file_kind = detect_file_kind(filename, mime_type)
@@ -461,6 +499,8 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
             sections = _extract_xlsx(data)
         elif file_kind == "archive":
             sections = _extract_archive(filename, data)
+        elif file_kind == "image":
+            sections = _extract_image(data)
         else:
             return _unsupported(file_kind, filename, "BYTE_ATTACHMENT_FORMAT_UNSUPPORTED")
     except Exception:

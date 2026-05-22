@@ -76,7 +76,7 @@ def test_extract_csv_records_columns_and_rows() -> None:
 
 
 def test_extract_pending_kind_is_unsupported() -> None:
-    doc = extract("photo.png", b"\x89PNG placeholder bytes")
+    doc = extract("clip.mp4", b"\x00\x00\x00\x18ftypmp42 placeholder")
     assert doc.status == "unsupported"
     assert doc.error_code == "BYTE_ATTACHMENT_KIND_PENDING"
 
@@ -395,3 +395,29 @@ def test_compare_direct_gets_full_byte_gets_distilled() -> None:
             assert "Draining connections before rollback" in full_text
     finally:
         get_settings.cache_clear()
+
+
+def test_extract_image_metadata() -> None:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (320, 240), "white").save(buffer, format="PNG")
+    doc = extract("blank.png", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.file_kind == "image"
+    assert doc.sections[0].meta["width"] == 320
+    assert doc.sections[0].meta["height"] == 240
+
+
+def test_extract_image_reads_text_with_ocr() -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new("RGB", (680, 200), "white")
+    ImageDraw.Draw(image).text((24, 56), "BYTEVION", fill="black", font=ImageFont.load_default(size=88))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    doc = extract("sign.png", buffer.getvalue())
+    assert doc.status == "ready"
+    assert doc.file_kind == "image"
+    text = " ".join(section.text for section in doc.sections).lower()
+    assert "byte" in text
