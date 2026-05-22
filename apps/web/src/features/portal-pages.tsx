@@ -47,7 +47,6 @@ import {
   ReadinessStepper,
   RichText,
   SelectField,
-  SkeletonBlock,
   SignalRow,
   StatusPill,
   StreamPane,
@@ -533,7 +532,6 @@ export function DashboardView() {
   const [optimizations, setOptimizations] = useState<OptimizationsResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -564,7 +562,6 @@ export function DashboardView() {
         (result) => result.status === "rejected",
       ) as PromiseRejectedResult | undefined;
       setError(rejected ? asText(rejected.reason) : null);
-      setLoading(false);
     };
     void load();
     return () => {
@@ -600,8 +597,9 @@ export function DashboardView() {
         <a href={nextAction.href} className="text-sm font-medium text-foreground hover:text-accent">{nextAction.label}</a>
         <span className="text-xs text-muted">{nextAction.detail}</span>
       </CommandBar>
+      <InlineError message={error} />
       <SectionGrid>
-        <Panel className="xl:col-span-4" title="Build" eyebrow="workspace path" density="comfortable">
+        <Panel className="xl:col-span-4" title="Build" eyebrow="Workspace path">
           <ReadinessStepper
             steps={[
               { label: "Model access", detail: `${connections.length} source${connections.length === 1 ? "" : "s"} configured`, complete: connections.length > 0, href: "/setup" },
@@ -611,16 +609,17 @@ export function DashboardView() {
           />
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Operate" eyebrow="runtime state" density="comfortable">
+        <Panel className="xl:col-span-4" title="Operate" eyebrow="Runtime state">
           <div className="grid gap-1">
             <SignalRow label="API health" status={health?.status ?? "checking"} detail="Gateway and persistence readiness." />
             <SignalRow label="Requests" value={compactNumber(summary?.total_requests)} detail="Total routed traffic." />
             <SignalRow label="Average latency" value={ms(summary?.avg_latency_ms)} detail={`p95 ${ms(metrics?.p95_latency_ms)}`} />
             <SignalRow label="Runtime actions" value={compactNumber(activeLayers)} detail="Active canonical controls." />
+            <SignalRow label="Activated actions" value={compactNumber(activatedActionCount)} detail={`${compactNumber(actionRouterRequests)} routed requests`} />
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Verify" eyebrow="value evidence" density="comfortable">
+        <Panel className="xl:col-span-4" title="Verify" eyebrow="Value evidence">
           <div className="grid gap-1">
             <SignalRow label="Signed savings" value={currency(summary?.total_savings_usd)} status={(summary?.total_savings_usd ?? 0) >= 0 ? "measured" : "higher cost"} detail="Direct baseline counterfactual." />
             <SignalRow label="Quality state" status={displayState(readString(optimizations?.summary as JsonRecord | undefined, "quality_guard_state", "not measured"))} detail="Verifier status from recent traffic." />
@@ -630,50 +629,28 @@ export function DashboardView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Client workflow" eyebrow="first run" density="compact">
+        <Panel className="xl:col-span-8" title="Cost movement" eyebrow="Unit economics">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <Metric label="Raw cost" value={currency(readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd")))} detail="Without Byte" />
+            <Metric label="Byte cost" value={currency(readNumber(costs, "total_byte_usd", readNumber(costs, "byte_cost_usd")))} detail="Actual paid" />
+            <Metric label="Total savings" value={currency(readNumber(costs, "total_savings_usd"))} detail={`${readNumber(costs, "savings_pct").toFixed(1)}% reduction`} tone={readNumber(costs, "total_savings_usd") >= 0 ? "good" : "bad"} />
+            <Metric label="Optimization" value={currency(readNumber(readRecord(costs, "breakdown"), "compression_savings_usd") + readNumber(readRecord(costs, "breakdown"), "cache_savings_usd"))} detail="Compression + cache" tone="good" />
+            <Metric label="Routing" value={currency(readNumber(readRecord(costs, "breakdown"), "routing_savings_usd"))} detail="Model arbitrage" />
+            <Metric label="Projected monthly" value={currency(readNumber(costs, "monthly_projection_usd", readNumber(costs, "monthly_projection")))} detail="At current rate" />
+          </div>
+          <div className="mt-4 rounded-md border border-line bg-background/45 p-4">
+            <p className="eyebrow">Routing distribution</p>
+            <div className="mt-3">
+              <Diagnostics value={routing ?? { models: [], total_routes: 0 }} />
+            </div>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-4" title="Client workflow" eyebrow="First run">
           <div className="grid gap-3">
             <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
             <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
             <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
-          </div>
-        </Panel>
-
-        <Panel className="xl:col-span-8" title="Operating snapshot" eyebrow="metrics" density="compact">
-          {loading ? (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line grid-cols-2">
-              {[0, 1, 2, 3, 4, 5].map((item) => (
-                <SkeletonBlock key={item} className="h-32" />
-              ))}
-            </div>
-          ) : (
-            <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line grid-cols-2">
-              <Metric label="Requests" value={compactNumber(summary?.total_requests)} detail="Total routed traffic" />
-              <Metric label="Signed savings" value={currency(summary?.total_savings_usd)} detail="Direct baseline" tone={(summary?.total_savings_usd ?? 0) >= 0 ? "good" : "bad"} />
-              <Metric label="Latency" value={ms(summary?.avg_latency_ms)} detail={`p95 ${ms(metrics?.p95_latency_ms)}`} />
-              <Metric label="Quality" value={displayState(readString(optimizations?.summary as JsonRecord | undefined, "quality_guard_state", "not measured"))} detail="Verifier state" />
-              <Metric label="Runtime actions" value={compactNumber(activeLayers)} detail="Canonical controls" />
-              <Metric label="Activated actions" value={compactNumber(activatedActionCount)} detail={`${compactNumber(actionRouterRequests)} routed requests`} />
-            </div>
-          )}
-          <InlineError message={error} />
-        </Panel>
-
-        <Panel className="xl:col-span-12" title="Cost movement" eyebrow="unit economics" density="compact">
-          <div className="grid gap-4">
-            <div className="grid gap-3">
-              <Metric label="Raw cost" value={currency(readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd")))} detail="without Byte" />
-              <Metric label="Byte cost" value={currency(readNumber(costs, "total_byte_usd", readNumber(costs, "byte_cost_usd")))} detail="actual paid" />
-              <Metric label="Total savings" value={currency(readNumber(costs, "total_savings_usd"))} detail={`${readNumber(costs, "savings_pct").toFixed(1)}%`} tone={readNumber(costs, "total_savings_usd") >= 0 ? "good" : "bad"} />
-              <Metric label="Optimization" value={currency(readNumber(readRecord(costs, "breakdown"), "compression_savings_usd") + readNumber(readRecord(costs, "breakdown"), "cache_savings_usd"))} detail="compression + cache" tone="good" />
-              <Metric label="Routing" value={currency(readNumber(readRecord(costs, "breakdown"), "routing_savings_usd"))} detail="model arbitrage" />
-              <Metric label="Projected monthly" value={currency(readNumber(costs, "monthly_projection_usd", readNumber(costs, "monthly_projection")))} />
-            </div>
-            <div className="border border-line bg-background/45 p-3">
-              <p className="eyebrow">routing distribution</p>
-              <div className="mt-4">
-                <Diagnostics value={routing ?? { models: [], total_routes: 0 }} />
-              </div>
-            </div>
           </div>
         </Panel>
       </SectionGrid>
@@ -833,7 +810,7 @@ export function SetupView() {
         <a href="#client-surface" className="text-xs font-medium text-foreground hover:text-accent">Client surface</a>
       </CommandBar>
       <SectionGrid>
-        <Panel className="xl:col-span-4" title="Readiness" eyebrow="setup status" density="comfortable">
+        <Panel className="xl:col-span-4" title="Readiness" eyebrow="setup status">
           <ReadinessStepper
             steps={[
               { label: "Access source", detail: `${connections.length} connection${connections.length === 1 ? "" : "s"} saved`, complete: connections.length > 0, href: "#model-intake" },
@@ -844,7 +821,7 @@ export function SetupView() {
           />
         </Panel>
 
-        <Panel id="model-intake" className="xl:col-span-8" title="Model intake" eyebrow="connection" density="comfortable">
+        <Panel id="model-intake" className="xl:col-span-8" title="Model intake" eyebrow="connection">
           <form onSubmit={createConnection} className="grid gap-4">
             <div className="grid min-w-0 gap-4">
               <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.78fr)]">
@@ -876,7 +853,7 @@ export function SetupView() {
           </form>
         </Panel>
 
-        <Panel id="connection-inventory" className="xl:col-span-12" title="Connections" eyebrow="inventory" density="compact">
+        <Panel id="connection-inventory" className="xl:col-span-12" title="Connections" eyebrow="inventory">
           <TraceTable
             rows={connections}
             empty="Connect model access to fetch models and build Byte aliases."
@@ -898,7 +875,7 @@ export function SetupView() {
           />
         </Panel>
 
-        <Panel className="xl:col-span-6" title="Compatible endpoint" eyebrow="advanced" density="comfortable">
+        <Panel className="xl:col-span-6" title="Compatible endpoint" eyebrow="advanced">
           <form onSubmit={createEndpoint} className="grid gap-4">
             <Field label="Endpoint URL" value={endpointUrl} onChange={(event) => setEndpointUrl(event.target.value)} />
             <Field label="Endpoint secret" type="password" value={endpointSecret} onChange={(event) => setEndpointSecret(event.target.value)} />
@@ -908,7 +885,7 @@ export function SetupView() {
           </form>
         </Panel>
 
-        <Panel className="xl:col-span-6" title="Alias mapping" eyebrow="client model name" density="comfortable">
+        <Panel className="xl:col-span-6" title="Alias mapping" eyebrow="client model name">
           <form onSubmit={createAlias} className="grid gap-4">
             <SelectField label="Endpoint" value={endpointId} onChange={(event) => setEndpointId(event.target.value)}>
               <option value="">Select endpoint</option>
@@ -926,7 +903,7 @@ export function SetupView() {
           </form>
         </Panel>
 
-        <Panel id="client-surface" className="xl:col-span-12" title="Fetched models and aliases" eyebrow="client surface" density="compact">
+        <Panel id="client-surface" className="xl:col-span-12" title="Fetched models and aliases" eyebrow="client surface">
           <div className="grid min-w-0 gap-5 lg:grid-cols-2">
             <TraceTable
               rows={models.slice(0, 8)}
@@ -1001,12 +978,12 @@ export function ModelsView() {
     <div>
       {pageTitle("Model inventory", "Native models, pricing, compare eligibility.", <Button variant="outline" onClick={() => void ByteAPI.models.refreshPricing().then(load).catch((err) => setError(asText(err)))}>Refresh pricing</Button>)}
       <SectionGrid>
-        <Panel className="xl:col-span-4" title="Connection coverage" eyebrow="sources" density="compact">
+        <Panel className="xl:col-span-4" title="Connection coverage" eyebrow="sources">
           <SignalRow label="Connections" value={compactNumber(connections.length)} detail="Configured model sources." />
           <SignalRow label="Models" value={compactNumber(models.length)} detail="Fetched provider inventory." />
           <SignalRow label="Compare ready" value={compactNumber(models.filter((model) => model.compare_enabled).length)} detail="Eligible for direct-vs-Byte runs." />
         </Panel>
-        <Panel className="xl:col-span-8" title="Models" eyebrow="routing candidates" density="compact">
+        <Panel className="xl:col-span-8" title="Models" eyebrow="routing candidates">
           <TraceTable
             rows={models}
               empty="Fetch models from setup before enabling the client route."
@@ -1282,7 +1259,7 @@ export function ChatView() {
       {pageTitle("Chat", "Prompt, output, request metrics.")}
       <WorkbenchShell
         sidebar={
-          <Panel title="Session and route" eyebrow="input" density="compact">
+          <Panel title="Session and route" eyebrow="input">
             <SelectField label="Model" value={model} onChange={(event) => setModel(event.target.value)}>
               <option value="byte-default">default route</option>
               {models.map((item) => (
@@ -1327,7 +1304,7 @@ export function ChatView() {
           </Panel>
         }
         main={
-          <Panel title="Chat workbench" eyebrow="conversation" density="compact">
+          <Panel title="Chat workbench" eyebrow="conversation">
             <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
               <span className="eyebrow text-muted">Run state</span>
               <StatusPill status={streaming ? "running" : "ready"} />
@@ -1367,7 +1344,7 @@ export function ChatView() {
                   <p className="eyebrow text-muted">Request metrics</p>
                   <StatusPill status={proofStatusLabel(latestProof)} />
                 </div>
-                <div className="grid min-w-0 gap-px overflow-hidden border border-line bg-line md:grid-cols-2 xl:grid-cols-4">
+                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
                   <Metric label="Without Byte" value={currency(sessionEvidence.rawCost)} detail="cumulative" />
                   <Metric label="Byte cost" value={currency(sessionEvidence.byteCost)} detail="cumulative" />
                   <Metric label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}% saved`} tone={sessionEvidence.signedSavings >= 0 ? "good" : "bad"} />
@@ -1500,7 +1477,7 @@ export function CompareView() {
       <div className="grid gap-4">
         <div className="grid min-w-0 gap-3 xl:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[280px_minmax(0,1fr)]">
           <div className="min-w-0 xl:sticky xl:top-24 xl:self-start">
-            <Panel title="Controls" eyebrow="setup" density="compact">
+            <Panel title="Controls" eyebrow="setup">
               <div className="grid gap-4">
                 <SelectField label="Model" helper="Auto uses the routed comparison path." value={model} onChange={(event) => setModel(event.target.value)}>
                   <option value="byte-router/auto">auto route</option>
@@ -1665,7 +1642,7 @@ export function CodeView() {
         <span className="min-w-0 truncate text-xs text-muted">{activeModelLabel}</span>
       </CommandBar>
       <SectionGrid>
-        <Panel className="xl:col-span-12" title="Command deck" eyebrow="task / route" density="compact">
+        <Panel className="xl:col-span-12" title="Command deck" eyebrow="task / route">
           <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,0.72fr)_minmax(0,0.55fr)_minmax(0,1fr)]">
             <Field label="File" value={fileName} onChange={(event) => setFileName(event.target.value)} />
             <Field label="Language" value={language} onChange={(event) => setLanguage(event.target.value)} />
@@ -1703,7 +1680,7 @@ export function CodeView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-7" title="Editor" eyebrow="source" density="compact">
+        <Panel className="xl:col-span-7" title="Editor" eyebrow="source">
           <div className="overflow-hidden border border-line bg-background/70 shadow-[inset_2px_0_0_hsl(var(--accent))]">
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-panel-strong px-3 py-2">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -1725,21 +1702,21 @@ export function CodeView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-5" title="Assistant output" eyebrow="result" density="compact">
+        <Panel className="xl:col-span-5" title="Assistant output" eyebrow="result">
           <div className="grid min-w-0 gap-3">
             <StreamPane title="Assistant" content={assistant} placeholder="Run assist to generate review output." active={running === "assist"} compact accent="byte" />
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-5" title="Request metrics" eyebrow="runtime" density="compact">
+        <Panel className="xl:col-span-5" title="Request metrics" eyebrow="runtime">
           {codeProof ? <ByteProofPanel proof={codeProof} diagnostics={codeProof} /> : <EmptyState title="No request metrics" body="Run assist to inspect route metrics and quality state." />}
         </Panel>
 
-        <Panel className="xl:col-span-7" title="Local run" eyebrow="execution" density="compact">
+        <Panel className="xl:col-span-7" title="Local run" eyebrow="execution">
           {executeResult ? <Diagnostics value={executeResult} label="Execution result" /> : <EmptyState title="No execution result" body="Run the current file with the local Byte runner or a configured execution endpoint." />}
         </Panel>
       </SectionGrid>
-      <Panel className="mt-4" title="Projects" eyebrow="workspace memory" density="compact">
+      <Panel className="mt-4" title="Projects" eyebrow="workspace memory">
         <TraceTable
           rows={projects}
           empty="Saved code projects appear here."
@@ -2240,13 +2217,13 @@ export function SettingsView() {
         <a href="/operations" className="text-xs font-medium text-foreground hover:text-accent">Operations</a>
       </CommandBar>
       <SectionGrid>
-        <Panel className="xl:col-span-4" title="Workspace" eyebrow="account" density="compact">
+        <Panel className="xl:col-span-4" title="Workspace" eyebrow="account">
           <SignalRow label="Workspace" value={readString(org, "name", "local workspace")} detail={readString(user, "email", "")} />
           <SignalRow label="Plan" value={readString(org, "plan", "free")} />
           <SignalRow label="API readiness" status={health?.status ?? "checking"} detail="Optional modules report their own status in Operations." />
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Model access" eyebrow="connections" density="compact">
+        <Panel className="xl:col-span-4" title="Model access" eyebrow="connections">
           <SignalRow label="Connections" value={compactNumber(connections.length)} detail={connections.length ? "Provider access is configured." : "Add model access in Setup."} />
           <SignalRow label="Enabled models" value={compactNumber(enabledModels)} detail={`${pricedModels} priced models available`} />
           <SignalRow label="Compare mode" status={enabledModels > 1 && pricedModels > 1 ? "routed ready" : enabledModels > 0 ? "same-model ready" : "needs setup"} />
@@ -2256,7 +2233,7 @@ export function SettingsView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Byte key" eyebrow="client access" density="compact">
+        <Panel className="xl:col-span-4" title="Byte key" eyebrow="client access">
           <SignalRow label="Active keys" value={compactNumber(activeKeys)} detail={activeKeys ? "Client key is ready." : "Create a Byte key before external API calls."} />
           <SignalRow label="Last key count" value={compactNumber(keys.length)} />
           <Button className="mt-4" variant="outline" onClick={() => (window.location.href = "/keys")}>
@@ -2265,7 +2242,7 @@ export function SettingsView() {
           </Button>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Data controls" eyebrow="local account" density="compact">
+        <Panel className="xl:col-span-12" title="Data controls" eyebrow="local account">
           <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-center">
             <div className="min-w-0">
               <SignalRow label="Local reset" value="available" detail="Clear chat history, session memory, or all workspace data without leaving Settings." />
@@ -2282,7 +2259,7 @@ export function SettingsView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Optimization preset" eyebrow="default behavior" density="compact">
+        <Panel className="xl:col-span-12" title="Optimization preset" eyebrow="default behavior">
           <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
             {OPTIMIZATION_PRESETS.map((preset) => {
               const selected = activePreset(overview?.settings) === preset.key;
@@ -2317,7 +2294,7 @@ export function SettingsView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Advanced controls" eyebrow="runtime" density="compact">
+        <Panel className="xl:col-span-12" title="Advanced controls" eyebrow="runtime">
           <details className="border border-line bg-background/45 p-3">
             <summary className="cursor-pointer eyebrow">Show wired runtime controls</summary>
             <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-2">
@@ -2411,7 +2388,7 @@ export function RequestsView() {
         <span className="text-xs text-muted">Select a row to inspect route evidence and diagnostics.</span>
       </CommandBar>
       <SectionGrid>
-        <Panel className="xl:col-span-3" title="Filters" eyebrow="request log" density="compact">
+        <Panel className="xl:col-span-3" title="Filters" eyebrow="request log">
           <div className="grid gap-4">
             <SelectField label="Status" value={status} onChange={(event) => setStatus(event.target.value)}>
               <option value="">all</option>
@@ -2425,7 +2402,7 @@ export function RequestsView() {
             <InlineError message={error} />
           </div>
         </Panel>
-        <Panel className="xl:col-span-9" title="Requests" eyebrow={`${data?.total ?? 0} total`} density="compact">
+        <Panel className="xl:col-span-9" title="Requests" eyebrow={`${data?.total ?? 0} total`}>
           <TraceTable
             rows={rows}
             empty="Traffic appears after chat, compare, code, or compatible API requests run."
@@ -2448,7 +2425,7 @@ export function RequestsView() {
             <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0)} onClick={() => void load(page + 1)}>Next</Button>
           </div>
         </Panel>
-        <Panel className="xl:col-span-12" title="Selected request" eyebrow="trace" density="compact">
+        <Panel className="xl:col-span-12" title="Selected request" eyebrow="trace">
           {selected ? (
             <div className="grid gap-4 xl:grid-cols-[0.7fr_1.3fr]">
               <EvidenceRail title="Request metrics" status={proofStatusLabel(selected)}>
@@ -2644,19 +2621,19 @@ export function OperationsView() {
         ))}
       </CommandBar>
       <SectionGrid>
-        <Panel className="xl:col-span-3" title="Priority" eyebrow="blockers" density="compact">
+        <Panel className="xl:col-span-3" title="Priority" eyebrow="blockers">
           <SignalRow label="Health issues" value={compactNumber(healthIssues)} status={healthIssues ? "review" : "ready"} detail="Non-ready API/runtime checks." />
           <SignalRow label="Failed batch jobs" value={compactNumber(failedJobs)} status={failedJobs ? "failed" : "clear"} detail="Jobs requiring operator action." />
         </Panel>
-        <Panel className="xl:col-span-3" title="SLO lane" eyebrow="latency" density="compact">
+        <Panel className="xl:col-span-3" title="SLO lane" eyebrow="latency">
           <SignalRow label="Queue wait" value={ms(readNumber(profile, "queue_wait_ms"))} detail="Observed scheduler wait." />
           <SignalRow label="Coalesced" value={compactNumber(readNumber(profile, "coalesced_requests"))} detail="Requests merged by SLO class." />
         </Panel>
-        <Panel className="xl:col-span-3" title="Batch lane" eyebrow="offline" density="compact">
+        <Panel className="xl:col-span-3" title="Batch lane" eyebrow="offline">
           <SignalRow label="Queued" value={compactNumber(queuedJobs)} status={queuedJobs ? "pending" : "clear"} detail="Ready for offline run." />
           <SignalRow label="Completed" value={compactNumber(completedJobs)} status="ready" detail={`${compactNumber(batchJobs.length)} total jobs.`} />
         </Panel>
-        <Panel className="xl:col-span-3" title="Diagnostics" eyebrow="signals" density="compact">
+        <Panel className="xl:col-span-3" title="Diagnostics" eyebrow="signals">
           <SignalRow label="Brand gate" status={readString(brandScan, "status", brandScan ? "ready" : "checking")} detail="Product naming scan." />
           <SignalRow label="Runtime modules" value={compactNumber((runtime?.modules ?? []).length)} detail="Loaded module inventory." />
         </Panel>
@@ -2673,7 +2650,7 @@ export function OperationsView() {
             />
           </Panel>
           <Panel className="xl:col-span-4" title="Live evidence" eyebrow="summary">
-            <div className="grid gap-3">
+            <div className="grid grid-cols-2 gap-3">
               <Metric label="Active runtime actions" value={compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "active_layers"))} />
               <Metric label="Activated actions" value={compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "activated_actions_recorded"))} />
               <Metric label="Triad wins" value={compactNumber(readNumber(overview?.summary as JsonRecord | undefined, "triad_wins"))} />
