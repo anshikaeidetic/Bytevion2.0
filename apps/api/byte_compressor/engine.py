@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import importlib
-import math
 import re
 import time
 from typing import Any, Protocol
@@ -12,6 +11,9 @@ from byte_api.byte_utils import approx_tokens, prompt_hash
 
 DEFAULT_PROFILE_SLUG = "default"
 DEFAULT_FORCE_TOKENS = ("\n", "?")
+# A compression that keeps less than this share of the prompt has dropped
+# meaning, not redundancy -- it is rejected in favour of the original text.
+SAFE_COMPRESSION_FLOOR = 0.8
 
 
 @dataclass(frozen=True)
@@ -96,15 +98,16 @@ def compress_text(text: str, config: ByteCompressionConfig, adapter: ByteCompres
 
     if config.backend_mode in {"auto", "byte_model"}:
         try:
-            compressed = (adapter or ByteModelAdapter()).compress(text, config).strip()
-            if compressed:
-                return _result(config.profile_slug, "byte_model", text, compressed, original_tokens, started)
+            candidate = (adapter or ByteModelAdapter()).compress(text, config).strip()
+            # Only trust a backend whose output still carries the prompt's meaning.
+            if candidate and _is_faithful(text, candidate):
+                return _result(config.profile_slug, "byte_model", text, candidate, original_tokens, started)
         except Exception:
-            if config.backend_mode == "byte_model":
-                compressed = _fallback_compress(text, config)
-                return _result(config.profile_slug, "byte_fallback", text, compressed, original_tokens, started)
+            pass
 
     compressed = _fallback_compress(text, config)
+    if not _is_faithful(text, compressed):
+        compressed = text
     status = "byte_fallback" if approx_tokens(compressed) < original_tokens else "passthrough"
     return _result(config.profile_slug, status, text, compressed, original_tokens, started)
 
@@ -145,49 +148,25 @@ def compress_message_list(
 
 
 def _fallback_compress(text: str, config: ByteCompressionConfig) -> str:
-    parts = re.findall(r"\S+", text)
-    if len(parts) <= 16:
-        return text
-    budget = max(8, int(math.ceil(len(parts) * _clamp_rate(config.target_rate))))
-    if budget >= len(parts):
-        return text
+    """Trim only provably redundant whitespace -- never drop a word.
 
-    frequencies: dict[str, int] = {}
-    for part in parts:
-        key = _word_key(part)
-        if key:
-            frequencies[key] = frequencies.get(key, 0) + 1
-
-    scored = []
-    last = len(parts) - 1
-    for index, part in enumerate(parts):
-        score = 0.0
-        key = _word_key(part)
-        if index <= 5 or index >= last - 5:
-            score += 5.0
-        if any(token and token in part for token in config.force_tokens):
-            score += 4.0
-        if re.search(r"\d", part):
-            score += 3.0
-        if len(key) >= 8:
-            score += 2.4
-        if part[:1].isupper():
-            score += 1.7
-        if part.endswith((".", ":", ";", "?", "!")):
-            score += 1.2
-        if key:
-            score += 1.0 / max(1, frequencies.get(key, 1))
-        scored.append((score, index))
-
-    keep = {index for _, index in sorted(scored, key=lambda item: (-item[0], item[1]))[:budget]}
-    keep.add(0)
-    keep.add(last)
-    compressed = " ".join(part for index, part in enumerate(parts) if index in keep)
-    return compressed.strip() or text
+    Dropping content words corrupts the answer: a translation, a precise
+    specification, and a conversational message each depend on every word.
+    The fallback keeps the prompt faithful, removing only trailing
+    whitespace and runs of blank lines.
+    """
+    _ = config
+    trimmed = "\n".join(line.rstrip() for line in text.splitlines())
+    trimmed = re.sub(r"\n{3,}", "\n\n", trimmed).strip()
+    return trimmed or text
 
 
-def _word_key(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", value.lower())
+def _is_faithful(original: str, compressed: str) -> bool:
+    """Reject a compression that dropped meaning rather than redundancy."""
+    original_tokens = approx_tokens(original)
+    if original_tokens <= 0:
+        return True
+    return approx_tokens(compressed) >= original_tokens * SAFE_COMPRESSION_FLOOR
 
 
 def _clamp_rate(value: float) -> float:
