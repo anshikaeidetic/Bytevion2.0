@@ -43,6 +43,7 @@ SKIP_SUFFIXES = {
     ".webp",
 }
 SKIP_FILENAMES = {
+    "coverage.json",
     "package-lock.json",
     "tsconfig.tsbuildinfo",
 }
