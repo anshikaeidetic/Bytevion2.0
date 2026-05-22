@@ -40,7 +40,7 @@ from .schemas import AttachmentOut, ByteMessage, ChatRequest
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_REQUEST_ATTACHMENTS = 12
 # Kinds whose extraction is too slow for the request path -- transcribed in the background.
-ASYNC_KINDS = frozenset({"audio"})
+ASYNC_KINDS = frozenset({"audio", "video"})
 
 
 def _attachment_out(record: ByteAttachment) -> AttachmentOut:

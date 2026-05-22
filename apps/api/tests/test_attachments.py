@@ -78,7 +78,8 @@ def test_extract_csv_records_columns_and_rows() -> None:
     assert section.meta["row_count"] == 3
 
 
-def test_extract_pending_kind_is_unsupported() -> None:
+def test_extract_sync_path_defers_media() -> None:
+    # extract() is the synchronous path; audio and video go through async transcription.
     doc = extract("clip.mp4", b"\x00\x00\x00\x18ftypmp42 placeholder")
     assert doc.status == "unsupported"
     assert doc.error_code == "BYTE_ATTACHMENT_KIND_PENDING"
@@ -621,3 +622,51 @@ def test_audio_attachment_transcribes_async() -> None:
     finally:
         set_transcriber(None)
         get_settings.cache_clear()
+
+
+def _make_test_video(text: str) -> bytes:
+    import av
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new("RGB", (640, 360), "white")
+    ImageDraw.Draw(image).text((40, 150), text, fill="black", font=ImageFont.load_default(size=64))
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="mp4") as container:
+        stream = container.add_stream("mpeg4", rate=5)
+        stream.width = 640
+        stream.height = 360
+        stream.pix_fmt = "yuv420p"
+        stream.bit_rate = 3_000_000
+        for index in range(15):
+            frame = av.VideoFrame.from_image(image)
+            frame.pts = index
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buffer.getvalue()
+
+
+def test_video_keyframes_extracted() -> None:
+    from PIL import Image
+
+    from byte_attachments.engine import _video_keyframes
+
+    frames = _video_keyframes(_make_test_video("BYTE FRAME"), 4)
+    assert len(frames) >= 1
+    with Image.open(io.BytesIO(frames[0])) as result:
+        assert result.size == (640, 360)
+
+
+def test_transcribe_media_handles_video() -> None:
+    set_transcriber(lambda filename, data: [(0.0, 4.0, "Narration of the screen recording.")])
+    try:
+        doc = transcribe_media("screencast.mp4", _make_test_video("BYTEVION"))
+        assert doc.status == "ready"
+        assert doc.file_kind == "video"
+        joined = " ".join(section.text for section in doc.sections).lower()
+        assert "narration of the screen recording" in joined
+        assert any(section.kind == "keyframe" for section in doc.sections)
+        assert "byte" in joined
+    finally:
+        set_transcriber(None)

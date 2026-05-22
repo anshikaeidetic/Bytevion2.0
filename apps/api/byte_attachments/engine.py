@@ -20,6 +20,7 @@ from typing import Any
 EXTRACTOR_VERSION = "1"
 MAX_SECTION_TOKENS = 600
 IMAGE_CANONICAL_DIM = 1024
+MAX_KEYFRAMES = 8
 MAX_ARCHIVE_FILES = 50
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 
@@ -680,6 +681,36 @@ def _run_transcription(filename: str, data: bytes) -> tuple[list[tuple[float, fl
     return segments, float(getattr(info, "duration", 0.0) or 0.0), str(getattr(info, "language", "") or "")
 
 
+def _video_keyframes(data: bytes, count: int) -> list[bytes]:
+    """Sample evenly spaced frames from a video; returns PNG bytes. Best-effort."""
+    import av
+
+    images: list[bytes] = []
+    try:
+        with av.open(io.BytesIO(data)) as container:
+            video_streams = container.streams.video
+            if not video_streams:
+                return []
+            stream = video_streams[0]
+            duration = float(container.duration) / 1_000_000.0 if container.duration else 0.0
+            for index in range(count):
+                try:
+                    if duration > 0:
+                        container.seek(int(duration * (index + 0.5) / count * 1_000_000))
+                    for frame in container.decode(stream):
+                        buffer = io.BytesIO()
+                        frame.to_image().save(buffer, format="PNG")
+                        images.append(buffer.getvalue())
+                        break
+                except Exception:
+                    continue
+                if duration <= 0:
+                    break
+    except Exception:
+        return []
+    return images
+
+
 def transcribe_media(filename: str, data: bytes) -> CanonicalDocument:
     """Transcribe audio (or a video's audio track) into a canonical transcript.
 
@@ -707,6 +738,15 @@ def transcribe_media(filename: str, data: bytes) -> CanonicalDocument:
             sections.append(
                 _section(len(sections), "transcript", _format_timestamp(start), clean, {"start": start, "end": end})
             )
+    if file_kind == "video":
+        for index, frame in enumerate(_video_keyframes(data, MAX_KEYFRAMES)):
+            try:
+                lines = _reading_order(_ocr_regions(frame))
+            except Exception:
+                lines = []
+            joined = "\n".join(lines).strip()
+            if joined:
+                sections.append(_section(len(sections), "keyframe", f"On-screen text {index + 1}", joined))
     return CanonicalDocument(
         file_kind=file_kind,
         filename=filename,
