@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from byte_router import ROUTER_KIND_LABELS, router_runtime_status
@@ -997,6 +998,44 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return ChatCompleteOut(content=content, byte={"metrics": metrics})
+
+    @app.get("/v1/models", response_model=None)
+    async def compatible_models(
+        session: AsyncSession = Depends(get_session),
+        api_key: ByteClientKey = Depends(require_api_key),
+    ) -> dict[str, Any]:
+        """OpenAI-compatible model listing. Lets clients (OpenCode, Continue.dev,
+        litellm, cline, etc.) discover the org's enabled aliases instead of
+        deriving a synthetic provider id from the base URL -- which is what
+        triggers their `Provider ids must start with a lowercase letter...`
+        validator. The returned ids are lowercased and stripped of any chars
+        outside [a-z0-9_-] so the strictest of those validators accepts them."""
+        import re as _re
+        result = await session.execute(
+            select(ByteAlias)
+            .where(ByteAlias.org_id == api_key.org_id)
+            .where(ByteAlias.enabled.is_(True))
+            .order_by(ByteAlias.id.asc())
+        )
+        aliases = list(result.scalars())
+        created = int(datetime.now(UTC).timestamp())
+
+        def _normalize_id(value: str) -> str:
+            slug = _re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-")
+            return slug or "byte-model"
+
+        data = [
+            {
+                "id": _normalize_id(alias.alias),
+                "object": "model",
+                "created": created,
+                "owned_by": "bytevion",
+            }
+            for alias in aliases
+        ]
+        if not data:
+            data.append({"id": "byte-router-auto", "object": "model", "created": created, "owned_by": "bytevion"})
+        return {"object": "list", "data": data}
 
     @app.post("/v1/chat/completions", response_model=None)
     async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse:

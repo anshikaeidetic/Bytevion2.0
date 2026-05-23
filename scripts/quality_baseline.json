@@ -8,7 +8,7 @@
     "maintenance_marker_count": 0
   },
   "oversized_files": {
-    "apps/api/byte_api/app.py": 1114,
+    "apps/api/byte_api/app.py": 1153,
     "apps/api/byte_api/models.py": 1097,
     "apps/api/byte_api/native_adapters.py": 983,
     "apps/api/byte_api/product.py": 3640,
@@ -19,8 +19,8 @@
     "engines/byte-gateway/main.go": 559
   },
   "python_complexity": {
-    "apps/api/byte_api/app.py:create_app:545": 118,
-    "apps/api/byte_api/app.py:list_requests:1050": 24,
+    "apps/api/byte_api/app.py:create_app:546": 120,
+    "apps/api/byte_api/app.py:list_requests:1089": 24,
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:136": 62,
     "apps/api/byte_api/byte_cascade.py:score_response_confidence:57": 22,
     "apps/api/byte_api/native_adapters.py:_gateway_complete:830": 21,

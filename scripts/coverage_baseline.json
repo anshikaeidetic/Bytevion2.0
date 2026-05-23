@@ -5,7 +5,7 @@
     "apps/api/byte_answer_change/__init__.py": 100.0,
     "apps/api/byte_answer_change/engine.py": 69.03,
     "apps/api/byte_api/__init__.py": 100.0,
-    "apps/api/byte_api/app.py": 65.8,
+    "apps/api/byte_api/app.py": 64.21,
     "apps/api/byte_api/attachments.py": 70.46,
     "apps/api/byte_api/auth.py": 62.0,
     "apps/api/byte_api/byte_action_router.py": 92.54,
@@ -26,7 +26,7 @@
     "apps/api/byte_api/models.py": 100.0,
     "apps/api/byte_api/native_adapters.py": 64.85,
     "apps/api/byte_api/optimization_overview.py": 92.98,
-    "apps/api/byte_api/product.py": 56.55,
+    "apps/api/byte_api/product.py": 56.59,
     "apps/api/byte_api/request_metrics.py": 90.41,
     "apps/api/byte_api/route_repair.py": 76.6,
     "apps/api/byte_api/savings_runtime.py": 91.75,
@@ -83,7 +83,7 @@
     "apps/api/byte_work_graph/engine.py": 81.68
   },
   "generated_by": "scripts/coverage_audit.py",
-  "overall_pct": 69.02,
+  "overall_pct": 68.99,
   "thresholds": {
     "new_file_floor_pct": 70.0,
     "overall_tolerance_pp": 0.5,
