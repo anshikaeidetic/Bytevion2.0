@@ -7,7 +7,7 @@ import json
 import secrets
 import time
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from .config import get_settings
 
@@ -24,7 +24,10 @@ def encrypt_text(value: str) -> str:
 
 
 def decrypt_text(value: str) -> str:
-    return _fernet().decrypt(value.encode("utf-8")).decode("utf-8")
+    try:
+        return _fernet().decrypt(value.encode("utf-8")).decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("BYTE_DECRYPTION_FAILED") from exc
 
 
 def new_client_key() -> str:

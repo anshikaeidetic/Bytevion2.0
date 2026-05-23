@@ -141,7 +141,6 @@ from .crypto import (
     encrypt_text,
     hash_client_key,
     new_client_key,
-    secure_equal,
 )
 from .engine_runtime import (
     engine_alias,
@@ -1876,8 +1875,14 @@ async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | Non
         },
     }
 
-async def list_sandbox_runs(session: AsyncSession) -> list[ByteSandboxRun]:
-    result = await session.execute(select(ByteSandboxRun).order_by(ByteSandboxRun.id.desc()).limit(100))
+async def list_sandbox_runs(session: AsyncSession, org_id: int | None = None) -> list[ByteSandboxRun]:
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    result = await session.execute(
+        select(ByteSandboxRun)
+        .where(ByteSandboxRun.org_id == selected_org_id)
+        .order_by(ByteSandboxRun.id.desc())
+        .limit(100)
+    )
     return list(result.scalars())
 
 def request_cost(tokens_in: int, tokens_out: int, alias: ByteAlias) -> float:
@@ -3140,21 +3145,29 @@ async def create_client_key(session: AsyncSession, name: str, created_by: str = 
     return raw, record
 
 async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClientKey | None:
-    result = await session.execute(select(ByteClientKey).where(ByteClientKey.active.is_(True)))
-    keys = list(result.scalars())
     if not raw:
         return None
     digest = hash_client_key(raw.removeprefix("Bearer ").strip())
+    result = await session.execute(
+        select(ByteClientKey).where(
+            ByteClientKey.key_hash == digest,
+            ByteClientKey.active.is_(True),
+        )
+    )
+    item = result.scalar_one_or_none()
+    if item is None:
+        return None
     now = datetime.now(UTC)
-    for item in keys:
-        expires_at = item.expires_at.replace(tzinfo=UTC) if item.expires_at and item.expires_at.tzinfo is None else item.expires_at
-        if expires_at and expires_at < now:
-            continue
-        if secure_equal(digest, item.key_hash):
-            item.last_used_at = now
-            await session.commit()
-            return item
-    return None
+    expires_at = (
+        item.expires_at.replace(tzinfo=UTC)
+        if item.expires_at and item.expires_at.tzinfo is None
+        else item.expires_at
+    )
+    if expires_at and expires_at < now:
+        return None
+    item.last_used_at = now
+    await session.commit()
+    return item
 
 async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int | None = None) -> tuple[ByteAlias, ByteEndpoint]:
     query = (

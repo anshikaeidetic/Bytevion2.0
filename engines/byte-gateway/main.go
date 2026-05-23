@@ -155,7 +155,11 @@ func execute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer response.Body.Close()
-	raw, _ := io.ReadAll(response.Body)
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_TRUNCATED"})
+		return
+	}
 	if response.StatusCode >= 400 {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_REJECTED"})
 		return

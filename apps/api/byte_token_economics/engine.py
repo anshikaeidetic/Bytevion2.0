@@ -26,7 +26,7 @@ def _message_text(message: dict[str, Any]) -> str:
 
 
 def _approx_tokens(text: str) -> int:
-    return max(1, len(text) // 4)
+    return max(1, (len(text) + 3) // 4)
 
 
 def _detect_expected_format(messages: list[dict[str, Any]], intent_class: str, has_response_format: bool) -> str:

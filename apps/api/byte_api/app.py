@@ -216,7 +216,7 @@ def request_out(item: ByteRequest) -> RequestOut:
         runtime_savings_usd=item.runtime_savings_usd,
         unattributed_savings_usd=item.unattributed_savings_usd,
         single_model_savings_usd=getattr(item, "single_model_savings_usd", 0.0),
-        same_model_savings_usd=getattr(item, "single_model_savings_usd", 0.0),
+        same_model_savings_usd=getattr(item, "same_model_savings_usd", 0.0),
         multi_model_savings_usd=getattr(item, "multi_model_savings_usd", 0.0),
         method_ids=[str(value) for value in _json_value(getattr(item, "method_ids_json", "[]"), []) if str(value)],
         method_family=getattr(item, "method_family", ""),
@@ -667,9 +667,12 @@ def create_app() -> FastAPI:
         except ByteSandboxUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_UNAVAILABLE")
 
-    @app.get("/api/v1/sandbox/runs", response_model=list[SandboxRunOut], dependencies=[Depends(require_user_or_dev)])
-    async def get_sandbox_runs(session: AsyncSession = Depends(get_session)) -> list[SandboxRunOut]:
-        return [sandbox_run_out(item) for item in await list_sandbox_runs(session)]
+    @app.get("/api/v1/sandbox/runs", response_model=list[SandboxRunOut])
+    async def get_sandbox_runs(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> list[SandboxRunOut]:
+        return [sandbox_run_out(item) for item in await list_sandbox_runs(session, org_id=getattr(current, "org_id", None))]
 
     @app.get("/api/v1/engine/status")
     async def get_engine_status(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:

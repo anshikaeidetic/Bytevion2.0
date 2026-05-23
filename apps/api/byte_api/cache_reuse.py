@@ -85,6 +85,7 @@ async def lookup_route_response_cache(
             continue
         row.reuse_count = int(row.reuse_count or 0) + 1
         row.last_hit_at = now
+        await session.commit()
         return {
             **fallback,
             "status": "hit",
