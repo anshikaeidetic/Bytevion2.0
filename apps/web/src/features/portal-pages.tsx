@@ -5,15 +5,19 @@ import {
   ArrowRight,
   Copy,
   Cpu,
+  FileText,
   FloppyDisk,
   GitBranch,
+  Image as ImageIcon,
   Info,
   Key,
   Lightning,
   MagnifyingGlass,
+  Paperclip,
   ShieldCheck,
   SlidersHorizontal,
   Trash,
+  Waveform,
 } from "@phosphor-icons/react";
 import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type {
@@ -95,6 +99,32 @@ function pageTitle(title: string, body: string, action?: ReactNode) {
 
 function SectionGrid({ children }: { children: ReactNode }) {
   return <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">{children}</div>;
+}
+
+function attachmentIcon(kind: string | undefined) {
+  const k = (kind || "").toLowerCase();
+  if (k === "image") return <ImageIcon size={12} weight="duotone" />;
+  if (k === "audio" || k === "video") return <Waveform size={12} weight="duotone" />;
+  if (k === "document" || k === "text" || k === "pdf") return <FileText size={12} weight="duotone" />;
+  return <Paperclip size={12} weight="duotone" />;
+}
+
+function AttachmentChips({ items }: { items: AttachmentRecord[] }) {
+  if (!items.length) return null;
+  return (
+    <div className="mb-2 flex flex-wrap gap-1.5">
+      {items.map((item) => (
+        <span
+          key={item.id}
+          title={item.filename}
+          className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-line/70 bg-background/60 px-1.5 py-0.5 text-[10px] text-muted"
+        >
+          {attachmentIcon(item.file_kind)}
+          <span className="truncate">{item.filename}</span>
+        </span>
+      ))}
+    </div>
+  );
 }
 
 type PortalStatus = string | number | boolean | null | undefined | { status?: unknown; state?: unknown; ready?: unknown };
@@ -1335,14 +1365,15 @@ export function ChatView() {
     setStreaming(true);
     setError(null);
     const content = prompt;
-    const attachmentIds = attachments.filter((item) => item.status === "ready").map((item) => item.id);
+    const readyAttachments = attachments.filter((item) => item.status === "ready");
+    const attachmentIds = readyAttachments.map((item) => item.id);
     setPrompt("");
     setAttachments([]);
     try {
       const id = await ensureSession();
       setMessages((items) => [
         ...items,
-        { id: crypto.randomUUID(), role: "user", content, created_at: new Date().toISOString() },
+        { id: crypto.randomUUID(), role: "user", content, created_at: new Date().toISOString(), attachments: readyAttachments },
         { id: crypto.randomUUID(), role: "assistant", content: "", created_at: new Date().toISOString() },
       ]);
       let assistant = "";
@@ -1449,6 +1480,7 @@ export function ChatView() {
                       }
                     >
                       <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">{message.role === "user" ? "Input" : "Output"}</p>
+                      {message.role === "user" && message.attachments?.length ? <AttachmentChips items={message.attachments} /> : null}
                       <RichText content={message.content} />
                       {message.role === "assistant" ? <AnswerSource metrics={message.byte_metrics} /> : null}
                     </div>
@@ -1502,7 +1534,7 @@ export function CompareView() {
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
   const [attachmentsPending, setAttachmentsPending] = useState(false);
-  const [turns, setTurns] = useState<{ id: string; userContent: string; directContent: string; byteContent: string }[]>([]);
+  const [turns, setTurns] = useState<{ id: string; userContent: string; directContent: string; byteContent: string; attachments?: AttachmentRecord[] }[]>([]);
   const [compareMetrics, setCompareMetrics] = useState<CompareMetricState>({});
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1536,11 +1568,12 @@ export function CompareView() {
     event.preventDefault();
     if (!prompt.trim()) return;
     const content = prompt;
-    const attachmentIds = attachments.filter((item) => item.status === "ready").map((item) => item.id);
+    const readyAttachments = attachments.filter((item) => item.status === "ready");
+    const attachmentIds = readyAttachments.map((item) => item.id);
     setPrompt(""); setAttachments([]); setCompareMetrics({}); setLaneErrors({});
     setLaneRunning({ direct: true, byte: true }); setRunning(true); setError(null);
     const prevTurns = [...turns];
-    setTurns((prev) => [...prev, { id: crypto.randomUUID(), userContent: content, directContent: "", byteContent: "" }]);
+    setTurns((prev) => [...prev, { id: crypto.randomUUID(), userContent: content, directContent: "", byteContent: "", attachments: readyAttachments }]);
     const messages = [{ role: "system", content: systemPrompt }, ...prevTurns.flatMap((t) => [{ role: "user", content: t.userContent }, { role: "assistant", content: t.byteContent || t.directContent }]), { role: "user", content }];
     const appendDelta = (field: "directContent" | "byteContent", delta: string) => setTurns((prev) => { const c = [...prev]; const l = c[c.length - 1]; c[c.length - 1] = { ...l, [field]: l[field] + delta }; return c; });
     try {
@@ -1585,6 +1618,7 @@ export function CompareView() {
                 <div key={`${turn.id}-${key[0]}`} className="grid gap-3">
                   <div className={`ml-auto min-w-0 max-w-[94%] overflow-hidden border-l-2 px-4 py-3 ${accent ? "border-accent bg-accent-soft/55" : "border-muted bg-panel/55"}`}>
                     <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">Input</p>
+                    {turn.attachments?.length ? <AttachmentChips items={turn.attachments} /> : null}
                     <RichText content={turn.userContent} />
                   </div>
                   <div className="min-w-0 max-w-full overflow-hidden border-l-2 border-line bg-panel/85 px-4 py-3">

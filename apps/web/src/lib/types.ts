@@ -141,6 +141,9 @@ export interface ChatMessage {
   request_id?: number | null;
   byte_metrics?: JsonRecord | null;
   created_at?: string;
+  // Attached files captured at send time so the user can see which files the
+  // assistant's answer was grounded on.
+  attachments?: AttachmentRecord[];
 }
 
 export interface RequestSummary {
