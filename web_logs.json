@@ -1,6 +1,0 @@
-{
-    "events": [
-        {
-            "timestamp": 1779497149345,
-            "message": 
-aws: [ERROR]: 'charmap' codec can't encode character '\u25b2' in position 1: character maps to <undefined>
