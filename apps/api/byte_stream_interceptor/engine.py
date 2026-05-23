@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -99,8 +100,15 @@ def feed_token(state: InterceptorState, token: str) -> InterceptorSignal:
 
     if state.total_chars >= state.min_content_chars:
         if state.json_root_closed and not state.in_code_block:
-            should_terminate = True
-            reason = "json_structure_complete"
+            # Verify the accumulated text actually parses before terminating --
+            # matched braces aren't the same as valid JSON (commas, quotes,
+            # escapes can still be wrong). Keep streaming if parse fails so the
+            # model gets a chance to self-correct in the remaining tokens.
+            if _accumulated_json_parses(state):
+                should_terminate = True
+                reason = "json_structure_complete"
+            else:
+                state.json_root_closed = False  # let it heal
         elif state.structural_complete and state.code_fence_count > 0 and state.code_fence_count % 2 == 0 and not state.in_code_block:
             should_terminate = True
             reason = "code_structure_complete"
@@ -149,6 +157,22 @@ def interceptor_metrics(result: InterceptorResult) -> dict[str, Any]:
         "content_chars": result.content_chars,
         "filler_chars": result.filler_chars,
     }
+
+
+def _accumulated_json_parses(state: InterceptorState) -> bool:
+    """Try to parse the accumulated stream as JSON. Strips a leading code fence
+    if the model wrapped the JSON in ```json. Returns True on a valid parse."""
+    text = "".join(state.tokens).strip()
+    if not text:
+        return False
+    fence_match = re.search(r"```(?:json|JSON|)\s*(.+?)```", text, re.DOTALL)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    try:
+        json.loads(text)
+        return True
+    except (ValueError, json.JSONDecodeError):
+        return False
 
 
 def _track_structure(state: InterceptorState, token: str) -> None:

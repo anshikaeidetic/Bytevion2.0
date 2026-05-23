@@ -205,6 +205,7 @@ def test_chat_payload_forwards_byte_generation_fields(monkeypatch) -> None:
                     "tools": [{"type": "function", "function": {"name": "byte_tool"}}],
                     "tool_choice": "auto",
                     "metadata": {"byte_surface": "test"},
+                    "store": True,
                 },
             )
             assert response.status_code == 200
@@ -221,6 +222,8 @@ def test_chat_payload_forwards_byte_generation_fields(monkeypatch) -> None:
             assert captured["response_format"] == {"type": "json_object"}
             assert captured["tools"][0]["function"]["name"] == "byte_tool"
             assert captured["tool_choice"] == "auto"
+            # With store=True set, metadata flows through; without store OpenAI
+            # would 400 so the adapter drops it (see native_adapters._chat_payload).
             assert captured["metadata"]["byte_surface"] == "test"
             assert isinstance(captured["metadata"].get("byte_prefix_cache_key"), str)
             assert captured["metadata"]["byte_prefix_cache_key"]

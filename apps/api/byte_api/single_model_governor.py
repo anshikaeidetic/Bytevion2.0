@@ -52,6 +52,18 @@ def model_capability_profile(adapter_profile: str | None, model_ref: str) -> dic
     )
     supports_thinking_budget = generative_family and ("2.5" in lowered or "flash" in lowered)
     supports_thinking_level = generative_family and bool(re.search(r"(^|[-_/])3(\.|-|_|$)", lowered))
+    # OpenAI json_object mode is widely supported on gpt-3.5-turbo-1106+ and
+    # all gpt-4/o-series models. json_schema (strict) lands on gpt-4o (2024-08-06)+
+    # and the o-series; the gpt-4o-mini/gpt-4o families and any gpt-5 also qualify.
+    supports_json_object = is_modern_compatible
+    supports_json_schema_strict = is_modern_compatible and (
+        "4o" in lowered
+        or lowered.startswith("o1")
+        or lowered.startswith("o3")
+        or lowered.startswith("o4")
+        or lowered.startswith("gpt-5")
+        or lowered.startswith("gpt-4.1")
+    )
     return {
         "status": "active",
         "adapter_profile": profile,
@@ -67,6 +79,8 @@ def model_capability_profile(adapter_profile: str | None, model_ref: str) -> dic
         "supports_thinking_level": supports_thinking_level,
         "supports_prediction": is_modern_compatible,
         "supports_structured_output": compatible_family or generative_family,
+        "supports_json_object": supports_json_object,
+        "supports_json_schema_strict": supports_json_schema_strict,
         "supports_stream_usage": compatible_family or reasoning_family or messages_family,
         "supports_vision": model_supports_vision(adapter_profile, model),
         "unsupported_params": _unsupported_params(profile, lowered),

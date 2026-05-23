@@ -212,6 +212,10 @@ class ChatRequest(BaseModel):
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # OpenAI requires `store=true` for `metadata` to be accepted on Chat
+    # Completions. Plumbed end-to-end through `_append_generation_fields` ->
+    # `_generation` so callers can opt in to retention + metadata together.
+    store: bool | None = None
     optimization_overrides: OptimizationOverrides | None = None
     attachment_ids: list[str] = Field(default_factory=list)
 

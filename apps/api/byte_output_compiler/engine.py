@@ -175,6 +175,32 @@ def inject_output_contract(
     return result
 
 
+# Conservative stop sequences per intent. Each must be a string that, if it
+# appears in the wild, indicates the model is about to add throat-clearing /
+# trailing summary / "let me know if you have questions" filler. Capped to a
+# small set so we never exhaust a provider's max-stop-sequence quota
+# (OpenAI 4, Anthropic 4, Gemini 5).
+_STOP_SEQUENCES_BY_INTENT: dict[str, tuple[str, ...]] = {
+    "short_answer": ("\n\nWould you like", "\n\nLet me know if"),
+    "explanation": ("\n\nWould you like", "\n\nLet me know if"),
+    "structured_output": (),  # JSON content can be arbitrary -- never truncate.
+    "code_edit": (),
+    "code_example": (),
+    "creative": (),
+    "full_generation": (),
+}
+
+
+def derive_stop_sequences(contract: ByteOutputContract) -> list[str]:
+    """Return a small list of safe server-side stop sequences for this contract.
+    Returns [] when stripping is disabled or the intent is unsafe to truncate."""
+    if contract.status in {"disabled_preset", "preserved_artifact", "skipped"}:
+        return []
+    if not contract.strip_trailing:
+        return []
+    return list(_STOP_SEQUENCES_BY_INTENT.get(contract.intent_class, ()))
+
+
 def expand_compiled_output(
     content: str,
     contract: ByteOutputContract,

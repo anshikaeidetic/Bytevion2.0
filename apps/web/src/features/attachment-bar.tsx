@@ -31,16 +31,26 @@ export function AttachmentBar({
   attachments,
   setAttachments,
   disabled,
+  onPendingChange,
 }: {
   attachments: AttachmentRecord[];
   setAttachments: Dispatch<SetStateAction<AttachmentRecord[]>>;
   disabled?: boolean;
+  // Fires whenever the bar has work in flight (either an HTTP upload or a
+  // background extraction). Parents use this to gate their Send button so a
+  // prompt can't be submitted while the attachment is still incomplete.
+  onPendingChange?: (pending: boolean) => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState<UploadingItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
+
+  const pending = uploading.length > 0 || attachments.some((item) => item.status === "extracting");
+  useEffect(() => {
+    onPendingChange?.(pending);
+  }, [pending, onPendingChange]);
 
   // Audio and video transcribe in the background -- poll until they are ready.
   useEffect(() => {

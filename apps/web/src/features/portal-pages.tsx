@@ -1233,6 +1233,7 @@ export function ChatView() {
   const [model, setModel] = useState("byte-default");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
+  const [attachmentsPending, setAttachmentsPending] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1457,8 +1458,8 @@ export function ChatView() {
             </div>
             <form onSubmit={send} className="sticky bottom-0 grid gap-3 border-t border-line bg-panel/95 pt-3">
               <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask for an answer, code review, table, formula, or operational summary." />
-              <AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={streaming} />
-              <Button type="submit" busy={streaming} disabled={!prompt.trim()}>
+              <AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={streaming} onPendingChange={setAttachmentsPending} />
+              <Button type="submit" busy={streaming} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
                 Send
                 <Lightning size={18} weight="bold" />
               </Button>
@@ -1500,6 +1501,7 @@ export function CompareView() {
   const [systemPrompt, setSystemPrompt] = useState("You are precise and concise.");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
+  const [attachmentsPending, setAttachmentsPending] = useState(false);
   const [turns, setTurns] = useState<{ id: string; userContent: string; directContent: string; byteContent: string }[]>([]);
   const [compareMetrics, setCompareMetrics] = useState<CompareMetricState>({});
   const [running, setRunning] = useState(false);
@@ -1643,9 +1645,9 @@ export function CompareView() {
               {chatLane("byte")}
             </div>
             <form onSubmit={run} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border border-line bg-panel/95 p-3">
-              <div className="col-span-2"><AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={running} /></div>
+              <div className="col-span-2"><AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={running} onPendingChange={setAttachmentsPending} /></div>
               <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Type a message to compare responses..." rows={2} />
-              <Button type="submit" busy={running} disabled={!prompt.trim()}>
+              <Button type="submit" busy={running} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
                 Send
                 <GitBranch size={18} weight="bold" />
               </Button>

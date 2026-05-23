@@ -115,6 +115,7 @@ from .services import (
     list_sandbox_runs,
     list_workflow_runs,
     metrics_summary,
+    poll_chat_batch,
     resolve_client_key,
     run_calibration,
     run_evaluation,
@@ -129,6 +130,7 @@ from .services import (
     stop_engine_profile,
     stop_engine_runtime,
     stop_sidecar,
+    submit_chat_as_batch,
 )
 
 
@@ -146,6 +148,8 @@ async def lifespan(app: FastAPI):
     await stop_sidecar()
     async with SessionLocal() as session:
         await stop_engine_runtime(session)
+    from .native_adapters import aclose_clients
+    await aclose_clients()
 
 
 def endpoint_out(item: ByteEndpoint) -> EndpointOut:
@@ -673,6 +677,40 @@ def create_app() -> FastAPI:
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> list[SandboxRunOut]:
         return [sandbox_run_out(item) for item in await list_sandbox_runs(session, org_id=getattr(current, "org_id", None))]
+
+    @app.post("/api/v1/batch/chat")
+    async def submit_batch_chat(
+        payload: ChatRequest,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        try:
+            return await submit_chat_as_batch(session, payload, org_id=getattr(current, "org_id", None))
+        except ValueError as exc:
+            code = str(exc).split(":", 1)[0] or "BYTE_BATCH_SUBMIT_FAILED"
+            status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
+            raise HTTPException(status_code=status_code, detail=code) from exc
+
+    @app.get("/api/v1/batch/{provider}/{batch_id}")
+    async def get_batch_status(
+        provider: str,
+        batch_id: str,
+        alias: str,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        try:
+            return await poll_chat_batch(
+                session,
+                alias_name=alias,
+                provider=provider,
+                batch_id=batch_id,
+                org_id=getattr(current, "org_id", None),
+            )
+        except ValueError as exc:
+            code = str(exc).split(":", 1)[0] or "BYTE_BATCH_POLL_FAILED"
+            status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
+            raise HTTPException(status_code=status_code, detail=code) from exc
 
     @app.get("/api/v1/engine/status")
     async def get_engine_status(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:

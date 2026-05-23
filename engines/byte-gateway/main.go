@@ -140,39 +140,72 @@ func execute(w http.ResponseWriter, r *http.Request) {
 	}
 	adapter := normalizeAdapter(request.AdapterProfile)
 	streamResponse := request.Stream
-	if streamResponse {
-		request.Stream = false
-	}
 	outbound, err := buildOutbound(request, adapter)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BYTE_INVALID_ENDPOINT"})
 		return
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
+	if streamResponse {
+		// Streams may legitimately run longer than the non-streaming budget;
+		// rely on upstream-provider timeouts + client disconnect.
+		client.Timeout = 0
+	}
 	response, err := client.Do(outbound)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_UNAVAILABLE"})
 		return
 	}
 	defer response.Body.Close()
+	if response.StatusCode >= 400 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_REJECTED"})
+		return
+	}
+	if streamResponse {
+		streamPassThrough(w, response.Body, response.Header.Get("Content-Type"))
+		return
+	}
 	raw, err := io.ReadAll(response.Body)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_TRUNCATED"})
-		return
-	}
-	if response.StatusCode >= 400 {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_REJECTED"})
 		return
 	}
 	content, usage, byteMeta := extractNativeContent(raw, adapter)
 	if content == "" {
 		content = string(raw)
 	}
-	if streamResponse {
-		writeCompletionSSE(w, content, usage, byteMeta)
-		return
-	}
 	writeJSON(w, http.StatusOK, byteExecuteResponse{Content: content, Usage: usage, Byte: byteMeta})
+}
+
+// streamPassThrough forwards upstream chunks to the client with per-chunk
+// flushes. Bytevion's Python layer already knows how to parse the upstream's
+// SSE / chunked format -- the gateway's job here is to not buffer.
+func streamPassThrough(w http.ResponseWriter, body io.Reader, upstreamContentType string) {
+	contentType := upstreamContentType
+	if contentType == "" {
+		contentType = "text/event-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 4096)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func normalizeAdapter(value string) string {

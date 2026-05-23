@@ -54,7 +54,14 @@ class CascadeResult:
         return {"accepted": self.accepted, "confidence": round(self.confidence, 4), "signals": {k: round(v, 4) for k, v in self.signals.items()}}
 
 
-def score_response_confidence(prompt: str, content: str, *, intent_class: str, finish_reason: str) -> tuple[float, dict[str, float]]:
+def score_response_confidence(
+    prompt: str,
+    content: str,
+    *,
+    intent_class: str,
+    finish_reason: str,
+    logprob_mean: float | None = None,
+) -> tuple[float, dict[str, float]]:
     if not content.strip():
         return 0.0, {"empty": 0.0}
     signals: dict[str, float] = {}
@@ -84,6 +91,15 @@ def score_response_confidence(prompt: str, content: str, *, intent_class: str, f
     if any(t in lowered_prompt for t in ("cite", "citation", "source", "reference")):
         has_citation = bool(re.search(r"\[[0-9]+\]|\[source:|\(source:|https?://", content, re.I))
         signals["citation"] = 0.90 if has_citation else 0.25
+    if logprob_mean is not None:
+        # logprob_mean is the mean per-token natural log probability of generated
+        # tokens (always <= 0). exp(mean) is the geometric-mean probability per
+        # token, a clean [0, 1] confidence signal.
+        import math
+        try:
+            signals["logprob"] = max(0.0, min(1.0, math.exp(float(logprob_mean))))
+        except (ValueError, OverflowError):
+            signals["logprob"] = 0.5
     return sum(signals.values()) / len(signals), signals
 
 

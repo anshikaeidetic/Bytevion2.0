@@ -152,7 +152,10 @@ def _freeze_stable_prefix(
 
 
 def _select_provider_hint(capability: dict[str, Any], stable_tokens: int) -> str:
-    if capability.get("supports_prompt_cache_control"):
+    # Anthropic's prompt-cache minimum is 1024 tokens (2048 for Opus). Sending
+    # cache_control on shorter prefixes burns the 1.25x write premium for nothing
+    # because the provider silently ignores the hint below the floor.
+    if capability.get("supports_prompt_cache_control") and stable_tokens >= 1024:
         return "cache_control_ephemeral"
     if capability.get("supports_prompt_cache_key") and stable_tokens >= 1024:
         return "prompt_cache_key"

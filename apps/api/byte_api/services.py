@@ -29,6 +29,7 @@ from byte_compressor import (
 from byte_kv_cache import ByteKVCacheConfig, build_cache_plan
 from byte_output_compiler.engine import (
     compile_output_contract,
+    derive_stop_sequences,
     expand_compiled_output,
     inject_output_contract,
     output_compiler_metrics,
@@ -1810,13 +1811,24 @@ async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | Non
     if not profile.enabled:
         raise ValueError("BYTE_SANDBOX_PROFILE_DISABLED")
     request_payload = _sandbox_payload(payload, profile)
+    # Deterministic sandbox runs (same code + stdin + args) replay from cache.
+    from byte_tool_cache import lookup_tool_result, record_tool_result
+    tool_cache_key = {"profile": profile.slug, **{k: request_payload.get(k) for k in ("language", "version", "files", "stdin", "args")}}
+    cached_hit = lookup_tool_result("sandbox.run", tool_cache_key)
+    if cached_hit is not None and isinstance(cached_hit.result, dict):
+        cached_result = dict(cached_hit.result)
+        cached_byte = dict(cached_result.get("byte") or {})
+        cached_byte["execution_mode"] = "cache_hit"
+        cached_byte["cache_age_seconds"] = int(cached_hit.age_seconds)
+        cached_result["byte"] = cached_byte
+        return cached_result
     client = await sandbox_client_for_org(session, org_id)
     started = time.perf_counter()
     if not client.configured:
         result = await _execute_local_sandbox(request_payload)
         latency_ms = int((time.perf_counter() - started) * 1000)
         item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=result, latency_ms=latency_ms, error_code=str(result.get("error_code") or ""), org_id=org_id)
-        return {
+        response = {
             "id": item.id,
             "profile_slug": profile.slug,
             "status": item.status,
@@ -1837,6 +1849,9 @@ async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | Non
                 "execution_mode": "local",
             },
         }
+        if not item.error_code:
+            record_tool_result("sandbox.run", tool_cache_key, response)
+        return response
     try:
         result = await client.execute(request_payload)
         error_code = ""
@@ -3879,6 +3894,149 @@ async def stop_engine_runtime(session: AsyncSession | None = None, org_id: int |
             return await stop_engine_profile(session, active.slug, org_id=org_id)
     return await stop_byte_engine()
 
+_STRUCTURED_INTENTS = {"structured_output", "json_object", "classification"}
+_MAX_STOP_SEQUENCES = 4  # OpenAI/Anthropic cap; Gemini allows 5.
+
+
+def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str, Any], intent_class: str) -> None:
+    """Clamp the temperature to the safe band for this intent class. Caller's
+    value wins inside the band; out-of-band values are nudged. See
+    byte_adaptive_temperature for the policy."""
+    from byte_adaptive_temperature import adaptive_temperature
+
+    caller = payload.get("temperature")
+    if caller is not None and not isinstance(caller, int | float):
+        return
+    new_temp, metrics = adaptive_temperature(
+        intent_class=intent_class,
+        caller_temperature=float(caller) if isinstance(caller, int | float) else None,
+    )
+    payload["temperature"] = new_temp
+    optimizations["adaptive_temperature_metrics"] = metrics
+_WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
+
+
+def _enforce_window_budget(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Drop oldest non-system turns when the message stack would overflow the
+    model's input window. Telemetry-only when within budget; records what was
+    trimmed on overflow so we can see it in `optimizations`."""
+    from .byte_tokenizer import count_tokens, effective_window
+
+    model_ref = str(payload.get("model_ref") or "")
+    adapter_profile = str(payload.get("adapter_profile") or "")
+    max_tokens = int(payload.get("max_tokens") or 0)
+    reservation = max(max_tokens, 1024) + _WINDOW_HEADROOM_TOKENS
+    budget = effective_window(model_ref, max_tokens_reserved=reservation)
+    counted = count_tokens(messages, model_ref=model_ref, adapter_profile=adapter_profile)
+    metrics: dict[str, Any] = {
+        "status": "within_budget",
+        "tokens": counted,
+        "budget": budget,
+        "trimmed_messages": 0,
+    }
+    optimizations["window_budget_metrics"] = metrics
+    if counted <= budget:
+        return messages
+    # Trim oldest non-system, non-final-user turns until we fit (or only the
+    # system + last user turn remain). Preserve order.
+    keep: list[dict[str, Any]] = []
+    drop_candidates: list[int] = []
+    last_user_idx = -1
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        if role == "user":
+            last_user_idx = idx
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        if role == "system" or idx == last_user_idx:
+            keep.append(msg)
+        else:
+            drop_candidates.append(idx)
+    # Re-add dropped messages from the most recent backwards until budget reached.
+    keep_indices = {id(messages[i]) for i in range(len(messages)) if i == last_user_idx or str(messages[i].get("role") or "") == "system"}
+    for idx in reversed(drop_candidates):
+        trial = sorted(
+            [*list(keep_indices), id(messages[idx])],
+            key=lambda obj_id: next(i for i, m in enumerate(messages) if id(m) == obj_id),
+        )
+        trial_msgs = [next(m for m in messages if id(m) == oid) for oid in trial]
+        if count_tokens(trial_msgs, model_ref=model_ref, adapter_profile=adapter_profile) > budget:
+            break
+        keep_indices.add(id(messages[idx]))
+    trimmed = [m for m in messages if id(m) in keep_indices]
+    final_count = count_tokens(trimmed, model_ref=model_ref, adapter_profile=adapter_profile)
+    metrics["status"] = "trimmed"
+    metrics["trimmed_messages"] = len(messages) - len(trimmed)
+    metrics["tokens"] = final_count
+    payload["messages"] = trimmed
+    return trimmed
+
+
+def _apply_constrained_decoding(
+    payload: dict[str, Any],
+    capability: dict[str, Any],
+    optimizations: dict[str, Any],
+    intent_class: str,
+) -> None:
+    """For structured intents on capable models, request server-side grammar-constrained
+    decoding via OpenAI's response_format. Pass user-supplied json_schema through as-is;
+    only auto-promote when no response_format was set by the caller."""
+    metrics: dict[str, Any] = {"status": "skipped", "reason": ""}
+    optimizations["constrained_decoding_metrics"] = metrics
+    if intent_class not in _STRUCTURED_INTENTS:
+        metrics["reason"] = "intent_not_structured"
+        return
+    existing = payload.get("response_format")
+    if isinstance(existing, dict) and existing.get("type") in {"json_object", "json_schema"}:
+        metrics["status"] = "passthrough_caller"
+        metrics["mode"] = str(existing.get("type"))
+        return
+    if not capability.get("supports_json_object"):
+        metrics["reason"] = "model_unsupported"
+        return
+    payload["response_format"] = {"type": "json_object"}
+    metrics["status"] = "applied"
+    metrics["mode"] = "json_object"
+    metrics["capability_supports_strict"] = bool(capability.get("supports_json_schema_strict"))
+
+
+def _apply_output_stop_sequences(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    """Append safe stop sequences derived from the compiled output contract so the
+    provider truncates server-side instead of generating tokens we'd strip post-hoc.
+    Honors any caller-provided `stop` (does not override; merges)."""
+    contract = optimizations.get("output_compiler_contract")
+    if contract is None:
+        return
+    derived = derive_stop_sequences(contract)
+    if not derived:
+        optimizations["output_stop_metrics"] = {"status": "no_candidates", "applied": []}
+        return
+    existing = payload.get("stop")
+    if isinstance(existing, str):
+        current = [existing]
+    elif isinstance(existing, list):
+        current = [str(item) for item in existing if isinstance(item, str | int | float)]
+    else:
+        current = []
+    seen = set(current)
+    additions: list[str] = []
+    for candidate in derived:
+        if candidate in seen:
+            continue
+        if len(current) + len(additions) >= _MAX_STOP_SEQUENCES:
+            break
+        additions.append(candidate)
+    if not additions:
+        optimizations["output_stop_metrics"] = {"status": "noop_caller_set", "applied": []}
+        return
+    payload["stop"] = current + additions
+    optimizations["output_stop_metrics"] = {"status": "applied", "applied": additions}
+
+
 def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> None:
     fields = {
         "temperature": request.temperature,
@@ -3890,6 +4048,7 @@ def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> 
         "tools": request.tools,
         "tool_choice": request.tool_choice,
         "metadata": request.metadata,
+        "store": getattr(request, "store", None),
     }
     for key, value in fields.items():
         if value is not None and value != {} and value != []:
@@ -4216,6 +4375,14 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
     default_budget = 900 if preset == "max_savings" else 1000 if preset == "lowest_latency" else 1600 if preset == "balanced" else 2400
     max_chunks = max(1, min(int(metadata.get("rag_max_chunks") or default_chunks), 16))
     max_tokens = max(256, min(int(metadata.get("rag_token_budget") or default_budget), 12000))
+    # Pre-rank chunks with a stronger lexical scorer (BM25-lite) before the
+    # evidence-sketch step so the top-N selection sees the most relevant
+    # candidates first. Skip for tiny chunk lists where reranking is noise.
+    if len(chunks) > 3:
+        from byte_rag import rerank_chunks
+        ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2)
+        chunks = [r.chunk for r in ranked]
+        optimizations["rag_reranker_metrics"] = rerank_metrics
     selected, sketch_metrics, sketch_text = build_evidence_sketch(
         chunks,
         request_prompt(request),
@@ -4776,6 +4943,29 @@ async def _lookup_response_reuse(
             best_score = score
             best_row = row
     if best_row is None:
+        # Last-resort: in-memory semantic cache (cosine on hashed bag-of-words).
+        # Opt-in via settings.semantic_cache_enabled; the floor is conservative
+        # (default 0.92) so collisions are unlikely. The verified cascade still
+        # gates the response, so a wrong hit is filtered downstream.
+        if get_settings().semantic_cache_enabled:
+            from byte_semantic_cache import lookup_semantic_response
+            sem_hit = lookup_semantic_response(
+                org_id=int(org_id),
+                alias=str(alias.alias),
+                prompt=prompt_text or request_prompt(request),
+                threshold=get_settings().semantic_cache_similarity_floor,
+            )
+            if sem_hit is not None:
+                return {
+                    **base,
+                    "status": "hit",
+                    "kind": "semantic_inmem",
+                    "reason": "in-memory semantic cache hit",
+                    "content": sem_hit.content,
+                    "completion_tokens": sem_hit.completion_tokens,
+                    "similarity": round(sem_hit.similarity, 4),
+                    "semantic_risk_state": "safe_semantic",
+                }
         return {**base, "semantic_risk_state": "collision_rejected" if semantic_risk_state == "strict_match_only" else "miss"}
     best_row.reuse_count = int(best_row.reuse_count or 0) + 1
     best_row.last_hit_at = now
@@ -4885,6 +5075,18 @@ async def _store_response_reuse(
         row.expires_at = now + timedelta(hours=ttl_hours)
     semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text, intent_class)
     await _update_cache_threshold(session, org_id, intent_class, semantic_risk_state, quality_passed=True)
+    # Mirror the stored answer into the in-memory semantic cache (opt-in) so
+    # the next semantically-similar prompt can short-circuit before the DB.
+    if get_settings().semantic_cache_enabled:
+        from byte_semantic_cache import record_semantic_response
+        record_semantic_response(
+            org_id=int(org_id),
+            alias=str(alias.alias),
+            prompt=prompt_text or request_prompt(request),
+            content=content,
+            prompt_tokens=int(prompt_tokens or 0),
+            completion_tokens=int(completion_tokens or 0),
+        )
     optimizations["response_reuse"] = {
         **dict(optimizations.get("response_reuse") or {}),
         "store_status": "stored",
@@ -6039,6 +6241,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
     optimizations["byte_vision_images"] = list((request.metadata or {}).get("byte_vision_images") or [])
+    optimizations["batch_eligible"] = request_is_batch_eligible(request) and get_settings().batch_routing_enabled
     explicit_overrides: set[str] = set()
     overrides = getattr(request, "optimization_overrides", None)
     if overrides is not None:
@@ -6447,6 +6650,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     )
     compressed_messages = _apply_prefix_immutability(payload, compressed_messages, capability_profile, optimizations)
     compressed_messages = _apply_token_economics(payload, compressed_messages, capability_profile, optimizations, intent_class, request)
+    _apply_output_stop_sequences(payload, optimizations)
+    _apply_constrained_decoding(payload, capability_profile, optimizations, intent_class)
+    _apply_adaptive_temperature(payload, optimizations, intent_class)
+    compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
     governed_payload, reasoning_metrics = govern_reasoning_payload(
         payload,
         capability=capability_profile,
@@ -6711,6 +6918,19 @@ def _slo_coalesce_key(*, org_id: int, alias: ByteAlias, payload: dict[str, Any],
         "top_p": request.top_p,
         "response_format": request.response_format,
     }
+    # If the request carries attachments + a session id, expose that bundle
+    # in the identity so duplicate questions on the same document coalesce.
+    from byte_multimodal_coalesce import attachment_bundle_key, should_coalesce_attachments
+    metadata = request.metadata or {}
+    intent = ""
+    try:
+        intent = _intent_class(request)
+    except Exception:
+        intent = ""
+    if should_coalesce_attachments(intent_class=intent, metadata=metadata):
+        bundle = attachment_bundle_key(org_id=org_id, metadata=metadata, alias_name=alias.alias, surface=surface)
+        if bundle is not None:
+            identity["attachment_bundle"] = bundle.to_string()
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 async def _complete_with_slo_scheduler(
@@ -7122,6 +7342,256 @@ async def _persist_work_graph_state(
             details_json=json.dumps(result.details or {}, sort_keys=True),
         ))
     return stored_rows
+
+def request_is_batch_eligible(request: ChatRequest) -> bool:
+    """A request opts in to the deferred Batches API by setting one of:
+      metadata.latency_class in {"batch","background","deferred"}, OR
+      metadata.byte_batch == True
+    Streaming requests are never eligible (Batches API is non-streaming)."""
+    if getattr(request, "stream", False):
+        return False
+    metadata = getattr(request, "metadata", None) or {}
+    latency = str(metadata.get("latency_class") or "").lower()
+    if latency in {"batch", "background", "deferred"}:
+        return True
+    return bool(bool(metadata.get("byte_batch")))
+
+
+async def submit_chat_as_batch(
+    session: AsyncSession,
+    request: ChatRequest,
+    *,
+    org_id: int | None = None,
+) -> dict[str, Any]:
+    """Resolve the request's alias / endpoint and submit it to the upstream
+    Batches API (OpenAI or Anthropic). Returns submission metadata; the caller
+    polls via `/api/v1/batch/<provider>/<batch_id>`."""
+    from .byte_batch import detect_batch_provider, submit_provider_batch
+
+    if not get_settings().batch_routing_enabled:
+        raise ValueError("BYTE_BATCH_ROUTING_DISABLED")
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    alias, endpoint = await resolve_alias(session, request.model, org_id=selected_org_id)
+    if not bool(alias.enabled):
+        raise ValueError("BYTE_ALIAS_DISABLED")
+    adapter_profile = _normalize_native_adapter(endpoint.adapter_profile)
+    provider = detect_batch_provider(adapter_profile)
+    if provider not in {"openai", "anthropic"}:
+        raise ValueError("BYTE_BATCH_PROVIDER_UNSUPPORTED")
+    endpoint_url = decrypt_text(endpoint.endpoint_cipher)
+    secret_key = decrypt_text(endpoint.secret_cipher)
+    model_ref = decrypt_text(alias.model_cipher)
+    base_url = endpoint_url.rstrip("/")
+    batch_request = {
+        "messages": [m.model_dump() if hasattr(m, "model_dump") else dict(m) for m in request.messages],
+        "model_ref": model_ref,
+        "adapter_profile": adapter_profile,
+        "temperature": request.temperature,
+        "max_tokens": request.max_tokens,
+        "top_p": request.top_p,
+        "stop": request.stop,
+        "response_format": request.response_format,
+        "tools": request.tools,
+        "tool_choice": request.tool_choice,
+    }
+    submission = await submit_provider_batch(base_url, secret_key, adapter_profile, [batch_request])
+    return {
+        **submission.as_dict(),
+        "alias": alias.alias,
+        "model_ref": model_ref,
+        "endpoint_url": base_url,
+    }
+
+
+async def poll_chat_batch(
+    session: AsyncSession,
+    *,
+    alias_name: str,
+    provider: str,
+    batch_id: str,
+    org_id: int | None = None,
+) -> dict[str, Any]:
+    """Poll the upstream batch and return status + results when ready."""
+    from .byte_batch import poll_provider_batch
+
+    if not get_settings().batch_routing_enabled:
+        raise ValueError("BYTE_BATCH_ROUTING_DISABLED")
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
+    alias, endpoint = await resolve_alias(session, alias_name, org_id=selected_org_id)
+    adapter_profile = _normalize_native_adapter(endpoint.adapter_profile)
+    endpoint_url = decrypt_text(endpoint.endpoint_cipher).rstrip("/")
+    secret_key = decrypt_text(endpoint.secret_cipher)
+    detected = (provider or "").lower()
+    if detected and detected != adapter_profile and detected not in {"openai", "anthropic"}:
+        raise ValueError("BYTE_BATCH_PROVIDER_MISMATCH")
+    status, results = await poll_provider_batch(endpoint_url, secret_key, adapter_profile, batch_id)
+    return {
+        "status": status,
+        "batch_id": batch_id,
+        "alias": alias.alias,
+        "results": [r.as_dict() for r in results],
+    }
+
+
+async def _maybe_parallel_hedge(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    payload: dict[str, Any],
+    alias: ByteAlias,
+    org_id: int,
+    optimizations: dict[str, Any],
+    decision: Any,
+) -> tuple[str, dict[str, Any], ByteAlias] | None:
+    """For preset==lowest_latency with a routing decision, fire the efficiency
+    and strong aliases in parallel. Ship whichever finishes first IF its content
+    passes the cascade confidence threshold; otherwise wait for the other. Pays
+    2x cost on every hedged request, trading dollars for tail-latency."""
+    if request.stream:
+        return None
+    if not get_settings().parallel_hedging_enabled:
+        return None
+    if str(optimizations.get("preset") or "balanced") != "lowest_latency":
+        return None
+    if decision is None:
+        return None
+    try:
+        pair = await auto_pair_status(session, org_id)
+    except Exception:
+        return None
+    if not pair.get("ready"):
+        return None
+    eff = pair.get("efficiency_alias")
+    strong = pair.get("strong_alias")
+    if eff is None or strong is None or eff.alias == strong.alias:
+        return None
+    # Skip if the request was already routed to the cheap alias (no hedge headroom).
+    if alias.alias == eff.alias:
+        return None
+    eff_endpoint = await session.get(ByteEndpoint, int(eff.endpoint_id))
+    strong_endpoint = await session.get(ByteEndpoint, int(strong.endpoint_id))
+    if eff_endpoint is None or strong_endpoint is None:
+        return None
+    eff_payload = _direct_payload_for_alias(request, eff, eff_endpoint)
+    strong_payload = _direct_payload_for_alias(request, strong, strong_endpoint)
+    timeout = get_settings().request_timeout_seconds
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    confidence_threshold = float(optimizations.get("cascade_policy", {}).get("confidence_threshold") or 0.55)
+    started = time.perf_counter()
+    eff_task = asyncio.create_task(native_complete(eff_payload, timeout))
+    strong_task = asyncio.create_task(native_complete(strong_payload, timeout))
+    pending = {eff_task, strong_task}
+    winner_alias: ByteAlias | None = None
+    winner_result: Any = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.cancelled():
+                    continue
+                try:
+                    result = task.result()
+                except Exception:
+                    continue
+                is_eff = task is eff_task
+                conf, _ = score_response_confidence(
+                    request_prompt(request),
+                    result.content,
+                    intent_class=intent_class,
+                    finish_reason=str(result.finish_reason or ""),
+                )
+                # Strong's answer is always accepted; weak's only if it cleared the bar.
+                if not is_eff or conf >= confidence_threshold:
+                    winner_alias = eff if is_eff else strong
+                    winner_result = result
+                    break
+            if winner_result is not None:
+                break
+    finally:
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+    if winner_result is None or winner_alias is None:
+        optimizations["parallel_hedge_metrics"] = {
+            "status": "rejected",
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        }
+        return None
+    optimizations["parallel_hedge_metrics"] = {
+        "status": "accepted",
+        "winner_alias": winner_alias.alias,
+        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+    }
+    optimizations["routing_status"] = "parallel_hedge"
+    optimizations["decision_reason"] = f"parallel hedge -> {winner_alias.alias}"
+    telemetry = dict(winner_result.usage)
+    telemetry["finish_reason"] = str(winner_result.finish_reason or "")
+    return winner_result.content, telemetry, winner_alias
+
+
+async def _maybe_self_consistency(
+    *,
+    request: ChatRequest,
+    payload: dict[str, Any],
+    content: str,
+    telemetry: dict[str, Any] | None,
+    optimizations: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """When the policy fires, sample N-1 additional candidate answers in parallel
+    at slightly elevated temperature and majority-vote. Costs N-1 extra calls
+    but only on high-stakes intents where the initial signal looked uncertain."""
+    from byte_consistency import ConsistencyPolicy, majority_vote, should_run_consistency
+
+    if request.stream:
+        return content, telemetry  # streaming + sampling don't mix.
+    settings = get_settings()
+    if not settings.self_consistency_enabled:
+        return content, telemetry
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    cascade_probe = optimizations.get("cascade_probe") or {}
+    existing_conf = cascade_probe.get("confidence") if isinstance(cascade_probe.get("confidence"), int | float) else None
+    policy = ConsistencyPolicy(
+        enabled=True,
+        samples=settings.self_consistency_samples,
+        temperature=0.7,
+        confidence_threshold=settings.self_consistency_confidence_threshold,
+    )
+    if not should_run_consistency(policy=policy, intent_class=intent_class, existing_confidence=float(existing_conf) if existing_conf is not None else None):
+        optimizations["self_consistency_metrics"] = {"status": "skipped", "reason": "policy_gated"}
+        return content, telemetry
+    started = time.perf_counter()
+    sample_payload = dict(payload)
+    sample_payload["temperature"] = policy.temperature
+    sample_payload["stream"] = False
+    extra_n = max(0, policy.samples - 1)
+    if extra_n == 0:
+        return content, telemetry
+
+    async def _one() -> str:
+        try:
+            r = await native_complete(sample_payload, settings.request_timeout_seconds)
+            return r.content or ""
+        except Exception:
+            return ""
+
+    extras = await asyncio.gather(*(_one() for _ in range(extra_n)), return_exceptions=False)
+    all_samples = [content, *[s for s in extras if isinstance(s, str)]]
+    result = majority_vote(all_samples, intent_class)
+    optimizations["self_consistency_metrics"] = {
+        "status": "applied",
+        "intent_class": intent_class,
+        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        **result.as_dict(),
+    }
+    # Only swap content if the vote majority differs from the initial answer.
+    if result.winning_content and result.winning_content != content and result.vote_count >= 2:
+        optimizations["self_consistency_metrics"]["swapped"] = True
+        return result.winning_content, telemetry
+    optimizations["self_consistency_metrics"]["swapped"] = False
+    return content, telemetry
+
 
 async def _record_chat_metrics(
     session: AsyncSession,
@@ -8187,8 +8657,19 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
         if ep is None:
             return None
         started = time.perf_counter()
-        result = await native_complete(_direct_payload_for_alias(request, eff, ep), get_settings().request_timeout_seconds)
-        conf, sigs = score_response_confidence(request_prompt(request), result.content, intent_class=str(optimizations.get("intent_class") or _intent_class(request)), finish_reason=str(result.finish_reason or ""))
+        probe_payload = _direct_payload_for_alias(request, eff, ep)
+        # Ask OpenAI-family providers for per-token logprobs so we can mix entropy
+        # into the cascade confidence signal. Other providers ignore the flag.
+        if str(probe_payload.get("adapter_profile") or "") in {"byte_compatible", "byte_reasoning"}:
+            probe_payload["logprobs"] = True
+        result = await native_complete(probe_payload, get_settings().request_timeout_seconds)
+        conf, sigs = score_response_confidence(
+            request_prompt(request),
+            result.content,
+            intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
+            finish_reason=str(result.finish_reason or ""),
+            logprob_mean=(result.usage.get("logprob_mean") if isinstance(result.usage.get("logprob_mean"), int | float) else None),
+        )
         optimizations["cascade_probe"] = {"confidence": round(conf, 4), "signals": {k: round(v, 4) for k, v in sigs.items()}, "threshold": policy.confidence_threshold, "probe_ms": int((time.perf_counter() - started) * 1000), "efficiency_alias": eff.alias}
         if conf < policy.confidence_threshold:
             optimizations["cascade_state"] = "rejected"
@@ -8392,8 +8873,21 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified section reuse")
         else:
             spec_hit = await _speculative_attachment_cascade(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations)
+            hedge_hit = None
+            if spec_hit is None:
+                hedge_hit = await _maybe_parallel_hedge(
+                    session,
+                    request=request,
+                    payload=payload,
+                    alias=alias,
+                    org_id=int(org_id or alias.org_id),
+                    optimizations=optimizations,
+                    decision=decision,
+                )
             if spec_hit is not None:
                 content, telemetry, selected_alias = spec_hit
+            elif hedge_hit is not None:
+                content, telemetry, selected_alias = hedge_hit
             else:
                 cascade_hit = await _cascade_probe(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
                 if cascade_hit is not None:
@@ -8408,6 +8902,13 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                             session, payload=payload, original_alias=alias, org_id=int(org_id or alias.org_id), request=request, surface=surface, optimizations=optimizations, fallback_enabled=bool(optimizations.get("provider_fallback", True)),
                         )
                         optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
+                        content, telemetry = await _maybe_self_consistency(
+                            request=request,
+                            payload=payload,
+                            content=content,
+                            telemetry=telemetry,
+                            optimizations=optimizations,
+                        )
             content = _repair_not_retry_content(request, content, telemetry, optimizations)
             if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and content.strip():
                 try:

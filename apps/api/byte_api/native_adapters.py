@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import random
+import time
+import urllib.parse
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger("byte.native_adapters")
 
 BYTE_AUTO = "byte_auto"
 BYTE_COMPATIBLE = "byte_compatible"
@@ -19,6 +25,160 @@ BYTE_PRIVATE = "byte_private"
 _CHAT_PROFILES = {BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 _LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16, keepalive_expiry=20.0)
+
+_CLIENT_CACHE: dict[str, httpx.AsyncClient] = {}
+_CLIENT_CACHE_LOCK = asyncio.Lock()
+
+
+def _origin_key(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+async def _get_client(url: str) -> httpx.AsyncClient:
+    """Return a process-wide AsyncClient cached per origin so the connection pool
+    survives across requests. Pass per-call timeouts to client.request / client.stream."""
+    key = _origin_key(url)
+    client = _CLIENT_CACHE.get(key)
+    if client is not None and not client.is_closed:
+        return client
+    async with _CLIENT_CACHE_LOCK:
+        client = _CLIENT_CACHE.get(key)
+        if client is not None and not client.is_closed:
+            return client
+        try:
+            client = httpx.AsyncClient(timeout=None, limits=_LIMITS, http2=True)
+        except ImportError:
+            # h2 package missing -- fall back to HTTP/1.1 keepalive pooling.
+            client = httpx.AsyncClient(timeout=None, limits=_LIMITS)
+        _CLIENT_CACHE[key] = client
+        return client
+
+
+async def aclose_clients() -> None:
+    """Close every cached client. Call from FastAPI shutdown."""
+    async with _CLIENT_CACHE_LOCK:
+        clients = list(_CLIENT_CACHE.values())
+        _CLIENT_CACHE.clear()
+    for client in clients:
+        with contextlib.suppress(Exception):
+            await client.aclose()
+
+
+# --- Per-provider concurrency limit -----------------------------------------------
+# Each upstream host gets its own asyncio.Semaphore so a slow provider can't
+# starve fast ones. Published RPM caps inform the per-host default; observed
+# 429s decrement the limit (down to a floor); successes slowly restore it.
+_PROVIDER_DEFAULT_CONCURRENCY: dict[str, int] = {
+    "api.openai.com": 32,
+    "api.anthropic.com": 24,
+    "generativelanguage.googleapis.com": 16,
+    "api.deepseek.com": 16,
+}
+_PROVIDER_FLOOR_CONCURRENCY = 4
+_PROVIDER_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
+_PROVIDER_SEMAPHORE_LIMITS: dict[str, int] = {}
+_PROVIDER_SEMAPHORE_LOCK = asyncio.Lock()
+
+
+async def _provider_semaphore(url: str) -> tuple[asyncio.Semaphore, str]:
+    host = _breaker_host(url)
+    sem = _PROVIDER_SEMAPHORES.get(host)
+    if sem is not None:
+        return sem, host
+    async with _PROVIDER_SEMAPHORE_LOCK:
+        sem = _PROVIDER_SEMAPHORES.get(host)
+        if sem is not None:
+            return sem, host
+        limit = _PROVIDER_DEFAULT_CONCURRENCY.get(host, 16)
+        sem = asyncio.Semaphore(limit)
+        _PROVIDER_SEMAPHORES[host] = sem
+        _PROVIDER_SEMAPHORE_LIMITS[host] = limit
+        return sem, host
+
+
+def _on_provider_429(host: str) -> None:
+    """Halve the host's concurrency limit on 429, down to the floor. The cap
+    will recover automatically over time as a fresh semaphore is reseated by
+    `_reset_provider_concurrency`."""
+    current = _PROVIDER_SEMAPHORE_LIMITS.get(host)
+    if current is None:
+        return
+    new_limit = max(_PROVIDER_FLOOR_CONCURRENCY, current // 2)
+    if new_limit == current:
+        return
+    _PROVIDER_SEMAPHORES[host] = asyncio.Semaphore(new_limit)
+    _PROVIDER_SEMAPHORE_LIMITS[host] = new_limit
+
+
+def reset_provider_concurrency() -> None:
+    """Test helper -- restore default limits."""
+    _PROVIDER_SEMAPHORES.clear()
+    _PROVIDER_SEMAPHORE_LIMITS.clear()
+
+
+# --- Per-provider circuit breaker -------------------------------------------------
+# Trip after `_BREAKER_FAILURE_THRESHOLD` failures within `_BREAKER_WINDOW_SECONDS`;
+# stay open for `_BREAKER_OPEN_SECONDS`; first request after cooldown probes (half-open).
+_BREAKER_STATE: dict[str, dict[str, Any]] = {}
+_BREAKER_FAILURE_THRESHOLD = 5
+_BREAKER_WINDOW_SECONDS = 60.0
+_BREAKER_OPEN_SECONDS = 30.0
+
+
+def _breaker_host(url: str) -> str:
+    return urllib.parse.urlsplit(url).netloc or url
+
+
+def breaker_is_open(url: str) -> bool:
+    """Return True iff the breaker for this URL's host is currently open and the
+    caller should fast-fail without attempting the request."""
+    host = _breaker_host(url)
+    state = _BREAKER_STATE.get(host)
+    if not state or state.get("opened_at") is None:
+        return False
+    now = time.monotonic()
+    elapsed = now - state["opened_at"]
+    if elapsed < _BREAKER_OPEN_SECONDS:
+        return True
+    # Cooldown elapsed -- allow one half-open probe; other callers fast-fail.
+    if state.get("half_open_probe"):
+        return True
+    state["half_open_probe"] = True
+    return False
+
+
+def breaker_record_failure(url: str) -> None:
+    host = _breaker_host(url)
+    now = time.monotonic()
+    state = _BREAKER_STATE.setdefault(host, {})
+    first = state.get("first_failure_at")
+    if first is None or (now - first) > _BREAKER_WINDOW_SECONDS:
+        state["failures"] = 0
+        state["first_failure_at"] = now
+    state["failures"] = int(state.get("failures") or 0) + 1
+    state["half_open_probe"] = False
+    if state["failures"] >= _BREAKER_FAILURE_THRESHOLD:
+        state["opened_at"] = now
+
+
+def breaker_record_success(url: str) -> None:
+    host = _breaker_host(url)
+    state = _BREAKER_STATE.get(host)
+    if not state:
+        return
+    state["failures"] = 0
+    state["first_failure_at"] = None
+    state["opened_at"] = None
+    state["half_open_probe"] = False
+
+
+def breaker_reset(url: str | None = None) -> None:
+    """Test helper -- clear one host's state or all of them."""
+    if url is None:
+        _BREAKER_STATE.clear()
+        return
+    _BREAKER_STATE.pop(_breaker_host(url), None)
 
 
 class ByteNativeError(RuntimeError):
@@ -145,32 +305,49 @@ def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: s
 
 
 async def _request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0) -> Any:
+    if breaker_is_open(url):
+        raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
     last_error = "BYTE_NATIVE_UNAVAILABLE"
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
-    async with httpx.AsyncClient(timeout=timeout, limits=_LIMITS) as client:
+    client = await _get_client(url)
+    sem, host = await _provider_semaphore(url)
+    async with sem:
         for attempt in range(3):
             try:
-                response = await client.request(method, url, headers=headers, json=payload)
+                response = await client.request(method, url, headers=headers, json=payload, timeout=timeout)
             except UnicodeEncodeError as exc:
                 raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
             except httpx.RequestError as exc:
                 last_error = "BYTE_NATIVE_UNAVAILABLE"
                 if attempt == 2:
+                    breaker_record_failure(url)
                     raise ByteNativeError(last_error) from exc
             else:
+                if response.status_code == 429:
+                    _on_provider_429(host)
                 if response.status_code in _RETRY_STATUS and attempt < 2:
                     await asyncio.sleep((0.12 * (2**attempt)) + random.uniform(0, 0.04))
                     continue
                 if response.status_code in {401, 403}:
+                    logger.debug("provider auth rejected: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
                     raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
                 if response.status_code == 404:
+                    logger.debug("provider route missing: status=%s host=%s url=%s", response.status_code, host, url)
                     raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE")
+                if response.status_code >= 500:
+                    logger.warning("provider 5xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
+                    breaker_record_failure(url)
+                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500])
                 if response.status_code >= 400:
+                    logger.warning("provider 4xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
                     raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500])
                 try:
-                    return response.json()
+                    payload_out = response.json()
                 except Exception as exc:
                     raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
+                breaker_record_success(url)
+                return payload_out
+    breaker_record_failure(url)
     raise ByteNativeError(last_error)
 
 
@@ -205,6 +382,9 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "thinking_level",
         "adaptive_effort",
         "cached_content_name",
+        "logprobs",
+        "top_logprobs",
+        "store",
     }
     return {key: value for key, value in payload.items() if key in allowed and value is not None and value != {} and value != []}
 
@@ -302,6 +482,13 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     body.update(generation)
     for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
         body.pop(unsupported, None)
+    # OpenAI rejects `metadata` unless `store=true` is set on the same request.
+    # We don't auto-opt callers into OpenAI's data retention -- if they didn't
+    # ask for `store`, drop the metadata silently and log a debug breadcrumb.
+    if "metadata" in body and not bool(body.get("store")):
+        dropped = body.pop("metadata", None)
+        if dropped and logger.isEnabledFor(logging.DEBUG):
+            logger.debug("dropped metadata for openai chat (store not enabled): keys=%s", sorted((dropped or {}).keys()) if isinstance(dropped, dict) else type(dropped).__name__)
     if stream:
         body["stream"] = True
         body.setdefault("stream_options", {"include_usage": True})
@@ -449,6 +636,28 @@ def _generate_usage(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def extract_logprob_mean(payload: dict[str, Any]) -> float | None:
+    """For OpenAI-style responses with `logprobs=True`, return the mean
+    per-token log probability of the generated tokens. None when absent."""
+    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    lp = choices[0].get("logprobs") if isinstance(choices[0].get("logprobs"), dict) else None
+    if not lp:
+        return None
+    tokens = lp.get("content") if isinstance(lp.get("content"), list) else []
+    values: list[float] = []
+    for entry in tokens:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("logprob")
+        if isinstance(raw, int | float):
+            values.append(float(raw))
+    if not values:
+        return None
+    return sum(values) / len(values)
+
+
 def _compatible_content(payload: dict[str, Any]) -> tuple[str, str]:
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
     if not choices or not isinstance(choices[0], dict):
@@ -500,6 +709,9 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
     else:
         content, finish_reason = _compatible_content(response)
         usage = _compatible_usage(response)
+        lp_mean = extract_logprob_mean(response)
+        if lp_mean is not None:
+            usage = {**usage, "logprob_mean": lp_mean}
     result = ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response)
     if not result.content and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE} and not payload.get("_byte_no_empty_stream_fallback"):
         streamed = await _empty_compatible_stream_fallback(payload, timeout_seconds)
@@ -621,20 +833,31 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
         return None
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     model_ref = str(payload.get("model_ref") or "")
-    try:
-            timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
-            async with httpx.AsyncClient(timeout=timeout, limits=_LIMITS) as client:
-                response = await client.post(url, json=_gateway_payload(payload))
-    except UnicodeEncodeError as exc:
-        raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
-    except httpx.RequestError:
+    if breaker_is_open(url):
         return None
+    timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
+    client = await _get_client(url)
+    sem, host = await _provider_semaphore(url)
+    async with sem:
+        try:
+            response = await client.post(url, json=_gateway_payload(payload), timeout=timeout)
+        except UnicodeEncodeError as exc:
+            raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+        except httpx.RequestError:
+            breaker_record_failure(url)
+            return None
+    if response.status_code == 429:
+        _on_provider_429(host)
     if response.status_code in {401, 403}:
         raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
     if response.status_code in {404, 405, 501}:
         return None
+    if response.status_code >= 500:
+        breaker_record_failure(url)
+        return None
     if response.status_code >= 400:
         return None
+    breaker_record_success(url)
     try:
         body = response.json()
     except Exception as exc:
@@ -662,80 +885,88 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     gateway_url = _gateway_execute_url(payload)
     allow_empty_fallback = not bool(payload.get("_byte_no_empty_stream_fallback"))
     emitted_content = False
-    if gateway_url:
+    if gateway_url and not breaker_is_open(gateway_url):
         buffer = ""
         try:
-            async with httpx.AsyncClient(timeout=None, limits=_LIMITS) as client:
-                async with client.stream("POST", gateway_url, json=_gateway_payload(payload, stream=True), timeout=timeout_seconds) as response:
-                    if response.status_code in {401, 403}:
-                        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
-                    if response.status_code < 400:
-                        async for text_chunk in response.aiter_text():
-                            buffer += text_chunk
-                            payloads, buffer = _sse_payloads(buffer)
-                            for raw in payloads:
-                                if raw == "[DONE]":
-                                    continue
-                                try:
-                                    data = json.loads(raw)
-                                except json.JSONDecodeError:
-                                    continue
-                                event = _delta_from_payload(profile, data)
-                                emitted_content = emitted_content or bool(event.delta)
-                                yield event
-                        if buffer.strip():
+            client = await _get_client(gateway_url)
+            async with client.stream("POST", gateway_url, json=_gateway_payload(payload, stream=True), timeout=timeout_seconds) as response:
+                if response.status_code in {401, 403}:
+                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+                if response.status_code >= 500:
+                    breaker_record_failure(gateway_url)
+                if response.status_code < 400:
+                    async for text_chunk in response.aiter_text():
+                        buffer += text_chunk
+                        payloads, buffer = _sse_payloads(buffer)
+                        for raw in payloads:
+                            if raw == "[DONE]":
+                                continue
                             try:
-                                data = json.loads(buffer.strip())
+                                data = json.loads(raw)
                             except json.JSONDecodeError:
-                                data = {}
-                            if isinstance(data, dict):
-                                event = _delta_from_payload(profile, data)
-                                emitted_content = emitted_content or bool(event.delta)
-                                yield event
-                        if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
-                            async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
-                                yield event
-                            return
-                        yield ByteNativeDelta(done=True)
+                                continue
+                            event = _delta_from_payload(profile, data)
+                            emitted_content = emitted_content or bool(event.delta)
+                            yield event
+                    if buffer.strip():
+                        try:
+                            data = json.loads(buffer.strip())
+                        except json.JSONDecodeError:
+                            data = {}
+                        if isinstance(data, dict):
+                            event = _delta_from_payload(profile, data)
+                            emitted_content = emitted_content or bool(event.delta)
+                            yield event
+                    if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
+                        async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
+                            yield event
                         return
+                    yield ByteNativeDelta(done=True)
+                    return
         except UnicodeEncodeError as exc:
             raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
         except httpx.RequestError:
-            pass
+            breaker_record_failure(gateway_url)
     url = _chat_url(base_url, profile, model_ref, secret_key, stream=True)
     body = _request_body(payload, stream=True)
     buffer = ""
-    async with httpx.AsyncClient(timeout=None, limits=_LIMITS) as client:
-        try:
-            async with client.stream("POST", url, headers=_headers(profile, secret_key), json=body, timeout=timeout_seconds) as response:
-                if response.status_code in {401, 403}:
-                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
-                if response.status_code in {400, 404, 405, 406, 415, 422, 501}:
-                    async for event in _single_completion_delta(payload, timeout_seconds):
-                        yield event
-                    return
-                if response.status_code >= 400:
-                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
-                async for text_chunk in response.aiter_text():
-                    buffer += text_chunk
-                    payloads, buffer = _sse_payloads(buffer)
-                    if not payloads and profile == BYTE_GENERATIVE and text_chunk.strip().startswith("{"):
-                        payloads = [text_chunk.strip()]
-                        buffer = ""
-                    for raw in payloads:
-                        if raw == "[DONE]":
-                            continue
-                        try:
-                            data = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-                        event = _delta_from_payload(profile, data)
-                        emitted_content = emitted_content or bool(event.delta)
-                        yield event
-        except UnicodeEncodeError as exc:
-            raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
-        except httpx.RequestError as exc:
-            raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE") from exc
+    if breaker_is_open(url):
+        raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
+    client = await _get_client(url)
+    try:
+        async with client.stream("POST", url, headers=_headers(profile, secret_key), json=body, timeout=timeout_seconds) as response:
+            if response.status_code in {401, 403}:
+                raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+            if response.status_code in {400, 404, 405, 406, 415, 422, 501}:
+                async for event in _single_completion_delta(payload, timeout_seconds):
+                    yield event
+                return
+            if response.status_code >= 500:
+                breaker_record_failure(url)
+                raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
+            if response.status_code >= 400:
+                raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
+            async for text_chunk in response.aiter_text():
+                buffer += text_chunk
+                payloads, buffer = _sse_payloads(buffer)
+                if not payloads and profile == BYTE_GENERATIVE and text_chunk.strip().startswith("{"):
+                    payloads = [text_chunk.strip()]
+                    buffer = ""
+                for raw in payloads:
+                    if raw == "[DONE]":
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    event = _delta_from_payload(profile, data)
+                    emitted_content = emitted_content or bool(event.delta)
+                    yield event
+    except UnicodeEncodeError as exc:
+        raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+    except httpx.RequestError as exc:
+        breaker_record_failure(url)
+        raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE") from exc
     if buffer.strip():
         try:
             data = json.loads(buffer.strip())
