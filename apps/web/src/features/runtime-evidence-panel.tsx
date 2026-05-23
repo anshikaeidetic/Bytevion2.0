@@ -75,17 +75,22 @@ function EvidenceTile({
   );
 }
 
-function EvidenceGroup({ title, rows }: { title: string; rows: { label: string; value: string; detail?: string }[] }) {
+function EvidenceGroup({ title, description, rows }: { title: string; description?: string; rows: { label: string; value: string; detail?: string }[] }) {
   if (!rows.length) return null;
   return (
     <div className="min-w-0 border-t border-line/70 pt-3">
       <p className="eyebrow text-muted">{title}</p>
+      {description ? <p className="mt-0.5 text-xs font-normal text-muted">{description}</p> : null}
       <div className="mt-2 overflow-hidden border-y border-line/70">
         {rows.map((row) => (
-          <div key={`${title}-${row.label}`} className="grid min-w-0 gap-x-3 gap-y-1 border-b border-line/60 py-2 last:border-b-0 md:grid-cols-[minmax(7.5rem,0.55fr)_minmax(0,1.45fr)] md:items-start">
-            <span className="min-w-0 truncate eyebrow text-muted">{row.label}</span>
-            <span className="min-w-0 break-words text-sm leading-5 text-foreground md:text-right">{row.value}</span>
-            {row.detail ? <span className="min-w-0 break-words text-xs leading-5 text-muted md:col-start-2 md:text-right">{row.detail}</span> : null}
+          // Stack label-over-value on narrow containers so a 30px-wide value
+          // column can't trigger char-per-line wrapping. Once the row has at
+          // least ~24rem of room (sm+), lay the value out on the right with a
+          // shrink-to-fit label, no min-width on either side.
+          <div key={`${title}-${row.label}`} className="flex min-w-0 flex-col gap-1 border-b border-line/60 py-2 last:border-b-0 sm:flex-row sm:items-baseline sm:justify-between sm:gap-x-3">
+            <span className="min-w-0 shrink-0 whitespace-normal eyebrow text-muted">{row.label}</span>
+            <span className="min-w-0 whitespace-normal text-sm leading-5 text-foreground [overflow-wrap:anywhere] sm:text-right">{row.value}</span>
+            {row.detail ? <span className="min-w-0 whitespace-normal text-xs leading-5 text-muted [overflow-wrap:anywhere] sm:text-right">{row.detail}</span> : null}
           </div>
         ))}
       </div>
@@ -234,9 +239,21 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
         <EvidenceTile label="Tokens" value={`${compactNumber(tokensSaved)} avoided`} detail={`${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} tone={tokensSaved >= 0 ? "good" : "warn"} />
       </div>
       <div className="grid min-w-0 gap-3 xl:grid-cols-3">
-        <EvidenceGroup title="Work" rows={workRows} />
-        <EvidenceGroup title="Runtime" rows={runtimeRows} />
-        <EvidenceGroup title="Controls" rows={controlRows.length ? controlRows : [{ label: "State", value: "No active control changes" }]} />
+        <EvidenceGroup
+          title="Work"
+          description="Optimization strategy selected for this request"
+          rows={workRows}
+        />
+        <EvidenceGroup
+          title="Runtime"
+          description="Execution mode, SLO class, and single-model governor state"
+          rows={runtimeRows}
+        />
+        <EvidenceGroup
+          title="Controls"
+          description="Memory, tool-use, and guard configuration"
+          rows={controlRows.length ? controlRows : [{ label: "State", value: "No active control changes" }]}
+        />
       </div>
       {diagnostics ? <Diagnostics value={diagnostics} label="Decision trace" /> : null}
     </div>

@@ -109,6 +109,49 @@ function attachmentIcon(kind: string | undefined) {
   return <Paperclip size={12} weight="duotone" />;
 }
 
+function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; selected: JsonRecord; onJump: (id: string) => void }) {
+  const selectedId = readString(selected, "id");
+  const index = rows.findIndex((row) => row.id === selectedId);
+  const total = rows.length;
+  const position = index >= 0 ? index + 1 : 0;
+  const prevId = index > 0 ? rows[index - 1].id : null;
+  const nextId = index >= 0 && index < total - 1 ? rows[index + 1].id : null;
+  const requestId = selectedId || readString(selected, "request_id") || "—";
+  const createdAt = readString(selected, "created_at");
+  const stamp = createdAt ? dateTime(createdAt) : "";
+  const method = displayState(readString(selected, "method_family") || readString(selected, "triad_mode") || "");
+  return (
+    <div className="mb-4 grid gap-2 border-b border-line/70 pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          disabled={!prevId}
+          onClick={() => prevId && onJump(prevId)}
+          className="focus-ring inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-foreground transition duration-200 hover:bg-panel/70 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          ← Previous
+        </button>
+        <span className="text-sm text-muted">
+          {position > 0 ? <>Request <span className="font-medium text-foreground">{position}</span> of {total}</> : "No row context"}
+        </span>
+        <button
+          type="button"
+          disabled={!nextId}
+          onClick={() => nextId && onJump(nextId)}
+          className="focus-ring inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-foreground transition duration-200 hover:bg-panel/70 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Next →
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
+        <span className="font-mono text-xs text-accent">{requestId}</span>
+        {stamp ? <><span aria-hidden>·</span><span>{stamp}</span></> : null}
+        {method ? <><span aria-hidden>·</span><span>{method}</span></> : null}
+      </div>
+    </div>
+  );
+}
+
 function AttachmentChips({ items }: { items: AttachmentRecord[] }) {
   if (!items.length) return null;
   return (
@@ -2592,12 +2635,15 @@ export function RequestsView() {
         </Panel>
         <Panel className="xl:col-span-12" title="Selected request" eyebrow="trace">
           {selected ? (
-            <div className="grid gap-4 xl:grid-cols-[0.7fr_1.3fr]">
-              <EvidenceRail title="Request metrics" status={proofStatusLabel(selected)}>
-                <ByteProofPanel proof={selected} diagnostics={selected} />
-              </EvidenceRail>
-              <Diagnostics value={selected} label="Raw trace" />
-            </div>
+            <>
+              <TraceNav rows={rows} selected={selected} onJump={(id) => void detail(id)} />
+              <div className="grid gap-4 xl:grid-cols-[0.7fr_1.3fr]">
+                <EvidenceRail title="Request metrics" status={proofStatusLabel(selected)}>
+                  <ByteProofPanel proof={selected} diagnostics={selected} />
+                </EvidenceRail>
+                <Diagnostics value={selected} label="Raw trace" />
+              </div>
+            </>
           ) : (
             <EmptyState title="Select a request" body="Open a request to inspect evidence, verification state, and diagnostics." />
           )}
