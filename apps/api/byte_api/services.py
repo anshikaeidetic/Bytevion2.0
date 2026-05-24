@@ -1107,8 +1107,9 @@ async def ensure_default_engine_profile(session: AsyncSession, org_id: int | Non
         return None
     if get_settings().engine_backend != PROVIDER_FALLBACK_BACKEND and not defaults["model_ref"]:
         return None
-    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
-    if org_id is not None:
+    first_org = await ensure_org(session)
+    selected_org_id = int(org_id) if org_id is not None else first_org.id
+    if selected_org_id != first_org.id:
         defaults = {**defaults, "slug": org_fallback_slug(selected_org_id, defaults["slug"]), "alias": org_fallback_slug(selected_org_id, defaults["alias"])}
     result = await session.execute(select(ByteEngineProfile).where(ByteEngineProfile.org_id == selected_org_id, ByteEngineProfile.slug == defaults["slug"]))
     profile = result.scalar_one_or_none()
