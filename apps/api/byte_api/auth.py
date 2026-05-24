@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
@@ -19,6 +20,9 @@ from .crypto import (
 from .db import get_session
 from .models import ByteRefreshToken, ByteUser, Organization
 
+DEV_ORG_ID = 1
+DEV_USER_ID = "byte-dev"
+
 
 @dataclass(frozen=True)
 class CurrentUser:
@@ -26,6 +30,9 @@ class CurrentUser:
     org_id: int
     email: str
     role: str
+
+
+_DEV_USER = CurrentUser(id=DEV_USER_ID, org_id=DEV_ORG_ID, email="dev@byte.local", role="owner")
 
 
 def org_slug(value: str) -> str:
@@ -88,16 +95,21 @@ def clear_refresh_cookie(response: Response) -> None:
 
 
 async def signup_user(session: AsyncSession, *, email: str, password: str, org_name: str) -> tuple[ByteUser, Organization]:
-    existing = await session.execute(select(ByteUser).where(ByteUser.email == email.lower()))
+    normalized_email = email.lower()
+    existing = await session.execute(select(ByteUser).where(ByteUser.email == normalized_email))
     if existing.scalar_one_or_none():
         raise ValueError("BYTE_USER_EXISTS")
     org = Organization(name=org_name.strip() or "Byte Workspace", slug=org_slug(org_name or email.split("@")[0]))
     session.add(org)
-    await session.commit()
-    await session.refresh(org)
-    user = ByteUser(id=str(uuid4()), org_id=org.id, email=email.lower(), password_hash=hash_password(password), role="owner")
+    await session.flush()
+    user = ByteUser(id=str(uuid4()), org_id=org.id, email=normalized_email, password_hash=hash_password(password), role="owner")
     session.add(user)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise ValueError("BYTE_USER_EXISTS") from exc
+    await session.refresh(org)
     await session.refresh(user)
     return user, org
 
@@ -177,13 +189,13 @@ async def optional_user(
 async def require_user_or_dev(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
-) -> CurrentUser | None:
+) -> CurrentUser:
     current = await current_user_from_authorization(authorization, session)
     if current is not None:
         return current
     if get_settings().require_auth:
         raise HTTPException(status_code=401, detail="BYTE_AUTH_REQUIRED")
-    return None
+    return _DEV_USER
 
 
 async def cookie_refresh_token(byte_refresh: str | None = Cookie(default=None)) -> str | None:
