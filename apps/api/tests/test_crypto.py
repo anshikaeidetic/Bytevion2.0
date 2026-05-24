@@ -59,20 +59,20 @@ def test_password_needs_rehash_flags_legacy_and_keeps_current() -> None:
 
 
 def test_access_token_round_trip_and_rejects_garbage() -> None:
-    token = create_access_token({"sub": "user-1", "org_id": 7, "role": "owner"}, 60)
-    claims = decode_access_token(token)
+    encoded = create_access_token({"sub": "user-1", "org_id": 7, "role": "owner"}, 60)
+    claims = decode_access_token(encoded)
     assert claims is not None
     assert claims["sub"] == "user-1"
     assert claims["org_id"] == 7
     assert claims["role"] == "owner"
     assert isinstance(claims["exp"], int)
     assert decode_access_token("not.a.jwt") is None
-    assert decode_access_token(token + "tampered") is None
+    assert decode_access_token(encoded + "tampered") is None
 
 
 def test_access_token_rejects_expired() -> None:
-    token = create_access_token({"sub": "user-1"}, -10)
-    assert decode_access_token(token) is None
+    expired = create_access_token({"sub": "user-1"}, -10)
+    assert decode_access_token(expired) is None
 
 
 def test_encrypt_round_trip_and_tampered_ciphertext() -> None:
