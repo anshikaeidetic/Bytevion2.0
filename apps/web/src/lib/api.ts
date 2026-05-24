@@ -28,10 +28,11 @@ import type {
 const CLIENT_BASE =
   typeof window !== "undefined"
     ? process.env.NEXT_PUBLIC_BYTE_API_URL || window.location.origin
-    : process.env.BYTE_INTERNAL_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "http://127.0.0.1:8011";
+    : process.env.BYTE_INTERNAL_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "http://127.0.0.1:8010";
 
 export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;
+export const WS_SUBPROTOCOL = "byte-bearer";
 
 type Method = "GET" | "POST" | "PATCH" | "DELETE";
 
@@ -217,17 +218,38 @@ function normalizeOptimizations(payload: unknown): OptimizationsResponse {
   return record as unknown as OptimizationsResponse;
 }
 
+let _accessToken: string | null = null;
+const _tokenListeners = new Set<(token: string | null) => void>();
+
+function notifyTokenListeners(): void {
+  for (const listener of _tokenListeners) {
+    try {
+      listener(_accessToken);
+    } catch {
+      // listener errors must not break callers
+    }
+  }
+}
+
 export function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return window.localStorage.getItem("byte_token");
+  return _accessToken;
 }
 
 export function setToken(token: string): void {
-  if (typeof window !== "undefined") window.localStorage.setItem("byte_token", token);
+  _accessToken = token;
+  notifyTokenListeners();
 }
 
 export function clearToken(): void {
-  if (typeof window !== "undefined") window.localStorage.removeItem("byte_token");
+  _accessToken = null;
+  notifyTokenListeners();
+}
+
+export function subscribeToken(listener: (token: string | null) => void): () => void {
+  _tokenListeners.add(listener);
+  return () => {
+    _tokenListeners.delete(listener);
+  };
 }
 
 async function request<T>(path: string, init: { method?: Method; body?: unknown; token?: string | null } = {}): Promise<T> {
@@ -375,10 +397,9 @@ export class ByteSocket {
     if (typeof window === "undefined") return;
     const token = getToken();
     const wsBase = API_PREFIX.replace(/^http/, "ws");
-    const url = new URL(`${wsBase}/ws/live`);
-    if (token) url.searchParams.set("token", token);
+    const url = `${wsBase}/ws/live`;
     this.closed = false;
-    this.ws = new WebSocket(url);
+    this.ws = token ? new WebSocket(url, [WS_SUBPROTOCOL, token]) : new WebSocket(url);
     this.ws.onopen = () => {
       this.attempts = 0;
       this.onState?.(true);

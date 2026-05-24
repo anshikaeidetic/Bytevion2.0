@@ -3583,8 +3583,14 @@ def register_product_routes(app: FastAPI) -> None:
         return {"status": "ok"}
 
     @app.websocket("/api/v1/ws/live")
-    async def websocket_live(socket: WebSocket, token: str | None = None) -> None:
-        await socket.accept()
+    async def websocket_live(socket: WebSocket) -> None:
+        subprotocols = list(socket.scope.get("subprotocols") or [])
+        token: str | None = None
+        accept_subprotocol: str | None = None
+        if len(subprotocols) >= 2 and subprotocols[0] == "byte-bearer":
+            token = subprotocols[1]
+            accept_subprotocol = "byte-bearer"
+        await socket.accept(subprotocol=accept_subprotocol)
         alive = True
 
         async def read_loop() -> None:

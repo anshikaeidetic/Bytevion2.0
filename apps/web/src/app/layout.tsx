@@ -2,8 +2,13 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 
+const PUBLIC_ORIGIN =
+  process.env.NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN ||
+  process.env.NEXT_PUBLIC_BYTE_API_URL ||
+  "http://localhost:3000";
+
 export const metadata: Metadata = {
-  metadataBase: new URL("https://bytevion.local"),
+  metadataBase: new URL(PUBLIC_ORIGIN),
   title: {
     default: ">b_",
     template: "%s | >b_",

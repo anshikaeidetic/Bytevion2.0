@@ -65,16 +65,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const signInPath = `/login?next=${encodeURIComponent(nextPath)}`;
 
     const syncSession = async () => {
-      const token = getToken();
-      if (!token) {
-        clearToken();
-        if (!cancelled) {
-          setUser(null);
-          setOrg(null);
-          setAuthState("unauthenticated");
-          router.replace(signInPath);
+      if (!getToken()) {
+        try {
+          const refreshed = await ByteAPI.auth.refresh();
+          setToken(refreshed.access_token);
+        } catch {
+          clearToken();
+          if (!cancelled) {
+            setUser(null);
+            setOrg(null);
+            setAuthState("unauthenticated");
+            router.replace(signInPath);
+          }
+          return false;
         }
-        return false;
       }
       try {
         const me = await ByteAPI.auth.me();
