@@ -79,8 +79,10 @@ def test_encrypt_round_trip_and_tampered_ciphertext() -> None:
     cipher = encrypt_text("private-byte-secret")
     assert cipher != "private-byte-secret"
     assert decrypt_text(cipher) == "private-byte-secret"
+    # truncating breaks the fernet hmac irrespective of base64 leniency
+    truncated = cipher[:-12]
     try:
-        decrypt_text(cipher + "garbage")
+        decrypt_text(truncated)
     except ValueError as exc:
         assert str(exc) == "BYTE_DECRYPTION_FAILED"
     else:
