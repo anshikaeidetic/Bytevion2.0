@@ -308,7 +308,7 @@ Resources:
       TargetType: ip
       Protocol: HTTP
       Port: 3000
-      HealthCheckPath: /
+      HealthCheckPath: /healthz
       HealthCheckProtocol: HTTP
       Matcher:
         HttpCode: 200-399
