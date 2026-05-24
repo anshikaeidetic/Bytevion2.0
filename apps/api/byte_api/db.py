@@ -23,8 +23,8 @@ async def init_db() -> None:
 
     _ = models
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
         if conn.dialect.name == "sqlite":
+            await conn.run_sync(Base.metadata.create_all)
             endpoint_indexes = await conn.execute(text("PRAGMA index_list(byte_endpoints)"))
             endpoint_index_rows = endpoint_indexes.fetchall()
             label_index = next((row for row in endpoint_index_rows if row[1] == "ix_byte_endpoints_label"), None)

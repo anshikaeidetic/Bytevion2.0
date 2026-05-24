@@ -1008,7 +1008,9 @@ async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:
     org = await ensure_org(session)
     endpoint_label = "Byte Engine Native"
     secret_key = get_settings().engine_api_key
-    result = await session.execute(select(ByteEndpoint).where(ByteEndpoint.label == endpoint_label))
+    result = await session.execute(
+        select(ByteEndpoint).where(ByteEndpoint.org_id == org.id, ByteEndpoint.label == endpoint_label)
+    )
     endpoint = result.scalar_one_or_none()
     if not endpoint:
         endpoint = ByteEndpoint(
@@ -1032,7 +1034,9 @@ async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:
         await session.commit()
         await session.refresh(endpoint)
 
-    alias_result = await session.execute(select(ByteAlias).where(ByteAlias.alias == alias_name))
+    alias_result = await session.execute(
+        select(ByteAlias).where(ByteAlias.org_id == org.id, ByteAlias.alias == alias_name)
+    )
     alias = alias_result.scalar_one_or_none()
     if alias:
         alias.endpoint_id = endpoint.id
@@ -1118,7 +1122,9 @@ async def _sync_engine_endpoint(session: AsyncSession, profile: ByteEngineProfil
     org_id = int(profile.org_id)
     endpoint_label = f"Byte Provider Fallback {profile.slug}"
     endpoint_url = _provider_base_url(profile.provider_base_url, profile.adapter_profile)
-    endpoint_result = await session.execute(select(ByteEndpoint).where(ByteEndpoint.label == endpoint_label))
+    endpoint_result = await session.execute(
+        select(ByteEndpoint).where(ByteEndpoint.org_id == org_id, ByteEndpoint.label == endpoint_label)
+    )
     endpoint = endpoint_result.scalar_one_or_none()
     if not endpoint:
         endpoint = ByteEndpoint(
@@ -1141,7 +1147,9 @@ async def _sync_engine_endpoint(session: AsyncSession, profile: ByteEngineProfil
         await session.commit()
         await session.refresh(endpoint)
     profile.endpoint_id = endpoint.id
-    alias_result = await session.execute(select(ByteAlias).where(ByteAlias.alias == profile.auto_alias))
+    alias_result = await session.execute(
+        select(ByteAlias).where(ByteAlias.org_id == org_id, ByteAlias.alias == profile.auto_alias)
+    )
     alias = alias_result.scalar_one_or_none()
     if alias:
         alias.endpoint_id = endpoint.id
@@ -3131,7 +3139,9 @@ async def create_alias(session: AsyncSession, endpoint_id: int, alias: str, mode
     endpoint = (await session.execute(endpoint_query)).scalar_one_or_none()
     if endpoint is None:
         raise ValueError("BYTE_ENDPOINT_NOT_FOUND")
-    existing_alias = await session.execute(select(ByteAlias).where(ByteAlias.alias == alias))
+    existing_alias = await session.execute(
+        select(ByteAlias).where(ByteAlias.org_id == selected_org_id, ByteAlias.alias == alias)
+    )
     if existing_alias.scalar_one_or_none() is not None:
         raise ValueError("BYTE_ALIAS_EXISTS")
     item = ByteAlias(
@@ -3184,14 +3194,16 @@ async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClie
     await session.commit()
     return item
 
-async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int | None = None) -> tuple[ByteAlias, ByteEndpoint]:
+async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int) -> tuple[ByteAlias, ByteEndpoint]:
     query = (
         select(ByteAlias, ByteEndpoint)
         .join(ByteEndpoint, ByteAlias.endpoint_id == ByteEndpoint.id)
-        .where(ByteAlias.alias == alias_name, ByteAlias.enabled.is_(True))
+        .where(
+            ByteAlias.org_id == org_id,
+            ByteAlias.alias == alias_name,
+            ByteAlias.enabled.is_(True),
+        )
     )
-    if org_id is not None:
-        query = query.where(ByteAlias.org_id == org_id)
     result = await session.execute(query)
     row = result.first()
     if not row:
@@ -3232,9 +3244,9 @@ async def create_router_profile(
 ) -> ByteRouterProfile:
     if router_kind not in ROUTER_KIND_LABELS:
         raise ValueError("BYTE_ROUTER_KIND_INVALID")
-    await resolve_alias(session, efficient_alias)
-    await resolve_alias(session, strong_alias)
     org = await ensure_org(session)
+    await resolve_alias(session, efficient_alias, org_id=org.id)
+    await resolve_alias(session, strong_alias, org_id=org.id)
     item = ByteRouterProfile(
         org_id=org.id,
         slug=slug,

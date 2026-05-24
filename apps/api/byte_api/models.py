@@ -134,11 +134,12 @@ class ByteEndpoint(Base):
 
 class ByteAlias(Base):
     __tablename__ = "byte_aliases"
+    __table_args__ = (UniqueConstraint("org_id", "alias", name="uq_byte_aliases_org_alias"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
     endpoint_id: Mapped[int] = mapped_column(ForeignKey("byte_endpoints.id"), index=True)
-    alias: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    alias: Mapped[str] = mapped_column(String(120), index=True)
     model_cipher: Mapped[str] = mapped_column(Text)
     input_price_per_million: Mapped[float] = mapped_column(Float, default=0.0)
     output_price_per_million: Mapped[float] = mapped_column(Float, default=0.0)
