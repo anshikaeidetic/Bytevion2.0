@@ -115,6 +115,7 @@ from .services import (
     configure_managed_sandbox_url,
     create_engine_profile,
     create_model_connection,
+    delete_model_connection,
     ensure_optimization_settings,
     execute_chat,
     execute_chat_stream_events,
@@ -2826,6 +2827,14 @@ def register_product_routes(app: FastAPI) -> None:
             "connection": _connection_out(connection, sum(1 for item in models if item.connection_id == connection_id)),
             "models": [_provider_model_out(item, roles.get(item.id, ""), bool(pair_status.get("ready"))) for item in models if item.connection_id == connection_id],
         }
+
+    @app.delete("/api/v1/model-connections/{connection_id}")
+    async def remove_model_connection(connection_id: int, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        try:
+            deleted = await delete_model_connection(session, current.org_id, connection_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_MODEL_CONNECTION_NOT_FOUND")
+        return {"status": "ok", "id": connection_id, "deleted": deleted}
 
     @app.get("/api/v1/models")
     async def get_models(

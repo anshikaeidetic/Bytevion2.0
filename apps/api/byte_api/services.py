@@ -2484,6 +2484,83 @@ async def get_model_connection(session: AsyncSession, org_id: int, connection_id
         raise LookupError("BYTE_MODEL_CONNECTION_NOT_FOUND")
     return item
 
+
+async def delete_model_connection(session: AsyncSession, org_id: int, connection_id: int) -> dict[str, int]:
+    """Remove a saved native LLM key and every artifact derived from it.
+
+    Cascade: provider model rows (the imported model list), pricing snapshots,
+    the aliases bound to this connection's exclusive endpoint, the endpoint
+    itself, and finally the connection record. The endpoint is created per
+    connection in `create_model_connection`, so removing it alongside the
+    connection is safe; we additionally guard with `org_id` on every delete to
+    keep tenants isolated.
+    """
+    connection = await get_model_connection(session, org_id, connection_id)
+    endpoint_id = int(connection.endpoint_id) if connection.endpoint_id else 0
+
+    model_rows = await session.execute(
+        select(ByteProviderModel).where(
+            ByteProviderModel.org_id == org_id,
+            ByteProviderModel.connection_id == connection.id,
+        )
+    )
+    provider_models = list(model_rows.scalars())
+    alias_ids = {int(item.alias_id) for item in provider_models if item.alias_id}
+
+    models_deleted = 0
+    if provider_models:
+        delete_models = await session.execute(
+            delete(ByteProviderModel).where(
+                ByteProviderModel.org_id == org_id,
+                ByteProviderModel.connection_id == connection.id,
+            )
+        )
+        models_deleted = int(delete_models.rowcount or 0)
+
+    snapshots_deleted_result = await session.execute(
+        delete(BytePricingSnapshot).where(
+            BytePricingSnapshot.org_id == org_id,
+            BytePricingSnapshot.connection_id == connection.id,
+        )
+    )
+    snapshots_deleted = int(snapshots_deleted_result.rowcount or 0)
+
+    aliases_deleted = 0
+    if endpoint_id:
+        endpoint_alias_rows = await session.execute(
+            select(ByteAlias.id).where(
+                ByteAlias.org_id == org_id,
+                ByteAlias.endpoint_id == endpoint_id,
+            )
+        )
+        alias_ids.update(int(value) for value in endpoint_alias_rows.scalars())
+    if alias_ids:
+        delete_aliases = await session.execute(
+            delete(ByteAlias).where(
+                ByteAlias.org_id == org_id,
+                ByteAlias.id.in_(alias_ids),
+            )
+        )
+        aliases_deleted = int(delete_aliases.rowcount or 0)
+
+    endpoint_deleted = 0
+    if endpoint_id:
+        endpoint = await session.get(ByteEndpoint, endpoint_id)
+        if endpoint is not None and endpoint.org_id == org_id:
+            await session.delete(endpoint)
+            endpoint_deleted = 1
+
+    await session.delete(connection)
+    await session.commit()
+
+    return {
+        "models": models_deleted,
+        "aliases": aliases_deleted,
+        "snapshots": snapshots_deleted,
+        "endpoints": endpoint_deleted,
+    }
+
+
 async def _provider_model_for_alias(session: AsyncSession, alias: ByteAlias) -> ByteProviderModel | None:
     result = await session.execute(select(ByteProviderModel).where(ByteProviderModel.alias_id == alias.id, ByteProviderModel.org_id == alias.org_id))
     return result.scalar_one_or_none()

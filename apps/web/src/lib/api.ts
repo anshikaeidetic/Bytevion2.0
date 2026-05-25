@@ -457,6 +457,7 @@ export const ByteAPI = {
     list: async () => unwrapArray<ModelConnection>(await request<JsonRecord>("/model-connections"), "connections"),
     create: (body: JsonRecord) => request<ModelConnection>("/model-connections", { method: "POST", body }),
     fetchModels: (id: string) => request<{ fetched: number }>(`/model-connections/${id}/fetch-models`, { method: "POST" }),
+    remove: (id: string) => request<JsonRecord>(`/model-connections/${id}`, { method: "DELETE" }),
   },
   models: {
     list: async (enabled?: boolean) => unwrapArray<ProviderModel>(await request<JsonRecord>(`/models${enabled === undefined ? "" : `?enabled=${enabled}`}`), "models"),

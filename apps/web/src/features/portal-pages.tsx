@@ -905,6 +905,22 @@ export function SetupView() {
     }
   };
 
+  const removeConnection = async (id: string, label: string) => {
+    if (!window.confirm(`Delete the saved key for "${label}"? This also removes every model imported from this provider.`)) return;
+    setBusy(`delete:${id}`);
+    setError(null);
+    setSuccess(null);
+    try {
+      await ByteAPI.modelConnections.remove(id);
+      await reload();
+      setSuccess("Connection deleted. Imported models for this provider were removed.");
+    } catch (err) {
+      setError(friendlyByteError(asText(err)));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const createEndpoint = async (event: FormEvent) => {
     event.preventDefault();
     setBusy("endpoint");
@@ -1013,9 +1029,14 @@ export function SetupView() {
                 key: "action",
                 header: "Action",
                 render: (row) => (
-                  <Button variant="outline" busy={busy === row.id} onClick={() => void fetchModels(row.id)}>
-                    Fetch models
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button variant="outline" busy={busy === row.id} onClick={() => void fetchModels(row.id)}>
+                      Fetch models
+                    </Button>
+                    <Button variant="danger" busy={busy === `delete:${row.id}`} onClick={() => void removeConnection(row.id, row.label)}>
+                      Delete
+                    </Button>
+                  </div>
                 ),
               },
             ]}

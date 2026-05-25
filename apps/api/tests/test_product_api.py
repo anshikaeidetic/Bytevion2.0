@@ -1467,6 +1467,80 @@ def test_model_connection_keeps_connection_when_auto_fetch_fails() -> None:
         assert listed.json()["connections"][0]["id"] == body["id"]
 
 
+def test_delete_model_connection_cascades_imported_models(monkeypatch: Any) -> None:
+    with _ModelServer() as base_url:
+        monkeypatch.setenv("BYTE_MODEL_GATEWAY_COMPATIBLE_URL", base_url)
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, _ = _signup(client)
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"api_key": _fake_compatible_key("delete-cascade"), "gateway_mode": "byte_compatible"},
+                )
+                assert created.status_code == 200
+                connection_id = created.json()["id"]
+                endpoint_id = asyncio.run(_stored_connection(connection_id)).endpoint_id
+
+                models_before = client.get("/api/v1/models", headers=headers).json()["models"]
+                assert len(models_before) == 2
+
+                removed = client.delete(f"/api/v1/model-connections/{connection_id}", headers=headers)
+                assert removed.status_code == 200
+                body = removed.json()
+                assert body["status"] == "ok"
+                assert body["id"] == connection_id
+                assert body["deleted"]["models"] == 2
+                assert body["deleted"]["aliases"] == 2
+                assert body["deleted"]["snapshots"] >= 1
+                assert body["deleted"]["endpoints"] == 1
+
+                connections_after = client.get("/api/v1/model-connections", headers=headers).json()["connections"]
+                assert connections_after == []
+                models_after = client.get("/api/v1/models", headers=headers).json()["models"]
+                assert models_after == []
+
+                async def _verify_db_empty() -> None:
+                    async with SessionLocal() as session:
+                        assert await session.get(ByteModelConnection, connection_id) is None
+                        assert endpoint_id is None or await session.get(ByteEndpoint, int(endpoint_id)) is None
+
+                asyncio.run(_verify_db_empty())
+
+                missing = client.delete(f"/api/v1/model-connections/{connection_id}", headers=headers)
+                assert missing.status_code == 404
+                assert missing.json()["detail"] == "BYTE_MODEL_CONNECTION_NOT_FOUND"
+        finally:
+            get_settings.cache_clear()
+
+
+def test_delete_model_connection_is_tenant_scoped(monkeypatch: Any) -> None:
+    with _ModelServer() as base_url:
+        monkeypatch.setenv("BYTE_MODEL_GATEWAY_COMPATIBLE_URL", base_url)
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                owner_headers, _ = _signup(client)
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=owner_headers,
+                    json={"api_key": _fake_compatible_key("tenant-scope"), "gateway_mode": "byte_compatible"},
+                )
+                assert created.status_code == 200
+                connection_id = created.json()["id"]
+
+                intruder_headers, _ = _signup(client)
+                blocked = client.delete(f"/api/v1/model-connections/{connection_id}", headers=intruder_headers)
+                assert blocked.status_code == 404
+                assert blocked.json()["detail"] == "BYTE_MODEL_CONNECTION_NOT_FOUND"
+
+                listed = client.get("/api/v1/model-connections", headers=owner_headers).json()["connections"]
+                assert listed and listed[0]["id"] == connection_id
+        finally:
+            get_settings.cache_clear()
+
+
 def test_model_gateway_proxy_uses_byte_sidecar(monkeypatch: Any) -> None:
     with _GatewayProxyServer() as gateway_url:
         monkeypatch.setenv("BYTE_GATEWAY_URL", gateway_url)
