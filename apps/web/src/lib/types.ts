@@ -322,3 +322,73 @@ export interface LiveStats {
   tokens_per_sec: number;
   active_requests: number;
 }
+
+export interface MediaBaselineDelta {
+  provider: string;
+  alias: string;
+  cost_usd: number | null;
+  latency_ms: number | null;
+  signed_cost_delta: number | null;
+  signed_latency_delta: number | null;
+  accuracy_score: number | null;
+}
+
+export interface MediaProbeRecord {
+  id: string;
+  request_id: number | null;
+  modality: string;
+  qclass: string;
+  provider_chosen: string;
+  byte_cost_usd: number;
+  byte_latency_ms: number;
+  single_model: MediaBaselineDelta;
+  multi_model: MediaBaselineDelta;
+  dominance_status: "win" | "partial_win" | "tie" | "loss" | "neutral";
+  accuracy_method: string;
+  judge_model: string;
+  created_at?: string | null;
+}
+
+export interface MediaProbeSummaryRow {
+  id: string;
+  modality: string;
+  qclass: string;
+  provider_chosen: string;
+  dominance_status: "win" | "partial_win" | "tie" | "loss" | "neutral";
+  single_model_signed_cost_delta: number | null;
+  single_model_signed_latency_delta: number | null;
+  multi_model_signed_cost_delta: number | null;
+  multi_model_signed_latency_delta: number | null;
+  created_at?: string | null;
+}
+
+export interface MediaDominanceSummary {
+  total_probes: number;
+  single_model_win_rate: number | null;
+  multi_model_win_rate: number | null;
+  both_sides_win_rate: number | null;
+  recent: MediaProbeSummaryRow[];
+}
+
+export interface MediaPresetDescriptor {
+  slug: string;
+  label: string;
+  blurb: string;
+}
+
+export interface MediaOptimizationsResponse {
+  voice_silence_gate_enabled: boolean;
+  voice_segment_reuse_enabled: boolean;
+  voice_embed_rag_enabled: boolean;
+  voice_rescore_enabled: boolean;
+  voice_confidence_gate_enabled: boolean;
+  video_scene_segmenter_enabled: boolean;
+  video_chapter_index_enabled: boolean;
+  video_keyframe_gate_enabled: boolean;
+  video_transcript_router_enabled: boolean;
+  video_token_compactor_enabled: boolean;
+  av_provider_arbitrage_enabled: boolean;
+  av_dominance_probe_enabled: boolean;
+  media_pipeline_override: "unset" | "on" | "off";
+  presets: MediaPresetDescriptor[];
+}

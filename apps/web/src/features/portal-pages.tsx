@@ -30,6 +30,8 @@ import type {
   DashboardSummary,
   HealthResponse,
   JsonRecord,
+  MediaDominanceSummary,
+  MediaProbeSummaryRow,
   MetricsSummary,
   ModelConnection,
   OptimizationsResponse,
@@ -731,8 +733,78 @@ export function DashboardView() {
             <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
           </div>
         </Panel>
+
+        <MediaDominancePanel />
       </SectionGrid>
     </div>
+  );
+}
+
+function _formatSignedUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  const formatted = currency(Math.abs(value));
+  if (value > 0) return `+${formatted}`;
+  if (value < 0) return `-${formatted}`;
+  return formatted;
+}
+
+function _winRatePill(rate: number | null): string {
+  if (rate === null) return "no data";
+  return `${(rate * 100).toFixed(0)}%`;
+}
+
+function MediaDominancePanel() {
+  const [summary, setSummary] = useState<MediaDominanceSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const result = await ByteAPI.media.dominanceSummary();
+        if (!cancelled) {
+          setSummary(result as unknown as MediaDominanceSummary);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) setError(asText(err));
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const columns: TraceColumn<MediaProbeSummaryRow>[] = [
+    { key: "modality", header: "Modality", render: (row) => <span className="text-foreground">{row.modality || "—"}</span> },
+    { key: "qclass", header: "Question", render: (row) => <span className="text-xs text-muted">{row.qclass || "—"}</span> },
+    { key: "provider", header: "Provider", render: (row) => <span className="font-mono text-xs">{row.provider_chosen || "—"}</span> },
+    { key: "single", header: "Single-model Δ$", render: (row) => <span className="font-mono text-xs">{_formatSignedUsd(row.single_model_signed_cost_delta)}</span>, align: "right" },
+    { key: "multi", header: "Multi-model Δ$", render: (row) => <span className="font-mono text-xs">{_formatSignedUsd(row.multi_model_signed_cost_delta)}</span>, align: "right" },
+    { key: "status", header: "Outcome", render: (row) => <StatusPill status={row.dominance_status} /> },
+  ];
+
+  return (
+    <Panel className="xl:col-span-12" title="Media dominance" eyebrow="Byte vs direct provider — both sides">
+      <InlineError message={error} />
+      {summary && summary.total_probes === 0 ? (
+        <EmptyState title="No media probes yet" body="Once the media pipeline runs sampled shadow comparisons, paired single-model and multi-model deltas will appear here." />
+      ) : (
+        <div className="grid gap-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <SignalRow label="Single-model win rate" value={_winRatePill(summary?.single_model_win_rate ?? null)} detail="Same model on both sides — Byte's pre/post-processing is the only difference." />
+            <SignalRow label="Multi-model win rate" value={_winRatePill(summary?.multi_model_win_rate ?? null)} detail="Byte's cascade vs the user's one-model default." />
+            <SignalRow label="Both-sides win rate" value={_winRatePill(summary?.both_sides_win_rate ?? null)} detail="Headline. Requires both baselines to lose." />
+          </div>
+          <TraceTable
+            rows={summary?.recent ?? []}
+            columns={columns}
+            empty="No probes captured yet. Run an audio or video request with media optimizations enabled."
+          />
+        </div>
+      )}
+    </Panel>
   );
 }
 

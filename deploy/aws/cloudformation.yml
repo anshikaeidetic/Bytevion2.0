@@ -263,6 +263,52 @@ Resources:
               Value: "1"
             - Name: BYTE_ENGINE_BACKEND
               Value: byte_provider
+            - Name: BYTE_MEDIA_PIPELINE_ENABLED
+              Value: "0"
+            - Name: BYTE_AV_PROBE_RATE
+              Value: "0.02"
+            - Name: BYTE_AV_PROBE_MAX_CONCURRENCY
+              Value: "1"
+            - Name: BYTE_AV_PROVIDER_ARBITRAGE_ENABLED
+              Value: "1"
+            - Name: BYTE_AV_FRAME_REL_FLOOR
+              Value: "0.78"
+            - Name: BYTE_AV_ACCURACY_FLOOR
+              Value: "-0.05"
+            - Name: BYTE_AV_REQUIRE_BOTH_WINS
+              Value: "1"
+            - Name: BYTE_AV_JUDGE_ALIAS
+              Value: byte_judge_cheap
+            - Name: BYTE_MEDIA_CACHE_TTL_SECONDS
+              Value: "2592000"
+            - Name: BYTE_MEDIA_FINGERPRINT_ALGO
+              Value: blake3
+            - Name: BYTE_VOICE_SILENCE_DBFS
+              Value: "-38"
+            - Name: BYTE_VOICE_SILENCE_MIN_GAP_MS
+              Value: "350"
+            - Name: BYTE_VOICE_SEGMENT_SECONDS
+              Value: "30"
+            - Name: BYTE_VOICE_CONF_TAU_1
+              Value: "0.78"
+            - Name: BYTE_VOICE_CONF_TAU_2
+              Value: "0.72"
+            - Name: BYTE_VOICE_LONG_FORM_SECONDS
+              Value: "180"
+            - Name: BYTE_VIDEO_KEYFRAME_INTERVAL
+              Value: "2.0"
+            - Name: BYTE_VIDEO_KEYFRAMES_PER_SCENE_MAX
+              Value: "4"
+            - Name: BYTE_VIDEO_CHAPTER_MIN_SECONDS
+              Value: "20"
+            - Name: BYTE_VIDEO_TOKEN_COMPACTOR_TARGET
+              Value: "4096"
+            - Name: BYTE_VIDEO_PROVIDER_PRIORITY
+              Value: byte_generative,byte_compatible,byte_messages,byte_reasoning
+            - Name: BYTE_VIDEO_MAX_FRAMES_PER_REQUEST
+              Value: "6"
+            - Name: BYTE_VIDEO_GOP_CLIP_MAX_SECONDS
+              Value: "30"
           Secrets:
             - Name: BYTE_SECRET
               ValueFrom: !Sub "${RuntimeSecret}:BYTE_SECRET::"

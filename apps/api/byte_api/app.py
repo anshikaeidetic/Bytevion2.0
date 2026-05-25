@@ -22,6 +22,7 @@ from .attachments import register_attachment_routes
 from .auth import CurrentUser, optional_user, require_user_or_dev
 from .config import get_settings
 from .db import SessionLocal, get_session, init_db
+from .media_routes import register_media_routes
 from .models import (
     ByteAlias,
     ByteCalibrationRun,
@@ -1147,6 +1148,7 @@ def create_app() -> FastAPI:
 
     register_product_routes(app)
     register_attachment_routes(app)
+    register_media_routes(app)
     return app
 
 

@@ -8,21 +8,22 @@
     "maintenance_marker_count": 0
   },
   "oversized_files": {
-    "apps/api/byte_api/app.py": 1153,
-    "apps/api/byte_api/models.py": 1098,
+    "apps/api/byte_api/app.py": 1155,
+    "apps/api/byte_api/models.py": 1179,
     "apps/api/byte_api/native_adapters.py": 983,
     "apps/api/byte_api/product.py": 3655,
     "apps/api/byte_api/services.py": 9551,
     "apps/api/byte_api/single_model_governor.py": 896,
     "apps/web/src/components/ui/primitives.tsx": 910,
-    "apps/web/src/features/portal-pages.tsx": 3018,
+    "apps/web/src/features/portal-pages.tsx": 3090,
     "engines/byte-gateway/main.go": 559
   },
   "python_complexity": {
-    "apps/api/byte_api/app.py:create_app:546": 120,
-    "apps/api/byte_api/app.py:list_requests:1089": 24,
+    "apps/api/byte_api/app.py:create_app:547": 120,
+    "apps/api/byte_api/app.py:list_requests:1090": 24,
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:136": 62,
     "apps/api/byte_api/byte_cascade.py:score_response_confidence:57": 22,
+    "apps/api/byte_api/config.py:__init__:9": 21,
     "apps/api/byte_api/native_adapters.py:_gateway_complete:830": 21,
     "apps/api/byte_api/native_adapters.py:stream:880": 57,
     "apps/api/byte_api/product.py:_direct_chat_stream_to_queue:1978": 22,

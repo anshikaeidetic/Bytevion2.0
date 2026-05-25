@@ -584,4 +584,11 @@ export const ByteAPI = {
     detail: (id: string) => request<JsonRecord>(`/requests/${id}`),
     decisionTrace: (id: string) => request<JsonRecord>(`/requests/${id}/decision-trace`),
   },
+  media: {
+    optimizations: () => request<JsonRecord>("/media/optimizations"),
+    updateOptimizations: (body: JsonRecord) => request<JsonRecord>("/media/optimizations", { method: "PATCH", body }),
+    dominanceSummary: () => request<JsonRecord>("/media/dominance/summary"),
+    dominanceForRequest: (requestId: string | number) => request<JsonRecord>(`/media/dominance/${requestId}`),
+    probe: (body: JsonRecord) => request<JsonRecord>("/media/dominance/probe", { method: "POST", body }),
+  },
 };

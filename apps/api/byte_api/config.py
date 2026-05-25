@@ -127,6 +127,38 @@ class Settings:
         self.parallel_hedging_enabled = os.getenv("BYTE_PARALLEL_HEDGING_ENABLED", "0") == "1"
         self.semantic_cache_enabled = os.getenv("BYTE_SEMANTIC_CACHE_ENABLED", "0") == "1"
         self.semantic_cache_similarity_floor = max(0.5, min(1.0, float(os.getenv("BYTE_SEMANTIC_CACHE_SIMILARITY_FLOOR", "0.92"))))
+        # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
+        # the kill switch defaults to off in any environment unless explicitly enabled.
+        self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"
+        self.av_probe_rate = max(0.0, min(1.0, float(os.getenv("BYTE_AV_PROBE_RATE", "0.02"))))
+        self.av_probe_max_concurrency = max(1, int(os.getenv("BYTE_AV_PROBE_MAX_CONCURRENCY", "1")))
+        self.av_provider_arbitrage_enabled = os.getenv("BYTE_AV_PROVIDER_ARBITRAGE_ENABLED", "1") == "1"
+        self.av_frame_rel_floor = max(0.0, min(1.0, float(os.getenv("BYTE_AV_FRAME_REL_FLOOR", "0.78"))))
+        self.av_accuracy_floor = float(os.getenv("BYTE_AV_ACCURACY_FLOOR", "-0.05"))
+        self.av_require_both_wins = os.getenv("BYTE_AV_REQUIRE_BOTH_WINS", "1") == "1"
+        self.av_judge_alias = os.getenv("BYTE_AV_JUDGE_ALIAS", "byte_judge_cheap").strip()
+        self.media_cache_ttl_seconds = max(60, int(os.getenv("BYTE_MEDIA_CACHE_TTL_SECONDS", "2592000")))
+        self.media_fingerprint_algo = os.getenv("BYTE_MEDIA_FINGERPRINT_ALGO", "blake3").strip().lower() or "blake3"
+        self.voice_silence_dbfs = float(os.getenv("BYTE_VOICE_SILENCE_DBFS", "-38"))
+        self.voice_silence_min_gap_ms = max(0, int(os.getenv("BYTE_VOICE_SILENCE_MIN_GAP_MS", "350")))
+        self.voice_segment_seconds = max(5, int(os.getenv("BYTE_VOICE_SEGMENT_SECONDS", "30")))
+        self.voice_conf_tau_1 = max(0.0, min(1.0, float(os.getenv("BYTE_VOICE_CONF_TAU_1", "0.78"))))
+        self.voice_conf_tau_2 = max(0.0, min(1.0, float(os.getenv("BYTE_VOICE_CONF_TAU_2", "0.72"))))
+        self.voice_long_form_seconds = max(30, int(os.getenv("BYTE_VOICE_LONG_FORM_SECONDS", "180")))
+        self.video_keyframe_interval = max(0.5, float(os.getenv("BYTE_VIDEO_KEYFRAME_INTERVAL", "2.0")))
+        self.video_keyframes_per_scene_max = max(1, int(os.getenv("BYTE_VIDEO_KEYFRAMES_PER_SCENE_MAX", "4")))
+        self.video_chapter_min_seconds = max(5, int(os.getenv("BYTE_VIDEO_CHAPTER_MIN_SECONDS", "20")))
+        self.video_token_compactor_target = max(512, int(os.getenv("BYTE_VIDEO_TOKEN_COMPACTOR_TARGET", "4096")))
+        self.video_provider_priority = [
+            value.strip()
+            for value in os.getenv(
+                "BYTE_VIDEO_PROVIDER_PRIORITY",
+                "byte_generative,byte_compatible,byte_messages,byte_reasoning",
+            ).split(",")
+            if value.strip()
+        ]
+        self.video_max_frames_per_request = max(1, int(os.getenv("BYTE_VIDEO_MAX_FRAMES_PER_REQUEST", "6")))
+        self.video_gop_clip_max_seconds = max(5, int(os.getenv("BYTE_VIDEO_GOP_CLIP_MAX_SECONDS", "30")))
 
 
 @lru_cache
