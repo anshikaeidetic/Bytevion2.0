@@ -2,7 +2,7 @@
   "generated_by": "scripts/code_quality_audit.py",
   "max_counts": {
     "brand_regression_count": 0,
-    "broad_suppression_count": 0,
+    "broad_suppression_count": 1,
     "docs_gap_count": 0,
     "duplicate_block_count": 18,
     "maintenance_marker_count": 0

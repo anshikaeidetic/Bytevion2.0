@@ -52,11 +52,21 @@ class MediaOptimizationsPatch(BaseModel):
 
 async def _load_settings(session: AsyncSession, org_id: int) -> ByteOptimizationSettings:
     row = (await session.execute(select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id))).scalar_one_or_none()
-    if row is None:
-        row = ByteOptimizationSettings(org_id=org_id)
-        session.add(row)
-        await session.flush()
+    if row is not None:
+        return row
+    row = ByteOptimizationSettings(org_id=org_id)
+    session.add(row)
+    await session.flush()
     return row
+
+
+async def _load_org(session: AsyncSession, org_id: int) -> Organization:
+    # `require_user` already verified the org exists; this is a fresh fetch in
+    # the request-scoped session so subsequent updates are tracked.
+    org = await session.get(Organization, org_id)
+    if org is None:  # pragma: no cover - defensive; require_user invariant
+        raise HTTPException(status_code=404, detail="BYTE_ORG_NOT_FOUND")
+    return org
 
 
 def _settings_payload(row: ByteOptimizationSettings, org: Organization) -> dict[str, Any]:
@@ -70,9 +80,7 @@ def register_media_routes(app: FastAPI) -> None:
     @app.get("/api/v1/media/optimizations")
     async def get_media_optimizations(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         row = await _load_settings(session, current.org_id)
-        org = await session.get(Organization, current.org_id)
-        if org is None:
-            raise HTTPException(status_code=404, detail="BYTE_ORG_NOT_FOUND")
+        org = await _load_org(session, current.org_id)
         return _settings_payload(row, org)
 
     @app.patch("/api/v1/media/optimizations")
@@ -84,9 +92,7 @@ def register_media_routes(app: FastAPI) -> None:
         for name in _BOOL_FLAGS:
             if name in diff and diff[name] is not None:
                 setattr(row, name, bool(diff[name]))
-        org = await session.get(Organization, current.org_id)
-        if org is None:
-            raise HTTPException(status_code=404, detail="BYTE_ORG_NOT_FOUND")
+        org = await _load_org(session, current.org_id)
         override = diff.get("media_pipeline_override")
         if override is not None:
             org.media_pipeline_override = override

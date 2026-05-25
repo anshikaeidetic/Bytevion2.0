@@ -7,9 +7,10 @@ from uuid import uuid4
 
 from byte_api.app import create_app
 from byte_api.db import SessionLocal
-from byte_api.models import ByteMediaProbe, ByteUser
+from byte_api.media_routes import _load_settings
+from byte_api.models import ByteMediaProbe, ByteOptimizationSettings, ByteUser
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 
 def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, str]]:
@@ -79,6 +80,28 @@ def test_patch_optimizations_requires_admin() -> None:
         )
         assert response.status_code == 403
         assert response.json()["detail"] == "BYTE_ADMIN_REQUIRED"
+
+
+def test_load_settings_creates_row_when_absent() -> None:
+    with TestClient(create_app()) as client:
+        headers, profile = _signup(client)
+
+        async def wipe_then_load_then_check() -> bool:
+            async with SessionLocal() as session:
+                user = (await session.execute(select(ByteUser).where(ByteUser.email == profile["email"]))).scalar_one()
+                await session.execute(delete(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == user.org_id))
+                await session.commit()
+                row = await _load_settings(session, int(user.org_id))
+                await session.commit()
+                return row.org_id == user.org_id
+
+        assert asyncio.run(wipe_then_load_then_check()) is True
+
+        # Endpoint succeeds afterward and uses the freshly-created row.
+        response = client.get("/api/v1/media/optimizations", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["media_pipeline_override"] == "unset"
 
 
 def test_dominance_for_request_returns_probe_when_present() -> None:
