@@ -132,10 +132,7 @@ def register_media_routes(app: FastAPI) -> None:
 
     @app.get("/api/v1/voice/{attachment_id}/transcript")
     async def voice_transcript(attachment_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        transcript = await _latest_transcript(session, org_id=current.org_id, attachment_id=attachment_id)
-        if transcript is None:
-            raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
-        return _transcript_summary(transcript)
+        return await _voice_transcript_impl(session, org_id=current.org_id, attachment_id=attachment_id)
 
     @app.get("/api/v1/voice/{attachment_id}/segments")
     async def voice_segments(
@@ -146,33 +143,7 @@ def register_media_routes(app: FastAPI) -> None:
         current: CurrentUser = Depends(require_user),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        transcript = await _latest_transcript(session, org_id=current.org_id, attachment_id=attachment_id)
-        if transcript is None:
-            raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
-        seg_query = select(ByteVoiceSegment).where(ByteVoiceSegment.transcript_id == transcript.id).order_by(ByteVoiceSegment.seq.asc())
-        rows = list((await session.execute(seg_query)).scalars())
-        needle = (q or "").strip().lower()
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            if row.is_hallucination_filtered:
-                continue
-            text = decrypt_text(row.text_cipher) if row.text_cipher else ""
-            if from_ms is not None and row.end_ms < from_ms:
-                continue
-            if to_ms is not None and row.start_ms > to_ms:
-                continue
-            if needle and needle not in text.lower():
-                continue
-            out.append({
-                "seq": row.seq,
-                "start_ms": row.start_ms,
-                "end_ms": row.end_ms,
-                "speaker_label": row.speaker_label,
-                "text": text,
-                "confidence": row.confidence,
-                "needs_rescore": row.needs_rescore,
-            })
-        return {"transcript_id": transcript.id, "attachment_id": attachment_id, "segments": out}
+        return await _voice_segments_impl(session, org_id=current.org_id, attachment_id=attachment_id, from_ms=from_ms, to_ms=to_ms, q=q)
 
     @app.post("/api/v1/voice/{attachment_id}/search")
     async def voice_search(
@@ -181,38 +152,7 @@ def register_media_routes(app: FastAPI) -> None:
         current: CurrentUser = Depends(require_user),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        transcript = await _latest_transcript(session, org_id=current.org_id, attachment_id=attachment_id)
-        if transcript is None:
-            raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
-        question = str(payload.get("question") or "").strip().lower()
-        k = max(1, min(20, int(payload.get("k") or 4)))
-        if not question:
-            return {"transcript_id": transcript.id, "matches": []}
-        seg_query = select(ByteVoiceSegment).where(
-            ByteVoiceSegment.transcript_id == transcript.id,
-            ByteVoiceSegment.is_hallucination_filtered.is_(False),
-        ).order_by(ByteVoiceSegment.seq.asc())
-        rows = list((await session.execute(seg_query)).scalars())
-        scored: list[tuple[float, ByteVoiceSegment, str]] = []
-        for row in rows:
-            text = decrypt_text(row.text_cipher) if row.text_cipher else ""
-            score = _lexical_score(question, text.lower())
-            if score > 0:
-                scored.append((score, row, text))
-        scored.sort(key=lambda item: -item[0])
-        return {
-            "transcript_id": transcript.id,
-            "matches": [
-                {
-                    "seq": row.seq,
-                    "start_ms": row.start_ms,
-                    "end_ms": row.end_ms,
-                    "text": text,
-                    "score": round(score, 4),
-                }
-                for score, row, text in scored[:k]
-            ],
-        }
+        return await _voice_search_impl(session, org_id=current.org_id, attachment_id=attachment_id, payload=payload)
 
     @app.post("/api/v1/voice/{attachment_id}/escalate")
     async def voice_escalate(
@@ -221,47 +161,136 @@ def register_media_routes(app: FastAPI) -> None:
         current: CurrentUser = Depends(require_user),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        transcript = await _latest_transcript(session, org_id=current.org_id, attachment_id=attachment_id)
-        if transcript is None:
-            raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
-        # The orchestrator will run this asynchronously in a follow-up; for now
-        # we mark the transcript as superseded-by a placeholder so the UI knows
-        # the higher-tier transcription is in flight.
-        target_tier = max(transcript.transcript_version + 1, int(payload.get("target_tier") or transcript.transcript_version + 1))
-        return {
-            "transcript_id": transcript.id,
-            "current_version": transcript.transcript_version,
-            "requested_version": target_tier,
-            "status": "queued",
-            "note": "BYTE_VOICE_ESCALATE_PENDING_ORCHESTRATOR",
-        }
+        return await _voice_escalate_impl(session, org_id=current.org_id, attachment_id=attachment_id, payload=payload)
 
     @app.get("/api/v1/voice/{attachment_id}/route-trace")
     async def voice_route_trace(attachment_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        attachment = await _load_attachment(session, org_id=current.org_id, attachment_id=attachment_id)
-        if attachment is None:
-            raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
-        rows = list((await session.execute(
-            select(ByteVoiceRouteDecision)
-            .where(ByteVoiceRouteDecision.attachment_id == attachment_id)
-            .order_by(desc(ByteVoiceRouteDecision.created_at))
-            .limit(50)
-        )).scalars())
-        return {
-            "attachment_id": attachment_id,
-            "decisions": [_route_decision_payload(row) for row in rows],
-        }
+        return await _voice_route_trace_impl(session, org_id=current.org_id, attachment_id=attachment_id)
 
     @app.get("/api/v1/voice/reuse-stats")
     async def voice_reuse_stats(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        fp_total = (await session.execute(select(func.count(ByteVoiceFingerprint.id)).where(ByteVoiceFingerprint.org_id == current.org_id))).scalar_one() or 0
-        reuse_total = (await session.execute(select(func.count(ByteVoiceReuseCache.id)).where(ByteVoiceReuseCache.org_id == current.org_id))).scalar_one() or 0
-        hit_sum = (await session.execute(select(func.coalesce(func.sum(ByteVoiceReuseCache.hit_count), 0)).where(ByteVoiceReuseCache.org_id == current.org_id))).scalar_one() or 0
-        return {
-            "fingerprints": int(fp_total),
-            "reuse_chunks": int(reuse_total),
-            "reuse_hits": int(hit_sum),
-        }
+        return await _voice_reuse_stats_impl(session, org_id=current.org_id)
+
+
+async def _voice_transcript_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
+    transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
+    if transcript is None:
+        raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
+    return _transcript_summary(transcript)
+
+
+async def _voice_segments_impl(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    attachment_id: str,
+    from_ms: int | None,
+    to_ms: int | None,
+    q: str | None,
+) -> dict[str, Any]:
+    transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
+    if transcript is None:
+        raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
+    seg_query = select(ByteVoiceSegment).where(ByteVoiceSegment.transcript_id == transcript.id).order_by(ByteVoiceSegment.seq.asc())
+    rows = list((await session.execute(seg_query)).scalars())
+    needle = (q or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if row.is_hallucination_filtered:
+            continue
+        text = decrypt_text(row.text_cipher) if row.text_cipher else ""
+        if from_ms is not None and row.end_ms < from_ms:
+            continue
+        if to_ms is not None and row.start_ms > to_ms:
+            continue
+        if needle and needle not in text.lower():
+            continue
+        out.append({
+            "seq": row.seq,
+            "start_ms": row.start_ms,
+            "end_ms": row.end_ms,
+            "speaker_label": row.speaker_label,
+            "text": text,
+            "confidence": row.confidence,
+            "needs_rescore": row.needs_rescore,
+        })
+    return {"transcript_id": transcript.id, "attachment_id": attachment_id, "segments": out}
+
+
+async def _voice_search_impl(session: AsyncSession, *, org_id: int, attachment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
+    if transcript is None:
+        raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
+    question = str(payload.get("question") or "").strip().lower()
+    k = max(1, min(20, int(payload.get("k") or 4)))
+    if not question:
+        return {"transcript_id": transcript.id, "matches": []}
+    seg_query = select(ByteVoiceSegment).where(
+        ByteVoiceSegment.transcript_id == transcript.id,
+        ByteVoiceSegment.is_hallucination_filtered.is_(False),
+    ).order_by(ByteVoiceSegment.seq.asc())
+    rows = list((await session.execute(seg_query)).scalars())
+    scored: list[tuple[float, ByteVoiceSegment, str]] = []
+    for row in rows:
+        text = decrypt_text(row.text_cipher) if row.text_cipher else ""
+        score = _lexical_score(question, text.lower())
+        if score > 0:
+            scored.append((score, row, text))
+    scored.sort(key=lambda item: -item[0])
+    return {
+        "transcript_id": transcript.id,
+        "matches": [
+            {
+                "seq": row.seq,
+                "start_ms": row.start_ms,
+                "end_ms": row.end_ms,
+                "text": text,
+                "score": round(score, 4),
+            }
+            for score, row, text in scored[:k]
+        ],
+    }
+
+
+async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
+    if transcript is None:
+        raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
+    target_tier = max(transcript.transcript_version + 1, int(payload.get("target_tier") or transcript.transcript_version + 1))
+    return {
+        "transcript_id": transcript.id,
+        "current_version": transcript.transcript_version,
+        "requested_version": target_tier,
+        "status": "queued",
+        "note": "BYTE_VOICE_ESCALATE_PENDING_ORCHESTRATOR",
+    }
+
+
+async def _voice_route_trace_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    rows = list((await session.execute(
+        select(ByteVoiceRouteDecision)
+        .where(ByteVoiceRouteDecision.attachment_id == attachment_id)
+        .order_by(desc(ByteVoiceRouteDecision.created_at))
+        .limit(50)
+    )).scalars())
+    return {
+        "attachment_id": attachment_id,
+        "decisions": [_route_decision_payload(row) for row in rows],
+    }
+
+
+async def _voice_reuse_stats_impl(session: AsyncSession, *, org_id: int) -> dict[str, Any]:
+    fp_total = (await session.execute(select(func.count(ByteVoiceFingerprint.id)).where(ByteVoiceFingerprint.org_id == org_id))).scalar_one() or 0
+    reuse_total = (await session.execute(select(func.count(ByteVoiceReuseCache.id)).where(ByteVoiceReuseCache.org_id == org_id))).scalar_one() or 0
+    hit_sum = (await session.execute(select(func.coalesce(func.sum(ByteVoiceReuseCache.hit_count), 0)).where(ByteVoiceReuseCache.org_id == org_id))).scalar_one() or 0
+    return {
+        "fingerprints": int(fp_total),
+        "reuse_chunks": int(reuse_total),
+        "reuse_hits": int(hit_sum),
+    }
 
 
 async def _latest_transcript(session: AsyncSession, *, org_id: int, attachment_id: str) -> ByteVoiceTranscript | None:
