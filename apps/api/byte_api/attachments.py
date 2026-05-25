@@ -35,9 +35,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import CurrentUser, require_user
+from .config import get_settings
 from .crypto import decrypt_text, encrypt_text
 from .db import SessionLocal, get_session
-from .models import ByteAttachment
+from .models import ByteAttachment, Organization
 from .schemas import AttachmentOut, ByteMessage, ChatRequest
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
@@ -110,7 +111,41 @@ async def _densify_background(attachment_id: str) -> None:
 
 
 async def _transcribe_background(attachment_id: str, filename: str, data: bytes) -> None:
-    """Transcribe an audio or video attachment off the request path, then mark it ready."""
+    """Transcribe an audio or video attachment off the request path, then mark it ready.
+
+    When `BYTE_MEDIA_PIPELINE_ENABLED=true` AND the org has an active media
+    pipeline override that isn't `off`, the new `byte_voice_intake` runs first
+    and routes through the user's wired native LLM. Otherwise the legacy local
+    transcription path runs (dark deploy by default).
+    """
+    runtime = get_settings()
+    use_new_pipeline = runtime.media_pipeline_enabled
+    voice_outcome = None
+    if use_new_pipeline:
+        try:
+            from byte_audio import intake as byte_voice_intake
+        except Exception:  # pragma: no cover - defensive import guard
+            byte_voice_intake = None
+        if byte_voice_intake is not None:
+            async with SessionLocal() as session:
+                record = await session.get(ByteAttachment, attachment_id)
+                if record is None:
+                    return
+                org = await session.get(Organization, record.org_id)
+                override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
+                if override != "off":
+                    try:
+                        voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=data)
+                        if voice_outcome.ok:
+                            record.status = "ready"
+                            record.error_code = ""
+                            record.last_used_at = datetime.now(UTC)
+                            await session.commit()
+                            return
+                    except Exception:
+                        await session.rollback()
+                        voice_outcome = None
+
     loop = asyncio.get_running_loop()
     try:
         document = await loop.run_in_executor(None, transcribe_media, filename, data)

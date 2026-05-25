@@ -1,0 +1,290 @@
+"""byte_voice_intake — top-level orchestration for the audio pipeline.
+
+Pipeline:
+  1. preflight  (PyAV mono / 16 kHz / loudness)
+  2. silence gate  (amplitude RMS spans)
+  3. acoustic fingerprint  (SimHash + Tier-0 cache hit)
+  4. router.choose_tier  (cheapest user-wired alias)
+  5. native_bridge.transcribe  (provider call)
+  6. clean + confidence gate  (drop hallucinations, flag low-confidence)
+  7. persist  (ByteVoiceTranscript + ByteVoiceSegment + ByteVoiceFingerprint)
+  8. dominance.record_voice_route  (per-tier route decision)
+
+Returns a `VoiceIngestResult` so callers (notably the attachment background
+task) can short-circuit to the legacy path if `BYTE_NATIVE_VOICE_UNSUPPORTED`
+or `no_voice_capable_connection` comes back.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from time import perf_counter
+from uuid import uuid4
+
+from byte_api.crypto import encrypt_text
+from byte_api.models import ByteAttachment, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
+from byte_api.native_adapters import ByteNativeError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from . import clean as voice_clean
+from . import confidence as voice_confidence
+from . import dominance as voice_dominance
+from . import fingerprint as voice_fingerprint
+from . import native_bridge as voice_native_bridge
+from . import preflight as voice_preflight
+from . import silence_gate as voice_silence_gate
+from .router import VoiceRouteFailure, choose_tier
+
+
+@dataclass(slots=True)
+class VoiceIngestResult:
+    ok: bool
+    transcript_id: str = ""
+    segment_count: int = 0
+    spoken_ms: int = 0
+    duration_ms: int = 0
+    tier_chosen: int = -1
+    provider_chosen: str = ""
+    skipped_reason: str = ""
+    fingerprint_reused: bool = False
+    diagnostics: dict[str, str] = field(default_factory=dict)
+
+
+async def ingest(
+    session: AsyncSession,
+    *,
+    attachment: ByteAttachment,
+    audio_bytes: bytes,
+) -> VoiceIngestResult:
+    org_id = int(attachment.org_id)
+    started_ms = int(perf_counter() * 1000)
+
+    # 1. Preflight (PyAV decode)
+    try:
+        prep = voice_preflight.preflight(audio_bytes)
+    except (ValueError, RuntimeError, Exception) as exc:
+        return VoiceIngestResult(ok=False, skipped_reason="preflight_failed", diagnostics={"error": str(exc)[:240]})
+
+    # 2. Silence gate
+    spans = voice_silence_gate.trim(prep.pcm, sample_rate=prep.sample_rate)
+    spoken_ms = voice_silence_gate.total_spoken_ms(spans)
+    if spoken_ms <= 0:
+        return VoiceIngestResult(ok=False, skipped_reason="silence_only", duration_ms=prep.duration_ms)
+
+    # 3. Acoustic fingerprint + Tier-0 cache hit
+    acoustic = voice_fingerprint.fingerprint(prep.pcm, sample_rate=prep.sample_rate)
+    content_sha = voice_fingerprint.content_sha256(audio_bytes)
+    existing_fp = (
+        await session.execute(
+            select(ByteVoiceFingerprint).where(
+                ByteVoiceFingerprint.org_id == org_id,
+                ByteVoiceFingerprint.content_sha256 == content_sha,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_fp is not None:
+        await _bump_attachment_voice_pointer(session, attachment, transcript_id=existing_fp.transcript_id, tier=0, duration_ms=prep.duration_ms, fingerprint=content_sha)
+        await voice_dominance.record_voice_route(
+            session,
+            voice_dominance.RouteDecisionRecord(
+                request_id=None,
+                attachment_id=attachment.id,
+                tier_chosen=0,
+                provider_chosen="byte_fingerprint_cache",
+                provider_latency_ms=0,
+                byte_overhead_ms=int(perf_counter() * 1000) - started_ms,
+                dominance_status="win",
+            ),
+        )
+        return VoiceIngestResult(
+            ok=True,
+            transcript_id=existing_fp.transcript_id,
+            spoken_ms=spoken_ms,
+            duration_ms=prep.duration_ms,
+            tier_chosen=0,
+            provider_chosen="byte_fingerprint_cache",
+            fingerprint_reused=True,
+        )
+
+    # 4. Tier selection
+    selection = await choose_tier(session, org_id=org_id, duration_ms=prep.duration_ms)
+    if isinstance(selection, VoiceRouteFailure):
+        return VoiceIngestResult(ok=False, skipped_reason=selection.reason, duration_ms=prep.duration_ms, diagnostics={"detail": selection.detail})
+
+    # 5. Native bridge call
+    try:
+        bridge_result = await voice_native_bridge.transcribe(
+            base_url=selection.base_url,
+            secret_key=selection.secret_key,
+            adapter_profile=selection.adapter_profile,
+            model_ref=selection.model_ref,
+            audio_bytes=audio_bytes,
+            filename=attachment.filename or "audio.wav",
+        )
+    except ByteNativeError as exc:
+        return VoiceIngestResult(
+            ok=False,
+            skipped_reason=exc.code,
+            duration_ms=prep.duration_ms,
+            tier_chosen=selection.tier,
+            provider_chosen=selection.provider_alias,
+            diagnostics={"detail": exc.detail[:240] if exc.detail else ""},
+        )
+
+    # 6. Clean + confidence
+    raw_segments = [
+        voice_clean.SegmentLike(seq=s.seq, start_ms=s.start_ms, end_ms=s.end_ms, text=s.text, confidence=s.confidence)
+        for s in bridge_result.segments
+    ]
+    silence_spans = [(span.start_ms, span.end_ms) for span in _silence_spans_complement(prep.duration_ms, spans)]
+    cleaned = voice_clean.clean(raw_segments, silence_spans_ms=silence_spans)
+    verdict = voice_confidence.evaluate(cleaned.kept)
+
+    # 7. Persist transcript + segments + fingerprint
+    transcript_id = uuid4().hex
+    transcript = ByteVoiceTranscript(
+        id=transcript_id,
+        attachment_id=attachment.id,
+        org_id=org_id,
+        transcript_version=1,
+        language=bridge_result.language or "",
+        duration_ms=prep.duration_ms,
+        spoken_ms=spoken_ms,
+        model_tier=_tier_label(selection.tier),
+        model_ref=selection.model_ref,
+        wer_estimate=0.0,
+        confidence_mean=verdict.confidence_mean,
+        confidence_min=verdict.confidence_min,
+        hallucination_score=cleaned.hallucination_score,
+        segment_count=len(cleaned.kept),
+        transcript_text_cipher=encrypt_text(bridge_result.text or ""),
+        token_estimate=_token_estimate(bridge_result.text or ""),
+    )
+    session.add(transcript)
+    await session.flush()
+
+    flagged_seqs = set(verdict.flagged_segment_seqs)
+    for segment in cleaned.kept:
+        session.add(
+            ByteVoiceSegment(
+                transcript_id=transcript_id,
+                seq=segment.seq,
+                start_ms=segment.start_ms,
+                end_ms=segment.end_ms,
+                text_cipher=encrypt_text(segment.text),
+                confidence=segment.confidence,
+                is_hallucination_filtered=False,
+                needs_rescore=segment.seq in flagged_seqs,
+                word_timings_json="[]",
+            )
+        )
+    for dropped in cleaned.dropped:
+        session.add(
+            ByteVoiceSegment(
+                transcript_id=transcript_id,
+                seq=dropped.seq,
+                start_ms=dropped.start_ms,
+                end_ms=dropped.end_ms,
+                text_cipher=encrypt_text(dropped.text),
+                confidence=dropped.confidence,
+                is_hallucination_filtered=True,
+                needs_rescore=False,
+                word_timings_json="[]",
+            )
+        )
+    session.add(
+        ByteVoiceFingerprint(
+            org_id=org_id,
+            content_sha256=content_sha,
+            acoustic_fingerprint=acoustic.bits,
+            simhash_bucket=acoustic.bucket,
+            transcript_id=transcript_id,
+            duration_ms=prep.duration_ms,
+        )
+    )
+    await _bump_attachment_voice_pointer(session, attachment, transcript_id=transcript_id, tier=selection.tier, duration_ms=prep.duration_ms, fingerprint=content_sha)
+
+    # 8. Dominance route record (paired probe is sampled separately by byte_av_dominance)
+    overhead_ms = int(perf_counter() * 1000) - started_ms - bridge_result.provider_latency_ms
+    cost_estimate = (spoken_ms / 60_000.0) * selection.estimated_cost_per_minute_usd
+    await voice_dominance.record_voice_route(
+        session,
+        voice_dominance.RouteDecisionRecord(
+            request_id=None,
+            attachment_id=attachment.id,
+            tier_chosen=selection.tier,
+            provider_chosen=selection.provider_alias,
+            provider_latency_ms=bridge_result.provider_latency_ms,
+            byte_overhead_ms=max(0, overhead_ms),
+            direct_cost_estimate_usd=cost_estimate * 1.0,
+            byte_cost_usd=cost_estimate,
+            cost_delta_usd=0.0,
+            latency_delta_ms=0,
+            wer_delta=0.0,
+            dominance_status="neutral",
+        ),
+    )
+
+    return VoiceIngestResult(
+        ok=True,
+        transcript_id=transcript_id,
+        segment_count=len(cleaned.kept),
+        spoken_ms=spoken_ms,
+        duration_ms=prep.duration_ms,
+        tier_chosen=selection.tier,
+        provider_chosen=selection.provider_alias,
+        diagnostics={"language": bridge_result.language or "", "filtered": str(len(cleaned.dropped))},
+    )
+
+
+async def _bump_attachment_voice_pointer(session: AsyncSession, attachment: ByteAttachment, *, transcript_id: str, tier: int, duration_ms: int, fingerprint: str) -> None:
+    attachment.voice_transcript_id = transcript_id
+    attachment.voice_tier_last = tier
+    attachment.voice_duration_ms = duration_ms
+    attachment.voice_fingerprint = fingerprint
+    await session.flush()
+
+
+def _silence_spans_complement(duration_ms: int, spoken: list[voice_silence_gate.SpokenSpan]) -> list[voice_silence_gate.SpokenSpan]:
+    if not spoken:
+        return [voice_silence_gate.SpokenSpan(0, duration_ms)]
+    silence: list[voice_silence_gate.SpokenSpan] = []
+    cursor = 0
+    for span in spoken:
+        if span.start_ms > cursor:
+            silence.append(voice_silence_gate.SpokenSpan(cursor, span.start_ms))
+        cursor = max(cursor, span.end_ms)
+    if cursor < duration_ms:
+        silence.append(voice_silence_gate.SpokenSpan(cursor, duration_ms))
+    return silence
+
+
+def _tier_label(tier: int) -> str:
+    if tier == 0:
+        return "fingerprint"
+    if tier == 1:
+        return "provider_cheap"
+    if tier == 2:
+        return "provider_strong"
+    if tier == 3:
+        return "verified"
+    return "neutral"
+
+
+def _token_estimate(text: str) -> int:
+    # Conservative ~4 chars per token. The real tokenizer lives in byte_tokenizer
+    # but importing it pulls in tiktoken; for a stat-only field this is fine.
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
+
+__all__ = ["VoiceIngestResult", "ingest"]
+
+
+# Defensive: silence "imported but unused" noise on the json import; the
+# diagnostics payload is intentionally string-only today but may serialize
+# structured details as Phase 2 evolves.
+_ = json

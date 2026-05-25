@@ -392,3 +392,59 @@ export interface MediaOptimizationsResponse {
   media_pipeline_override: "unset" | "on" | "off";
   presets: MediaPresetDescriptor[];
 }
+
+export interface VoiceTranscriptSummary {
+  id: string;
+  attachment_id: string;
+  transcript_version: number;
+  language: string;
+  duration_ms: number;
+  spoken_ms: number;
+  model_tier: string;
+  model_ref: string;
+  confidence_mean: number;
+  confidence_min: number;
+  hallucination_score: number;
+  segment_count: number;
+  token_estimate: number;
+  text: string;
+  superseded_by: string | null;
+  created_at?: string | null;
+}
+
+export interface VoiceSegment {
+  seq: number;
+  start_ms: number;
+  end_ms: number;
+  speaker_label: string;
+  text: string;
+  confidence: number;
+  needs_rescore: boolean;
+}
+
+export interface VoiceSearchMatch {
+  seq: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  score: number;
+}
+
+export interface VoiceRouteDecision {
+  id: number;
+  request_id: number | null;
+  attachment_id: string;
+  tier_chosen: number;
+  tier_escalated_from: number;
+  escalation_reason: string;
+  provider_chosen: string;
+  provider_latency_ms: number;
+  byte_overhead_ms: number;
+  direct_cost_estimate_usd: number;
+  byte_cost_usd: number;
+  cost_delta_usd: number;
+  latency_delta_ms: number;
+  wer_delta: number;
+  dominance_status: string;
+  created_at?: string | null;
+}

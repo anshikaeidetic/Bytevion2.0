@@ -591,4 +591,21 @@ export const ByteAPI = {
     dominanceForRequest: (requestId: string | number) => request<JsonRecord>(`/media/dominance/${requestId}`),
     probe: (body: JsonRecord) => request<JsonRecord>("/media/dominance/probe", { method: "POST", body }),
   },
+  voice: {
+    transcript: (attachmentId: string) => request<JsonRecord>(`/voice/${attachmentId}/transcript`),
+    segments: (attachmentId: string, params?: { from_ms?: number; to_ms?: number; q?: string }) => {
+      const search = new URLSearchParams();
+      if (params?.from_ms !== undefined) search.set("from_ms", String(params.from_ms));
+      if (params?.to_ms !== undefined) search.set("to_ms", String(params.to_ms));
+      if (params?.q) search.set("q", params.q);
+      const query = search.toString();
+      return request<JsonRecord>(`/voice/${attachmentId}/segments${query ? `?${query}` : ""}`);
+    },
+    search: (attachmentId: string, body: { question: string; k?: number }) =>
+      request<JsonRecord>(`/voice/${attachmentId}/search`, { method: "POST", body }),
+    escalate: (attachmentId: string, body?: { target_tier?: number }) =>
+      request<JsonRecord>(`/voice/${attachmentId}/escalate`, { method: "POST", body: body ?? {} }),
+    routeTrace: (attachmentId: string) => request<JsonRecord>(`/voice/${attachmentId}/route-trace`),
+    reuseStats: () => request<JsonRecord>("/voice/reuse-stats"),
+  },
 };

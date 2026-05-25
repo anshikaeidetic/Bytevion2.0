@@ -4,15 +4,16 @@ import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, Dispatch, DragEvent, SetStateAction } from "react";
 import Image from "next/image";
 import clsx from "clsx";
-import { File, FileZip, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
+import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
 import { ByteAPI } from "@/lib/api";
 import { asText } from "@/lib/format";
-import type { AttachmentRecord } from "@/lib/types";
+import type { AttachmentRecord, VoiceTranscriptSummary } from "@/lib/types";
 import { InlineError } from "@/components/ui/primitives";
 
 function kindIcon(fileKind: string) {
   if (fileKind === "image") return ImageIcon;
   if (fileKind === "archive") return FileZip;
+  if (fileKind === "audio" || fileKind === "video") return FileAudio;
   return File;
 }
 
@@ -20,6 +21,13 @@ function readableSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatTimestamp(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
 }
 
 interface UploadingItem {
@@ -46,6 +54,8 @@ export function AttachmentBar({
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
+  const [expandedTranscriptId, setExpandedTranscriptId] = useState<string | null>(null);
+  const [transcripts, setTranscripts] = useState<Record<string, VoiceTranscriptSummary | { error: string }>>({});
 
   const pending = uploading.length > 0 || attachments.some((item) => item.status === "extracting");
   useEffect(() => {
@@ -116,6 +126,22 @@ export function AttachmentBar({
       return next;
     });
     setAttachments((prev) => prev.filter((item) => item.id !== id));
+    if (expandedTranscriptId === id) setExpandedTranscriptId(null);
+  };
+
+  const toggleTranscript = async (attachmentId: string) => {
+    if (expandedTranscriptId === attachmentId) {
+      setExpandedTranscriptId(null);
+      return;
+    }
+    setExpandedTranscriptId(attachmentId);
+    if (transcripts[attachmentId]) return;
+    try {
+      const result = await ByteAPI.voice.transcript(attachmentId);
+      setTranscripts((prev) => ({ ...prev, [attachmentId]: result as unknown as VoiceTranscriptSummary }));
+    } catch (err) {
+      setTranscripts((prev) => ({ ...prev, [attachmentId]: { error: asText(err) } }));
+    }
   };
 
   const hasItems = attachments.length > 0 || uploading.length > 0;
@@ -151,6 +177,8 @@ export function AttachmentBar({
           const pending = item.status === "extracting";
           const failed = item.status !== "ready" && !pending;
           const preview = previews[item.id];
+          const isMedia = item.file_kind === "audio" || item.file_kind === "video";
+          const transcriptOpen = expandedTranscriptId === item.id;
           return (
             <span
               key={item.id}
@@ -171,6 +199,16 @@ export function AttachmentBar({
               <span className="shrink-0 text-subtle">
                 {pending ? "transcribing…" : failed ? item.status : readableSize(item.size_bytes)}
               </span>
+              {isMedia && !pending && !failed ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleTranscript(item.id)}
+                  className="focus-ring shrink-0 rounded border border-line/60 px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+                  aria-expanded={transcriptOpen}
+                >
+                  {transcriptOpen ? "hide transcript" : "transcript"}
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => remove(item.id)}
@@ -192,8 +230,49 @@ export function AttachmentBar({
           </span>
         ))}
       </div>
+      {expandedTranscriptId && transcripts[expandedTranscriptId] ? (
+        <VoiceTranscriptDrawer record={transcripts[expandedTranscriptId]!} />
+      ) : null}
       <InlineError message={error} />
       <input ref={inputRef} type="file" multiple onChange={onPick} className="hidden" />
+    </div>
+  );
+}
+
+function VoiceTranscriptDrawer({ record }: { record: VoiceTranscriptSummary | { error: string } }) {
+  if ("error" in record) {
+    return (
+      <div className="rounded-md border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
+        Transcript unavailable: {record.error}
+      </div>
+    );
+  }
+  const summary = record;
+  return (
+    <div className="grid gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
+        <span>
+          <span className="text-subtle">tier</span> <span className="font-mono text-foreground">{summary.model_tier}</span>
+        </span>
+        <span>
+          <span className="text-subtle">model</span> <span className="font-mono text-foreground">{summary.model_ref || "—"}</span>
+        </span>
+        <span>
+          <span className="text-subtle">language</span> {summary.language || "—"}
+        </span>
+        <span>
+          <span className="text-subtle">spoken</span> {formatTimestamp(summary.spoken_ms)} / {formatTimestamp(summary.duration_ms)}
+        </span>
+        <span>
+          <span className="text-subtle">conf</span> {(summary.confidence_mean * 100).toFixed(0)}%
+        </span>
+        <span>
+          <span className="text-subtle">segments</span> {summary.segment_count}
+        </span>
+      </div>
+      <p className="max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-foreground">
+        {summary.text || "(no transcript text)"}
+      </p>
     </div>
   );
 }

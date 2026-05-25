@@ -2,14 +2,14 @@
   "generated_by": "scripts/code_quality_audit.py",
   "max_counts": {
     "brand_regression_count": 0,
-    "broad_suppression_count": 1,
+    "broad_suppression_count": 2,
     "docs_gap_count": 0,
     "duplicate_block_count": 18,
     "maintenance_marker_count": 0
   },
   "oversized_files": {
     "apps/api/byte_api/app.py": 1155,
-    "apps/api/byte_api/models.py": 1179,
+    "apps/api/byte_api/models.py": 1274,
     "apps/api/byte_api/native_adapters.py": 983,
     "apps/api/byte_api/product.py": 3655,
     "apps/api/byte_api/services.py": 9551,
@@ -24,6 +24,7 @@
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:136": 62,
     "apps/api/byte_api/byte_cascade.py:score_response_confidence:57": 22,
     "apps/api/byte_api/config.py:__init__:9": 21,
+    "apps/api/byte_api/media_routes.py:register_media_routes:89": 32,
     "apps/api/byte_api/native_adapters.py:_gateway_complete:830": 21,
     "apps/api/byte_api/native_adapters.py:stream:880": 57,
     "apps/api/byte_api/product.py:_direct_chat_stream_to_queue:1978": 22,

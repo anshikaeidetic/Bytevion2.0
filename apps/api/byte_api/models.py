@@ -8,6 +8,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -1124,6 +1125,10 @@ class ByteAttachment(Base):
     dense_version: Mapped[str] = mapped_column(String(20), default="")
     dense_token_estimate: Mapped[int] = mapped_column(Integer, default=0)
     dense_prefix_hash: Mapped[str] = mapped_column(String(64), default="")
+    voice_fingerprint: Mapped[str] = mapped_column(String(128), default="")
+    voice_transcript_id: Mapped[str] = mapped_column(String(36), default="")
+    voice_tier_last: Mapped[int] = mapped_column(Integer, default=-1)
+    voice_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class ByteAttachmentBudget(Base):
@@ -1138,6 +1143,96 @@ class ByteAttachmentBudget(Base):
     floor_ratio: Mapped[float] = mapped_column(Float, default=0.06)
     sample_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVoiceTranscript(Base):
+    __tablename__ = "byte_voice_transcripts"
+    __table_args__ = (UniqueConstraint("attachment_id", "transcript_version", name="uq_byte_voice_transcripts_attachment_version"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("byte_attachments.id"), index=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    transcript_version: Mapped[int] = mapped_column(Integer, default=1)
+    language: Mapped[str] = mapped_column(String(20), default="")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    spoken_ms: Mapped[int] = mapped_column(Integer, default=0)
+    model_tier: Mapped[str] = mapped_column(String(40), default="fingerprint")
+    model_ref: Mapped[str] = mapped_column(String(160), default="")
+    wer_estimate: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence_mean: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence_min: Mapped[float] = mapped_column(Float, default=0.0)
+    hallucination_score: Mapped[float] = mapped_column(Float, default=0.0)
+    segment_count: Mapped[int] = mapped_column(Integer, default=0)
+    transcript_text_cipher: Mapped[str] = mapped_column(Text, default="")
+    token_estimate: Mapped[int] = mapped_column(Integer, default=0)
+    superseded_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVoiceSegment(Base):
+    __tablename__ = "byte_voice_segments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    transcript_id: Mapped[str] = mapped_column(ForeignKey("byte_voice_transcripts.id", ondelete="CASCADE"), index=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    start_ms: Mapped[int] = mapped_column(Integer, default=0)
+    end_ms: Mapped[int] = mapped_column(Integer, default=0)
+    speaker_label: Mapped[str] = mapped_column(String(40), default="")
+    text_cipher: Mapped[str] = mapped_column(Text, default="")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    is_hallucination_filtered: Mapped[bool] = mapped_column(Boolean, default=False)
+    needs_rescore: Mapped[bool] = mapped_column(Boolean, default=False)
+    embed_vector_id: Mapped[str] = mapped_column(String(64), default="")
+    word_timings_json: Mapped[str] = mapped_column(Text, default="[]")
+
+
+class ByteVoiceFingerprint(Base):
+    __tablename__ = "byte_voice_fingerprints"
+    __table_args__ = (UniqueConstraint("org_id", "content_sha256", name="uq_byte_voice_fingerprints_org_sha"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    acoustic_fingerprint: Mapped[bytes] = mapped_column(LargeBinary)
+    simhash_bucket: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    transcript_id: Mapped[str] = mapped_column(ForeignKey("byte_voice_transcripts.id"), index=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVoiceRouteDecision(Base):
+    __tablename__ = "byte_voice_route_decisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("byte_requests.id"), nullable=True, index=True)
+    attachment_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    tier_chosen: Mapped[int] = mapped_column(Integer, default=-1)
+    tier_escalated_from: Mapped[int] = mapped_column(Integer, default=-1)
+    escalation_reason: Mapped[str] = mapped_column(String(80), default="")
+    provider_chosen: Mapped[str] = mapped_column(String(80), default="")
+    provider_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    byte_overhead_ms: Mapped[int] = mapped_column(Integer, default=0)
+    direct_cost_estimate_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_delta_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    latency_delta_ms: Mapped[int] = mapped_column(Integer, default=0)
+    wer_delta: Mapped[float] = mapped_column(Float, default=0.0)
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVoiceReuseCache(Base):
+    __tablename__ = "byte_voice_reuse_cache"
+    __table_args__ = (UniqueConstraint("org_id", "chunk_fingerprint", name="uq_byte_voice_reuse_cache_org_chunk"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    chunk_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    transcript_segment_id: Mapped[int] = mapped_column(ForeignKey("byte_voice_segments.id"))
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ByteMediaProbe(Base):
