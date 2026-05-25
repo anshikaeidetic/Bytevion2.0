@@ -227,3 +227,84 @@ def test_voice_escalate_returns_queued_marker() -> None:
         body = response.json()
         assert body["status"] == "queued"
         assert body["requested_version"] >= body["current_version"]
+
+
+def test_voice_escalate_respects_target_tier_override() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.7)])
+        response = client.post(
+            f"/api/v1/voice/{attachment_id}/escalate",
+            headers=headers,
+            json={"target_tier": 5},
+        )
+        assert response.status_code == 200
+        assert response.json()["requested_version"] == 5
+
+
+def test_voice_segments_endpoint_filters_with_only_from_ms() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id, _ = _seed_transcript(
+            org_id=org_id,
+            segments=[
+                (0, "first", 0.9),
+                (1, "second", 0.9),
+                (2, "third", 0.9),
+            ],
+        )
+        response = client.get(f"/api/v1/voice/{attachment_id}/segments?from_ms=8000", headers=headers)
+        assert response.status_code == 200
+        seqs = {item["seq"] for item in response.json()["segments"]}
+        assert seqs == {1, 2}
+
+
+def test_voice_search_returns_empty_for_blank_question() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.95)])
+        response = client.post(f"/api/v1/voice/{attachment_id}/search", headers=headers, json={"question": "   "})
+        assert response.status_code == 200
+        assert response.json()["matches"] == []
+
+
+def test_voice_search_404_when_transcript_missing() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, _ = _signup(client)
+        response = client.post(f"/api/v1/voice/{uuid4().hex}/search", headers=headers, json={"question": "anything"})
+        assert response.status_code == 404
+        assert response.json()["detail"] == "BYTE_VOICE_TRANSCRIPT_NOT_FOUND"
+
+
+def test_voice_route_trace_404_when_attachment_missing() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, _ = _signup(client)
+        response = client.get(f"/api/v1/voice/{uuid4().hex}/route-trace", headers=headers)
+        assert response.status_code == 404
+        assert response.json()["detail"] == "BYTE_ATTACHMENT_NOT_FOUND"
+
+
+def test_voice_segments_404_when_transcript_missing() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, _ = _signup(client)
+        response = client.get(f"/api/v1/voice/{uuid4().hex}/segments", headers=headers)
+        assert response.status_code == 404
+
+
+def test_voice_escalate_404_when_transcript_missing() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, _ = _signup(client)
+        response = client.post(f"/api/v1/voice/{uuid4().hex}/escalate", headers=headers, json={})
+        assert response.status_code == 404
+
+
+def test_voice_routes_require_auth() -> None:
+    with TestClient(create_app()) as client:
+        for path, method in [
+            (f"/api/v1/voice/{uuid4().hex}/transcript", "get"),
+            (f"/api/v1/voice/{uuid4().hex}/segments", "get"),
+            (f"/api/v1/voice/{uuid4().hex}/route-trace", "get"),
+            ("/api/v1/voice/reuse-stats", "get"),
+        ]:
+            response = client.request(method, path)
+            assert response.status_code == 401, f"{method.upper()} {path} should require auth"
