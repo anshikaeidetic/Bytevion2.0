@@ -35,7 +35,7 @@ _BOOL_COLUMNS = [
 def upgrade() -> None:
     with op.batch_alter_table("byte_optimization_settings") as batch:
         for name, default in _BOOL_COLUMNS:
-            batch.add_column(sa.Column(name, sa.Boolean, nullable=False, server_default=sa.text("1" if default else "0")))
+            batch.add_column(sa.Column(name, sa.Boolean, nullable=False, server_default=sa.text("true" if default else "false")))
 
 
 def downgrade() -> None:

@@ -27,8 +27,8 @@ def upgrade() -> None:
         sa.Column("speaker_label", sa.String(length=40), nullable=False, server_default=""),
         sa.Column("text_cipher", sa.Text, nullable=False, server_default=""),
         sa.Column("confidence", sa.Float, nullable=False, server_default="0"),
-        sa.Column("is_hallucination_filtered", sa.Boolean, nullable=False, server_default=sa.text("0")),
-        sa.Column("needs_rescore", sa.Boolean, nullable=False, server_default=sa.text("0")),
+        sa.Column("is_hallucination_filtered", sa.Boolean, nullable=False, server_default=sa.text("false")),
+        sa.Column("needs_rescore", sa.Boolean, nullable=False, server_default=sa.text("false")),
         sa.Column("embed_vector_id", sa.String(length=64), nullable=False, server_default=""),
         sa.Column("word_timings_json", sa.Text, nullable=False, server_default="[]"),
     )
