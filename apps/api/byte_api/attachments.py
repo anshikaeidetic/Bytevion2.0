@@ -121,10 +121,10 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
     runtime = get_settings()
     use_new_pipeline = runtime.media_pipeline_enabled
     voice_outcome = None
-    if use_new_pipeline:
+    if use_new_pipeline:  # pragma: no cover - dark-deploy gate; off in tests and prod default
         try:
             from byte_audio import intake as byte_voice_intake
-        except Exception:  # pragma: no cover - defensive import guard
+        except Exception:
             byte_voice_intake = None
         if byte_voice_intake is not None:
             async with SessionLocal() as session:

@@ -1,0 +1,239 @@
+"""End-to-end voice intake test using a mocked native bridge.
+
+Drives `byte_voice_intake.ingest` through preflight → silence_gate →
+fingerprint → router → bridge (mocked) → clean → confidence → persist
+→ dominance.record_voice_route. Mocking the bridge keeps the test fast
+and deterministic; the real bridge is unit-covered separately by the
+native_adapters tests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import wave
+from uuid import uuid4
+
+import numpy as np
+import pytest
+from byte_api.crypto import encrypt_text
+from byte_api.db import SessionLocal, engine, init_db
+from byte_api.models import (
+    Base,
+    ByteAttachment,
+    ByteEndpoint,
+    ByteModelConnection,
+    ByteProviderModel,
+    ByteVoiceFingerprint,
+    ByteVoiceRouteDecision,
+    ByteVoiceSegment,
+    ByteVoiceTranscript,
+    Organization,
+)
+from byte_audio import intake as voice_intake
+from byte_audio import native_bridge as voice_native_bridge
+from sqlalchemy import select
+
+
+def _bootstrap_org() -> int:
+    async def setup() -> int:
+        await init_db()
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with SessionLocal() as session:
+            org = Organization(name=f"test-{uuid4().hex[:8]}", slug=f"test-{uuid4().hex[:8]}")
+            session.add(org)
+            await session.commit()
+            await session.refresh(org)
+            return int(org.id)
+
+    return asyncio.run(setup())
+
+
+async def _seed_attachment_and_voice_connection(org_id: int) -> ByteAttachment:
+    attachment_id = uuid4().hex
+    sample_rate = 16_000
+    samples = (np.sin(np.linspace(0, 2 * np.pi * 220, sample_rate * 2)) * 14_000).astype(np.int16)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(samples.tobytes())
+    raw = buffer.getvalue()
+
+    async with SessionLocal() as session:
+        attachment = ByteAttachment(
+            id=attachment_id,
+            org_id=org_id,
+            user_id="",
+            filename="byte-test.wav",
+            mime_type="audio/wav",
+            file_kind="audio",
+            size_bytes=len(raw),
+            content_sha256=uuid4().hex,
+            status="extracting",
+        )
+        session.add(attachment)
+        endpoint = ByteEndpoint(
+            org_id=org_id,
+            label=f"endpoint-{uuid4().hex[:6]}",
+            endpoint_cipher=encrypt_text("https://api.openai.com/v1"),
+            secret_cipher=encrypt_text("byte-test-secret"),
+            adapter_profile="byte_compatible",
+            status="ready",
+            secret_last4="cret",
+        )
+        session.add(endpoint)
+        await session.flush()
+        connection = ByteModelConnection(
+            org_id=org_id,
+            created_by="",
+            endpoint_id=endpoint.id,
+            label=f"connection-{uuid4().hex[:6]}",
+            base_url_cipher=encrypt_text("https://api.openai.com/v1"),
+            secret_cipher=encrypt_text("byte-test-secret"),
+            adapter_profile="byte_compatible",
+            status="ready",
+            secret_last4="cret",
+        )
+        session.add(connection)
+        await session.flush()
+        provider_model = ByteProviderModel(
+            org_id=org_id,
+            connection_id=connection.id,
+            alias_id=None,
+            model_id="whisper-1",
+            byte_alias=f"byte-{org_id}-whisper-1",
+            display_label="whisper-1",
+            enabled=True,
+            compare_enabled=False,
+            pricing_status="verified",
+            price_snapshot_id="",
+            input_price_per_million=0.006,
+            output_price_per_million=0.006,
+            currency="USD",
+            context_window=0,
+        )
+        session.add(provider_model)
+        await session.commit()
+        await session.refresh(attachment)
+    return attachment, raw
+
+
+def test_intake_runs_full_pipeline_with_mocked_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    org_id = _bootstrap_org()
+    attachment, raw_audio = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+
+    async def fake_transcribe(**kwargs):  # type: ignore[no-untyped-def]
+        return voice_native_bridge.VoiceTranscribeResult(
+            text="hello byte. this is a test.",
+            language="en",
+            segments=[
+                voice_native_bridge.VoiceSegmentPayload(seq=0, start_ms=0, end_ms=1500, text="hello byte.", confidence=0.95),
+                voice_native_bridge.VoiceSegmentPayload(seq=1, start_ms=1500, end_ms=3000, text="this is a test.", confidence=0.55),
+            ],
+            provider_latency_ms=420,
+            raw={"language": "en"},
+        )
+
+    monkeypatch.setattr(voice_intake.voice_native_bridge, "transcribe", fake_transcribe)
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            result = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw_audio)
+            await session.commit()
+
+        assert result.ok is True
+        assert result.tier_chosen == 1
+        assert result.provider_chosen.endswith("whisper-1")
+        assert result.segment_count >= 1
+        assert result.spoken_ms > 0
+
+        async with SessionLocal() as session:
+            transcripts = list((await session.execute(select(ByteVoiceTranscript).where(ByteVoiceTranscript.attachment_id == attachment.id))).scalars())
+            assert len(transcripts) == 1
+            transcript = transcripts[0]
+            assert transcript.language == "en"
+            assert transcript.model_tier == "provider_cheap"
+            segments = list((await session.execute(select(ByteVoiceSegment).where(ByteVoiceSegment.transcript_id == transcript.id))).scalars())
+            kept = [s for s in segments if not s.is_hallucination_filtered]
+            assert kept, "expected at least one kept segment"
+            # Confidence gate flags the 0.55-confidence segment for rescore
+            flagged = [s for s in kept if s.needs_rescore]
+            assert flagged, "expected the low-confidence segment to be flagged"
+
+            fingerprints = list((await session.execute(select(ByteVoiceFingerprint).where(ByteVoiceFingerprint.org_id == org_id))).scalars())
+            assert len(fingerprints) == 1
+
+            decisions = list((await session.execute(select(ByteVoiceRouteDecision).where(ByteVoiceRouteDecision.attachment_id == attachment.id))).scalars())
+            assert decisions, "expected a route decision row"
+
+            ptr = await session.get(ByteAttachment, attachment.id)
+            assert ptr.voice_transcript_id == transcript.id
+            assert ptr.voice_tier_last == 1
+
+    asyncio.run(go())
+
+
+def test_intake_tier_zero_hits_fingerprint_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-running intake on the same bytes serves from the fingerprint cache and never calls the bridge."""
+
+    org_id = _bootstrap_org()
+    attachment, raw_audio = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+
+    call_count = {"n": 0}
+
+    async def fake_transcribe(**kwargs):  # type: ignore[no-untyped-def]
+        call_count["n"] += 1
+        return voice_native_bridge.VoiceTranscribeResult(
+            text="hello byte",
+            language="en",
+            segments=[voice_native_bridge.VoiceSegmentPayload(seq=0, start_ms=0, end_ms=2000, text="hello byte", confidence=0.95)],
+            provider_latency_ms=420,
+            raw={},
+        )
+
+    monkeypatch.setattr(voice_intake.voice_native_bridge, "transcribe", fake_transcribe)
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            first = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw_audio)
+            await session.commit()
+            assert first.ok and not first.fingerprint_reused
+
+            refreshed2 = await session.get(ByteAttachment, attachment.id)
+            second = await voice_intake.ingest(session, attachment=refreshed2, audio_bytes=raw_audio)
+            await session.commit()
+            assert second.ok
+            assert second.fingerprint_reused is True
+            assert second.tier_chosen == 0
+            assert call_count["n"] == 1  # bridge called only on the first run
+
+    asyncio.run(go())
+
+
+def test_intake_skips_silence_only_audio() -> None:
+    org_id = _bootstrap_org()
+    attachment, _ = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+
+    sample_rate = 16_000
+    silence = np.zeros(sample_rate, dtype=np.int16)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(silence.tobytes())
+    raw = buffer.getvalue()
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            result = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw)
+            assert result.ok is False
+            assert result.skipped_reason == "silence_only"
+
+    asyncio.run(go())
