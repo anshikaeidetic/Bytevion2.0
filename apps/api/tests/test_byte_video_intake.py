@@ -39,11 +39,14 @@ def _synthetic_video(
     fps: int = 8,
     seconds: int = 3,
     palette: list[tuple[int, int, int]] | None = None,
+    include_audio: bool = False,
 ) -> bytes:
     """Build a tiny mp4 in memory by stepping through a color palette.
 
     Color shifts every fps/2 frames so the scene segmenter sees real
-    chi-square deltas and emits at least one boundary.
+    chi-square deltas and emits at least one boundary. When `include_audio`
+    is True we also write a 16 kHz mono sine wave so the transcript router
+    has something to demux.
     """
 
     palette = palette or [
@@ -60,8 +63,13 @@ def _synthetic_video(
         stream.width = width
         stream.height = height
         stream.pix_fmt = "yuv420p"
-        # Choose a profile/CRF that yuv420p accepts on common builds.
         stream.options = {"preset": "ultrafast", "tune": "zerolatency", "crf": "30"}
+
+        audio_stream = None
+        audio_sample_rate = 16_000
+        if include_audio:
+            audio_stream = container.add_stream("aac", rate=audio_sample_rate)
+            audio_stream.layout = "mono"
 
         for idx in range(total_frames):
             color = palette[(idx // (fps // 2)) % len(palette)]
@@ -69,12 +77,32 @@ def _synthetic_video(
             rgb[..., 0] = color[0]
             rgb[..., 1] = color[1]
             rgb[..., 2] = color[2]
-            # Sprinkle a slight gradient so encoder doesn't collapse to nothing.
             rgb[:, :, 0] = np.clip(rgb[:, :, 0].astype(np.int16) + (np.arange(width) % 16).astype(np.int16), 0, 255).astype(np.uint8)
             frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
             for packet in stream.encode(frame):
                 container.mux(packet)
-        # Flush
+
+        if audio_stream is not None:
+            audio_seconds = seconds
+            samples_per_frame = 1024
+            total_samples = audio_sample_rate * audio_seconds
+            tone = (np.sin(np.linspace(0, 2 * np.pi * 440 * audio_seconds, total_samples)) * 8_000).astype(np.int16)
+            cursor = 0
+            while cursor < total_samples:
+                chunk = tone[cursor : cursor + samples_per_frame]
+                if chunk.size == 0:
+                    break
+                # Audio frame layout: 1 x N int16
+                frame_array = chunk.reshape(1, -1)
+                audio_frame = av.AudioFrame.from_ndarray(frame_array, format="s16", layout="mono")
+                audio_frame.sample_rate = audio_sample_rate
+                audio_frame.pts = cursor
+                for packet in audio_stream.encode(audio_frame):
+                    container.mux(packet)
+                cursor += samples_per_frame
+            for packet in audio_stream.encode():
+                container.mux(packet)
+
         for packet in stream.encode():
             container.mux(packet)
     finally:
@@ -159,6 +187,15 @@ def test_transcript_router_returns_none_for_video_without_audio(synthetic_mp4: b
 
 def test_transcript_router_returns_none_for_bad_bytes() -> None:
     assert video_transcript_router.demux_audio(b"not a container") is None
+
+
+def test_transcript_router_demuxes_audio_track_when_present() -> None:
+    audio_mp4 = _synthetic_video(include_audio=True, seconds=2)
+    result = video_transcript_router.demux_audio(audio_mp4)
+    assert result is not None
+    assert result.sample_rate == 16_000
+    assert result.duration_ms > 0
+    assert result.wav_bytes.startswith(b"RIFF")
 
 
 def test_intake_runs_full_pipeline(synthetic_mp4: bytes) -> None:
