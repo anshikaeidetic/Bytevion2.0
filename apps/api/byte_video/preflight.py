@@ -71,8 +71,16 @@ def preflight(data: bytes) -> VideoProbe:
         rate = getattr(video_stream, "average_rate", None) or getattr(video_stream, "rate", None)
         if rate is not None:
             probe.fps = _safe_float(float(rate))
-        gop = getattr(codec_ctx, "gop_size", 0) if codec_ctx else 0
-        probe.gop_size = _safe_int(gop)
+        # `gop_size` is only readable on encoder contexts in PyAV's bindings;
+        # accessing it on a decoder raises. We don't strictly need it
+        # downstream (informational only), so swallow the error and leave 0.
+        gop_value = 0
+        if codec_ctx is not None:
+            try:
+                gop_value = getattr(codec_ctx, "gop_size", 0) or 0
+            except (RuntimeError, AttributeError):
+                gop_value = 0
+        probe.gop_size = _safe_int(gop_value)
         duration_seconds = float(video_stream.duration or 0) * float(video_stream.time_base or 0)
         if duration_seconds <= 0 and container.duration:
             duration_seconds = float(container.duration) / 1_000_000.0
