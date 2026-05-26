@@ -265,6 +265,8 @@ Resources:
               Value: byte_provider
             - Name: BYTE_MEDIA_PIPELINE_ENABLED
               Value: "0"
+            - Name: BYTE_MEDIA_OVERRIDE_BOOTSTRAP
+              Value: '[{"email":"bytevion@gmail.com","override":"on"}]'
             - Name: BYTE_AV_PROBE_RATE
               Value: "0.02"
             - Name: BYTE_AV_PROBE_MAX_CONCURRENCY

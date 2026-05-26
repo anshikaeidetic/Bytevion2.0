@@ -145,6 +145,9 @@ async def lifespan(app: FastAPI):
         await ensure_default_compressor_profile(session)
         await ensure_default_sandbox_profile(session)
         await start_engine_runtime_if_configured(session)
+    async with SessionLocal() as session:
+        from .media_bootstrap import apply_overrides_from_env
+        await apply_overrides_from_env(session)
     await start_sidecar_if_needed()
     yield
     await stop_sidecar()
