@@ -7,7 +7,7 @@ import clsx from "clsx";
 import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
 import { ByteAPI } from "@/lib/api";
 import { asText } from "@/lib/format";
-import type { AttachmentRecord, VoiceTranscriptSummary } from "@/lib/types";
+import type { AttachmentRecord, VideoChapter, VideoKeyframe, VoiceTranscriptSummary } from "@/lib/types";
 import { InlineError } from "@/components/ui/primitives";
 
 function kindIcon(fileKind: string) {
@@ -56,6 +56,8 @@ export function AttachmentBar({
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<Record<string, VoiceTranscriptSummary | { error: string }>>({});
+  const [expandedVideoId, setExpandedVideoId] = useState<string | null>(null);
+  const [videoData, setVideoData] = useState<Record<string, { chapters: VideoChapter[]; keyframes: VideoKeyframe[] } | { error: string }>>({});
 
   const pending = uploading.length > 0 || attachments.some((item) => item.status === "extracting");
   useEffect(() => {
@@ -144,6 +146,26 @@ export function AttachmentBar({
     }
   };
 
+  const toggleVideoDrawer = async (attachmentId: string) => {
+    if (expandedVideoId === attachmentId) {
+      setExpandedVideoId(null);
+      return;
+    }
+    setExpandedVideoId(attachmentId);
+    if (videoData[attachmentId]) return;
+    try {
+      const [chaptersResult, keyframesResult] = await Promise.all([
+        ByteAPI.video.chapters(attachmentId),
+        ByteAPI.video.keyframes(attachmentId, { limit: 12 }),
+      ]);
+      const chapters = ((chaptersResult as { chapters?: VideoChapter[] }).chapters ?? []) as VideoChapter[];
+      const keyframes = ((keyframesResult as { keyframes?: VideoKeyframe[] }).keyframes ?? []) as VideoKeyframe[];
+      setVideoData((prev) => ({ ...prev, [attachmentId]: { chapters, keyframes } }));
+    } catch (err) {
+      setVideoData((prev) => ({ ...prev, [attachmentId]: { error: asText(err) } }));
+    }
+  };
+
   const hasItems = attachments.length > 0 || uploading.length > 0;
 
   return (
@@ -209,6 +231,16 @@ export function AttachmentBar({
                   {transcriptOpen ? "hide transcript" : "transcript"}
                 </button>
               ) : null}
+              {item.file_kind === "video" && !pending && !failed ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleVideoDrawer(item.id)}
+                  className="focus-ring shrink-0 rounded border border-line/60 px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+                  aria-expanded={expandedVideoId === item.id}
+                >
+                  {expandedVideoId === item.id ? "hide frames" : "scenes"}
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => remove(item.id)}
@@ -233,8 +265,61 @@ export function AttachmentBar({
       {expandedTranscriptId && transcripts[expandedTranscriptId] ? (
         <VoiceTranscriptDrawer record={transcripts[expandedTranscriptId]!} />
       ) : null}
+      {expandedVideoId && videoData[expandedVideoId] ? (
+        <VideoSceneDrawer record={videoData[expandedVideoId]!} />
+      ) : null}
       <InlineError message={error} />
       <input ref={inputRef} type="file" multiple onChange={onPick} className="hidden" />
+    </div>
+  );
+}
+
+function VideoSceneDrawer({ record }: { record: { chapters: VideoChapter[]; keyframes: VideoKeyframe[] } | { error: string } }) {
+  if ("error" in record) {
+    return (
+      <div className="rounded-md border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
+        Scene data unavailable: {record.error}
+      </div>
+    );
+  }
+  const { chapters, keyframes } = record;
+  if (chapters.length === 0 && keyframes.length === 0) {
+    return (
+      <div className="rounded-md border border-line bg-background/60 px-3 py-2 text-xs text-muted">
+        Scene index is still building. Refresh in a moment.
+      </div>
+    );
+  }
+  return (
+    <div className="grid gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
+      {chapters.length > 0 ? (
+        <ul className="grid gap-1 text-[11px]">
+          {chapters.map((chapter) => (
+            <li key={chapter.id} className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-foreground">{formatTimestamp(chapter.start_ms)}</span>
+              <span className="text-muted">{chapter.title}</span>
+              {chapter.summary ? <span className="text-subtle">— {chapter.summary}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {keyframes.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5">
+          {keyframes.map((frame) => (
+            <a
+              key={frame.id}
+              href={frame.bytes_uri || "#"}
+              target={frame.bytes_uri?.startsWith("http") ? "_blank" : undefined}
+              rel="noopener noreferrer"
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-line/60 bg-panel px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+              title={frame.ocr_text || `frame @ ${formatTimestamp(frame.timestamp_ms)}`}
+            >
+              <span className="font-mono">{formatTimestamp(frame.timestamp_ms)}</span>
+              {frame.ocr_text ? <span className="max-w-[8rem] truncate">{frame.ocr_text}</span> : null}
+            </a>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

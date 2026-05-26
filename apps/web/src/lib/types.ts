@@ -448,3 +448,50 @@ export interface VoiceRouteDecision {
   dominance_status: string;
   created_at?: string | null;
 }
+
+export interface VideoChapter {
+  id: number;
+  ordinal: number;
+  start_ms: number;
+  end_ms: number;
+  title: string;
+  summary: string;
+}
+
+export interface VideoScene {
+  id: number;
+  ordinal: number;
+  start_ms: number;
+  end_ms: number;
+  mean_motion: number;
+  peak_motion: number;
+  keyframe_count: number;
+}
+
+export interface VideoKeyframe {
+  id: number;
+  scene_id: number;
+  frame_index: number;
+  timestamp_ms: number;
+  bytes_uri: string;
+  phash: string;
+  ocr_text: string;
+  blur_score: number;
+  width: number;
+  height: number;
+}
+
+export interface VideoRouteDecision {
+  id: number;
+  request_id: number | null;
+  chosen_tier: number;
+  chosen_provider: string;
+  question_class: string;
+  transcript_confidence: number;
+  ocr_density: number;
+  motion_density: number;
+  frames_uploaded: number;
+  tokens_avoided: number;
+  decision_reason: string;
+  created_at?: string | null;
+}

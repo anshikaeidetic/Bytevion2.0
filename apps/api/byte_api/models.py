@@ -1235,6 +1235,115 @@ class ByteVoiceReuseCache(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ByteVideoScene(Base):
+    __tablename__ = "byte_video_scenes"
+    __table_args__ = (UniqueConstraint("attachment_id", "ordinal", name="uq_byte_video_scenes_attachment_ordinal"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("byte_attachments.id"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer, default=0)
+    start_ms: Mapped[int] = mapped_column(Integer, default=0)
+    end_ms: Mapped[int] = mapped_column(Integer, default=0)
+    mean_motion: Mapped[float] = mapped_column(Float, default=0.0)
+    peak_motion: Mapped[float] = mapped_column(Float, default=0.0)
+    keyframe_count: Mapped[int] = mapped_column(Integer, default=0)
+    summary_cipher: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVideoKeyframe(Base):
+    __tablename__ = "byte_video_keyframes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("byte_attachments.id"), index=True)
+    scene_id: Mapped[int] = mapped_column(ForeignKey("byte_video_scenes.id", ondelete="CASCADE"), index=True)
+    frame_index: Mapped[int] = mapped_column(Integer, default=0)
+    timestamp_ms: Mapped[int] = mapped_column(Integer, default=0)
+    bytes_uri: Mapped[str] = mapped_column(String(512), default="")
+    phash_8x8: Mapped[str] = mapped_column(String(32), default="", index=True)
+    dhash_8x8: Mapped[str] = mapped_column(String(32), default="")
+    ocr_text_cipher: Mapped[str] = mapped_column(Text, default="")
+    caption_cipher: Mapped[str] = mapped_column(Text, default="")
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    blur_score: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class ByteVideoChapter(Base):
+    __tablename__ = "byte_video_chapters"
+    __table_args__ = (UniqueConstraint("attachment_id", "ordinal", name="uq_byte_video_chapters_attachment_ordinal"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("byte_attachments.id"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer, default=0)
+    start_ms: Mapped[int] = mapped_column(Integer, default=0)
+    end_ms: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(String(240), default="")
+    summary_cipher: Mapped[str] = mapped_column(Text, default="")
+    prefix_hash: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVideoSegmentEmbedding(Base):
+    __tablename__ = "byte_video_segment_embeddings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("byte_attachments.id"), index=True)
+    scene_id: Mapped[int] = mapped_column(ForeignKey("byte_video_scenes.id", ondelete="CASCADE"), index=True)
+    model_tag: Mapped[str] = mapped_column(String(160), default="")
+    dim: Mapped[int] = mapped_column(Integer, default=0)
+    vector: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVideoRouteDecision(Base):
+    __tablename__ = "byte_video_route_decisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("byte_requests.id"), nullable=True, index=True)
+    attachment_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    chosen_tier: Mapped[int] = mapped_column(Integer, default=-1)
+    chosen_provider: Mapped[str] = mapped_column(String(80), default="")
+    question_class: Mapped[str] = mapped_column(String(40), default="")
+    transcript_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    ocr_density: Mapped[float] = mapped_column(Float, default=0.0)
+    motion_density: Mapped[float] = mapped_column(Float, default=0.0)
+    frames_uploaded: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_avoided: Mapped[int] = mapped_column(Integer, default=0)
+    decision_reason: Mapped[str] = mapped_column(String(240), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteFrameFingerprint(Base):
+    __tablename__ = "byte_frame_fingerprints"
+    __table_args__ = (UniqueConstraint("org_id", "phash_8x8", name="uq_byte_frame_fingerprints_org_phash"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    phash_8x8: Mapped[str] = mapped_column(String(32), default="")
+    dhash_8x8: Mapped[str] = mapped_column(String(32), default="")
+    attachment_id: Mapped[str] = mapped_column(String(36), default="")
+    timestamp_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteVideoQualityProbe(Base):
+    __tablename__ = "byte_video_quality_probes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    question_hash: Mapped[str] = mapped_column(String(64), default="")
+    byte_route: Mapped[str] = mapped_column(String(80), default="")
+    baseline_route: Mapped[str] = mapped_column(String(80), default="")
+    byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    baseline_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    byte_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    baseline_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    accuracy_state: Mapped[str] = mapped_column(String(40), default="")
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ByteMediaProbe(Base):
     """Paired dominance probe: per audio/video request we record Byte's actual
     cost/latency/accuracy alongside two shadow baselines — single-model (same

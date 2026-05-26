@@ -124,9 +124,13 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
     if use_new_pipeline:  # pragma: no cover - dark-deploy gate; off in tests and prod default
         try:
             from byte_audio import intake as byte_voice_intake
+            from byte_video import intake as byte_video_intake
+            from byte_video import transcript_router as byte_video_transcript_router
         except Exception:
             byte_voice_intake = None
-        if byte_voice_intake is not None:
+            byte_video_intake = None
+            byte_video_transcript_router = None
+        if byte_voice_intake is not None and byte_video_intake is not None:
             async with SessionLocal() as session:
                 record = await session.get(ByteAttachment, attachment_id)
                 if record is None:
@@ -135,13 +139,28 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
                 override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
                 if override != "off":
                     try:
-                        voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=data)
-                        if voice_outcome.ok:
-                            record.status = "ready"
-                            record.error_code = ""
-                            record.last_used_at = datetime.now(UTC)
-                            await session.commit()
-                            return
+                        if record.file_kind == "video":
+                            video_outcome = await byte_video_intake.ingest(session, attachment=record, video_bytes=data)
+                            audio_bytes = None
+                            if byte_video_transcript_router is not None:
+                                demuxed = byte_video_transcript_router.demux_audio(data)
+                                audio_bytes = demuxed.wav_bytes if demuxed is not None else None
+                            if audio_bytes:
+                                voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=audio_bytes)
+                            if video_outcome.ok:
+                                record.status = "ready"
+                                record.error_code = ""
+                                record.last_used_at = datetime.now(UTC)
+                                await session.commit()
+                                return
+                        else:
+                            voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=data)
+                            if voice_outcome.ok:
+                                record.status = "ready"
+                                record.error_code = ""
+                                record.last_used_at = datetime.now(UTC)
+                                await session.commit()
+                                return
                     except Exception:
                         await session.rollback()
                         voice_outcome = None

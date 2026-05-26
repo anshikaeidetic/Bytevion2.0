@@ -608,4 +608,23 @@ export const ByteAPI = {
     routeTrace: (attachmentId: string) => request<JsonRecord>(`/voice/${attachmentId}/route-trace`),
     reuseStats: () => request<JsonRecord>("/voice/reuse-stats"),
   },
+  video: {
+    chapters: (attachmentId: string) => request<JsonRecord>(`/video/${attachmentId}/chapters`),
+    scenes: (attachmentId: string) => request<JsonRecord>(`/video/${attachmentId}/scenes`),
+    keyframes: (attachmentId: string, params?: { scene_id?: number; limit?: number }) => {
+      const search = new URLSearchParams();
+      if (params?.scene_id !== undefined) search.set("scene_id", String(params.scene_id));
+      if (params?.limit !== undefined) search.set("limit", String(params.limit));
+      const query = search.toString();
+      return request<JsonRecord>(`/video/${attachmentId}/keyframes${query ? `?${query}` : ""}`);
+    },
+    frameAt: (attachmentId: string, timestamp_ms: number) =>
+      request<JsonRecord>(`/video/${attachmentId}/frame_at?timestamp_ms=${timestamp_ms}`),
+    segmentSearch: (attachmentId: string, body: { question: string; k?: number }) =>
+      request<JsonRecord>(`/video/${attachmentId}/segment_search`, { method: "POST", body }),
+    routeTrace: (attachmentId: string, requestId?: string | number) => {
+      const query = requestId !== undefined ? `?request_id=${requestId}` : "";
+      return request<JsonRecord>(`/video/${attachmentId}/route_trace${query}`);
+    },
+  },
 };
