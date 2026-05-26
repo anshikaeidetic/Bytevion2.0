@@ -1515,6 +1515,63 @@ def test_delete_model_connection_cascades_imported_models(monkeypatch: Any) -> N
             get_settings.cache_clear()
 
 
+def test_delete_model_connection_clears_engine_profile_endpoint_ref(monkeypatch: Any) -> None:
+    """Regression: an engine profile pinned to the connection's endpoint must
+    not block deletion. The profile's nullable `endpoint_id` is set to NULL
+    before the endpoint row is deleted."""
+
+    from byte_api.models import ByteEngineProfile
+
+    with _ModelServer() as base_url:
+        monkeypatch.setenv("BYTE_MODEL_GATEWAY_COMPATIBLE_URL", base_url)
+        get_settings.cache_clear()
+        try:
+            with TestClient(create_app()) as client:
+                headers, _ = _signup(client)
+                created = client.post(
+                    "/api/v1/model-connections",
+                    headers=headers,
+                    json={"api_key": _fake_compatible_key("engine-profile-ref"), "gateway_mode": "byte_compatible"},
+                )
+                assert created.status_code == 200
+                connection_id = created.json()["id"]
+                stored = asyncio.run(_stored_connection(connection_id))
+                endpoint_id = stored.endpoint_id
+                assert endpoint_id is not None
+
+                async def _pin_engine_profile() -> int:
+                    async with SessionLocal() as session:
+                        profile = ByteEngineProfile(
+                            org_id=stored.org_id,
+                            slug=f"byte-test-{uuid4().hex[:6]}",
+                            label="byte test engine",
+                            backend="byte_provider",
+                            enabled=True,
+                            endpoint_id=int(endpoint_id),
+                        )
+                        session.add(profile)
+                        await session.commit()
+                        await session.refresh(profile)
+                        return int(profile.id)
+
+                profile_id = asyncio.run(_pin_engine_profile())
+
+                removed = client.delete(f"/api/v1/model-connections/{connection_id}", headers=headers)
+                assert removed.status_code == 200, removed.text
+
+                async def _verify_profile_unlinked_endpoint_gone() -> None:
+                    async with SessionLocal() as session:
+                        profile = await session.get(ByteEngineProfile, profile_id)
+                        assert profile is not None
+                        assert profile.endpoint_id is None
+                        assert await session.get(ByteEndpoint, int(endpoint_id)) is None
+                        assert await session.get(ByteModelConnection, connection_id) is None
+
+                asyncio.run(_verify_profile_unlinked_endpoint_gone())
+        finally:
+            get_settings.cache_clear()
+
+
 def test_delete_model_connection_is_tenant_scoped(monkeypatch: Any) -> None:
     with _ModelServer() as base_url:
         monkeypatch.setenv("BYTE_MODEL_GATEWAY_COMPATIBLE_URL", base_url)

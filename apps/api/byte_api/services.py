@@ -2543,14 +2543,33 @@ async def delete_model_connection(session: AsyncSession, org_id: int, connection
         )
         aliases_deleted = int(delete_aliases.rowcount or 0)
 
+    # Delete the connection FIRST — its `endpoint_id` FK still points at the
+    # endpoint, so deleting the endpoint before flushing the connection delete
+    # raises ForeignKeyViolationError on Postgres. SQLite tolerates it; CI on
+    # SQLite hid this until the prod (Postgres) deploy.
+    await session.delete(connection)
+    await session.flush()
+
     endpoint_deleted = 0
     if endpoint_id:
+        # An engine profile may also reference this endpoint via its nullable
+        # `endpoint_id` FK; NULL those out before deleting the endpoint so a
+        # profile pinned to a deleted provider doesn't block the cleanup.
+        profile_refs = await session.execute(
+            select(ByteEngineProfile).where(
+                ByteEngineProfile.org_id == org_id,
+                ByteEngineProfile.endpoint_id == endpoint_id,
+            )
+        )
+        for profile in profile_refs.scalars():
+            profile.endpoint_id = None
+        await session.flush()
+
         endpoint = await session.get(ByteEndpoint, endpoint_id)
         if endpoint is not None and endpoint.org_id == org_id:
             await session.delete(endpoint)
             endpoint_deleted = 1
 
-    await session.delete(connection)
     await session.commit()
 
     return {
