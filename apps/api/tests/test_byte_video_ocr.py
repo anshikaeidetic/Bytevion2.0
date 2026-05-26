@@ -55,7 +55,11 @@ def _patch_rapidocr(monkeypatch: pytest.MonkeyPatch, stub: object | Exception) -
 
 
 def test_ocr_frame_parses_rapidocr_text_when_engine_returns_lines(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_rapidocr(monkeypatch, [[[0, 0], [10, 10], "byte text", 0.95], [[0, 11], [10, 21], "second line", 0.85]])
+    # rapidocr emits [box, text, confidence] per detection (box = 4-pt list).
+    _patch_rapidocr(monkeypatch, [
+        [[[0, 0], [10, 0], [10, 10], [0, 10]], "byte text", 0.95],
+        [[[0, 11], [10, 11], [10, 21], [0, 21]], "second line", 0.85],
+    ])
     pixels = np.zeros((32, 32, 3), dtype=np.uint8)
     result = video_ocr.ocr_frame(pixels, blur_score=200.0)
     assert result.blur_rejected is False
