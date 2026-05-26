@@ -96,8 +96,14 @@ async def apply_overrides_from_env(session: AsyncSession, *, env_value: str | No
     if any(action["status"] == "updated" for action in actions):
         await session.commit()
 
+    # Print to stdout for guaranteed CloudWatch visibility — Python root logger
+    # defaults to WARNING and Uvicorn doesn't configure third-party loggers,
+    # so `_LOG.info` calls disappear in containerized deploys. The bootstrap
+    # is the only place we actively mutate org config at startup; surfacing
+    # every action is the auditability promise.
     for action in actions:
-        _LOG.info("byte_media_bootstrap: %s", action)
+        print(f"byte_media_bootstrap: {json.dumps(action, sort_keys=True)}", flush=True)
+        _LOG.warning("byte_media_bootstrap: %s", action)
     return actions
 
 
