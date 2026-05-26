@@ -31,6 +31,7 @@ import type {
   HealthResponse,
   JsonRecord,
   MediaDominanceSummary,
+  MediaOptimizationsResponse,
   MediaProbeSummaryRow,
   MetricsSummary,
   ModelConnection,
@@ -2404,17 +2405,19 @@ export function SettingsView() {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [overview, setOverview] = useState<OptimizationsResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [mediaOptions, setMediaOptions] = useState<MediaOptimizationsResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const reload = async () => {
-    const [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult] = await Promise.allSettled([
+    const [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult] = await Promise.allSettled([
       ByteAPI.auth.me(),
       ByteAPI.modelConnections.list(),
       ByteAPI.models.list(),
       ByteAPI.keys.list(),
       ByteAPI.optimizations.overview(),
       ByteAPI.health.check(),
+      ByteAPI.media.optimizations(),
     ]);
     setAccount(valueOf(accountResult, null) as unknown as JsonRecord | null);
     setConnections(valueOf(connectionResult, []));
@@ -2422,7 +2425,8 @@ export function SettingsView() {
     setKeys(valueOf(keyResult, []));
     setOverview(valueOf(optimizationResult, null));
     setHealth(valueOf(healthResult, null));
-    const rejected = [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult].find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
+    setMediaOptions(valueOf(mediaResult, null) as unknown as MediaOptimizationsResponse | null);
+    const rejected = [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult].find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
     setError(rejected ? asText(rejected.reason) : null);
   };
 
@@ -2497,6 +2501,22 @@ export function SettingsView() {
     }
   };
 
+  const updateMediaPipeline = async (enabled: boolean) => {
+    setBusy("media-pipeline");
+    setError(null);
+    try {
+      // Opt-out is sticky ("off"); opt-in returns to the default "unset" so
+      // the org follows whatever the global kill switch says (currently on).
+      const desired = enabled ? "unset" : "off";
+      await ByteAPI.media.updateOptimizations({ media_pipeline_override: desired });
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const org = isRecord(account?.["org"]) ? account["org"] : null;
   const user = isRecord(account?.["user"]) ? account["user"] : null;
   const enabledModels = models.filter((item) => item.enabled).length;
@@ -2557,6 +2577,24 @@ export function SettingsView() {
             <Button variant="danger" onClick={() => void resetWorkspace()} busy={busy === "reset-workspace"}>
               Reset workspace
             </Button>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Media pipeline" eyebrow="audio + video">
+          <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+            <div className="min-w-0">
+              <SignalRow
+                label="Audio + video routing"
+                status={mediaOptions ? (mediaOptions.media_pipeline_override === "off" ? "off" : "on") : "loading"}
+                detail="Byte routes audio and video through your wired native providers with silence-gating, fingerprint caching, scene segmentation, and dominance probes. Turn off to use the legacy local Whisper path for transcription."
+              />
+            </div>
+            <Switch
+              checked={mediaOptions ? mediaOptions.media_pipeline_override !== "off" : true}
+              disabled={busy === "media-pipeline" || mediaOptions === null}
+              label={mediaOptions && mediaOptions.media_pipeline_override !== "off" ? "on" : "off"}
+              onChange={(checked) => void updateMediaPipeline(checked)}
+            />
           </div>
         </Panel>
 

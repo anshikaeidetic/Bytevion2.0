@@ -15,7 +15,7 @@
     "apps/api/byte_api/services.py": 9570,
     "apps/api/byte_api/single_model_governor.py": 896,
     "apps/web/src/components/ui/primitives.tsx": 910,
-    "apps/web/src/features/portal-pages.tsx": 3090,
+    "apps/web/src/features/portal-pages.tsx": 3128,
     "engines/byte-gateway/main.go": 559
   },
   "python_complexity": {
