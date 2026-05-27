@@ -123,14 +123,20 @@ export function AttachmentBar({
   const remove = (id: string) => {
     const url = previews[id];
     if (url) URL.revokeObjectURL(url);
-    setPreviews((prev) => {
+    const dropKey = <T,>(prev: Record<string, T>) => {
       if (!prev[id]) return prev;
       const next = { ...prev };
       delete next[id];
       return next;
-    });
+    };
+    setPreviews(dropKey);
     setAttachments((prev) => prev.filter((item) => item.id !== id));
+    setTranscripts(dropKey);
+    setVideoData(dropKey);
+    setImageData(dropKey);
     if (expandedTranscriptId === id) setExpandedTranscriptId(null);
+    if (expandedVideoId === id) setExpandedVideoId(null);
+    if (expandedImageId === id) setExpandedImageId(null);
   };
 
   const toggleTranscript = async (attachmentId: string) => {

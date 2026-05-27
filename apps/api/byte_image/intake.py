@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from byte_api.crypto import encrypt_text
 from byte_api.models import ByteAttachment, ByteImageArtifact, ByteImageFingerprint
 from PIL import Image
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import classifier as image_classifier
@@ -64,8 +65,16 @@ async def ingest(
     ocr_result = image_ocr.ocr(preflighted.rgb)
     classification = image_classifier.classify(preflighted.rgb, ocr_density=ocr_result.density)
 
-    artifact = ByteImageArtifact(
-        attachment_id=attachment.id,
+    # Idempotent upsert: re-extractor runs (existing attachment, bumped extractor
+    # version) re-enter this path, and the unique constraints on artifact and
+    # fingerprint would otherwise trip IntegrityError. Update in place when a
+    # row already exists; insert when it doesn't.
+    artifact = (
+        await session.execute(
+            select(ByteImageArtifact).where(ByteImageArtifact.attachment_id == attachment.id).limit(1)
+        )
+    ).scalar_one_or_none()
+    artifact_kwargs = dict(
         width=preflighted.width,
         height=preflighted.height,
         format=preflighted.format,
@@ -85,19 +94,41 @@ async def ingest(
         dominant_color_hex=classification.dominant_color_hex,
         preview_uri=_inline_preview_uri(preflighted.rgb),
     )
-    session.add(artifact)
+    if artifact is None:
+        artifact = ByteImageArtifact(attachment_id=attachment.id, **artifact_kwargs)
+        session.add(artifact)
+    else:
+        for key, value in artifact_kwargs.items():
+            setattr(artifact, key, value)
     await session.flush()
 
-    # Cross-attachment dedup index inside this org.
-    fingerprint = ByteImageFingerprint(
-        org_id=org_id,
+    # Cross-attachment dedup index inside this org. Update-in-place keeps the
+    # row idempotent across re-ingests for the same (org_id, attachment_id).
+    fingerprint = (
+        await session.execute(
+            select(ByteImageFingerprint).where(
+                ByteImageFingerprint.org_id == org_id,
+                ByteImageFingerprint.attachment_id == attachment.id,
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    fingerprint_kwargs = dict(
         phash_8x8=phash_hex,
         dhash_8x8=dhash_hex,
-        attachment_id=attachment.id,
         content_sha256=attachment.content_sha256,
         classification=classification.label,
     )
-    session.add(fingerprint)
+    if fingerprint is None:
+        session.add(
+            ByteImageFingerprint(
+                org_id=org_id,
+                attachment_id=attachment.id,
+                **fingerprint_kwargs,
+            )
+        )
+    else:
+        for key, value in fingerprint_kwargs.items():
+            setattr(fingerprint, key, value)
 
     attachment.image_phash = phash_hex
     attachment.image_classification = classification.label
@@ -121,9 +152,17 @@ async def ingest(
 
 
 def _inline_preview_uri(rgb) -> str:
-    image = Image.fromarray(rgb.astype("uint8"))
-    image.thumbnail((128, 128))
-    buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=70)
-    payload = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{payload}"
+    arr = rgb if hasattr(rgb, "astype") else None
+    if arr is None or getattr(arr, "ndim", 0) < 2:
+        return ""
+    image = Image.fromarray(arr.astype("uint8"))
+    try:
+        image.thumbnail((128, 128))
+        buffer = io.BytesIO()
+        if image.mode not in {"RGB", "L"}:
+            image = image.convert("RGB")
+        image.save(buffer, format="JPEG", quality=70)
+        payload = base64.b64encode(buffer.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{payload}"
+    finally:
+        image.close()

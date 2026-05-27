@@ -36,18 +36,28 @@ class PreflightResult:
 
 
 def _open_image(data: bytes) -> Image.Image:
-    image = Image.open(io.BytesIO(data))
+    buffer = io.BytesIO(data)
+    raw = Image.open(buffer)
+    raw.load()
+    image = raw
     # Apply EXIF rotation so downstream dimensions are correct.
     if _EXIF_ORIENTATION_TAG is not None:
         with contextlib.suppress(Exception):
             image = ImageOps.exif_transpose(image)
-    if image.mode not in {"RGB", "RGBA"}:
-        image = image.convert("RGB")
-    elif image.mode == "RGBA":
-        # Composite onto white so JPEG (no alpha) doesn't lose semantic content.
+    # Modes that carry alpha (LA, PA, P+tRNS, RGBA) need a white-composite so
+    # JPEG output doesn't render transparency as black. Convert non-alpha
+    # modes (L, CMYK, YCbCr, etc.) straight to RGB.
+    has_alpha = image.mode in {"RGBA", "LA", "PA"} or (
+        image.mode == "P" and "transparency" in image.info
+    )
+    if has_alpha:
+        if image.mode != "RGBA":
+            image = image.convert("RGBA")
         background = Image.new("RGB", image.size, (255, 255, 255))
         background.paste(image, mask=image.split()[3])
         image = background
+    elif image.mode != "RGB":
+        image = image.convert("RGB")
     return image
 
 

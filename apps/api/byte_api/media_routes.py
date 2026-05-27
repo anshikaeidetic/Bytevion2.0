@@ -716,14 +716,6 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     if not question:
         raise HTTPException(status_code=400, detail="BYTE_IMAGE_QUESTION_REQUIRED")
     image_b64 = str(payload.get("image_b64") or "")
-    if not image_b64:
-        raise HTTPException(status_code=400, detail="BYTE_IMAGE_BYTES_REQUIRED")
-    try:
-        import base64
-
-        image_bytes = base64.b64decode(image_b64, validate=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="BYTE_IMAGE_BYTES_INVALID") from exc
 
     from byte_image import dominance as image_dominance
     from byte_image import measure as image_measure
@@ -740,7 +732,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         fingerprint_hit=False,
     )
 
-    # Tier 1: OCR-only path — no provider call needed.
+    # Tier 1: OCR-only path — no provider call needed and no bytes required.
     if plan.tier == 1:
         ocr_text = decrypt_text(artifact.ocr_text_cipher) if artifact.ocr_text_cipher else ""
         await image_dominance.record_route(
@@ -758,6 +750,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
             bytes_avoided=int(artifact.size_bytes_normalized),
             decision_reason=plan.reason,
         )
+        attachment.image_tier_last = plan.tier
         await session.commit()
         return {
             "attachment_id": attachment_id,
@@ -772,10 +765,21 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
             "reason": plan.reason,
         }
 
+    # Tier 2+ needs the original bytes — validate now (whitespace-tolerant).
+    if not image_b64:
+        raise HTTPException(status_code=400, detail="BYTE_IMAGE_BYTES_REQUIRED")
+    try:
+        import base64
+
+        normalized_b64 = "".join(image_b64.split())
+        image_bytes = base64.b64decode(normalized_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="BYTE_IMAGE_BYTES_INVALID") from exc
+
     # Tier 2/3: pick provider, downscale, ask.
     choice = await image_provider_arb.choose(session, org_id=org_id, tier=plan.tier)
-    if not hasattr(choice, "provider_alias"):
-        raise HTTPException(status_code=409, detail=getattr(choice, "reason", "BYTE_IMAGE_PROVIDER_UNAVAILABLE"))
+    if isinstance(choice, image_provider_arb.ImageProviderFailure):
+        raise HTTPException(status_code=409, detail=choice.reason or "BYTE_IMAGE_PROVIDER_UNAVAILABLE")
     sweet = for_profile(choice.adapter_profile)
     try:
         preflighted = image_preflight_mod.preflight(image_bytes, sweet)

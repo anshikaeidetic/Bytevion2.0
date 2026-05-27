@@ -8,9 +8,12 @@ needs a vision call.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import numpy as np
+
+_LOG = logging.getLogger("byte_image.ocr")
 
 
 @dataclass(slots=True)
@@ -25,11 +28,13 @@ def _try_run_rapidocr(frame_rgb: np.ndarray) -> str:
     try:
         from rapidocr_onnxruntime import RapidOCR
     except Exception:
+        _LOG.warning("BYTE_OCR_RAPIDOCR_IMPORT_FAILED", exc_info=True)
         return ""
     try:
         engine = RapidOCR()
         result, _elapse = engine(frame_rgb)
     except Exception:
+        _LOG.warning("BYTE_OCR_RAPIDOCR_RUNTIME_FAILED", exc_info=True)
         return ""
     if not result:
         return ""

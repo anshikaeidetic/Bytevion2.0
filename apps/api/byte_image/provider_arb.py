@@ -62,7 +62,10 @@ async def choose(session: AsyncSession, *, org_id: int, tier: int) -> ImageProvi
     if not candidates:
         return ImageProviderFailure(reason="no_vision_capable_connection", detail="No enabled provider model declares vision support.")
 
-    candidates.sort(key=lambda m: float(m.input_price_per_million or 0.0))
+    # Sort priced models cheapest-first; unpriced (0 or NULL) land last so
+    # placeholders or self-hosted entries with no pricing metadata don't
+    # outrank a real cheap provider just because their nominal "$0" sorts low.
+    candidates = _order_by_price(candidates)
     if tier >= 3 and len(candidates) >= 2:
         selected = candidates[1]
         reason = "second_cheapest_for_spatial_detail"
@@ -93,6 +96,15 @@ async def choose(session: AsyncSession, *, org_id: int, tier: int) -> ImageProvi
     )
 
 
+def _order_by_price(candidates: list[ByteProviderModel]) -> list[ByteProviderModel]:
+    """Priced cheapest-first, then any unpriced rows at the tail."""
+
+    priced = [m for m in candidates if float(m.input_price_per_million or 0.0) > 0.0]
+    unpriced = [m for m in candidates if float(m.input_price_per_million or 0.0) <= 0.0]
+    priced.sort(key=lambda m: float(m.input_price_per_million or 0.0))
+    return priced + unpriced
+
+
 async def baseline_user_default(session: AsyncSession, *, org_id: int) -> ImageProviderChoice | ImageProviderFailure:
     """The 'one model used for everything' baseline = the strongest enabled vision model.
 
@@ -103,7 +115,12 @@ async def baseline_user_default(session: AsyncSession, *, org_id: int) -> ImageP
     candidates = await _vision_capable_models(session, org_id)
     if not candidates:
         return ImageProviderFailure(reason="no_vision_capable_connection")
-    candidates.sort(key=lambda m: float(m.input_price_per_million or 0.0), reverse=True)
+    # Strongest = priciest known model; unpriced rows sit at the back so
+    # placeholder $0 entries don't beat a real flagship.
+    priced = [m for m in candidates if float(m.input_price_per_million or 0.0) > 0.0]
+    unpriced = [m for m in candidates if float(m.input_price_per_million or 0.0) <= 0.0]
+    priced.sort(key=lambda m: float(m.input_price_per_million or 0.0), reverse=True)
+    candidates = priced + unpriced
     selected = candidates[0]
     connection = await session.get(ByteModelConnection, int(selected.connection_id))
     if connection is None:

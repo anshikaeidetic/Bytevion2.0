@@ -39,8 +39,17 @@ class _FakeAttachment:
     image_artifact_id: int = 0
 
 
+class _FakeResult:
+    def scalar_one_or_none(self) -> Any:
+        return None
+
+
 class _FakeSession:
-    """Minimal AsyncSession stub that mimics add/flush/get for intake."""
+    """Minimal AsyncSession stub that mimics add/flush/execute/get for intake.
+
+    Always reports no existing rows on `execute(select(...))`, so the intake
+    insert path runs and the fake records every added row in `self.added`.
+    """
 
     def __init__(self) -> None:
         self.added: list[Any] = []
@@ -55,6 +64,9 @@ class _FakeSession:
 
     async def flush(self) -> None:
         return None
+
+    async def execute(self, _query: Any) -> _FakeResult:
+        return _FakeResult()
 
 
 def test_ingest_persists_artifact_and_fingerprint_and_updates_attachment() -> None:

@@ -32,14 +32,15 @@ async def record_route(
         request_id=request_id,
         attachment_id=attachment_id,
         chosen_tier=tier,
-        chosen_provider=provider_alias,
-        chosen_alias=chosen_alias,
+        chosen_provider=provider_alias[:80],
+        chosen_alias=chosen_alias[:160],
         question_class=question_class,
         image_class=image_class,
         ocr_density=ocr_density,
         used_ocr_only_path=used_ocr_only_path,
         bytes_uploaded=bytes_uploaded,
         bytes_avoided=bytes_avoided,
+        decision_reason=(decision_reason or "")[:240],
     )
     session.add(row)
     await session.flush()

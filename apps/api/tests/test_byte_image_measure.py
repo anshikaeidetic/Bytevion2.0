@@ -48,9 +48,14 @@ def test_dominance_neutral_when_baselines_unmeasured() -> None:
     assert status == "neutral"
 
 
-def test_dominance_win_when_one_baseline_unmeasured_other_wins() -> None:
+def test_dominance_partial_win_when_one_baseline_unmeasured_other_wins() -> None:
+    # With only one baseline measured we cannot claim a full win regardless
+    # of how positive that one delta is -- the unmeasured baseline could
+    # have lost. `partial_win` is the honest verdict.
     status = _dominance_status(single_cost_delta=0.05, multi_cost_delta=None, accuracy_state="")
-    assert status == "win"
+    assert status == "partial_win"
+    status = _dominance_status(single_cost_delta=None, multi_cost_delta=0.05, accuracy_state="")
+    assert status == "partial_win"
 
 
 def test_hash_question_is_case_and_whitespace_insensitive() -> None:

@@ -16,6 +16,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def _signed_delta(byte_value: float | None, baseline_value: float | None) -> float | None:
+    """Savings convention: returns `baseline - byte_value`.
+
+    Positive => Byte was cheaper / faster than the baseline (a "win").
+    Negative => Byte was more expensive / slower (a "loss").
+    None    => either side was unmeasured, no comparison possible.
+
+    Note the unusual ordering — the parameter list reads (byte, baseline) so
+    callers don't have to remember to swap, but the *returned* sign follows
+    the universal "savings" convention used across the dashboards.
+    """
+
     if byte_value is None or baseline_value is None:
         return None
     return float(baseline_value) - float(byte_value)
@@ -86,20 +97,28 @@ def _dominance_status(
     multi_cost_delta: float | None,
     accuracy_state: str,
 ) -> str:
+    """Roll up the headline dominance verdict.
+
+    A `win` requires BOTH baselines to be measured AND both signed cost
+    deltas to be positive (Byte was cheaper than each baseline). When only
+    one baseline could be measured, the strongest claim we can honestly make
+    is `partial_win` — even if that one is positive, we cannot prove
+    dominance against the comparison frame that didn't run.
+    """
+
     if accuracy_state == "regressed":
         return "loss"
-    single_win = single_cost_delta is not None and single_cost_delta > 0.0
-    multi_win = multi_cost_delta is not None and multi_cost_delta > 0.0
-    # If we couldn't run a baseline (None), treat it as not-blocking — a
-    # `partial_win` claim only requires one baseline to be measurable.
     single_measured = single_cost_delta is not None
     multi_measured = multi_cost_delta is not None
-    if single_win and multi_win:
-        return "win"
-    if (single_win and not multi_measured) or (multi_win and not single_measured):
-        return "win"
+    single_win = single_measured and single_cost_delta > 0.0
+    multi_win = multi_measured and multi_cost_delta > 0.0
+    if single_measured and multi_measured:
+        if single_win and multi_win:
+            return "win"
+        if single_win or multi_win:
+            return "partial_win"
+        return "loss"
+    # Only one baseline measured: cannot claim a full win regardless of sign.
     if single_win or multi_win:
         return "partial_win"
-    if single_measured and not single_win and multi_measured and not multi_win:
-        return "loss"
     return "neutral"

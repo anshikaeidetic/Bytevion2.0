@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
+
+_LOG = logging.getLogger("byte_api.attachments")
 
 from byte_attachments.densify import densify
 from byte_attachments.engine import (
@@ -194,8 +197,8 @@ async def _image_background(attachment_id: str, data: bytes) -> None:
     """Index an image asynchronously: preflight + fingerprint + classify + OCR.
 
     Gated by `BYTE_MEDIA_PIPELINE_ENABLED` AND the org's `media_pipeline_override`
-    (the same kill switch the voice/video paths use). Failures are swallowed
-    because indexing is best-effort; the attachment row stays usable.
+    (the same kill switch the voice/video paths use). Failures are logged but
+    not surfaced — indexing is best-effort, the attachment row stays usable.
     """
     runtime = get_settings()
     if not runtime.media_pipeline_enabled:
@@ -203,6 +206,7 @@ async def _image_background(attachment_id: str, data: bytes) -> None:
     try:
         from byte_image import intake as byte_image_intake
     except Exception:
+        _LOG.exception("BYTE_IMAGE_INTAKE_IMPORT_FAILED attachment_id=%s", attachment_id)
         return
     async with SessionLocal() as session:
         record = await session.get(ByteAttachment, attachment_id)
@@ -213,10 +217,17 @@ async def _image_background(attachment_id: str, data: bytes) -> None:
         if override == "off":
             return
         try:
-            await byte_image_intake.ingest(session, attachment=record, image_bytes=data)
+            result = await byte_image_intake.ingest(session, attachment=record, image_bytes=data)
             await session.commit()
+            if not getattr(result, "ok", False):
+                _LOG.warning(
+                    "BYTE_IMAGE_INTAKE_SKIPPED attachment_id=%s reason=%s",
+                    attachment_id,
+                    getattr(result, "skipped_reason", "unknown"),
+                )
         except Exception:
             await session.rollback()
+            _LOG.exception("BYTE_IMAGE_INTAKE_FAILED attachment_id=%s", attachment_id)
 
 
 async def _store_async_attachment(
@@ -277,6 +288,10 @@ async def _store_attachment(
         await session.commit()
         if existing.dense_status != "ready" or existing.dense_version != DENSE_VERSION:
             _spawn_background(_densify_background(existing.id))
+        # Retry image indexing if the first run never landed an artifact -- the
+        # background task may have failed silently on a prior upload.
+        if existing.file_kind == "image" and not getattr(existing, "image_artifact_id", 0):
+            _spawn_background(_image_background(existing.id, data))
         return existing
     if detect_file_kind(filename, mime_type) in ASYNC_KINDS:
         return await _store_async_attachment(
