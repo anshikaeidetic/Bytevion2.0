@@ -129,3 +129,122 @@ def test_image_background_no_op_when_attachment_missing() -> None:
         asyncio.run(attachments_mod._image_background(uuid4().hex, b"any"))
     finally:
         settings.media_pipeline_enabled = prior
+
+
+def test_image_background_logs_when_intake_returns_not_ok(monkeypatch, caplog) -> None:
+    settings = get_settings()
+    prior = settings.media_pipeline_enabled
+    settings.media_pipeline_enabled = True
+    _, attachment_id = _bootstrap_org_and_attachment(override="on")
+
+    async def fake_ingest(session, *, attachment, image_bytes):
+        return type("Result", (), {"ok": False, "skipped_reason": "preflight_failed"})
+
+    try:
+        from byte_image import intake as byte_image_intake
+
+        monkeypatch.setattr(byte_image_intake, "ingest", fake_ingest)
+        with caplog.at_level("WARNING", logger="byte_api.attachments"):
+            asyncio.run(attachments_mod._image_background(attachment_id, b"x"))
+        assert any("BYTE_IMAGE_INTAKE_SKIPPED" in record.message for record in caplog.records)
+    finally:
+        settings.media_pipeline_enabled = prior
+
+
+def test_image_background_logs_when_intake_import_fails(monkeypatch, caplog) -> None:
+    """Force the dynamic `from byte_image import intake` to raise so the
+    import-failure branch (logger.exception) is exercised."""
+
+    settings = get_settings()
+    prior = settings.media_pipeline_enabled
+    settings.media_pipeline_enabled = True
+
+    import builtins
+
+    real_import = builtins.__import__
+
+    def boom_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "byte_image.intake" or (name == "byte_image" and "intake" in (fromlist or ())):
+            raise ImportError("BYTE_TEST_IMPORT_FAILED")
+        return real_import(name, globals, locals, fromlist, level)
+
+    try:
+        monkeypatch.setattr(builtins, "__import__", boom_import)
+        with caplog.at_level("ERROR", logger="byte_api.attachments"):
+            asyncio.run(attachments_mod._image_background(uuid4().hex, b"x"))
+        assert any("BYTE_IMAGE_INTAKE_IMPORT_FAILED" in record.message for record in caplog.records)
+    finally:
+        settings.media_pipeline_enabled = prior
+
+
+def test_store_attachment_reuse_branch_spawns_image_background_when_artifact_missing(monkeypatch) -> None:
+    """The cache-hit reuse branch in `_store_attachment` retries image
+    indexing if the existing attachment row has no image_artifact_id."""
+
+    settings = get_settings()
+    settings.media_pipeline_enabled = True
+    _, attachment_id = _bootstrap_org_and_attachment(override="on")
+
+    # Mark the seeded attachment as ready + extractor-current so the reuse
+    # branch fires on a duplicate upload.
+    async def prime() -> bytes:
+        from byte_attachments.engine import EXTRACTOR_VERSION
+
+        async with SessionLocal() as session:
+            record = await session.get(ByteAttachment, attachment_id)
+            assert record is not None
+            record.status = "ready"
+            record.extractor_version = EXTRACTOR_VERSION
+            record.image_artifact_id = 0  # explicit: no artifact landed yet
+            await session.commit()
+            return record.content_sha256.encode("utf-8")  # any bytes for re-upload
+
+    asyncio.run(prime())
+
+    captured: dict[str, object] = {}
+
+    def fake_spawn(coro):
+        captured.setdefault("spawned", []).append(getattr(coro, "__qualname__", str(coro)))
+        coro.close()  # don't actually run
+
+    async def stub_extract(filename, data, mime_type):
+        from byte_attachments.engine import CanonicalDocument
+
+        return CanonicalDocument(filename=filename, file_kind="image", status="ready")
+
+    monkeypatch.setattr(attachments_mod, "_spawn_background", fake_spawn)
+    # We don't need to mock extract -- the reuse branch returns before extract.
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            # Re-store the same content_sha256 -> hits the reuse branch.
+            record = await session.get(ByteAttachment, attachment_id)
+            assert record is not None
+            await attachments_mod._store_attachment(
+                session,
+                org_id=int(record.org_id),
+                user_id="",
+                filename="byte.png",
+                mime_type="image/png",
+                data=record.content_sha256.encode("utf-8"),
+            )
+
+    # The data we pass has a sha256 that won't actually match the seed row's
+    # content_sha256 (the seed used a uuid hex string, not its own sha). To
+    # force the reuse branch we patch content_sha256 to return the seed value.
+    seed_digest = ""
+
+    async def fetch_digest() -> None:
+        nonlocal seed_digest
+        async with SessionLocal() as session:
+            record = await session.get(ByteAttachment, attachment_id)
+            assert record is not None
+            seed_digest = record.content_sha256
+
+    asyncio.run(fetch_digest())
+    monkeypatch.setattr(attachments_mod, "content_sha256", lambda data: seed_digest)
+    monkeypatch.setattr(attachments_mod, "extract", stub_extract)
+
+    asyncio.run(go())
+    spawned = captured.get("spawned", [])
+    assert any("_image_background" in name for name in spawned)
