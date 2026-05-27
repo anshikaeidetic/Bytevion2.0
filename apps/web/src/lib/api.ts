@@ -627,4 +627,14 @@ export const ByteAPI = {
       return request<JsonRecord>(`/video/${attachmentId}/route_trace${query}`);
     },
   },
+  image: {
+    preflight: (attachmentId: string) => request<JsonRecord>(`/image/${attachmentId}/preflight`),
+    ocr: (attachmentId: string) => request<JsonRecord>(`/image/${attachmentId}/ocr`),
+    routeTrace: (attachmentId: string, requestId?: string | number) => {
+      const query = requestId !== undefined ? `?request_id=${requestId}` : "";
+      return request<JsonRecord>(`/image/${attachmentId}/route_trace${query}`);
+    },
+    question: (attachmentId: string, body: { question: string; image_b64: string }) =>
+      request<JsonRecord>(`/image/${attachmentId}/question`, { method: "POST", body }),
+  },
 };

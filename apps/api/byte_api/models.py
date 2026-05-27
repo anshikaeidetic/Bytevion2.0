@@ -1129,6 +1129,10 @@ class ByteAttachment(Base):
     voice_transcript_id: Mapped[str] = mapped_column(String(36), default="")
     voice_tier_last: Mapped[int] = mapped_column(Integer, default=-1)
     voice_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    image_phash: Mapped[str] = mapped_column(String(32), default="")
+    image_classification: Mapped[str] = mapped_column(String(40), default="")
+    image_tier_last: Mapped[int] = mapped_column(Integer, default=-1)
+    image_artifact_id: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class ByteAttachmentBudget(Base):
@@ -1379,5 +1383,93 @@ class ByteMediaProbe(Base):
     multi_model_accuracy_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     accuracy_method: Mapped[str] = mapped_column(String(40), default="")
     judge_model: Mapped[str] = mapped_column(String(120), default="")
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteImageArtifact(Base):
+    __tablename__ = "byte_image_artifacts"
+    __table_args__ = (UniqueConstraint("attachment_id", name="uq_byte_image_artifacts_attachment"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("byte_attachments.id"), index=True)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    format: Mapped[str] = mapped_column(String(20), default="")
+    size_bytes_original: Mapped[int] = mapped_column(Integer, default=0)
+    size_bytes_normalized: Mapped[int] = mapped_column(Integer, default=0)
+    phash_8x8: Mapped[str] = mapped_column(String(32), default="", index=True)
+    dhash_8x8: Mapped[str] = mapped_column(String(32), default="")
+    ocr_text_cipher: Mapped[str] = mapped_column(Text, default="")
+    ocr_text_length: Mapped[int] = mapped_column(Integer, default=0)
+    ocr_density: Mapped[float] = mapped_column(Float, default=0.0)
+    ocr_lines: Mapped[int] = mapped_column(Integer, default=0)
+    classification: Mapped[str] = mapped_column(String(40), default="")
+    classification_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    edge_density: Mapped[float] = mapped_column(Float, default=0.0)
+    color_entropy: Mapped[float] = mapped_column(Float, default=0.0)
+    aspect_ratio: Mapped[float] = mapped_column(Float, default=0.0)
+    dominant_color_hex: Mapped[str] = mapped_column(String(16), default="")
+    preview_uri: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteImageFingerprint(Base):
+    __tablename__ = "byte_image_fingerprints"
+    __table_args__ = (UniqueConstraint("org_id", "attachment_id", name="uq_byte_image_fingerprints_org_attachment"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    phash_8x8: Mapped[str] = mapped_column(String(32), default="", index=True)
+    dhash_8x8: Mapped[str] = mapped_column(String(32), default="")
+    attachment_id: Mapped[str] = mapped_column(String(36), default="")
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    classification: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteImageRouteDecision(Base):
+    __tablename__ = "byte_image_route_decisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("byte_requests.id"), nullable=True, index=True)
+    attachment_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    chosen_tier: Mapped[int] = mapped_column(Integer, default=-1)
+    chosen_provider: Mapped[str] = mapped_column(String(80), default="")
+    chosen_alias: Mapped[str] = mapped_column(String(160), default="")
+    question_class: Mapped[str] = mapped_column(String(40), default="")
+    image_class: Mapped[str] = mapped_column(String(40), default="")
+    ocr_density: Mapped[float] = mapped_column(Float, default=0.0)
+    used_ocr_only_path: Mapped[bool] = mapped_column(Boolean, default=False)
+    bytes_uploaded: Mapped[int] = mapped_column(Integer, default=0)
+    bytes_avoided: Mapped[int] = mapped_column(Integer, default=0)
+    cost_delta_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    latency_delta_ms: Mapped[int] = mapped_column(Integer, default=0)
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    decision_reason: Mapped[str] = mapped_column(String(240), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteImageQualityProbe(Base):
+    __tablename__ = "byte_image_quality_probes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    attachment_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    question_hash: Mapped[str] = mapped_column(String(64), default="")
+    byte_route: Mapped[str] = mapped_column(String(80), default="")
+    byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    byte_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    single_model_baseline_alias: Mapped[str] = mapped_column(String(160), default="")
+    single_model_baseline_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    single_model_baseline_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    single_model_signed_cost_delta: Mapped[float | None] = mapped_column(Float, nullable=True)
+    single_model_signed_latency_delta: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    multi_model_baseline_alias: Mapped[str] = mapped_column(String(160), default="")
+    multi_model_baseline_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    multi_model_baseline_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    multi_model_signed_cost_delta: Mapped[float | None] = mapped_column(Float, nullable=True)
+    multi_model_signed_latency_delta: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    accuracy_state: Mapped[str] = mapped_column(String(40), default="")
     dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

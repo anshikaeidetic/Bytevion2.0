@@ -190,6 +190,35 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
         await _densify_background(attachment_id)
 
 
+async def _image_background(attachment_id: str, data: bytes) -> None:
+    """Index an image asynchronously: preflight + fingerprint + classify + OCR.
+
+    Gated by `BYTE_MEDIA_PIPELINE_ENABLED` AND the org's `media_pipeline_override`
+    (the same kill switch the voice/video paths use). Failures are swallowed
+    because indexing is best-effort; the attachment row stays usable.
+    """
+    runtime = get_settings()
+    if not runtime.media_pipeline_enabled:
+        return
+    try:
+        from byte_image import intake as byte_image_intake
+    except Exception:
+        return
+    async with SessionLocal() as session:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None:
+            return
+        org = await session.get(Organization, record.org_id)
+        override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
+        if override == "off":
+            return
+        try:
+            await byte_image_intake.ingest(session, attachment=record, image_bytes=data)
+            await session.commit()
+        except Exception:
+            await session.rollback()
+
+
 async def _store_async_attachment(
     session: AsyncSession,
     existing: ByteAttachment | None,
@@ -271,6 +300,8 @@ async def _store_attachment(
         await session.commit()
         if document.status == "ready":
             _spawn_background(_densify_background(existing.id))
+            if existing.file_kind == "image":
+                _spawn_background(_image_background(existing.id, data))
         return existing
     record = ByteAttachment(
         id=str(uuid4()),
@@ -292,6 +323,8 @@ async def _store_attachment(
     await session.commit()
     if document.status == "ready":
         _spawn_background(_densify_background(record.id))
+        if record.file_kind == "image":
+            _spawn_background(_image_background(record.id, data))
     return record
 
 

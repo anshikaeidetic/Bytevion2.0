@@ -7,7 +7,7 @@ import clsx from "clsx";
 import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
 import { ByteAPI } from "@/lib/api";
 import { asText } from "@/lib/format";
-import type { AttachmentRecord, VideoChapter, VideoKeyframe, VoiceTranscriptSummary } from "@/lib/types";
+import type { AttachmentRecord, ImageOcr, ImagePreflight, VideoChapter, VideoKeyframe, VoiceTranscriptSummary } from "@/lib/types";
 import { InlineError } from "@/components/ui/primitives";
 
 function kindIcon(fileKind: string) {
@@ -58,6 +58,8 @@ export function AttachmentBar({
   const [transcripts, setTranscripts] = useState<Record<string, VoiceTranscriptSummary | { error: string }>>({});
   const [expandedVideoId, setExpandedVideoId] = useState<string | null>(null);
   const [videoData, setVideoData] = useState<Record<string, { chapters: VideoChapter[]; keyframes: VideoKeyframe[] } | { error: string }>>({});
+  const [expandedImageId, setExpandedImageId] = useState<string | null>(null);
+  const [imageData, setImageData] = useState<Record<string, { preflight: ImagePreflight; ocr: ImageOcr } | { error: string }>>({});
 
   const pending = uploading.length > 0 || attachments.some((item) => item.status === "extracting");
   useEffect(() => {
@@ -166,6 +168,30 @@ export function AttachmentBar({
     }
   };
 
+  const toggleImageDrawer = async (attachmentId: string) => {
+    if (expandedImageId === attachmentId) {
+      setExpandedImageId(null);
+      return;
+    }
+    setExpandedImageId(attachmentId);
+    if (imageData[attachmentId]) return;
+    try {
+      const [preflightResult, ocrResult] = await Promise.all([
+        ByteAPI.image.preflight(attachmentId),
+        ByteAPI.image.ocr(attachmentId),
+      ]);
+      setImageData((prev) => ({
+        ...prev,
+        [attachmentId]: {
+          preflight: preflightResult as unknown as ImagePreflight,
+          ocr: ocrResult as unknown as ImageOcr,
+        },
+      }));
+    } catch (err) {
+      setImageData((prev) => ({ ...prev, [attachmentId]: { error: asText(err) } }));
+    }
+  };
+
   const hasItems = attachments.length > 0 || uploading.length > 0;
 
   return (
@@ -241,6 +267,16 @@ export function AttachmentBar({
                   {expandedVideoId === item.id ? "hide frames" : "scenes"}
                 </button>
               ) : null}
+              {item.file_kind === "image" && !pending && !failed ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleImageDrawer(item.id)}
+                  className="focus-ring shrink-0 rounded border border-line/60 px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+                  aria-expanded={expandedImageId === item.id}
+                >
+                  {expandedImageId === item.id ? "hide details" : "details"}
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => remove(item.id)}
@@ -267,6 +303,9 @@ export function AttachmentBar({
       ) : null}
       {expandedVideoId && videoData[expandedVideoId] ? (
         <VideoSceneDrawer record={videoData[expandedVideoId]!} />
+      ) : null}
+      {expandedImageId && imageData[expandedImageId] ? (
+        <ImageDetailsDrawer record={imageData[expandedImageId]!} />
       ) : null}
       <InlineError message={error} />
       <input ref={inputRef} type="file" multiple onChange={onPick} className="hidden" />
@@ -320,6 +359,70 @@ function VideoSceneDrawer({ record }: { record: { chapters: VideoChapter[]; keyf
           ))}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; ocr: ImageOcr } | { error: string } }) {
+  if ("error" in record) {
+    return (
+      <div className="rounded-md border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
+        Image details unavailable: {record.error}
+      </div>
+    );
+  }
+  const { preflight, ocr } = record;
+  const compressionPct = preflight.size_bytes_original > 0
+    ? Math.round(100 - (preflight.size_bytes_normalized / preflight.size_bytes_original) * 100)
+    : 0;
+  return (
+    <div className="grid gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
+        <span>
+          <span className="text-subtle">class</span>{" "}
+          <span className="font-mono text-foreground">{preflight.classification || "—"}</span>
+          {preflight.classification_confidence > 0 ? (
+            <span className="text-subtle"> · {(preflight.classification_confidence * 100).toFixed(0)}%</span>
+          ) : null}
+        </span>
+        <span>
+          <span className="text-subtle">dims</span>{" "}
+          <span className="font-mono text-foreground">{preflight.width}x{preflight.height}</span>
+        </span>
+        <span>
+          <span className="text-subtle">aspect</span> {preflight.aspect_ratio.toFixed(2)}
+        </span>
+        <span>
+          <span className="text-subtle">size</span> {readableSize(preflight.size_bytes_normalized)}
+          {compressionPct > 0 ? <span className="text-subtle"> · -{compressionPct}%</span> : null}
+        </span>
+        <span>
+          <span className="text-subtle">edges</span> {preflight.edge_density.toFixed(3)}
+        </span>
+        <span>
+          <span className="text-subtle">entropy</span> {preflight.color_entropy.toFixed(2)}
+        </span>
+      </div>
+      {ocr.character_count > 0 ? (
+        <div className="grid gap-1 text-[11px]">
+          <div className="flex flex-wrap items-center gap-3 text-muted">
+            <span>
+              <span className="text-subtle">ocr chars</span> {ocr.character_count}
+            </span>
+            <span>
+              <span className="text-subtle">ocr lines</span> {ocr.lines}
+            </span>
+            <span>
+              <span className="text-subtle">density</span> {ocr.density.toFixed(2)}/10k px
+            </span>
+          </div>
+          <p className="max-h-24 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-foreground">
+            {ocr.text}
+          </p>
+        </div>
+      ) : (
+        <span className="text-[11px] text-subtle">No text detected.</span>
+      )}
     </div>
   );
 }

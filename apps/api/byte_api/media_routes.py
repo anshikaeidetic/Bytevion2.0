@@ -19,6 +19,8 @@ from .crypto import decrypt_text
 from .db import get_session
 from .models import (
     ByteAttachment,
+    ByteImageArtifact,
+    ByteImageRouteDecision,
     ByteOptimizationSettings,
     ByteVideoChapter,
     ByteVideoKeyframe,
@@ -219,6 +221,32 @@ def register_media_routes(app: FastAPI) -> None:
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
         return await _video_route_trace_impl(session, org_id=current.org_id, attachment_id=attachment_id, request_id=request_id)
+
+    @app.get("/api/v1/image/{attachment_id}/preflight")
+    async def image_preflight(attachment_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await _image_preflight_impl(session, org_id=current.org_id, attachment_id=attachment_id)
+
+    @app.get("/api/v1/image/{attachment_id}/ocr")
+    async def image_ocr(attachment_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        return await _image_ocr_impl(session, org_id=current.org_id, attachment_id=attachment_id)
+
+    @app.get("/api/v1/image/{attachment_id}/route_trace")
+    async def image_route_trace(
+        attachment_id: str,
+        request_id: int | None = Query(default=None),
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        return await _image_route_trace_impl(session, org_id=current.org_id, attachment_id=attachment_id, request_id=request_id)
+
+    @app.post("/api/v1/image/{attachment_id}/question")
+    async def image_question(
+        attachment_id: str,
+        payload: dict[str, Any],
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        return await _image_question_impl(session, org_id=current.org_id, attachment_id=attachment_id, payload=payload)
 
 
 async def _voice_transcript_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
@@ -581,3 +609,239 @@ def _keyframe_payload(row: ByteVideoKeyframe) -> dict[str, Any]:
         "width": row.width,
         "height": row.height,
     }
+
+
+async def _load_image_artifact(session: AsyncSession, *, attachment_id: str) -> ByteImageArtifact | None:
+    result = await session.execute(
+        select(ByteImageArtifact).where(ByteImageArtifact.attachment_id == attachment_id).limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+def _artifact_payload(row: ByteImageArtifact) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "attachment_id": row.attachment_id,
+        "width": row.width,
+        "height": row.height,
+        "format": row.format,
+        "size_bytes_original": row.size_bytes_original,
+        "size_bytes_normalized": row.size_bytes_normalized,
+        "phash_8x8": row.phash_8x8,
+        "dhash_8x8": row.dhash_8x8,
+        "classification": row.classification,
+        "classification_confidence": row.classification_confidence,
+        "edge_density": row.edge_density,
+        "color_entropy": row.color_entropy,
+        "aspect_ratio": row.aspect_ratio,
+        "dominant_color_hex": row.dominant_color_hex,
+        "ocr_density": row.ocr_density,
+        "ocr_lines": row.ocr_lines,
+        "ocr_text_length": row.ocr_text_length,
+        "preview_uri": row.preview_uri,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+async def _image_preflight_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    artifact = await _load_image_artifact(session, attachment_id=attachment_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="BYTE_IMAGE_ARTIFACT_NOT_FOUND")
+    return _artifact_payload(artifact)
+
+
+async def _image_ocr_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    artifact = await _load_image_artifact(session, attachment_id=attachment_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="BYTE_IMAGE_ARTIFACT_NOT_FOUND")
+    text = decrypt_text(artifact.ocr_text_cipher) if artifact.ocr_text_cipher else ""
+    return {
+        "attachment_id": attachment_id,
+        "text": text,
+        "density": artifact.ocr_density,
+        "lines": artifact.ocr_lines,
+        "character_count": artifact.ocr_text_length,
+    }
+
+
+async def _image_route_trace_impl(session: AsyncSession, *, org_id: int, attachment_id: str, request_id: int | None) -> dict[str, Any]:
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    query = select(ByteImageRouteDecision).where(ByteImageRouteDecision.attachment_id == attachment_id)
+    if request_id is not None:
+        query = query.where(ByteImageRouteDecision.request_id == request_id)
+    query = query.order_by(desc(ByteImageRouteDecision.created_at)).limit(20)
+    rows = list((await session.execute(query)).scalars())
+    return {
+        "attachment_id": attachment_id,
+        "decisions": [
+            {
+                "id": row.id,
+                "request_id": row.request_id,
+                "chosen_tier": row.chosen_tier,
+                "chosen_provider": row.chosen_provider,
+                "chosen_alias": row.chosen_alias,
+                "question_class": row.question_class,
+                "image_class": row.image_class,
+                "ocr_density": row.ocr_density,
+                "used_ocr_only_path": row.used_ocr_only_path,
+                "bytes_uploaded": row.bytes_uploaded,
+                "bytes_avoided": row.bytes_avoided,
+                "cost_delta_usd": row.cost_delta_usd,
+                "latency_delta_ms": row.latency_delta_ms,
+                "dominance_status": row.dominance_status,
+                "decision_reason": row.decision_reason,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in rows
+        ],
+    }
+
+
+async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    artifact = await _load_image_artifact(session, attachment_id=attachment_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="BYTE_IMAGE_ARTIFACT_NOT_FOUND")
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="BYTE_IMAGE_QUESTION_REQUIRED")
+    image_b64 = str(payload.get("image_b64") or "")
+    if not image_b64:
+        raise HTTPException(status_code=400, detail="BYTE_IMAGE_BYTES_REQUIRED")
+    try:
+        import base64
+
+        image_bytes = base64.b64decode(image_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="BYTE_IMAGE_BYTES_INVALID") from exc
+
+    from byte_image import dominance as image_dominance
+    from byte_image import measure as image_measure
+    from byte_image import native_bridge as image_native_bridge
+    from byte_image import preflight as image_preflight_mod
+    from byte_image import provider_arb as image_provider_arb
+    from byte_image import router as image_router
+    from byte_image.sweet_spots import for_profile
+
+    plan = image_router.select_tier(
+        question=question,
+        image_class=artifact.classification,
+        ocr_density=artifact.ocr_density,
+        fingerprint_hit=False,
+    )
+
+    # Tier 1: OCR-only path — no provider call needed.
+    if plan.tier == 1:
+        ocr_text = decrypt_text(artifact.ocr_text_cipher) if artifact.ocr_text_cipher else ""
+        await image_dominance.record_route(
+            session,
+            request_id=None,
+            attachment_id=attachment_id,
+            tier=plan.tier,
+            provider_alias="byte_local_ocr",
+            chosen_alias="byte_local_ocr",
+            question_class=plan.question_class,
+            image_class=plan.image_class,
+            ocr_density=plan.ocr_density,
+            used_ocr_only_path=True,
+            bytes_uploaded=0,
+            bytes_avoided=int(artifact.size_bytes_normalized),
+            decision_reason=plan.reason,
+        )
+        await session.commit()
+        return {
+            "attachment_id": attachment_id,
+            "tier": plan.tier,
+            "answer": ocr_text,
+            "provider_alias": "byte_local_ocr",
+            "question_class": plan.question_class,
+            "image_class": plan.image_class,
+            "bytes_uploaded": 0,
+            "bytes_avoided": int(artifact.size_bytes_normalized),
+            "used_ocr_only_path": True,
+            "reason": plan.reason,
+        }
+
+    # Tier 2/3: pick provider, downscale, ask.
+    choice = await image_provider_arb.choose(session, org_id=org_id, tier=plan.tier)
+    if not hasattr(choice, "provider_alias"):
+        raise HTTPException(status_code=409, detail=getattr(choice, "reason", "BYTE_IMAGE_PROVIDER_UNAVAILABLE"))
+    sweet = for_profile(choice.adapter_profile)
+    try:
+        preflighted = image_preflight_mod.preflight(image_bytes, sweet)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    answer = await image_native_bridge.ask(
+        base_url=choice.base_url,
+        secret_key=choice.secret_key,
+        adapter_profile=choice.adapter_profile,
+        model_ref=choice.model_ref,
+        question=question,
+        image_bytes=preflighted.encoded_bytes,
+        media_type="image/jpeg",
+    )
+    bytes_uploaded = int(preflighted.size_bytes_normalized)
+    bytes_avoided = max(0, int(preflighted.size_bytes_original) - bytes_uploaded)
+
+    await image_dominance.record_route(
+        session,
+        request_id=None,
+        attachment_id=attachment_id,
+        tier=plan.tier,
+        provider_alias=choice.provider_alias,
+        chosen_alias=choice.provider_label,
+        question_class=plan.question_class,
+        image_class=plan.image_class,
+        ocr_density=plan.ocr_density,
+        used_ocr_only_path=False,
+        bytes_uploaded=bytes_uploaded,
+        bytes_avoided=bytes_avoided,
+        decision_reason=plan.reason,
+    )
+
+    # Lightweight probe row: Byte's actuals only. Paired baselines run via the
+    # sampled shadow path and land in a follow-up — leaving baseline columns
+    # NULL keeps the headline `dominance_status='neutral'` until we measure.
+    await image_measure.record_probe(
+        session,
+        org_id=org_id,
+        attachment_id=attachment_id,
+        question=question,
+        byte_route=f"tier_{plan.tier}",
+        byte_cost_usd=_estimate_cost_usd(choice.input_price_per_million, bytes_uploaded),
+        byte_latency_ms=answer.provider_latency_ms,
+    )
+    attachment.image_tier_last = plan.tier
+    await session.commit()
+    return {
+        "attachment_id": attachment_id,
+        "tier": plan.tier,
+        "answer": answer.text,
+        "provider_alias": choice.provider_alias,
+        "provider_label": choice.provider_label,
+        "model_ref": choice.model_ref,
+        "question_class": plan.question_class,
+        "image_class": plan.image_class,
+        "bytes_uploaded": bytes_uploaded,
+        "bytes_avoided": bytes_avoided,
+        "provider_latency_ms": answer.provider_latency_ms,
+        "used_ocr_only_path": False,
+        "reason": plan.reason,
+    }
+
+
+def _estimate_cost_usd(input_price_per_million: float, bytes_uploaded: int) -> float:
+    # Rough cost surface for the probe row — bytes_uploaded x per-byte rate.
+    # Image-token billing is provider-specific; this is a coarse signed-delta
+    # input until the per-provider image-token math lands in byte_av_dominance.
+    return float(bytes_uploaded) / 1_000_000.0 * float(input_price_per_million or 0.0) * 0.001

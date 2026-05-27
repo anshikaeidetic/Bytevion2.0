@@ -495,3 +495,69 @@ export interface VideoRouteDecision {
   decision_reason: string;
   created_at?: string | null;
 }
+
+export interface ImagePreflight {
+  id: number;
+  attachment_id: string;
+  width: number;
+  height: number;
+  format: string;
+  size_bytes_original: number;
+  size_bytes_normalized: number;
+  phash_8x8: string;
+  dhash_8x8: string;
+  classification: string;
+  classification_confidence: number;
+  edge_density: number;
+  color_entropy: number;
+  aspect_ratio: number;
+  dominant_color_hex: string;
+  ocr_density: number;
+  ocr_lines: number;
+  ocr_text_length: number;
+  preview_uri: string;
+  created_at?: string | null;
+}
+
+export interface ImageOcr {
+  attachment_id: string;
+  text: string;
+  density: number;
+  lines: number;
+  character_count: number;
+}
+
+export interface ImageRouteDecision {
+  id: number;
+  request_id: number | null;
+  chosen_tier: number;
+  chosen_provider: string;
+  chosen_alias: string;
+  question_class: string;
+  image_class: string;
+  ocr_density: number;
+  used_ocr_only_path: boolean;
+  bytes_uploaded: number;
+  bytes_avoided: number;
+  cost_delta_usd: number;
+  latency_delta_ms: number;
+  dominance_status: string;
+  decision_reason: string;
+  created_at?: string | null;
+}
+
+export interface ImageQuestionResponse {
+  attachment_id: string;
+  tier: number;
+  answer: string;
+  provider_alias: string;
+  provider_label?: string;
+  model_ref?: string;
+  question_class: string;
+  image_class: string;
+  bytes_uploaded: number;
+  bytes_avoided: number;
+  provider_latency_ms?: number;
+  used_ocr_only_path: boolean;
+  reason: string;
+}
