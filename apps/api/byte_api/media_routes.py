@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import byte_av_dominance, byte_av_preset
+from . import byte_av_dominance, byte_av_preset, byte_media_cache
 from .auth import CurrentUser, require_user
 from .crypto import decrypt_text
 from .db import get_session
@@ -24,6 +24,7 @@ from .models import (
     ByteOptimizationSettings,
     ByteVideoChapter,
     ByteVideoKeyframe,
+    ByteVideoQualityProbe,
     ByteVideoRouteDecision,
     ByteVideoScene,
     ByteVoiceFingerprint,
@@ -221,6 +222,15 @@ def register_media_routes(app: FastAPI) -> None:
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
         return await _video_route_trace_impl(session, org_id=current.org_id, attachment_id=attachment_id, request_id=request_id)
+
+    @app.post("/api/v1/video/{attachment_id}/question")
+    async def video_question(
+        attachment_id: str,
+        payload: dict[str, Any],
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        return await _video_question_impl(session, org_id=current.org_id, attachment_id=attachment_id, payload=payload)
 
     @app.get("/api/v1/image/{attachment_id}/preflight")
     async def image_preflight(attachment_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
@@ -725,6 +735,13 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     from byte_image import router as image_router
     from byte_image.sweet_spots import for_profile
 
+    # Tier 0: cache hit — zero provider cost on repeat questions.
+    img_fingerprint = artifact.phash_8x8 or attachment_id
+    qhash = byte_media_cache.question_hash(question)
+    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash)
+    if cache_result is not None:
+        return {**cache_result.payload, "cache_hit": True, "tier": 0}
+
     plan = image_router.select_tier(
         question=question,
         image_class=artifact.classification,
@@ -752,7 +769,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         )
         attachment.image_tier_last = plan.tier
         await session.commit()
-        return {
+        result = {
             "attachment_id": attachment_id,
             "tier": plan.tier,
             "answer": ocr_text,
@@ -764,6 +781,8 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
             "used_ocr_only_path": True,
             "reason": plan.reason,
         }
+        await byte_media_cache.remember(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, payload=result)
+        return result
 
     # Tier 2+ needs the original bytes — validate now (whitespace-tolerant).
     if not image_b64:
@@ -813,21 +832,30 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         decision_reason=plan.reason,
     )
 
-    # Lightweight probe row: Byte's actuals only. Paired baselines run via the
-    # sampled shadow path and land in a follow-up — leaving baseline columns
-    # NULL keeps the headline `dominance_status='neutral'` until we measure.
+    # Probe with estimated baselines:
+    # single-model = same model, full-res image (no downscale).
+    # multi-model  = strongest enabled model, full-res image.
+    byte_cost_est = _estimate_cost_usd(choice.input_price_per_million, bytes_uploaded)
+    single_baseline_cost = _estimate_cost_usd(choice.input_price_per_million, preflighted.size_bytes_original)
+    multi_choice = await image_provider_arb.baseline_user_default(session, org_id=org_id)
+    multi_price = multi_choice.input_price_per_million if isinstance(multi_choice, image_provider_arb.ImageProviderChoice) else choice.input_price_per_million
+    multi_baseline_cost = _estimate_cost_usd(multi_price, preflighted.size_bytes_original)
     await image_measure.record_probe(
         session,
         org_id=org_id,
         attachment_id=attachment_id,
         question=question,
         byte_route=f"tier_{plan.tier}",
-        byte_cost_usd=_estimate_cost_usd(choice.input_price_per_million, bytes_uploaded),
+        byte_cost_usd=byte_cost_est,
         byte_latency_ms=answer.provider_latency_ms,
+        single_model_baseline_alias=choice.provider_alias,
+        single_model_baseline_cost_usd=single_baseline_cost,
+        multi_model_baseline_alias=multi_choice.provider_alias if isinstance(multi_choice, image_provider_arb.ImageProviderChoice) else "",
+        multi_model_baseline_cost_usd=multi_baseline_cost,
     )
     attachment.image_tier_last = plan.tier
     await session.commit()
-    return {
+    result = {
         "attachment_id": attachment_id,
         "tier": plan.tier,
         "answer": answer.text,
@@ -842,6 +870,208 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         "used_ocr_only_path": False,
         "reason": plan.reason,
     }
+    await byte_media_cache.remember(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, payload=result)
+    return result
+
+
+async def _video_tier2_answer(
+    *,
+    choice: Any,
+    kf_rows: list,
+    transcript_text: str,
+    question: str,
+    scene_count: int,
+    max_frames: int,
+    _native_complete: Any,
+) -> tuple[str, int, int, int]:
+    """Return (answer_text, frames_uploaded, tokens_avoided, elapsed_ms) for Tier 2/3."""
+    import time as _t2
+
+    usable_frames = _decode_keyframe_frames(kf_rows, choice.adapter_profile)
+    if usable_frames:
+        ctx = f"Transcript:\n{transcript_text[:4000]}\n\nQuestion: {question}" if transcript_text else question
+        call_payload = {
+            "adapter_profile": choice.adapter_profile,
+            "endpoint_url": choice.base_url,
+            "secret_key": choice.secret_key,
+            "model_ref": choice.model_ref,
+            "messages": [{"role": "user", "content": ctx}],
+            "byte_vision_images": usable_frames,
+        }
+        t0 = int(_t2.perf_counter() * 1000)
+        res = await _native_complete(call_payload)
+        return res.content, len(usable_frames), 0, int(_t2.perf_counter() * 1000) - t0
+    if transcript_text:
+        prompt = f"Transcript:\n{transcript_text[:8000]}\n\nQuestion: {question}"
+        call_payload = {
+            "adapter_profile": choice.adapter_profile,
+            "endpoint_url": choice.base_url,
+            "secret_key": choice.secret_key,
+            "model_ref": choice.model_ref,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        t0 = int(_t2.perf_counter() * 1000)
+        res = await _native_complete(call_payload)
+        return res.content, 0, min(max_frames, max(1, scene_count)) * 85, int(_t2.perf_counter() * 1000) - t0
+    raise HTTPException(status_code=404, detail="BYTE_VIDEO_INSUFFICIENT_CONTEXT")
+
+
+def _decode_keyframe_frames(kf_rows: list, adapter_profile: str) -> list[dict]:
+    """Decode DB-stored encrypted keyframe bytes into base64-encoded dicts for the vision provider."""
+    import base64 as _b64
+
+    from byte_image import preflight as _img_pf
+    from byte_image.sweet_spots import for_profile as _sp
+
+    result: list[dict] = []
+    for row in kf_rows:
+        if not row.bytes_uri or row.bytes_uri.startswith("http"):
+            continue
+        try:
+            raw = decrypt_text(row.bytes_uri).encode("latin-1") if row.bytes_uri else None
+            if not raw:
+                continue
+            pf = _img_pf.preflight(raw, _sp(adapter_profile))
+            result.append({"b64": _b64.b64encode(pf.encoded_bytes).decode("ascii"), "media_type": "image/jpeg"})
+        except Exception:
+            continue
+    return result
+
+
+async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    import time as _time
+
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="BYTE_VIDEO_QUESTION_REQUIRED")
+
+    from byte_image import provider_arb as image_provider_arb
+    from byte_video import router as video_router
+
+    from byte_api.native_adapters import complete as _native_complete
+
+    # Tier 0: semantic cache — zero provider cost on repeat questions.
+    qhash = byte_media_cache.question_hash(question)
+    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=attachment_id, qhash=qhash)
+    if cache_result is not None:
+        return {**cache_result.payload, "cache_hit": True, "tier": 0}
+
+    # Load transcript metrics.
+    transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
+    transcript_confidence = float(transcript.confidence_mean) if transcript else 0.0
+    transcript_text = decrypt_text(transcript.transcript_text_cipher) if transcript and transcript.transcript_text_cipher else ""
+
+    # Scene metrics for router input.
+    scene_rows = list((await session.execute(
+        select(ByteVideoScene).where(ByteVideoScene.attachment_id == attachment_id)
+    )).scalars())
+    scene_count = len(scene_rows)
+    mean_motion = (sum(s.mean_motion for s in scene_rows) / scene_count) if scene_rows else 0.0
+
+    probe_row = (await session.execute(
+        select(ByteVideoQualityProbe)
+        .where(ByteVideoQualityProbe.attachment_id == attachment_id)
+        .order_by(desc(ByteVideoQualityProbe.id))
+        .limit(1)
+    )).scalar_one_or_none()
+    ocr_density = float(probe_row.ocr_density) if probe_row else 0.0
+
+    plan = video_router.select_tier(
+        question=question,
+        transcript_confidence=transcript_confidence,
+        ocr_density=ocr_density,
+        motion_density=mean_motion,
+        scene_count=max(1, scene_count),
+        scene_span_ms=sum(max(0, s.end_ms - s.start_ms) for s in scene_rows) if scene_rows else 0,
+    )
+
+    answer_text = ""
+    provider_alias = ""
+    frames_uploaded = 0
+    tokens_avoided = 0
+    tier_used = plan.tier
+    elapsed_ms = 0
+
+    # Tier 1: transcript-only — no frame upload.
+    # The provider receives only text; frame-upload cost avoided entirely.
+    if plan.tier == 1 and transcript_text:
+        choice = await image_provider_arb.choose(session, org_id=org_id, tier=2)
+        if isinstance(choice, image_provider_arb.ImageProviderFailure):
+            raise HTTPException(status_code=409, detail=choice.reason or "BYTE_VIDEO_PROVIDER_UNAVAILABLE")
+        prompt = f"Transcript:\n{transcript_text[:8000]}\n\nQuestion: {question}"
+        call_payload = {
+            "adapter_profile": choice.adapter_profile,
+            "endpoint_url": choice.base_url,
+            "secret_key": choice.secret_key,
+            "model_ref": choice.model_ref,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        t0 = int(_time.perf_counter() * 1000)
+        native_result = await _native_complete(call_payload)
+        elapsed_ms = int(_time.perf_counter() * 1000) - t0
+        answer_text = native_result.content
+        provider_alias = choice.provider_alias
+        frames_uploaded = 0
+        tokens_avoided = min(4, max(1, scene_count)) * 85
+    else:
+        # Tier 2/3: load keyframes if available, otherwise fall back to transcript.
+        max_frames = 4 if plan.tier <= 2 else 6
+        kf_rows = list((await session.execute(
+            select(ByteVideoKeyframe)
+            .where(ByteVideoKeyframe.attachment_id == attachment_id)
+            .order_by(ByteVideoKeyframe.timestamp_ms.asc())
+            .limit(max_frames)
+        )).scalars())
+
+        choice = await image_provider_arb.choose(session, org_id=org_id, tier=plan.tier)
+        if isinstance(choice, image_provider_arb.ImageProviderFailure):
+            raise HTTPException(status_code=409, detail=choice.reason or "BYTE_VIDEO_PROVIDER_UNAVAILABLE")
+
+        answer_text, frames_uploaded, tokens_avoided, elapsed_ms = await _video_tier2_answer(
+            choice=choice,
+            kf_rows=kf_rows,
+            transcript_text=transcript_text,
+            question=question,
+            scene_count=scene_count,
+            max_frames=max_frames,
+            _native_complete=_native_complete,
+        )
+        if not frames_uploaded and transcript_text:
+            tier_used = 1
+        provider_alias = choice.provider_alias
+
+    session.add(ByteVideoRouteDecision(
+        request_id=None,
+        attachment_id=attachment_id,
+        chosen_tier=tier_used,
+        chosen_provider=provider_alias[:80],
+        question_class=plan.question_class,
+        transcript_confidence=transcript_confidence,
+        ocr_density=ocr_density,
+        motion_density=mean_motion,
+        frames_uploaded=frames_uploaded,
+        tokens_avoided=tokens_avoided,
+        decision_reason=plan.reason[:240],
+    ))
+    await session.commit()
+
+    response = {
+        "attachment_id": attachment_id,
+        "tier": tier_used,
+        "answer": answer_text,
+        "provider_alias": provider_alias,
+        "question_class": plan.question_class,
+        "transcript_confidence": transcript_confidence,
+        "frames_uploaded": frames_uploaded,
+        "tokens_avoided": tokens_avoided,
+        "provider_latency_ms": elapsed_ms,
+        "reason": plan.reason,
+    }
+    await byte_media_cache.remember(org_id=org_id, fingerprint=attachment_id, qhash=qhash, payload=response)
+    return response
 
 
 def _estimate_cost_usd(input_price_per_million: float, bytes_uploaded: int) -> float:

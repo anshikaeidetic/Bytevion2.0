@@ -17,11 +17,14 @@ or `no_voice_capable_connection` comes back.
 
 from __future__ import annotations
 
+import io
 import json
+import wave
 from dataclasses import dataclass, field
 from time import perf_counter
 from uuid import uuid4
 
+import numpy as np
 from byte_api.crypto import encrypt_text
 from byte_api.models import ByteAttachment, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
 from byte_api.native_adapters import ByteNativeError
@@ -113,15 +116,23 @@ async def ingest(
     if isinstance(selection, VoiceRouteFailure):
         return VoiceIngestResult(ok=False, skipped_reason=selection.reason, duration_ms=prep.duration_ms, diagnostics={"detail": selection.detail})
 
-    # 5. Native bridge call
+    # 5. Native bridge call — use silence-trimmed audio so provider only bills
+    # for speech. Guard: when >95% is speech the re-encode buys nothing.
+    spoken_ratio = spoken_ms / max(1, prep.duration_ms)
+    if spoken_ratio < 0.95:
+        provider_bytes = _spans_to_wav(prep.pcm, spans, prep.sample_rate)
+        provider_filename = "audio.wav"
+    else:
+        provider_bytes = audio_bytes
+        provider_filename = attachment.filename or "audio.wav"
     try:
         bridge_result = await voice_native_bridge.transcribe(
             base_url=selection.base_url,
             secret_key=selection.secret_key,
             adapter_profile=selection.adapter_profile,
             model_ref=selection.model_ref,
-            audio_bytes=audio_bytes,
-            filename=attachment.filename or "audio.wav",
+            audio_bytes=provider_bytes,
+            filename=provider_filename,
         )
     except ByteNativeError as exc:
         return VoiceIngestResult(
@@ -206,9 +217,14 @@ async def ingest(
     )
     await _bump_attachment_voice_pointer(session, attachment, transcript_id=transcript_id, tier=selection.tier, duration_ms=prep.duration_ms, fingerprint=content_sha)
 
-    # 8. Dominance route record (paired probe is sampled separately by byte_av_dominance)
+    # 8. Dominance route record.
+    # direct_cost = full audio duration billed (what a naive direct call pays).
+    # byte_cost   = spoken duration only (what Byte pays after silence trim).
     overhead_ms = int(perf_counter() * 1000) - started_ms - bridge_result.provider_latency_ms
-    cost_estimate = (spoken_ms / 60_000.0) * selection.estimated_cost_per_minute_usd
+    rate = selection.estimated_cost_per_minute_usd
+    full_cost_usd = (prep.duration_ms / 60_000.0) * rate
+    byte_cost_usd = (spoken_ms / 60_000.0) * rate
+    cost_delta = max(0.0, full_cost_usd - byte_cost_usd)
     await voice_dominance.record_voice_route(
         session,
         voice_dominance.RouteDecisionRecord(
@@ -218,12 +234,12 @@ async def ingest(
             provider_chosen=selection.provider_alias,
             provider_latency_ms=bridge_result.provider_latency_ms,
             byte_overhead_ms=max(0, overhead_ms),
-            direct_cost_estimate_usd=cost_estimate * 1.0,
-            byte_cost_usd=cost_estimate,
-            cost_delta_usd=0.0,
+            direct_cost_estimate_usd=full_cost_usd,
+            byte_cost_usd=byte_cost_usd,
+            cost_delta_usd=cost_delta,
             latency_delta_ms=0,
             wer_delta=0.0,
-            dominance_status="neutral",
+            dominance_status="win" if cost_delta > 0 else "neutral",
         ),
     )
 
@@ -279,6 +295,19 @@ def _token_estimate(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 4)
+
+
+def _spans_to_wav(pcm: np.ndarray, spans: list[voice_silence_gate.SpokenSpan], sample_rate: int) -> bytes:
+    """Concatenate spoken spans and encode as 16-bit mono WAV for provider delivery."""
+    chunks = [voice_silence_gate.slice_pcm(pcm, span, sample_rate) for span in spans]
+    combined = np.concatenate(chunks) if chunks else pcm[:0]
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(combined.tobytes())
+    return buf.getvalue()
 
 
 __all__ = ["VoiceIngestResult", "ingest"]
