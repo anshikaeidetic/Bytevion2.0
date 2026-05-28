@@ -1773,3 +1773,39 @@ def test_optimization_profile_returns_stage_and_dominance_summaries(monkeypatch:
         assert body["sample_count"] >= 1
         assert "total_ms" in body["stage_summary"]
         assert body["dominance_counts"]
+
+
+def test_chat_session_attachment_ids_persist_replace_and_cascade_clean(monkeypatch: Any) -> None:
+    async def stub_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        return ByteNativeResult(content="ok", usage={"prompt_tokens": 5, "completion_tokens": 1}, finish_reason="stop")
+
+    monkeypatch.setattr(services, "native_complete", stub_complete)
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        alias_name = f"byte-attach-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        first_doc = client.post("/api/v1/attachments", headers=headers, files={"file": ("a.txt", b"alpha contents", "text/plain")}).json()
+        second_doc = client.post("/api/v1/attachments", headers=headers, files={"file": ("b.txt", b"bravo contents", "text/plain")}).json()
+        chat_session = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "> chat_", "mode": "chat"}).json()
+        session_id = chat_session["id"]
+
+        # Turn 1: attach first doc; server persists it.
+        first = client.post(f"/api/v1/chat/sessions/{session_id}/send", headers=headers, json={"content": "hi", "model": alias_name, "attachment_ids": [first_doc["id"]]})
+        assert first.status_code == 200
+        listing = client.get("/api/v1/chat/sessions", headers=headers).json()["sessions"]
+        assert next(item for item in listing if item["id"] == session_id)["attachment_ids"] == [first_doc["id"]]
+
+        # Turn 2: send no IDs; union should still surface first_doc.
+        client.post(f"/api/v1/chat/sessions/{session_id}/send", headers=headers, json={"content": "again", "model": alias_name})
+        listing = client.get("/api/v1/chat/sessions", headers=headers).json()["sessions"]
+        assert next(item for item in listing if item["id"] == session_id)["attachment_ids"] == [first_doc["id"]]
+
+        # Turn 3: replace_attachments=True with second doc only — first should drop.
+        client.post(f"/api/v1/chat/sessions/{session_id}/send", headers=headers, json={"content": "swap", "model": alias_name, "attachment_ids": [second_doc["id"]], "replace_attachments": True})
+        listing = client.get("/api/v1/chat/sessions", headers=headers).json()["sessions"]
+        assert next(item for item in listing if item["id"] == session_id)["attachment_ids"] == [second_doc["id"]]
+
+        # Delete second doc — session's stored ID should be scrubbed.
+        assert client.delete(f"/api/v1/attachments/{second_doc['id']}", headers=headers).status_code == 200
+        listing = client.get("/api/v1/chat/sessions", headers=headers).json()["sessions"]
+        assert next(item for item in listing if item["id"] == session_id)["attachment_ids"] == []

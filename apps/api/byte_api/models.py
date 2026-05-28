@@ -586,6 +586,7 @@ class ByteChatSession(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("byte_users.id"), index=True)
     title: Mapped[str] = mapped_column(String(240), default="> new session_")
     mode: Mapped[str] = mapped_column(String(20), default="chat")
+    attachment_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

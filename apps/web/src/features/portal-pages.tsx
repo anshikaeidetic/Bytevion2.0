@@ -1706,7 +1706,7 @@ export function CompareView() {
     if (!prompt.trim()) return;
     const content = prompt;
     const readyAttachments = attachments.filter((item) => item.status === "ready");
-    const attachmentIds = readyAttachments.map((item) => item.id);
+    const attachmentIds = Array.from(new Set([...turns.flatMap((t) => (t.attachments ?? []).map((a) => a.id)), ...readyAttachments.map((item) => item.id)]));
     setPrompt(""); setAttachments([]); setCompareMetrics({}); setLaneErrors({});
     setLaneRunning({ direct: true, byte: true }); setRunning(true); setError(null);
     const prevTurns = [...turns];
