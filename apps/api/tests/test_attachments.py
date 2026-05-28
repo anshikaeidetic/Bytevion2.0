@@ -8,11 +8,14 @@ from uuid import uuid4
 
 from byte_api.app import create_app
 from byte_api.attachments import (
+    MAX_REQUEST_ATTACHMENTS,
     expand_request_attachments,
     expand_request_attachments_full,
+    resolve_session_attachment_ids,
 )
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal
+from byte_api.models import ByteChatSession
 from byte_api.schemas import ByteMessage, ChatRequest
 from byte_attachments.engine import (
     CanonicalDocument,
@@ -871,3 +874,22 @@ def test_classify_interaction_labels_transformation() -> None:
         file_kind="table", filename="data.csv", status="ready", sections=[table], token_estimate=10, extractor="table@1"
     )
     assert classify_interaction("Convert this table to JSON.", [doc]).kind == "transformation"
+
+
+def test_resolve_session_attachment_ids_unions_replaces_and_caps() -> None:
+    session = ByteChatSession(id="s1", org_id=1, user_id="u1", title="x", mode="chat", attachment_ids_json='["a","b"]')
+    assert resolve_session_attachment_ids(session, ["b", "c"]) == ["a", "b", "c"]
+    assert session.attachment_ids_json == '["a", "b", "c"]'
+
+    session.attachment_ids_json = '["a","b","c"]'
+    assert resolve_session_attachment_ids(session, ["d"], replace=True) == ["d"]
+    assert session.attachment_ids_json == '["d"]'
+
+    session.attachment_ids_json = "not-json"
+    assert resolve_session_attachment_ids(session, ["x"]) == ["x"]
+
+    session.attachment_ids_json = "[]"
+    overflow = [f"id{i}" for i in range(MAX_REQUEST_ATTACHMENTS + 5)]
+    union = resolve_session_attachment_ids(session, overflow)
+    assert len(union) == MAX_REQUEST_ATTACHMENTS
+    assert union[-1] == overflow[-1], "most-recent ID must survive the cap"

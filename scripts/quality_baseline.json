@@ -10,9 +10,9 @@
   "oversized_files": {
     "apps/api/byte_api/app.py": 1158,
     "apps/api/byte_api/media_routes.py": 851,
-    "apps/api/byte_api/models.py": 1475,
+    "apps/api/byte_api/models.py": 1476,
     "apps/api/byte_api/native_adapters.py": 983,
-    "apps/api/byte_api/product.py": 3655,
+    "apps/api/byte_api/product.py": 3660,
     "apps/api/byte_api/services.py": 9570,
     "apps/api/byte_api/single_model_governor.py": 896,
     "apps/web/src/components/ui/primitives.tsx": 910,

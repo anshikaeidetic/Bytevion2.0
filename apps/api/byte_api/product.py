@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .attachments import expand_request_attachments_full
+from .attachments import expand_request_attachments_full, resolve_session_attachment_ids
 from .auth import (
     CurrentUser,
     access_token_for,
@@ -104,6 +104,7 @@ from .schemas import (
 )
 from .services import (
     AUTO_ROUTER_SELECTOR,
+    _safe_json_list,
     approx_tokens,
     assert_compare_priced,
     auto_pair_roles,
@@ -175,6 +176,7 @@ class ChatSend(BaseModel):
     workspace_context: WorkspaceContextPayload | None = None
     optimization_overrides: OptimizationOverrides | None = None
     attachment_ids: list[str] = Field(default_factory=list)
+    replace_attachments: bool = False
 
 class CompareRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
@@ -747,30 +749,6 @@ def _workspace_payload(payload: WorkspaceContextPayload | None, context_kind: st
         "assist_action": payload.task_mode,
     }
     return metadata, [context_message]
-
-def _resolve_session_attachment_ids(chat_session: ByteChatSession, incoming: list[str]) -> list[str]:
-    """Union the chat session's persisted attachment IDs with the new ones (dedup, preserve insertion order).
-
-    Mutates ``chat_session.attachment_ids_json`` when the union differs from the stored value so the
-    outer endpoint's existing commit persists it. Returns the union for use as the request's attachment_ids.
-    """
-    try:
-        stored = json.loads(chat_session.attachment_ids_json or "[]")
-    except (TypeError, ValueError):
-        stored = []
-    if not isinstance(stored, list):
-        stored = []
-    seen: set[str] = set()
-    union: list[str] = []
-    for raw in (*stored, *(incoming or [])):
-        item = str(raw or "").strip()
-        if not item or item in seen:
-            continue
-        seen.add(item)
-        union.append(item)
-    if union != stored:
-        chat_session.attachment_ids_json = json.dumps(union)
-    return union
 
 def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]]) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
@@ -2154,6 +2132,7 @@ def _chat_session_out(item: ByteChatSession) -> dict[str, Any]:
         "id": item.id,
         "title": item.title,
         "mode": item.mode,
+        "attachment_ids": _safe_json_list(item.attachment_ids_json),
         "created_at": serialize_dt(item.created_at),
         "updated_at": serialize_dt(item.updated_at),
     }
@@ -3344,7 +3323,7 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        payload.attachment_ids = _resolve_session_attachment_ids(chat_session, payload.attachment_ids)
+        payload.attachment_ids = resolve_session_attachment_ids(chat_session, payload.attachment_ids, replace=payload.replace_attachments)
         user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
         session.add(user_msg)
         await session.commit()
@@ -3385,7 +3364,7 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        payload.attachment_ids = _resolve_session_attachment_ids(chat_session, payload.attachment_ids)
+        payload.attachment_ids = resolve_session_attachment_ids(chat_session, payload.attachment_ids, replace=payload.replace_attachments)
         user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
         session.add(user_msg)
         await session.commit()

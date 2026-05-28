@@ -41,7 +41,7 @@ from .auth import CurrentUser, require_user
 from .config import get_settings
 from .crypto import decrypt_text, encrypt_text
 from .db import SessionLocal, get_session
-from .models import ByteAttachment, Organization
+from .models import ByteAttachment, ByteChatSession, Organization
 from .schemas import AttachmentOut, ByteMessage, ChatRequest
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
@@ -355,8 +355,53 @@ def attachment_context_bundle(documents: list[CanonicalDocument], question: str)
     }
 
 
+def _coerce_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if isinstance(item, str | int | float) and str(item).strip()]
+
+
+def resolve_session_attachment_ids(chat_session: ByteChatSession, incoming: list[str], *, replace: bool = False) -> list[str]:
+    """Persist + return the session's effective attachment IDs for this turn.
+
+    Unions stored IDs with ``incoming`` (dedup, insertion-order). With ``replace=True`` the stored
+    set is discarded and only ``incoming`` is kept (lets the client detach docs). Caps the result at
+    ``MAX_REQUEST_ATTACHMENTS`` keeping the most-recent, so the user's latest upload is never silently
+    dropped at expansion time. Mutates ``chat_session.attachment_ids_json`` when changed so the outer
+    endpoint's existing commit persists it.
+    """
+    try:
+        stored = [] if replace else _coerce_str_list(json.loads(chat_session.attachment_ids_json or "[]"))
+    except (TypeError, ValueError):
+        stored = []
+    union = list(dict.fromkeys([*stored, *_coerce_str_list(list(incoming or []))]))[-MAX_REQUEST_ATTACHMENTS:]
+    if union != stored:
+        chat_session.attachment_ids_json = json.dumps(union)
+    return union
+
+
+async def scrub_attachment_from_sessions(session: AsyncSession, org_id: int, attachment_id: str) -> None:
+    """Remove ``attachment_id`` from every session's stored attachment_ids_json in this org.
+
+    Run after deleting an attachment so stale IDs don't accumulate. SQLite + Postgres compatible:
+    we filter candidate rows with a LIKE prefilter, then rewrite the JSON in Python to avoid
+    dialect-specific JSON operators.
+    """
+    if not attachment_id:
+        return
+    needle = f"%{json.dumps(attachment_id)}%"
+    result = await session.execute(
+        select(ByteChatSession).where(ByteChatSession.org_id == org_id, ByteChatSession.attachment_ids_json.like(needle))
+    )
+    for row in result.scalars():
+        ids = _coerce_str_list(json.loads(row.attachment_ids_json or "[]")) if row.attachment_ids_json else []
+        filtered = [item for item in ids if item != attachment_id]
+        if filtered != ids:
+            row.attachment_ids_json = json.dumps(filtered)
+
+
 async def _load_documents(session: AsyncSession, attachment_ids: list[str] | None, org_id: int) -> list[CanonicalDocument]:
-    ids = list(dict.fromkeys(attachment_ids or []))[:MAX_REQUEST_ATTACHMENTS]
+    ids = list(dict.fromkeys(attachment_ids or []))[-MAX_REQUEST_ATTACHMENTS:]
     if not ids:
         return []
     rows = (
@@ -565,5 +610,6 @@ def register_attachment_routes(app: FastAPI) -> None:
         if record is None or record.org_id != current.org_id:
             raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
         await session.delete(record)
+        await scrub_attachment_from_sessions(session, current.org_id, attachment_id)
         await session.commit()
         return {"status": "deleted", "id": attachment_id}
