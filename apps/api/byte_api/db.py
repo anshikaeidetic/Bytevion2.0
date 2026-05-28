@@ -164,6 +164,9 @@ async def init_db() -> None:
                 "byte_metrics_json": "TEXT NOT NULL DEFAULT '{}'",
             })
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_chat_messages_request_id ON byte_chat_messages (request_id)"))
+            await add_missing_columns("byte_chat_sessions", {
+                "attachment_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+            })
             await add_missing_columns("byte_requests", {
                 "raw_cost_usd": "FLOAT NOT NULL DEFAULT 0",
                 "byte_cost_usd": "FLOAT NOT NULL DEFAULT 0",

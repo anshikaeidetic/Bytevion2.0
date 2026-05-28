@@ -748,6 +748,30 @@ def _workspace_payload(payload: WorkspaceContextPayload | None, context_kind: st
     }
     return metadata, [context_message]
 
+def _resolve_session_attachment_ids(chat_session: ByteChatSession, incoming: list[str]) -> list[str]:
+    """Union the chat session's persisted attachment IDs with the new ones (dedup, preserve insertion order).
+
+    Mutates ``chat_session.attachment_ids_json`` when the union differs from the stored value so the
+    outer endpoint's existing commit persists it. Returns the union for use as the request's attachment_ids.
+    """
+    try:
+        stored = json.loads(chat_session.attachment_ids_json or "[]")
+    except (TypeError, ValueError):
+        stored = []
+    if not isinstance(stored, list):
+        stored = []
+    seen: set[str] = set()
+    union: list[str] = []
+    for raw in (*stored, *(incoming or [])):
+        item = str(raw or "").strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        union.append(item)
+    if union != stored:
+        chat_session.attachment_ids_json = json.dumps(union)
+    return union
+
 def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]]) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
     if payload.context_kind == "code":
@@ -3320,6 +3344,7 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
+        payload.attachment_ids = _resolve_session_attachment_ids(chat_session, payload.attachment_ids)
         user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
         session.add(user_msg)
         await session.commit()
@@ -3360,6 +3385,7 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
+        payload.attachment_ids = _resolve_session_attachment_ids(chat_session, payload.attachment_ids)
         user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
         session.add(user_msg)
         await session.commit()
