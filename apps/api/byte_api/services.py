@@ -6361,6 +6361,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
     optimizations["byte_vision_images"] = list((request.metadata or {}).get("byte_vision_images") or [])
+    _av_meta = dict((request.metadata or {}).get("av_request_metrics") or {})
+    if _av_meta:
+        optimizations["av_request_metrics"] = _av_meta
     optimizations["batch_eligible"] = request_is_batch_eligible(request) and get_settings().batch_routing_enabled
     explicit_overrides: set[str] = set()
     overrides = getattr(request, "optimization_overrides", None)

@@ -12,6 +12,7 @@ weaker rolls up as `partial_win`, `tie`, or `loss`.
 from __future__ import annotations
 
 import hashlib
+import random
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -134,6 +135,60 @@ def wer(reference: str, hypothesis: str) -> float:
             cost = 0 if ref[i - 1] == hyp[j - 1] else 1
             dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
     return dp[-1][-1] / len(ref)
+
+
+def probe_from_voice_intake(
+    *,
+    provider_alias: str,
+    model_ref: str,
+    full_cost_usd: float,
+    byte_cost_usd: float,
+    provider_latency_ms: int,
+    duration_ms: int,
+    spoken_ms: int,
+    trim_applied: bool,
+    transcript_text: str,
+) -> ProbeResult:
+    """Build a ProbeResult from voice intake cost data (cost-estimate baseline).
+
+    The single-model baseline is what the provider would charge for full
+    unoptimized audio; the multi-model baseline uses the same estimate
+    (only one voice provider in scope per intake call).
+    """
+    full_latency_ms = int(provider_latency_ms * (duration_ms / max(1, spoken_ms))) if trim_applied and spoken_ms > 0 else provider_latency_ms
+    text_hash = output_hash(transcript_text)
+    single = BaselineResult(
+        provider=provider_alias,
+        alias=model_ref,
+        cost_usd=full_cost_usd,
+        latency_ms=full_latency_ms,
+        output_hash=text_hash,
+        accuracy_score=1.0,
+    )
+    multi = BaselineResult(
+        provider=provider_alias,
+        alias=model_ref,
+        cost_usd=full_cost_usd,
+        latency_ms=full_latency_ms,
+        output_hash=text_hash,
+        accuracy_score=1.0,
+    )
+    return ProbeResult(
+        modality="audio",
+        qclass="transcription",
+        provider_chosen=f"{provider_alias}/{model_ref}",
+        byte_cost_usd=byte_cost_usd,
+        byte_latency_ms=provider_latency_ms,
+        byte_output_hash=text_hash,
+        single_model=single,
+        multi_model=multi,
+        accuracy_method="cost_estimate",
+        judge_model="",
+    )
+
+
+def should_probe() -> bool:
+    return random.random() < get_settings().av_probe_rate
 
 
 async def record_probe(session: AsyncSession, *, org_id: int, request_id: int | None, probe: ProbeResult) -> ByteMediaProbe:

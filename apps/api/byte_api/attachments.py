@@ -41,7 +41,7 @@ from .auth import CurrentUser, require_user
 from .config import get_settings
 from .crypto import decrypt_text, encrypt_text
 from .db import SessionLocal, get_session
-from .models import ByteAttachment, Organization
+from .models import ByteAttachment, ByteVoiceRouteDecision, Organization
 from .schemas import AttachmentOut, ByteMessage, ChatRequest
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
@@ -490,6 +490,32 @@ def _inject_dense_prefix(request: ChatRequest, dense_blocks: list[str]) -> ChatR
     return request.model_copy(update={"messages": messages})
 
 
+async def _voice_route_metrics(session: AsyncSession, attachment_ids: list[str]) -> dict[str, Any]:
+    """Return aggregated voice-route cost metrics for the given attachments."""
+    if not attachment_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(ByteVoiceRouteDecision)
+            .where(ByteVoiceRouteDecision.attachment_id.in_(attachment_ids))
+            .order_by(ByteVoiceRouteDecision.created_at.desc())
+        )
+    ).scalars().all()
+    if not rows:
+        return {}
+    seen: set[str] = set()
+    total_delta = 0.0
+    for row in rows:
+        aid = str(row.attachment_id)
+        if aid in seen:
+            continue
+        seen.add(aid)
+        total_delta += float(row.cost_delta_usd or 0.0)
+    if total_delta == 0.0:
+        return {}
+    return {"voice_single_model_cost_delta_usd": total_delta}
+
+
 async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
     """Byte path: send each attachment's dense, cacheable representation as a
     stable prefix, escalating to raw sections only where the question needs them."""
@@ -546,6 +572,11 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
     images = _vision_images(documents, question=question, full=False)
     if images:
         extra_metadata["byte_vision_images"] = images
+    av_ids = list(getattr(request, "attachment_ids", None) or [])
+    if av_ids:
+        av_metrics = await _voice_route_metrics(session, av_ids)
+        if av_metrics:
+            extra_metadata["av_request_metrics"] = av_metrics
     expanded = request
     if dense_blocks:
         expanded = _inject_dense_prefix(expanded, dense_blocks)

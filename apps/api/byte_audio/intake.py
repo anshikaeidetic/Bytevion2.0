@@ -25,6 +25,7 @@ from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
+from byte_api import byte_av_dominance
 from byte_api.crypto import encrypt_text
 from byte_api.models import ByteAttachment, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
 from byte_api.native_adapters import ByteNativeError
@@ -155,15 +156,17 @@ async def ingest(
         return VoiceIngestResult(ok=False, skipped_reason=selection.reason, duration_ms=prep.duration_ms, diagnostics={"detail": selection.detail})
 
     # 5. Native bridge call — use silence-trimmed audio so provider only bills
-    # for speech. Guard: when >95% is speech the marginal trim gain is too
-    # small to justify re-encoding overhead.
+    # for speech. Skip re-encoding only when silence is negligible (>98% spoken)
+    # because the overhead outweighs the tiny billing difference.
     spoken_ratio = spoken_ms / max(1, prep.duration_ms)
-    if spoken_ratio < 0.95:
-        provider_bytes = _spans_to_wav(prep.pcm, spans, prep.sample_rate)
-        provider_filename = "audio.wav"
-    else:
+    if spoken_ratio > 0.98:
         provider_bytes = audio_bytes
         provider_filename = attachment.filename or "audio.wav"
+        trim_applied = False
+    else:
+        provider_bytes = _spans_to_wav(prep.pcm, spans, prep.sample_rate)
+        provider_filename = "audio.wav"
+        trim_applied = True
     try:
         bridge_result = await voice_native_bridge.transcribe(
             base_url=selection.base_url,
@@ -258,11 +261,11 @@ async def ingest(
 
     # 8. Dominance route record.
     # direct_cost = full audio duration billed (what a naive direct call pays).
-    # byte_cost   = spoken duration only (what Byte pays after silence trim).
+    # byte_cost   = what was ACTUALLY sent to the provider (trimmed or full).
     overhead_ms = int(perf_counter() * 1000) - started_ms - bridge_result.provider_latency_ms
     rate = selection.estimated_cost_per_minute_usd
     full_cost_usd = (prep.duration_ms / 60_000.0) * rate
-    byte_cost_usd = (spoken_ms / 60_000.0) * rate
+    byte_cost_usd = (spoken_ms / 60_000.0) * rate if trim_applied else full_cost_usd
     cost_delta = full_cost_usd - byte_cost_usd
     dominance_status = "win" if cost_delta > 0.001 else ("loss" if cost_delta < -0.001 else "neutral")
     await voice_dominance.record_voice_route(
@@ -282,6 +285,20 @@ async def ingest(
             dominance_status=dominance_status,
         ),
     )
+
+    if byte_av_dominance.should_probe():
+        probe = byte_av_dominance.probe_from_voice_intake(
+            provider_alias=selection.provider_alias,
+            model_ref=selection.model_ref,
+            full_cost_usd=full_cost_usd,
+            byte_cost_usd=byte_cost_usd,
+            provider_latency_ms=bridge_result.provider_latency_ms,
+            duration_ms=prep.duration_ms,
+            spoken_ms=spoken_ms,
+            trim_applied=trim_applied,
+            transcript_text=bridge_result.text or "",
+        )
+        await byte_av_dominance.record_probe(session, org_id=org_id, request_id=None, probe=probe)
 
     return VoiceIngestResult(
         ok=True,
