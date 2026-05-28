@@ -37,7 +37,9 @@ def evaluate(segments: list[SegmentLike], *, threshold: float | None = None) -> 
         if conf < cutoff:
             flagged.append(seg.seq)
 
-    mean_conf = sum(confidences) / len(confidences)
+    durations = [max(1, int(getattr(seg, 'end_ms', 0)) - int(getattr(seg, 'start_ms', 0))) for seg in segments]
+    total_duration = sum(durations)
+    mean_conf = sum(c * d for c, d in zip(confidences, durations, strict=False)) / total_duration if total_duration > 0 else (sum(confidences) / len(confidences) if confidences else 0.0)
     min_conf = min(confidences) if confidences else 0.0
     fraction = len(flagged) / len(segments)
     return ConfidenceVerdict(

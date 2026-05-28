@@ -81,4 +81,4 @@ def clean(segments: list[SegmentLike], *, silence_spans_ms: list[tuple[int, int]
 
 def _is_inside_any_silence(start_ms: int, end_ms: int, spans: list[tuple[int, int]]) -> bool:
     midpoint = (start_ms + end_ms) // 2
-    return any(span_start <= midpoint < span_end for span_start, span_end in spans)
+    return any(span_start <= midpoint <= span_end for span_start, span_end in spans)

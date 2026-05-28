@@ -83,7 +83,7 @@ def preflight(data: bytes) -> VoicePreflight:
             chunks.append(frame_array)
         if not chunks:
             raise ValueError("BYTE_VOICE_DECODE_EMPTY")
-        joined = np.concatenate([c if c.ndim == 1 else c for c in chunks], axis=-1)
+        joined = np.concatenate([c if c.ndim == 1 else _to_mono(c) for c in chunks], axis=-1)
     finally:
         container.close()
 

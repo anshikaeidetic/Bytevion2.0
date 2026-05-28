@@ -86,7 +86,7 @@ async def remember(
             chunk_fingerprint=chunk_fp,
             transcript_segment_id=segment_id,
             duration_ms=duration_ms,
-            hit_count=0,
+            hit_count=1,
             last_used_at=datetime.now(UTC),
         )
     )

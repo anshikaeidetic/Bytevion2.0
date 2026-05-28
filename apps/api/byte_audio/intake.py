@@ -78,6 +78,44 @@ async def ingest(
 
     # 3. Acoustic fingerprint + Tier-0 cache hit
     acoustic = voice_fingerprint.fingerprint(prep.pcm, sample_rate=prep.sample_rate)
+
+    # 3a. Fuzzy SimHash lookup — catches same content in different encodings/bitrates.
+    # Query candidates sharing the same bucket (indexed), then compute exact Hamming
+    # distance. Threshold of 8/256 bits (~3%) treats near-duplicates as cache hits
+    # and avoids a full provider transcription call.
+    _bucket_candidates = (
+        await session.execute(
+            select(ByteVoiceFingerprint).where(
+                ByteVoiceFingerprint.org_id == org_id,
+                ByteVoiceFingerprint.simhash_bucket == acoustic.bucket,
+            )
+        )
+    ).scalars().all()
+    for _candidate in _bucket_candidates:
+        if voice_fingerprint.hamming_distance(acoustic.bits, _candidate.acoustic_fingerprint) <= 8:
+            await _bump_attachment_voice_pointer(session, attachment, transcript_id=_candidate.transcript_id, tier=0, duration_ms=prep.duration_ms, fingerprint=_candidate.content_sha256)
+            await voice_dominance.record_voice_route(
+                session,
+                voice_dominance.RouteDecisionRecord(
+                    request_id=None,
+                    attachment_id=attachment.id,
+                    tier_chosen=0,
+                    provider_chosen="byte_fingerprint_cache",
+                    provider_latency_ms=0,
+                    byte_overhead_ms=int(perf_counter() * 1000) - started_ms,
+                    dominance_status="win",
+                ),
+            )
+            return VoiceIngestResult(
+                ok=True,
+                transcript_id=_candidate.transcript_id,
+                spoken_ms=spoken_ms,
+                duration_ms=prep.duration_ms,
+                tier_chosen=0,
+                provider_chosen="byte_fingerprint_cache",
+                fingerprint_reused=True,
+            )
+
     content_sha = voice_fingerprint.content_sha256(audio_bytes)
     existing_fp = (
         await session.execute(
@@ -117,7 +155,8 @@ async def ingest(
         return VoiceIngestResult(ok=False, skipped_reason=selection.reason, duration_ms=prep.duration_ms, diagnostics={"detail": selection.detail})
 
     # 5. Native bridge call — use silence-trimmed audio so provider only bills
-    # for speech. Guard: when >95% is speech the re-encode buys nothing.
+    # for speech. Guard: when >95% is speech the marginal trim gain is too
+    # small to justify re-encoding overhead.
     spoken_ratio = spoken_ms / max(1, prep.duration_ms)
     if spoken_ratio < 0.95:
         provider_bytes = _spans_to_wav(prep.pcm, spans, prep.sample_rate)
@@ -224,7 +263,8 @@ async def ingest(
     rate = selection.estimated_cost_per_minute_usd
     full_cost_usd = (prep.duration_ms / 60_000.0) * rate
     byte_cost_usd = (spoken_ms / 60_000.0) * rate
-    cost_delta = max(0.0, full_cost_usd - byte_cost_usd)
+    cost_delta = full_cost_usd - byte_cost_usd
+    dominance_status = "win" if cost_delta > 0.001 else ("loss" if cost_delta < -0.001 else "neutral")
     await voice_dominance.record_voice_route(
         session,
         voice_dominance.RouteDecisionRecord(
@@ -239,7 +279,7 @@ async def ingest(
             cost_delta_usd=cost_delta,
             latency_delta_ms=0,
             wer_delta=0.0,
-            dominance_status="win" if cost_delta > 0 else "neutral",
+            dominance_status=dominance_status,
         ),
     )
 
@@ -268,7 +308,8 @@ def _silence_spans_complement(duration_ms: int, spoken: list[voice_silence_gate.
         return [voice_silence_gate.SpokenSpan(0, duration_ms)]
     silence: list[voice_silence_gate.SpokenSpan] = []
     cursor = 0
-    for span in spoken:
+    sorted_spans = sorted(spoken, key=lambda s: s.start_ms)
+    for span in sorted_spans:
         if span.start_ms > cursor:
             silence.append(voice_silence_gate.SpokenSpan(cursor, span.start_ms))
         cursor = max(cursor, span.end_ms)

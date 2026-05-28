@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from io import BytesIO
 
+from byte_api.config import get_settings
 from byte_api.crypto import encrypt_text
 from byte_api.models import (
     ByteAttachment,
@@ -101,7 +102,9 @@ async def ingest(
         video_keyframe_gate.SceneWindow(ordinal=s.ordinal, start_ms=s.start_ms, end_ms=s.end_ms)
         for s in scene_spans
     ]
-    candidates = video_keyframe_gate.extract_candidates(video_bytes, windows)
+    candidates = video_keyframe_gate.extract_candidates(
+        video_bytes, windows, per_scene_max=get_settings().video_keyframes_per_scene_max
+    )
 
     # 4. OCR + persist keyframes + frame fingerprints
     ocr_results: list[video_ocr.OCRResult] = []
@@ -156,7 +159,9 @@ async def ingest(
         )
         for s in scene_spans
     ]
-    chapter_spans = video_chapters.cluster_scenes(chapter_inputs)
+    chapter_spans = video_chapters.cluster_scenes(
+        chapter_inputs, min_chapter_ms=get_settings().video_chapter_min_seconds * 1000
+    )
     for chapter in chapter_spans:
         session.add(
             ByteVideoChapter(

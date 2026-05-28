@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import av
 import numpy as np
 
-from . import frame_fingerprint as voice_fp
+from . import frame_fingerprint as video_fp
 
 
 @dataclass(slots=True)
@@ -85,9 +85,10 @@ def extract_candidates(
         idx_counter = 0
         next_scene_idx = 0
         for frame in container.decode(video_stream):
-            idx_counter += 1
             if idx_counter % step != 0:
+                idx_counter += 1
                 continue
+            idx_counter += 1
             ts_ms = int(float(frame.pts or 0) * float(video_stream.time_base or 0) * 1000) if video_stream.time_base else 0
             # Advance the scene pointer to the scene containing this ts.
             while next_scene_idx < len(scenes_sorted) - 1 and ts_ms >= scenes_sorted[next_scene_idx].end_ms:
@@ -102,10 +103,10 @@ def extract_candidates(
                 rgb = frame.to_ndarray(format="rgb24")
             except Exception:
                 continue
-            ph = voice_fp.phash(rgb)
-            if any(voice_fp.is_near_duplicate(ph, prior, max_distance=4) for prior in kept):
+            ph = video_fp.phash(rgb)
+            if any(video_fp.is_near_duplicate(ph, prior, max_distance=4) for prior in kept):
                 continue
-            dh = voice_fp.dhash(rgb)
+            dh = video_fp.dhash(rgb)
             blur = laplacian_variance(rgb)
             kept.append(ph)
             candidates.append(

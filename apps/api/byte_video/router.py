@@ -60,7 +60,7 @@ def select_tier(
 
     # Tier 1 — transcript-only. Best-case: a summary or quote question on a
     # video whose transcript is high-confidence, low-OCR, low-motion.
-    if qclass in {"summary", "topic", "quote", "speaker"} and transcript_confidence >= 0.85 and ocr_density < 0.10 and motion_density < 0.20:
+    if qclass in {"summary", "quote"} and transcript_confidence >= 0.85 and ocr_density < 0.10 and motion_density < 0.20:
         return VideoRoutePlan(
             enabled=True,
             reason="transcript_sufficient",

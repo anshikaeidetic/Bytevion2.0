@@ -53,7 +53,7 @@ def compact(*, chapter_titles: list[str], scenes: list[SceneSummary], target_tok
     """
 
     sorted_scenes = sorted(scenes, key=lambda s: -(s.end_ms - s.start_ms))
-    budget = target_tokens - sum(_tokens_estimate(title) for title in chapter_titles)
+    budget = max(0, target_tokens - sum(_tokens_estimate(title) for title in chapter_titles))
     kept: list[SceneSummary] = []
     used = 0
     for scene in sorted_scenes:

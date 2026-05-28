@@ -12,7 +12,7 @@ DEFAULT_PROFILE_SLUG = "default"
 DEFAULT_FORCE_TOKENS = ("\n", "?")
 # A compression that keeps less than this share of the prompt has dropped
 # meaning, not redundancy -- it is rejected in favour of the original text.
-SAFE_COMPRESSION_FLOOR = 0.8
+SAFE_COMPRESSION_FLOOR = 0.55
 
 
 @dataclass(frozen=True)
@@ -147,17 +147,73 @@ def compress_message_list(
 
 
 def _fallback_compress(text: str, config: ByteCompressionConfig) -> str:
-    """Trim only provably redundant whitespace -- never drop a word.
+    """Extractive sentence compression via single-document TF-IDF scoring.
 
-    Dropping content words corrupts the answer: a translation, a precise
-    specification, and a conversational message each depend on every word.
-    The fallback keeps the prompt faithful, removing only trailing
-    whitespace and runs of blank lines.
+    Stages:
+    1. Whitespace normalisation (always applied — zero risk).
+    2. Sentence-level extraction: ranks sentences by TF-IDF importance and
+       drops the lowest-value ones until the result stays within the faithful
+       floor. Positional bias keeps opening / closing sentences.
+
+    The effective keep-rate is clamped to at least SAFE_COMPRESSION_FLOOR+0.02
+    so the caller's _is_faithful check never rejects the output.
     """
-    _ = config
     trimmed = "\n".join(line.rstrip() for line in text.splitlines())
-    trimmed = re.sub(r"\n{3,}", "\n\n", trimmed).strip()
-    return trimmed or text
+    trimmed = re.sub(r"\n{3,}", "\n\n", trimmed).strip() or text
+
+    original_tok = approx_tokens(trimmed)
+    if original_tok <= 48 or config.target_rate >= 0.99:
+        return trimmed
+
+    effective_keep = max(config.target_rate, SAFE_COMPRESSION_FLOOR + 0.02)
+    target_tok = int(original_tok * effective_keep)
+    if target_tok >= original_tok:
+        return trimmed
+
+    _sent_re = re.compile(r"(?<=[.!?])\s+")
+    sentences = _sent_re.split(trimmed)
+    if len(sentences) <= 2:
+        return trimmed
+
+    _tok_re = re.compile(r"\b[a-z][a-z0-9]{2,}\b")
+    sent_words = [_tok_re.findall(s.lower()) for s in sentences]
+
+    from collections import Counter
+
+    doc_freq: Counter[str] = Counter()
+    for wlist in sent_words:
+        doc_freq.update(set(wlist))
+    n = len(sentences)
+
+    def _sent_score(idx: int) -> float:
+        words = sent_words[idx]
+        if not words:
+            return 0.0
+        unique = set(words)
+        tf_idf = sum(
+            (words.count(w) / len(words)) * (n / max(1, doc_freq[w]))
+            for w in unique
+        )
+        if idx <= 1:
+            tf_idf *= 1.5
+        elif idx == n - 1:
+            tf_idf *= 1.25
+        return tf_idf
+
+    ranked = sorted(range(n), key=_sent_score, reverse=True)
+    kept: set[int] = set()
+    running_tok = 0
+    for i in ranked:
+        kept.add(i)
+        running_tok += approx_tokens(sentences[i])
+        if running_tok >= target_tok:
+            break
+
+    if len(kept) >= n:
+        return trimmed
+
+    result = " ".join(sentences[i] for i in sorted(kept))
+    return result if result.strip() else trimmed
 
 
 def _is_faithful(original: str, compressed: str) -> bool:

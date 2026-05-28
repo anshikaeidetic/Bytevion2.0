@@ -105,11 +105,19 @@ def _chunk_key(alias: str, text: str) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _message_text(messages: list[dict[str, str]]) -> str:
+def _message_text(messages: list[dict]) -> str:
     parts: list[str] = []
     for message in messages:
         role = str(message.get("role") or "user").strip()
-        content = str(message.get("content") or "").strip()
+        content_raw = message.get("content")
+        if isinstance(content_raw, str):
+            content = content_raw.strip()
+        elif isinstance(content_raw, list):
+            content = "\n".join(
+                str(item.get("text") or "") for item in content_raw if isinstance(item, dict)
+            ).strip()
+        else:
+            content = str(content_raw or "").strip()
         if content:
             parts.append(f"{role}: {content}")
     return "\n".join(parts).strip()

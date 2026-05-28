@@ -98,14 +98,14 @@ class ProbeResult:
 
         present = int(single_present) + int(multi_present)
         lost = int(single_lost) + int(multi_lost)
+        if require_both and present == 1:
+            return PARTIAL_WIN
         if require_both and present == 2:
             if lost == 2:
                 return WIN
             if lost == 1:
                 return PARTIAL_WIN
-            if lost == 0:
-                return LOSS
-            return TIE
+            return LOSS
         if lost == present and present > 0:
             return WIN
         if lost > 0:

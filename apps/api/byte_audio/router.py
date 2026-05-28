@@ -85,7 +85,7 @@ async def choose_tier(session: AsyncSession, *, org_id: int, duration_ms: int, s
     # can spend the higher-tier latency budget.
     candidates.sort(key=_cost_per_minute)
     tier = TIER_1 if duration_ms <= settings.voice_long_form_seconds * 1000 and slo_class != "quality" else TIER_2
-    selected = candidates[0] if tier == TIER_1 else candidates[min(1, len(candidates) - 1)]
+    selected = candidates[0] if tier == TIER_1 else candidates[-1]
 
     connection = await _connection_for_model(session, selected)
     if connection is None:

@@ -24,6 +24,7 @@ SKIP_DIRS = {
     "out",
     "temp",
     "tmp",
+    "worktrees",
 }
 SKIP_SUFFIXES = {
     ".db",

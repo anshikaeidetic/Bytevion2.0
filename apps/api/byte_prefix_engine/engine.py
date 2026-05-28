@@ -81,7 +81,7 @@ def compute_prefix_immutability(
     adapter_profile: str = "",
     capability: dict[str, Any] | None = None,
     turn_threshold: int = 4,
-    min_stable_tokens: int = 256,
+    min_stable_tokens: int = 64,
 ) -> PrefixImmutabilityResult:
     capability = capability or {}
     if not messages:
@@ -170,18 +170,25 @@ def apply_prefix_to_payload(
     capability: dict[str, Any],
 ) -> dict[str, Any]:
     if result.status != "immutable":
-        return payload
+        return dict(payload)
 
     next_payload = dict(payload)
     next_payload["messages"] = result.messages
 
     if result.provider_hint == "cache_control_ephemeral":
         next_payload["prompt_cache_enabled"] = True
-        system_count = sum(
-            1 for m in result.messages
-            if str(m.get("role") or "") == "system"
-        )
-        next_payload["prompt_cache_boundary"] = max(0, system_count - 1)
+        # Only compute the boundary when the caller has not already set one.
+        # apply_prompt_hints (single_model_governor) sets prompt_cache_boundary
+        # from stable_prefix_boundary which is authoritative.  Recomputing it
+        # here from a raw system-message count can disagree when the compiled
+        # message list has been deduplicated or when system_count is 0
+        # (producing max(0, -1) == 0 instead of the correct -1 sentinel).
+        if "prompt_cache_boundary" not in payload:
+            system_count = sum(
+                1 for m in result.messages
+                if str(m.get("role") or "") == "system"
+            )
+            next_payload["prompt_cache_boundary"] = system_count - 1
 
     elif result.provider_hint == "prompt_cache_key":
         next_payload["prompt_cache_key"] = f"byte_pfx_{result.prefix_hash[:24]}"

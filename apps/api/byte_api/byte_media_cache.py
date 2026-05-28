@@ -50,6 +50,7 @@ async def lookup(*, org_id: int, fingerprint: str, qhash: str) -> MediaCacheHit 
     Uses the per-attachment in-memory bucket from `byte_semantic_cache`.
     The qhash is a SHA-256 hex string so cosine similarity with threshold=0.99
     acts as exact-match — different questions never collide.
+    An embedded _qhash guard confirms the stored entry is for the same question.
     """
     alias = f"media:{fingerprint[:24]}"
     hit = lookup_semantic_response(org_id=org_id, alias=alias, prompt=qhash, threshold=0.99)
@@ -59,13 +60,17 @@ async def lookup(*, org_id: int, fingerprint: str, qhash: str) -> MediaCacheHit 
         decoded = json.loads(hit.content)
     except (ValueError, TypeError):
         return None
-    return MediaCacheHit(fingerprint=fingerprint, payload=decoded, age_seconds=0)
+    # Guard: reject if the stored payload's qhash doesn't match the request qhash.
+    if decoded.get("_qhash") != qhash:
+        return None
+    payload = {k: v for k, v in decoded.items() if k != "_qhash"}
+    return MediaCacheHit(fingerprint=fingerprint, payload=payload, age_seconds=0)
 
 
 async def remember(*, org_id: int, fingerprint: str, qhash: str, payload: dict[str, Any]) -> None:
     alias = f"media:{fingerprint[:24]}"
     try:
-        content = json.dumps(payload, separators=(",", ":"))
+        content = json.dumps({"_qhash": qhash, **payload}, separators=(",", ":"))
     except (ValueError, TypeError):
         return
     record_semantic_response(org_id=org_id, alias=alias, prompt=qhash, content=content, prompt_tokens=0, completion_tokens=0)

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-_SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp"}
+_SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp", "worktrees"}
 _SKIP_SUFFIXES = {".pyc", ".db", ".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".exe", ".exe~", ".dll", ".pack", ".gz", ".mod", ".sum"}
 _SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo"}
 _LEGAL_ALLOWLIST = {

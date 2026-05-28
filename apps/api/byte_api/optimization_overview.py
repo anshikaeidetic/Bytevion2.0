@@ -106,6 +106,7 @@ def build_layer_groups(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ("runtime_core", "Runtime Core", ["provider_payload_compiler", "session_memory", "verifier_receipts_v2", "tool_result_cache", "output_contract_compiler"]),
         ("operations", "Operations", ["gateway_slo_scheduler", "streaming_coalescing", "batch_offline", "runtime_evidence"]),
         ("calibrate", "Calibrate", ["adaptive_calibration", "capability_route_planner", "reasoning_budget_gate", "claim_level_cascade", "prediction_prepared_tokens"]),
+        ("media_optimizations", "Media Optimization", ["voice_silence_gate", "video_transcript_router", "media_cache", "av_provider_arbitrage"]),
     ]
     return [
         {"key": key, "title": title, "layers": [card_by_key[layer_key] for layer_key in layer_keys if layer_key in card_by_key]}
@@ -144,4 +145,8 @@ def optimization_activation_conditions() -> dict[str, str]:
         "reasoning_budget_gate": "Uses Byte Step Policy and Direct-vs-Byte evidence before tightening reasoning budgets.",
         "claim_level_cascade": "Needs multiple enabled priced aliases, claim-level proof, and accuracy-aware fallback.",
         "prediction_prepared_tokens": "Counts savings only if the provider reports accepted prediction tokens; Byte can still prepare code deltas.",
+        "voice_silence_gate": "Requires audio uploads with the media pipeline enabled.",
+        "video_transcript_router": "Requires video uploads with transcript-answerable questions and the media pipeline enabled.",
+        "media_cache": "Requires audio or video uploads with the media pipeline enabled.",
+        "av_provider_arbitrage": "Requires audio or video uploads, multiple provider connections, and the AV pipeline enabled.",
     }

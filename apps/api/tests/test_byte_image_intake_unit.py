@@ -43,6 +43,12 @@ class _FakeResult:
     def scalar_one_or_none(self) -> Any:
         return None
 
+    def scalars(self) -> "_FakeResult":
+        return self
+
+    def all(self) -> list:
+        return []
+
 
 class _FakeSession:
     """Minimal AsyncSession stub that mimics add/flush/execute/get for intake.

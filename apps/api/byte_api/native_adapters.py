@@ -496,26 +496,60 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
 
 
 _VISION_MODEL_MARKERS = (
-    "gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "chatgpt-4o",
-    "o1", "o3", "o4", "vision", "-vl", "vl-", "pixtral", "llava", "internvl",
+    "gpt-4o", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "chatgpt-4o",
+    "o4", "vision", "-vl", "vl-", "pixtral", "llava", "internvl",
     "gemma-3", "gemma3", "phi-4", "phi-3.5-vision", "llama-3.2", "llama3.2",
-    "molmo", "aya-vision", "mistral-small-3", "grok",
+    "molmo", "aya-vision", "mistral-small-3",
 )
+# o1/o3 are reasoning-only models that reject image content — keep separate.
+_REASONING_ONLY_MARKERS = ("o1", "o1-preview", "o1-mini", "o3", "o3-mini")
+
+# Voice-capable model markers for BYTE_COMPATIBLE (OpenAI-family).
+_VOICE_MODEL_MARKERS = ("gpt-4o-audio", "gpt-4o-realtime", "whisper")
+# Models that explicitly do not support voice input/output.
+_VOICE_UNSUPPORTED_MARKERS = ("o1", "o1-preview", "o1-mini", "o3", "o3-mini", "o1-pro")
 
 
 def model_supports_vision(adapter_profile: str | None, model_ref: str) -> bool:
     """Whether the target model can accept image content parts."""
     profile = normalize_adapter_profile(adapter_profile)
+    lowered = str(model_ref or "").lower()
+    # Reasoning-only models explicitly reject image input even on vision-capable APIs.
+    if any(m in lowered for m in _REASONING_ONLY_MARKERS):
+        return False
     if profile in (BYTE_MESSAGES, BYTE_GENERATIVE):
         return True
-    lowered = str(model_ref or "").lower()
     return any(marker in lowered for marker in _VISION_MODEL_MARKERS)
 
 
-def _attach_vision_images(body: dict[str, Any], profile: str, images: list[dict[str, Any]]) -> None:
-    """Splice image parts into the last user message, in the provider's format."""
+def model_supports_voice(adapter_profile: str | None, model_ref: str) -> bool:
+    """Whether the target model can accept or produce audio/voice content parts."""
+    profile = normalize_adapter_profile(adapter_profile)
+    lowered = str(model_ref or "").lower()
+    # Models explicitly known to lack audio support.
+    if any(m in lowered for m in _VOICE_UNSUPPORTED_MARKERS):
+        return False
+    if profile == BYTE_GENERATIVE:
+        # Google Gemini 2.0 and 1.5 family support inline audio.
+        return "gemini-2.0" in lowered or "gemini-1.5" in lowered
+    if profile == BYTE_MESSAGES:
+        # Anthropic has no current GA voice/audio support.
+        return False
+    if profile == BYTE_REASONING:
+        # DeepSeek reasoning models do not support audio.
+        return False
+    # BYTE_COMPATIBLE (OpenAI-family): check for known audio-capable model markers.
+    return any(marker in lowered for marker in _VOICE_MODEL_MARKERS)
+
+
+def _attach_vision_images(body: dict[str, Any], profile: str, images: list[dict[str, Any]], video_frames: list[dict[str, Any]] | None = None) -> None:
+    """Splice image parts (and optional ordered video frames) into the last user message."""
     parts = [image for image in images if isinstance(image, dict) and image.get("b64")]
-    if not parts:
+    frames = sorted(
+        [f for f in (video_frames or []) if isinstance(f, dict) and f.get("b64")],
+        key=lambda f: int(f.get("timestamp_ms") or 0),
+    )
+    if not parts and not frames:
         return
     if profile == BYTE_GENERATIVE:
         contents = body.get("contents")
@@ -527,6 +561,10 @@ def _attach_vision_images(body: dict[str, Any], profile: str, images: list[dict[
         target_parts = target.get("parts") if isinstance(target.get("parts"), list) else []
         for image in parts:
             target_parts.append({"inline_data": {"mime_type": str(image.get("media_type") or "image/jpeg"), "data": str(image["b64"])}})
+        for frame in frames:
+            ts_ms = int(frame.get("timestamp_ms") or 0)
+            target_parts.append({"text": f"[Frame at {ts_ms}ms]"})
+            target_parts.append({"inline_data": {"mime_type": str(frame.get("media_type") or "image/jpeg"), "data": str(frame["b64"])}})
         target["parts"] = target_parts
         return
     messages = body.get("messages")
@@ -544,7 +582,58 @@ def _attach_vision_images(body: dict[str, Any], profile: str, images: list[dict[
             content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": str(image["b64"])}})
         else:
             content.append({"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{image['b64']}"}})
+    for frame in frames:
+        ts_ms = int(frame.get("timestamp_ms") or 0)
+        media_type = str(frame.get("media_type") or "image/jpeg")
+        content.append({"type": "text", "text": f"[Frame at {ts_ms}ms]"})
+        if profile == BYTE_MESSAGES:
+            content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": str(frame["b64"])}})
+        else:
+            content.append({"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{frame['b64']}"}})
     target["content"] = content
+
+
+def _attach_voice_audio(body: dict[str, Any], profile: str, audio: dict[str, Any]) -> None:
+    """Splice audio content into the last user message, in the provider's format."""
+    if not isinstance(audio, dict) or not audio.get("b64"):
+        return
+    b64 = str(audio["b64"])
+    media_type = str(audio.get("media_type") or "audio/wav")
+    if profile == BYTE_GENERATIVE:
+        contents = body.get("contents")
+        if not isinstance(contents, list):
+            return
+        target = next((item for item in reversed(contents) if item.get("role") == "user"), None)
+        if target is None:
+            return
+        target_parts = target.get("parts") if isinstance(target.get("parts"), list) else []
+        target_parts.append({"inline_data": {"mime_type": media_type, "data": b64}})
+        target["parts"] = target_parts
+        return
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return
+    target = next((item for item in reversed(messages) if item.get("role") == "user"), None)
+    if target is None:
+        return
+    if profile == BYTE_MESSAGES:
+        text = target.get("content")
+        text = text if isinstance(text, str) else _message_text(text)
+        content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        content.append({
+            "type": "document",
+            "source": {"type": "base64", "media_type": media_type, "data": b64},
+        })
+        target["content"] = content
+        return
+    # BYTE_COMPATIBLE (OpenAI audio-capable models): inject as input_audio block.
+    # Derive format from media_type (e.g. "audio/wav" → "wav", "audio/mp3" → "mp3").
+    fmt = media_type.split("/")[-1].lower() if "/" in media_type else media_type.lower()
+    text = target.get("content")
+    text = text if isinstance(text, str) else _message_text(text)
+    audio_content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    audio_content.append({"type": "input_audio", "input_audio": {"data": b64, "format": fmt}})
+    target["content"] = audio_content
 
 
 def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
@@ -559,8 +648,19 @@ def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     else:
         body = _chat_payload(payload, stream=stream)
     images = payload.get("byte_vision_images")
-    if isinstance(images, list) and images and model_supports_vision(profile, model_ref):
-        _attach_vision_images(body, profile, images)
+    video_frames = payload.get("byte_video_frames")
+    has_images = isinstance(images, list) and images
+    has_frames = isinstance(video_frames, list) and video_frames
+    if (has_images or has_frames) and model_supports_vision(profile, model_ref):
+        _attach_vision_images(
+            body,
+            profile,
+            images if has_images else [],
+            video_frames if has_frames else None,
+        )
+    audio = payload.get("byte_voice_audio")
+    if isinstance(audio, dict) and audio.get("b64") and model_supports_voice(profile, model_ref):
+        _attach_voice_audio(body, profile, audio)
     return body
 
 

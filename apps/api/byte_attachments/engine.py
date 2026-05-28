@@ -548,7 +548,11 @@ def _ocr_regions(data: bytes) -> list[dict[str, Any]]:
             ys = [float(point[1]) for point in row[0]]
         except (TypeError, ValueError, IndexError, KeyError):
             continue
-        regions.append({"text": text, "left": min(xs), "right": max(xs), "top": min(ys), "bottom": max(ys)})
+        try:
+            confidence = min(1.0, max(0.0, float(row[2]))) if len(row) > 2 else 1.0
+        except (TypeError, ValueError, IndexError):
+            confidence = 1.0
+        regions.append({"text": text, "confidence": confidence, "left": min(xs), "right": max(xs), "top": min(ys), "bottom": max(ys)})
     return regions
 
 

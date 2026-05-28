@@ -143,13 +143,16 @@ def _spans_from_boundaries(boundaries: list[int], total_ms: int, motion_per_fram
     frames_per_ms = len(motion_per_frame) / max(1, total_ms)
     for ordinal, (start_ms, end_ms) in enumerate(pairwise(cuts)):
         if end_ms - start_ms < _MIN_SCENE_MS and spans:
-            # Merge into previous to keep scenes at or above the floor.
+            # Merge into previous span and recompute motion over the extended range.
+            merged_start_idx = max(0, min(int(spans[-1].start_ms * frames_per_ms), len(motion_per_frame) - 1))
+            merged_end_idx = min(max(merged_start_idx + 1, int(end_ms * frames_per_ms)), len(motion_per_frame))
+            merged_window = motion_per_frame[merged_start_idx:merged_end_idx] or [0.0]
             spans[-1] = SceneSpan(
                 ordinal=spans[-1].ordinal,
                 start_ms=spans[-1].start_ms,
                 end_ms=end_ms,
-                mean_motion=spans[-1].mean_motion,
-                peak_motion=spans[-1].peak_motion,
+                mean_motion=float(sum(merged_window) / len(merged_window)),
+                peak_motion=float(max(merged_window)),
             )
             continue
         start_idx = int(start_ms * frames_per_ms)

@@ -76,7 +76,9 @@ def attachment_bundle_key(
     if not session_id:
         # Without a session anchor, coalescing across users is unsafe.
         return None
-    digest = hashlib.sha1("\n".join(ids).encode("utf-8")).hexdigest()[:24]
+    query_str = str(metadata.get("query") or metadata.get("question") or "")
+    query_prefix = hashlib.sha1(query_str.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1((query_prefix + "\n" + "\n".join(ids)).encode("utf-8")).hexdigest()[:24]
     return AttachmentBundleKey(
         org_id=int(org_id),
         session_id=session_id,
@@ -99,7 +101,7 @@ def should_coalesce_attachments(
     if not metadata or not metadata.get("session_id"):
         return False
     ids = _attachment_ids(metadata)
-    return len(ids) >= 1
+    return len(ids) >= 2
 
 
 __all__ = [

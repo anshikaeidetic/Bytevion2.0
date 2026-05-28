@@ -120,3 +120,55 @@ def test_remember_with_bad_payload_does_not_raise() -> None:
 
     # Must not raise
     asyncio.run(remember(org_id=_ORG, fingerprint=fp, qhash=qh, payload=payload_with_bytes))  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# E2 guard: returned payload must not expose internal _qhash field
+# ---------------------------------------------------------------------------
+
+def test_returned_payload_excludes_internal_qhash_field() -> None:
+    fp = "e2_guard_fp_006"
+    q = "what does the presenter say in slide four"
+    qh = _qhash(q)
+    payload = {"answer": "slide 4 covers caching", "tier": 1}
+
+    asyncio.run(remember(org_id=_ORG, fingerprint=fp, qhash=qh, payload=payload))
+    hit = asyncio.run(lookup(org_id=_ORG, fingerprint=fp, qhash=qh))
+
+    assert hit is not None
+    assert "_qhash" not in hit.payload, "_qhash must be stripped before returning to caller"
+    assert hit.payload == payload
+
+
+# ---------------------------------------------------------------------------
+# E2 guard: embedding-space bucket collision is rejected via exact qhash check
+# ---------------------------------------------------------------------------
+
+def test_exact_qhash_guard_rejects_spoofed_hit(monkeypatch) -> None:
+    """Simulate a bucket collision: the semantic cache returns a stored entry
+    whose embedded _qhash differs from the requested one. The guard must reject it."""
+    import json
+
+    import byte_api.byte_media_cache as _bmc
+    from byte_semantic_cache.engine import SemanticCacheHit
+
+    stored_qhash = _qhash("what is shown on the whiteboard")
+    stored_payload = {"answer": "a diagram", "tier": 2}
+    stored_content = json.dumps({"_qhash": stored_qhash, **stored_payload})
+
+    # Monkeypatch to simulate a lookup that returns a DIFFERENT qhash entry.
+    def fake_lookup(**kwargs):
+        return SemanticCacheHit(
+            content=stored_content,
+            similarity=1.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            matched_prompt_preview=stored_qhash[:40],
+        )
+
+    monkeypatch.setattr(_bmc, "lookup_semantic_response", fake_lookup)
+
+    # Lookup with a DIFFERENT qhash than what was stored.
+    different_qhash = _qhash("what is on the screen at the end")
+    result = asyncio.run(_bmc.lookup(org_id=_ORG, fingerprint="collision_fp_007", qhash=different_qhash))
+    assert result is None, "Guard must reject a hit whose stored _qhash doesn't match the requested qhash"

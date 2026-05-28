@@ -70,9 +70,9 @@ def test_transcribe_returns_parsed_segments_on_success(monkeypatch: pytest.Monke
         assert result.language == "en"
         assert len(result.segments) == 3
         assert result.segments[0].text == "hello"
-        # avg_logprob -0.20 yields high confidence; -0.60 yields lower; missing yields 1.0
+        # avg_logprob -0.20 yields high confidence; -0.60 yields lower; missing yields 0.5 (neutral)
         assert result.segments[0].confidence > result.segments[1].confidence
-        assert result.segments[2].confidence == 1.0
+        assert result.segments[2].confidence == 0.5
         assert result.provider_latency_ms >= 0
         assert client.calls and client.calls[0]["url"].endswith("/audio/transcriptions")
         assert client.calls[0]["data"]["model"] == "whisper-1"

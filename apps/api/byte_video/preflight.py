@@ -130,5 +130,5 @@ def _estimate_motion_density(container: av.container.input.InputContainer, video
         return 0.0, sampled
     distances = [int(np.sum(hashes[i] ^ hashes[i - 1])) for i in range(1, len(hashes))]
     avg = sum(distances) / len(distances)
-    # 0 == identical keyframes; 32 == max for an 8x8 hash. Normalize to [0, 1].
-    return min(1.0, avg / 32.0), sampled
+    # 0 == identical keyframes; 64 == max for an 8x8 diff hash. Normalize to [0, 1].
+    return min(1.0, avg / 64.0), sampled

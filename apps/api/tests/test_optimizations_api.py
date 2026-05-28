@@ -40,6 +40,10 @@ CANONICAL_CARDS = {
     "stream_interceptor",
     "prefix_immutability",
     "token_economics",
+    "voice_silence_gate",
+    "video_transcript_router",
+    "media_cache",
+    "av_provider_arbitrage",
 }
 
 

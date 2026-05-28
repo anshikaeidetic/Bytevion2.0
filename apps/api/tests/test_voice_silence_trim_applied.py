@@ -120,6 +120,12 @@ class _FakeResult:
     def scalar_one_or_none(self):
         return None
 
+    def scalars(self):
+        return self
+
+    def all(self):
+        return []
+
 
 def test_intake_passes_trimmed_bytes_to_provider(monkeypatch) -> None:
     """When audio has ~50% silence, intake should pass shorter bytes to transcribe()."""

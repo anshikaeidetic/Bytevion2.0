@@ -224,30 +224,51 @@ def _score_rank(prompt: str, artifact_config: dict[str, Any]) -> float:
     return round(_clamp(0.22 + best * 0.72 + min(len(words), 160) / 900), 5)
 
 
+_SIGNAL_WORDS = frozenset({"prove", "derive", "calibrate"})
+
 def _score_classifier(prompt: str) -> float:
     words = set(_tokens(prompt))
     high_weight = {
-        "architecture",
-        "audit",
-        "benchmark",
-        "calibrate",
-        "debug",
-        "derive",
-        "failure",
-        "latency",
-        "optimize",
-        "policy",
-        "prove",
-        "reason",
-        "security",
-        "trace",
-        "workflow",
+        # Engineering/ops domain
+        "architecture", "audit", "benchmark", "calibrate", "debug", "derive",
+        "failure", "latency", "optimize", "policy", "prove", "reason",
+        "security", "trace", "workflow",
+        # Scientific / mathematical domain (singular + plural forms)
+        "algorithm", "algorithms", "complexity", "convergence",
+        "calculus", "coefficient", "cryptographic", "decryption", "encryption",
+        "derivation", "derivations", "differential", "differentials",
+        "eigenvalue", "eigenvalues", "eigenvector", "eigenvectors",
+        "equation", "equations", "gradient", "gradients",
+        "hypothesis", "hypotheses", "hypothetical",
+        "inference", "inferences", "integral", "integrals",
+        "neural", "probability", "probabilistic",
+        "proof", "proofs", "quantum", "regression",
+        "statistical", "stochastic", "tensor", "tensors",
+        "theorem", "theorems", "topology", "topological",
     }
-    mid_weight = {"compare", "design", "evaluate", "explain", "fix", "implement", "plan", "review", "test"}
+    mid_weight = {
+        "compare", "design", "evaluate", "explain", "fix", "implement",
+        "plan", "review", "test",
+        "compute", "formula", "matrix", "model", "simulate", "solve",
+        "vector",
+    }
+    high_matches = len(words & high_weight)
     score = 0.24
-    score += min(len(words & high_weight) * 0.075, 0.42)
+    # Single "signal" verb (prove, derive, calibrate) unambiguously indicates
+    # expert-level analytical work — award a substantial upfront bonus.
+    if words & _SIGNAL_WORDS:
+        score += 0.28
+    score += min(high_matches * 0.085, 0.42)
     score += min(len(words & mid_weight) * 0.04, 0.2)
     score += min(len(prompt) / 2800, 0.18)
+    # Unicode mathematical notation is a strong signal for rigorous content.
+    if any(c in prompt for c in ("∂", "∇", "∑", "∫", "λ", "∞", "≤", "≥", "≠", "→", "⊕")):
+        score += 0.14
+    elif any(m in prompt for m in ("$$", r"\frac", r"\int", r"\sum", r"\nabla", r"\partial")):
+        score += 0.10
+    # Domain cluster: 3+ distinct high-weight keywords signals multi-concept expert query.
+    if high_matches >= 3:
+        score += 0.07
     return round(_clamp(score), 5)
 
 
@@ -327,7 +348,7 @@ def calibrate_threshold(samples: list[str], kind: str, target_strong_route_pct: 
     elif target >= 1:
         threshold = 0.0
     else:
-        index = int(math.floor((1 - target) * (len(scores) - 1)))
+        index = int(math.ceil((1 - target) * (len(scores) - 1)))
         threshold = scores[index]
     routed = sum(1 for score in scores if score >= threshold)
     return {

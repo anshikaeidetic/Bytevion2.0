@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from byte_api.native_adapters import breaker_is_open
+
 _PROVIDER_HINTS: dict[str, str] = {
     "anthropic": "anthropic_direct",
     "bedrock": "aws_bedrock",
@@ -162,7 +164,7 @@ def find_cheapest_channel(
     *,
     input_weight: float = 0.4,
     output_weight: float = 0.6,
-    min_savings_pct: float = 0.05,
+    min_savings_pct: float = 0.02,
 ) -> ByteArbitrageResult:
     canonical = canonical_model_name(current_model_ref)
     candidates = registry.get(canonical, [])
@@ -204,6 +206,10 @@ def find_cheapest_channel(
 
     for candidate in candidates:
         if not candidate.get("enabled", True):
+            continue
+        # Skip providers with an open circuit breaker
+        _endpoint = candidate.get("endpoint_url") or candidate.get("base_url") or ""
+        if _endpoint and breaker_is_open(_endpoint):
             continue
         if candidate["alias"] == current_alias:
             continue

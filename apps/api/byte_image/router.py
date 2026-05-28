@@ -17,8 +17,63 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-OCR_TEXT_TERMS = ("what does it say", "what is written", "transcribe", "what text", "extract text", "ocr", "translate", "read the", "what does the text", "caption", "label")
-SPATIAL_TERMS = ("where is", "left", "right", "top", "bottom", "above", "below", "next to", "behind", "in front of", "center")
+OCR_TEXT_TERMS = (
+    "what does it say",
+    "what is written",
+    "what's written",
+    "whats written",
+    "transcribe",
+    "what text",
+    "extract text",
+    "ocr",
+    "translate",
+    "read the",
+    "read ",
+    "what does the text",
+    "caption",
+    "label",
+    "text say",
+    "text says",
+    "text in",
+    "title say",
+    "title says",
+    "heading say",
+    "heading says",
+    "what does the title",
+    "say at the",
+    "written at",
+    "sign",
+    "subtitle",
+    "subtitles",
+    "document",
+    "writing",
+    "handwritten",
+    "printed",
+    "typed",
+)
+SPATIAL_TERMS = (
+    "where is",
+    "where are",
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "above",
+    "below",
+    "next to",
+    "behind",
+    "in front of",
+    "center",
+    "middle",
+    "corner",
+    "corners",
+    "edge",
+    "edges",
+    "side",
+    "location",
+    "positioned",
+    "placed",
+)
 COUNTING_TERMS = ("how many", "count the", "number of")
 COMPARE_TERMS = ("compare", "difference", "differ", "versus", " vs ")
 EMOTION_TERMS = ("emotion", "feeling", "mood", "expression", "looks like")
@@ -92,7 +147,7 @@ def select_tier(
 
     # Tier 3 — questions that depend on fine spatial / counting detail need
     # the larger sweet spot and a stronger model.
-    if qclass in {"counting", "spatial", "compare"} and image_class in {"photo", "diagram", "chart"}:
+    if qclass in {"counting", "spatial", "compare"} and image_class in {"photo", "diagram", "chart", "ui", "screenshot"}:
         return ImageRoutePlan(
             enabled=True,
             reason="spatial_detail_needed",

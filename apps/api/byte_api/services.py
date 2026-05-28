@@ -3640,8 +3640,19 @@ async def execute_kv_cache_plan(
         selected_cache_mode = "hybrid"
     config = replace(config, cache_mode=selected_cache_mode)
     scoped_alias = f"{selected_org_id}:{alias}"
-    dry_plan = build_cache_plan(alias=scoped_alias, messages=messages, config=config, existing_tiers={})
-    keys = [str(item["chunk_key"]) for item in dry_plan.placement]
+    # chunk_keys are purely content-hash deterministic (SHA-256 of alias + normalised
+    # text), so the key set from a dry run with empty existing_tiers is identical to
+    # the key set from the real plan.  Build a cheap provisional key list using the
+    # same hash function instead of a full plan invocation, then use those keys for
+    # the DB pre-fetch before building the single authoritative plan below.
+    from byte_kv_cache.engine import (  # noqa: I001
+        _chunk_key as _kv_chunk_key,
+        _chunks as _kv_chunks,
+        _message_text as _kv_message_text,
+    )
+    _probe_text = _kv_message_text(messages)
+    _probe_chunks = _kv_chunks(_probe_text, int(config.chunk_tokens))
+    keys = [_kv_chunk_key(scoped_alias, chunk) for chunk in _probe_chunks]
     rows_by_key: dict[str, ByteKVCacheChunk] = {}
     if keys:
         result = await session.execute(select(ByteKVCacheChunk).where(ByteKVCacheChunk.org_id == selected_org_id, ByteKVCacheChunk.chunk_key.in_(keys)))
@@ -5060,7 +5071,7 @@ async def _lookup_response_reuse(
             from byte_semantic_cache import lookup_semantic_response
             sem_hit = lookup_semantic_response(
                 org_id=int(org_id),
-                alias=str(alias.alias),
+                alias="__org__",
                 prompt=prompt_text or request_prompt(request),
                 threshold=get_settings().semantic_cache_similarity_floor,
             )
@@ -5190,7 +5201,7 @@ async def _store_response_reuse(
         from byte_semantic_cache import record_semantic_response
         record_semantic_response(
             org_id=int(org_id),
-            alias=str(alias.alias),
+            alias="__org__",
             prompt=prompt_text or request_prompt(request),
             content=content,
             prompt_tokens=int(prompt_tokens or 0),
@@ -6430,7 +6441,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
-    if get_settings().provider_arbitrage_enabled and decision is None:
+    if get_settings().provider_arbitrage_enabled:
         try:
             arb_aliases = await _arbitrage_alias_candidates(session, selected_org_id)
             arb_registry = build_arbitrage_registry(arb_aliases)
@@ -6858,7 +6869,7 @@ def _apply_prefix_immutability(payload: dict[str, Any], messages: list[dict[str,
         result = compute_prefix_immutability(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability)
         if result.status == "immutable":
             payload.update(apply_prefix_to_payload(payload, result, capability))
-            payload["messages"] = messages = result.messages
+            messages = result.messages
         optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
     except Exception:
         optimizations["prefix_immutability_metrics"] = {"status": "error"}
@@ -7725,6 +7736,7 @@ async def _record_chat_metrics(
 ) -> dict[str, Any]:
     fallback = fallback or {}
     optimizations = optimizations or {}
+    av_request_metrics = dict(optimizations.get("av_request_metrics") or {})
     context_optimizer = dict(optimizations.get("code_context_optimizer_metrics") or {})
     context_graph = dict(optimizations.get("deep_context_metrics") or optimizations.get("context_graph_metrics") or {})
     context_distill = dict(optimizations.get("context_distill_metrics") or {})
@@ -7872,6 +7884,11 @@ async def _record_chat_metrics(
         compression_savings_usd=float(billing_summary["compression_savings_usd"]),
         cache_savings_usd=float(billing_summary["cache_savings_usd"]),
     )
+    # Add voice/video single-model cost savings from the media pipeline when present.
+    # voice_single_model_cost_delta_usd is signed (baseline - byte_cost), positive = Byte won.
+    _av_single_savings = max(0.0, float(av_request_metrics.get("voice_single_model_cost_delta_usd") or 0.0)) + max(0.0, float(av_request_metrics.get("video_single_model_cost_delta_usd") or 0.0))
+    if _av_single_savings > 0.0:
+        single_model_savings = (single_model_savings or 0.0) + _av_single_savings
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     finish_reason = str((usage or {}).get("finish_reason") or "").lower()
     required_terms_preserved = _required_terms_preserved(request, output_content, intent_class)
@@ -7975,7 +7992,7 @@ async def _record_chat_metrics(
         projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
         latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
         dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, max(token_delta, response_prompt_tokens + response_output_tokens))
-        dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else dominant_savings_usd
+        dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
     triad_state = str(optimizations.get("triad_state") or ("baseline" if "direct" in surface else "no_opportunity"))
     triad_mode = str(optimizations.get("triad_mode") or ("passthrough" if triad_state == "baseline" else "no_opportunity"))
     triad_reason = str(optimizations.get("triad_reason") or optimizations.get("decision_reason") or "")
@@ -8416,6 +8433,35 @@ async def _record_chat_metrics(
         verifier_receipt_status=verifier_receipt_status,
         verifier_receipt_count=verifier_receipt_count,
         decision_trace_json=json.dumps(decision_trace, sort_keys=True, default=str),
+        media_modality=str(av_request_metrics.get("media_modality") or ""),
+        media_qclass=str(av_request_metrics.get("media_qclass") or ""),
+        media_fingerprint=str(av_request_metrics.get("media_fingerprint") or ""),
+        media_probe_id=str(av_request_metrics.get("media_probe_id") or ""),
+        voice_tier=int(av_request_metrics.get("voice_tier") if av_request_metrics.get("voice_tier") is not None else -1),
+        voice_provider=str(av_request_metrics.get("voice_provider") or ""),
+        voice_wer_estimate=float(av_request_metrics.get("voice_wer_estimate") or 0.0),
+        voice_confidence_mean=float(av_request_metrics.get("voice_confidence_mean") or 0.0),
+        voice_duration_ms=int(av_request_metrics.get("voice_duration_ms") or 0),
+        voice_spoken_ms=int(av_request_metrics.get("voice_spoken_ms") or 0),
+        voice_single_model_cost_delta_usd=float(av_request_metrics.get("voice_single_model_cost_delta_usd") or 0.0),
+        voice_single_model_latency_delta_ms=int(av_request_metrics.get("voice_single_model_latency_delta_ms") or 0),
+        voice_single_model_wer_delta=float(av_request_metrics.get("voice_single_model_wer_delta") or 0.0),
+        voice_single_model_dominance_status=str(av_request_metrics.get("voice_single_model_dominance_status") or "neutral"),
+        voice_multi_model_cost_delta_usd=float(av_request_metrics.get("voice_multi_model_cost_delta_usd") or 0.0),
+        voice_multi_model_latency_delta_ms=int(av_request_metrics.get("voice_multi_model_latency_delta_ms") or 0),
+        voice_multi_model_wer_delta=float(av_request_metrics.get("voice_multi_model_wer_delta") or 0.0),
+        voice_multi_model_dominance_status=str(av_request_metrics.get("voice_multi_model_dominance_status") or "neutral"),
+        video_provider=str(av_request_metrics.get("video_provider") or ""),
+        video_route_tier=int(av_request_metrics.get("video_route_tier") if av_request_metrics.get("video_route_tier") is not None else -1),
+        video_attachment_id=str(av_request_metrics.get("video_attachment_id") or ""),
+        video_single_model_cost_delta_usd=float(av_request_metrics.get("video_single_model_cost_delta_usd") or 0.0),
+        video_single_model_latency_delta_ms=int(av_request_metrics.get("video_single_model_latency_delta_ms") or 0),
+        video_single_model_dominance_status=str(av_request_metrics.get("video_single_model_dominance_status") or "neutral"),
+        video_multi_model_cost_delta_usd=float(av_request_metrics.get("video_multi_model_cost_delta_usd") or 0.0),
+        video_multi_model_latency_delta_ms=int(av_request_metrics.get("video_multi_model_latency_delta_ms") or 0),
+        video_multi_model_dominance_status=str(av_request_metrics.get("video_multi_model_dominance_status") or "neutral"),
+        frames_uploaded=int(av_request_metrics.get("frames_uploaded") or 0),
+        tokens_avoided=int(av_request_metrics.get("tokens_avoided") or 0),
     )
     session.add(record)
     await session.flush()
@@ -8755,7 +8801,7 @@ async def _record_chat_metrics(
 async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: ByteAlias, org_id: int, optimizations: dict[str, Any], decision: Any) -> tuple[str, dict[str, Any], ByteAlias] | None:
     policy = CascadePolicy.for_request(preset=str(optimizations.get("preset") or "balanced"), routing_status=str(optimizations.get("routing_status") or ""), is_stream=bool(request.stream), selected_lane=str(getattr(decision, "selected_lane", "") or "") if decision else "", intent_class=str(optimizations.get("intent_class") or _intent_class(request)))
     optimizations["cascade_policy"] = policy.as_dict()
-    if not policy.enabled or decision is None:
+    if not policy.enabled:
         return None
     try:
         pair = await auto_pair_status(session, org_id)

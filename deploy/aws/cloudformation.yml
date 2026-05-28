@@ -233,6 +233,14 @@ Resources:
               Value: http://127.0.0.1:8010/api/v1/model-gateway
             - Name: BYTE_MODEL_GATEWAY_COMPATIBLE_URL
               Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_MODEL_GATEWAY_REASONING_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_MODEL_GATEWAY_MESSAGES_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_MODEL_GATEWAY_GENERATIVE_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
+            - Name: BYTE_MODEL_GATEWAY_PRIVATE_URL
+              Value: http://127.0.0.1:8010/api/v1/model-gateway
             - Name: BYTE_SUPERVISE_GATEWAY
               Value: "1"
             - Name: BYTE_COOKIE_SECURE

@@ -1328,6 +1328,50 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             activation_condition="Requires reasoning-capable models and the reasoning governor enabled.",
         ),
         *_billing_instrument_cards(app_settings, rows, _stream_interceptor_seen, _prefix_immutability_seen, _token_economics_seen, proof_card),
+        proof_card(
+            key="voice_silence_gate",
+            title="Audio Silence Gate",
+            plain_label="Trim silence before sending audio to the provider — pay only for speech.",
+            help_text="Byte strips silent spans from audio before the provider call. Providers bill per second; silence trimming cuts that bill by the fraction of the file that is silence (typically 20-40%).",
+            enabled=bool(app_settings.media_pipeline_enabled),
+            status="measured" if any(int(getattr(row, "voice_spoken_ms", 0) or 0) > 0 for row in rows) else "ready",
+            reason="silence trimming active" if any(int(getattr(row, "voice_spoken_ms", 0) or 0) > 0 for row in rows) else "upload audio to activate",
+            predicate=lambda row: int(getattr(row, "voice_spoken_ms", 0) or 0) > 0 and int(getattr(row, "voice_duration_ms", 0) or 0) > int(getattr(row, "voice_spoken_ms", 0) or 0),
+            activation_condition="Requires audio uploads with the media pipeline enabled.",
+        ),
+        proof_card(
+            key="video_transcript_router",
+            title="Video Transcript Router",
+            plain_label="Answer transcript-answerable video questions without uploading frames.",
+            help_text="When a question about a video can be answered from the transcript alone (summary, quotes, topics), Byte routes to a text model and skips frame upload entirely — eliminating vision-token costs for those queries.",
+            enabled=bool(app_settings.media_pipeline_enabled),
+            status="measured" if any(int(getattr(row, "video_route_tier", -1) or -1) == 1 for row in rows) else "ready",
+            reason="transcript-only routing active" if any(int(getattr(row, "video_route_tier", -1) or -1) == 1 for row in rows) else "upload video and ask a question to activate",
+            predicate=lambda row: int(getattr(row, "video_route_tier", -1) or -1) == 1,
+            activation_condition="Requires video uploads with transcript-answerable questions and the media pipeline enabled.",
+        ),
+        proof_card(
+            key="media_cache",
+            title="Media Semantic Cache",
+            plain_label="Serve repeated media questions from cache — zero provider cost on hits.",
+            help_text="Byte caches media Q&A answers keyed by attachment fingerprint + question hash. Semantically similar follow-up questions on the same file hit the cache instead of triggering a new provider call.",
+            enabled=bool(app_settings.media_pipeline_enabled),
+            status="measured" if any(bool(getattr(row, "media_fingerprint", "") or "") for row in rows) else "ready",
+            reason="media cache lookups running" if any(bool(getattr(row, "media_fingerprint", "") or "") for row in rows) else "upload media files to activate",
+            predicate=lambda row: bool(getattr(row, "media_fingerprint", "") or ""),
+            activation_condition="Requires audio or video uploads with the media pipeline enabled.",
+        ),
+        proof_card(
+            key="av_provider_arbitrage",
+            title="AV Provider Arbitrage",
+            plain_label="Route audio and video to the cheapest provider that meets quality.",
+            help_text="Byte evaluates all of your wired providers per media request and routes to the one with the lowest cost that meets the quality tier. Transcript-answerable video questions go to cheap text models; vision-only frames go to the cheapest vision alias.",
+            enabled=bool(app_settings.media_pipeline_enabled and app_settings.av_provider_arbitrage_enabled),
+            status="measured" if any(bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or "") for row in rows) else "ready",
+            reason="AV provider selection active" if any(bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or "") for row in rows) else "upload media to activate arbitrage",
+            predicate=lambda row: bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or ""),
+            activation_condition="Requires audio or video uploads, multiple provider connections, and the AV pipeline enabled.",
+        ),
     ]
     setup_fields = optimization_setup_fields()
     activation_conditions = optimization_activation_conditions()
@@ -1353,6 +1397,10 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
         "reasoning_budget_gate": reasoning_seen,
         "claim_level_cascade": routing_seen,
         "prediction_prepared_tokens": prediction_seen,
+        "voice_silence_gate": lambda row: int(getattr(row, "voice_spoken_ms", 0) or 0) > 0,
+        "video_transcript_router": lambda row: int(getattr(row, "video_route_tier", -1) or -1) == 1,
+        "media_cache": lambda row: bool(getattr(row, "media_fingerprint", "") or ""),
+        "av_provider_arbitrage": lambda row: bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or ""),
     }
     for card in cards:
         card["activation_condition"] = card.get("activation_condition") or activation_conditions.get(card["key"], "Runs when this Byte layer is enabled and the request is eligible.")

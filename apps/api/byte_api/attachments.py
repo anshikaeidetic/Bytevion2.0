@@ -139,34 +139,49 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
                 if record is None:
                     return
                 org = await session.get(Organization, record.org_id)
-                override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
-                if override != "off":
-                    try:
-                        if record.file_kind == "video":
-                            video_outcome = await byte_video_intake.ingest(session, attachment=record, video_bytes=data)
-                            audio_bytes = None
-                            if byte_video_transcript_router is not None:
-                                demuxed = byte_video_transcript_router.demux_audio(data)
-                                audio_bytes = demuxed.wav_bytes if demuxed is not None else None
-                            if audio_bytes:
-                                voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=audio_bytes)
-                            if video_outcome.ok:
-                                record.status = "ready"
-                                record.error_code = ""
-                                record.last_used_at = datetime.now(UTC)
-                                await session.commit()
-                                return
-                        else:
-                            voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=data)
-                            if voice_outcome.ok:
-                                record.status = "ready"
-                                record.error_code = ""
-                                record.last_used_at = datetime.now(UTC)
-                                await session.commit()
-                                return
-                    except Exception:
-                        await session.rollback()
-                        voice_outcome = None
+                if org is None:
+                    # Org was deleted -- fall through to legacy transcription path.
+                    pass
+                else:
+                    override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
+                    if override != "off":
+                        try:
+                            if record.file_kind == "video":
+                                video_outcome = await byte_video_intake.ingest(session, attachment=record, video_bytes=data)
+                                audio_bytes = None
+                                if byte_video_transcript_router is not None:
+                                    demuxed = byte_video_transcript_router.demux_audio(data)
+                                    audio_bytes = demuxed.wav_bytes if demuxed is not None else None
+                                if audio_bytes:
+                                    voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=audio_bytes)
+                                if video_outcome.ok:
+                                    record.status = "ready"
+                                    record.error_code = ""
+                                    record.canonical_cipher = encrypt_text(
+                                        json.dumps({"source": "byte_video_pipeline", "attachment_id": record.id})
+                                    )
+                                    record.last_used_at = datetime.now(UTC)
+                                    await session.commit()
+                                    return
+                            else:
+                                voice_outcome = await byte_voice_intake.ingest(session, attachment=record, audio_bytes=data)
+                                if voice_outcome.ok:
+                                    record.status = "ready"
+                                    record.error_code = ""
+                                    record.canonical_cipher = encrypt_text(
+                                        json.dumps({"source": "byte_voice_pipeline", "attachment_id": record.id})
+                                    )
+                                    record.last_used_at = datetime.now(UTC)
+                                    await session.commit()
+                                    return
+                        except Exception:
+                            _LOG.exception(
+                                "BYTE_MEDIA_PIPELINE_INGEST_FAILED attachment_id=%s file_kind=%s",
+                                attachment_id,
+                                record.file_kind,
+                            )
+                            await session.rollback()
+                            voice_outcome = None
 
     loop = asyncio.get_running_loop()
     try:
@@ -213,6 +228,9 @@ async def _image_background(attachment_id: str, data: bytes) -> None:
         if record is None:
             return
         org = await session.get(Organization, record.org_id)
+        if org is None:
+            # Org was deleted -- skip image indexing entirely.
+            return
         override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
         if override == "off":
             return
@@ -228,6 +246,46 @@ async def _image_background(attachment_id: str, data: bytes) -> None:
         except Exception:
             await session.rollback()
             _LOG.exception("BYTE_IMAGE_INTAKE_FAILED attachment_id=%s", attachment_id)
+
+
+async def _video_index_background(attachment_id: str, data: bytes) -> None:
+    """Extract keyframes, scenes, and chapters for a video attachment off the request path.
+
+    Gated by `BYTE_MEDIA_PIPELINE_ENABLED` AND the org's `media_pipeline_override`
+    (the same kill switch the voice/video paths use). Failures are logged but
+    not surfaced -- indexing is best-effort, the attachment row stays usable.
+    """
+    runtime = get_settings()
+    if not runtime.media_pipeline_enabled:
+        return
+    try:
+        from byte_video import intake as byte_video_intake
+    except Exception:
+        _LOG.exception("BYTE_VIDEO_INTAKE_IMPORT_FAILED attachment_id=%s", attachment_id)
+        return
+    async with SessionLocal() as session:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None:
+            return
+        org = await session.get(Organization, record.org_id)
+        if org is None:
+            # Org was deleted -- skip video indexing entirely.
+            return
+        override = (getattr(org, "media_pipeline_override", "unset") or "unset").lower()
+        if override == "off":
+            return
+        try:
+            result = await byte_video_intake.ingest(session, attachment=record, video_bytes=data)
+            await session.commit()
+            if not getattr(result, "ok", False):
+                _LOG.warning(
+                    "BYTE_VIDEO_INTAKE_SKIPPED attachment_id=%s reason=%s",
+                    attachment_id,
+                    getattr(result, "skipped_reason", "unknown"),
+                )
+        except Exception:
+            await session.rollback()
+            _LOG.exception("BYTE_VIDEO_INTAKE_FAILED attachment_id=%s", attachment_id)
 
 
 async def _store_async_attachment(
@@ -260,6 +318,8 @@ async def _store_async_attachment(
         session.add(record)
     await session.commit()
     _spawn_background(_transcribe_background(record.id, filename, data))
+    if record.file_kind == "video":
+        _spawn_background(_video_index_background(record.id, data))
     return record
 
 

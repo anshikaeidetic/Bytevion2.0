@@ -49,7 +49,7 @@ def _mel_filters(n_filters: int, n_fft: int, sample_rate: int) -> np.ndarray:
     high_mel = hz_to_mel(sample_rate / 2)
     mel_points = np.linspace(low_mel, high_mel, n_filters + 2)
     hz_points = np.array([mel_to_hz(m) for m in mel_points])
-    bins = np.floor((n_fft + 1) * hz_points / sample_rate).astype(int)
+    bins = np.clip(np.floor((n_fft + 1) * hz_points / sample_rate).astype(int), 0, n_fft // 2)
     filters = np.zeros((n_filters, n_fft // 2 + 1), dtype=np.float32)
     for i in range(1, n_filters + 1):
         left, center, right = bins[i - 1], bins[i], bins[i + 1]

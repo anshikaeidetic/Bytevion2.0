@@ -30,7 +30,7 @@ _STOPWORDS = {
     "has", "have", "in", "is", "it", "of", "on", "or", "the", "this", "that",
     "to", "was", "were", "with", "you", "your",
 }
-_DEFAULT_THRESHOLD = 0.92  # cosine similarity floor for a hit
+_DEFAULT_THRESHOLD = 0.88  # cosine similarity floor for a hit
 _MAX_ENTRIES_PER_BUCKET = 256
 _DEFAULT_TTL_SECONDS = 60 * 60 * 24  # 24h
 

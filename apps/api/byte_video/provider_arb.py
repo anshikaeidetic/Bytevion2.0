@@ -55,12 +55,15 @@ async def _vision_capable_models(session: AsyncSession, org_id: int) -> list[Byt
 
 
 async def choose(session: AsyncSession, *, org_id: int, tier: int) -> VideoProviderChoice | VideoProviderFailure:
+    if not (1 <= tier <= 4):
+        return VideoProviderFailure(reason="invalid_tier", detail=f"tier={tier}")
     candidates = await _vision_capable_models(session, org_id)
     if not candidates:
         return VideoProviderFailure(reason="no_vision_capable_connection", detail="No enabled provider model declares vision support.")
 
     candidates.sort(key=lambda m: float(m.input_price_per_million or 0.0))
-    selected = candidates[0] if tier <= 2 or len(candidates) == 1 else candidates[min(1, len(candidates) - 1)]
+    # Tier 1-2: cheapest vision model. Tier 3+: strongest (most expensive) for motion/detail queries.
+    selected = candidates[0] if tier <= 2 else candidates[-1]
 
     connection = await session.get(ByteModelConnection, int(selected.connection_id))
     if connection is None:

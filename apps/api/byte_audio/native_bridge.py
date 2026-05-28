@@ -131,7 +131,7 @@ def _parse_openai_transcription(body: dict[str, Any], *, host: str, elapsed_ms: 
         confidence = (
             max(0.0, min(1.0, 1.0 - min(1.0, -float(log_prob) / 2.0)))
             if isinstance(log_prob, int | float)
-            else 1.0
+            else 0.5
         )
         segments.append(
             VoiceSegmentPayload(

@@ -27,6 +27,7 @@ from . import classifier as image_classifier
 from . import fingerprint as image_fingerprint
 from . import ocr as image_ocr
 from . import preflight as image_preflight
+from .fingerprint import is_near_duplicate
 from .sweet_spots import for_profile
 
 
@@ -136,6 +137,19 @@ async def ingest(
     attachment.image_artifact_id = int(artifact.id)
     await session.flush()
 
+    # Similarity search against other org attachments to detect near-duplicates.
+    similar_rows = (await session.execute(
+        select(ByteImageFingerprint)
+        .where(ByteImageFingerprint.org_id == org_id,
+               ByteImageFingerprint.attachment_id != attachment.id)
+        .limit(50)  # Check at most 50 recent fingerprints
+    )).scalars().all()
+    fingerprint_match_attachment_id = ""
+    for fp_row in similar_rows:
+        if is_near_duplicate(phash_hex, fp_row.phash_8x8):
+            fingerprint_match_attachment_id = fp_row.attachment_id
+            break
+
     return ImageIngestResult(
         ok=True,
         image_class=classification.label,
@@ -148,6 +162,7 @@ async def ingest(
         phash_8x8=phash_hex,
         dhash_8x8=dhash_hex,
         artifact_id=int(artifact.id),
+        fingerprint_match_attachment_id=fingerprint_match_attachment_id,
     )
 
 
