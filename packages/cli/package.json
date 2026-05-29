@@ -51,6 +51,7 @@
   "scripts": {
     "build": "tsc -b && oclif manifest",
     "clean": "tsc -b --clean",
+    "prepublishOnly": "node -e \"const fs=require('fs');for(const f of (fs.existsSync('dist')?fs.readdirSync('dist'):[])){if(f.endsWith('.tar.gz')||f.endsWith('.tar.xz')||f.startsWith('SHA256SUMS'))fs.rmSync('dist/'+f,{force:true})}\"",
     "prepack": "npm run build",
     "postpack": "node -e \"require('fs').rmSync('oclif.manifest.json',{force:true})\"",
     "pack:tarballs": "oclif pack tarballs --no-xz"
