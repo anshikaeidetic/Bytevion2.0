@@ -32,6 +32,7 @@ byte usage
 | `byte opt show\|set\|preset` | Inspect / tune optimizations |
 | `byte integrate <tool>` | Wire a coding harness or SDK (`--list` to see all, `--write` to apply) |
 | `byte run "<prompt>"` | One-off prompt through the gateway |
+| `byte compare "<prompt>"` | Run direct vs Byte and compare cost, latency, quality |
 | `byte usage` / `byte stats` | Usage and savings |
 | `byte env` | Print shell exports for an SDK/tool |
 | `byte doctor` | Connectivity / auth / provider / gateway health |

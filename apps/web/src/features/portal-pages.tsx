@@ -2408,6 +2408,17 @@ export function SettingsView() {
   const [mediaOptions, setMediaOptions] = useState<MediaOptimizationsResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [members, setMembers] = useState<JsonRecord[]>([]);
+  const [sessions, setSessions] = useState<JsonRecord[]>([]);
+  const [mfa, setMfa] = useState<{ secret: string; otpauth_uri: string } | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [retention, setRetention] = useState("");
+
+  const reloadSecurity = async () => {
+    const [memberResult, sessionResult] = await Promise.allSettled([ByteAPI.users.list(), ByteAPI.security.sessions()]);
+    setMembers(valueOf(memberResult, []) as unknown as JsonRecord[]);
+    setSessions(valueOf(sessionResult, []) as unknown as JsonRecord[]);
+  };
 
   const reload = async () => {
     const [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult] = await Promise.allSettled([
@@ -2431,7 +2442,10 @@ export function SettingsView() {
   };
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void reload(), 0);
+    const timer = window.setTimeout(() => {
+      void reload();
+      void reloadSecurity();
+    }, 0);
     return () => window.clearTimeout(timer);
   }, []);
 
@@ -2517,8 +2531,56 @@ export function SettingsView() {
     }
   };
 
+  const runSecurity = async (id: string, action: () => Promise<unknown>, refresh = true) => {
+    setBusy(id);
+    setError(null);
+    try {
+      await action();
+      if (refresh) await reloadSecurity();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeMemberRole = (memberId: string, role: string) =>
+    runSecurity(`role-${memberId}`, () => ByteAPI.users.setRole(memberId, role));
+
+  const revokeOneSession = (sessionId: string) =>
+    runSecurity(`session-${sessionId}`, () => ByteAPI.security.revokeSession(sessionId));
+
+  const enrollMfa = () =>
+    runSecurity("mfa-enroll", async () => setMfa(await ByteAPI.security.mfaEnroll()), false);
+
+  const verifyMfa = () =>
+    runSecurity("mfa-verify", async () => {
+      await ByteAPI.security.mfaVerify(mfaCode.trim());
+      setMfa(null);
+      setMfaCode("");
+    }, false);
+
+  const saveRetention = () =>
+    runSecurity("retention", () => ByteAPI.security.setRetention(Math.max(0, Number.parseInt(retention || "0", 10) || 0)), false);
+
+  const exportAccount = () =>
+    runSecurity("export", async () => {
+      const data = await ByteAPI.security.exportData();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "byte-account-export.json";
+      anchor.click();
+      URL.revokeObjectURL(url);
+    }, false);
+
   const org = isRecord(account?.["org"]) ? account["org"] : null;
   const user = isRecord(account?.["user"]) ? account["user"] : null;
+  const currentRole = readString(user, "role", "member");
+  const isOwner = currentRole === "owner";
+  const isManager = currentRole === "owner" || currentRole === "admin";
+  const roleOptions = isOwner ? ["owner", "admin", "member", "billing", "viewer"] : ["admin", "member", "billing", "viewer"];
   const enabledModels = models.filter((item) => item.enabled).length;
   const pricedModels = models.filter((item) => item.pricing_status === "verified").length;
   const activeKeys = keys.filter((item) => item.active).length;
@@ -2576,6 +2638,110 @@ export function SettingsView() {
             </Button>
             <Button variant="danger" onClick={() => void resetWorkspace()} busy={busy === "reset-workspace"}>
               Reset workspace
+            </Button>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-6" title="Team" eyebrow="members & roles">
+          {members.length === 0 ? (
+            <EmptyState
+              title={isManager ? "Just you so far" : "Members are managed by an admin"}
+              body={isManager ? "Teammates who sign in appear here. Assign each a role." : "Ask an owner or admin to change roles."}
+            />
+          ) : (
+            <div className="grid gap-2">
+              {members.map((member) => {
+                const memberId = readString(member, "id", "");
+                const memberRole = readString(member, "role", "member");
+                return (
+                  <div key={memberId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border border-line bg-background/45 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-foreground">{readString(member, "email", memberId)}</p>
+                      <p className="text-xs text-muted">
+                        {Boolean(member["google_linked"]) ? "Google · " : ""}
+                        {Boolean(member["mfa_enabled"]) ? "MFA on" : "MFA off"}
+                      </p>
+                    </div>
+                    {isManager ? (
+                      <select
+                        aria-label={`Role for ${readString(member, "email", memberId)}`}
+                        value={memberRole}
+                        disabled={busy === `role-${memberId}`}
+                        onChange={(event) => void changeMemberRole(memberId, event.target.value)}
+                        className="focus-ring h-9 border border-line bg-background/72 px-2 text-xs text-foreground"
+                      >
+                        {roleOptions.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-xs font-medium text-muted">{memberRole}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Panel>
+
+        <Panel className="xl:col-span-6" title="Security" eyebrow="MFA & sessions">
+          <SignalRow label="Two-factor (TOTP)" value={mfa ? "enrolling" : "manage"} detail="Add an authenticator app for a second factor." />
+          {mfa ? (
+            <div className="mt-3 border border-accent/40 bg-accent-soft p-3">
+              <p className="text-xs text-muted">Add this secret to your authenticator, then enter the 6-digit code.</p>
+              <code className="mt-2 block break-all font-mono text-sm text-foreground">{mfa.secret}</code>
+              <div className="mt-3 flex flex-wrap items-end gap-2">
+                <Field label="Code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} placeholder="123456" inputMode="numeric" />
+                <Button onClick={() => void verifyMfa()} busy={busy === "mfa-verify"} disabled={mfaCode.trim().length < 6}>
+                  Verify
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button className="mt-3" variant="outline" onClick={() => void enrollMfa()} busy={busy === "mfa-enroll"}>
+              <ShieldCheck size={18} />
+              Set up two-factor
+            </Button>
+          )}
+          <div className="mt-5">
+            <SignalRow label="Active sessions" value={compactNumber(sessions.length)} detail="Sign-in sessions for this account." />
+            <div className="mt-2 grid gap-2">
+              {sessions.map((session) => {
+                const sessionId = readString(session, "id", "");
+                return (
+                  <div key={sessionId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border border-line bg-background/45 px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-xs text-foreground">{readString(session, "client_name", "") || readString(session, "user_agent", "session")}</p>
+                      <p className="truncate text-xs text-muted">{readString(session, "ip_address", "—")}</p>
+                    </div>
+                    <Button variant="quiet" onClick={() => void revokeOneSession(sessionId)} busy={busy === `session-${sessionId}`}>
+                      Revoke
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Data & privacy" eyebrow="GDPR">
+          <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto] lg:items-center">
+            <div className="min-w-0">
+              <SignalRow label="Export your data" value="JSON" detail="Download your profile, workspace, and chat history." />
+            </div>
+            {isManager ? (
+              <div className="flex items-end gap-2">
+                <Field label="Retention (days, 0 = keep)" value={retention} onChange={(event) => setRetention(event.target.value)} placeholder="0" inputMode="numeric" />
+                <Button variant="outline" onClick={() => void saveRetention()} busy={busy === "retention"}>
+                  Save
+                </Button>
+              </div>
+            ) : null}
+            <Button variant="outline" onClick={() => void exportAccount()} busy={busy === "export"}>
+              <FileText size={18} />
+              Export
             </Button>
           </div>
         </Panel>

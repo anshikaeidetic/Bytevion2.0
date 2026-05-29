@@ -176,4 +176,58 @@ export class ByteApi {
       body: { model: 'byte-default', max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] },
     })
   }
+
+  // --- compare (direct vs Byte) — Server-Sent Events ---
+  async *compareStream(body: Record<string, unknown>): AsyncGenerator<any> {
+    let res: Response
+    try {
+      res = await fetch(`${this.baseUrl}/api/v1/compare/chat`, {
+        method: 'POST',
+        headers: {
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(body),
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'network error'
+      throw new ByteError(`Cannot reach ${this.baseUrl} (${message})`, 'BYTE_API_OFFLINE', 5, 0)
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      let detail: any = res.statusText
+      try {
+        detail = JSON.parse(text).detail ?? detail
+      } catch {
+        /* keep statusText */
+      }
+      const code = typeof detail === 'string' ? detail : 'BYTE_HTTP_ERROR'
+      throw new ByteError(typeof detail === 'string' ? detail : JSON.stringify(detail), code, exitForStatus(res.status), res.status)
+    }
+    const reader = res.body?.getReader()
+    if (!reader) return
+    const decoder = new TextDecoder()
+    let buffer = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop() ?? ''
+      for (const part of parts) {
+        for (const line of part.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+          const raw = trimmed.slice(5).trim()
+          if (!raw || raw === '[DONE]') continue
+          try {
+            yield JSON.parse(raw)
+          } catch {
+            /* ignore non-JSON keepalives */
+          }
+        }
+      }
+    }
+  }
 }

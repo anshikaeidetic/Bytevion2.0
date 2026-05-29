@@ -30,6 +30,7 @@ const hook: Hook<'init'> = async function (opts) {
       { value: 'keys:create', label: 'Create a Byte key' },
       { value: 'integrate', label: 'Connect a tool' },
       { value: 'run', label: 'Run a test prompt' },
+      { value: 'compare', label: 'Compare direct vs Byte', hint: 'prove the win' },
       { value: 'usage', label: 'View usage' },
       { value: signedIn ? 'logout' : 'login', label: signedIn ? 'Sign out' : 'Sign in' },
       { value: 'exit', label: 'Exit' },
@@ -48,6 +49,10 @@ const hook: Hook<'init'> = async function (opts) {
     const prompt = await ui.text({ message: 'Prompt', placeholder: 'hello from byte', defaultValue: 'hello from byte' })
     cmdId = 'run'
     cmdArgv = [prompt || 'hello from byte']
+  } else if (choice === 'compare') {
+    const prompt = await ui.text({ message: 'Prompt to compare', placeholder: 'Summarize the latest changes', defaultValue: 'Summarize the latest changes' })
+    cmdId = 'compare'
+    cmdArgv = [prompt || 'Summarize the latest changes']
   } else if (choice === 'keys:create') {
     const name = await ui.text({ message: 'Key name', defaultValue: 'cli' })
     cmdArgv = [name || 'cli']
