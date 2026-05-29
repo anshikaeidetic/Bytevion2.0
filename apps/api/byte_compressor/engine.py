@@ -12,7 +12,9 @@ DEFAULT_PROFILE_SLUG = "default"
 DEFAULT_FORCE_TOKENS = ("\n", "?")
 # A compression that keeps less than this share of the prompt has dropped
 # meaning, not redundancy -- it is rejected in favour of the original text.
-SAFE_COMPRESSION_FLOOR = 0.55
+# Kept conservative so an aggressive drop never silently loses answer-bearing
+# content (which would regress accuracy vs a direct call and disqualify the win).
+SAFE_COMPRESSION_FLOOR = 0.62
 
 
 @dataclass(frozen=True)

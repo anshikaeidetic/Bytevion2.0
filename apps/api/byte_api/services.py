@@ -5075,7 +5075,11 @@ async def _lookup_response_reuse(
                 prompt=prompt_text or request_prompt(request),
                 threshold=get_settings().semantic_cache_similarity_floor,
             )
-            if sem_hit is not None:
+            # Cosine over hashed bag-of-words can score two opposite questions
+            # ("benefits of X" vs "risks of X") as near-identical because they
+            # share most tokens. Require lexical term overlap on top of the
+            # cosine floor so a distinctive-term mismatch is treated as a miss.
+            if sem_hit is not None and term_similarity(terms, semantic_terms(sem_hit.matched_prompt_preview or "")) >= 0.6:
                 return {
                     **base,
                     "status": "hit",

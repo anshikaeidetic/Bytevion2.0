@@ -13,6 +13,10 @@ with contextlib.suppress(FileNotFoundError):
 os.environ["BYTE_DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
 os.environ["BYTE_SUPERVISE_GATEWAY"] = "0"
 os.environ["BYTE_MODEL_PRICING_PUBLIC_LOOKUP"] = "0"
+# Dominance probes issue real provider shadow calls; keep them deterministic in
+# tests (off by default) so the 2% sampler never fires mid-test. Tests that
+# exercise the probe path set the rate explicitly.
+os.environ["BYTE_AV_PROBE_RATE"] = "0"
 for key in [
     "BYTE_ENGINE_COMMAND",
     "BYTE_ENGINE_" + "MODEL_PATH",

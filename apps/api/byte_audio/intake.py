@@ -17,6 +17,7 @@ or `no_voice_capable_connection` comes back.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import wave
@@ -27,7 +28,7 @@ from uuid import uuid4
 import numpy as np
 from byte_api import byte_av_dominance
 from byte_api.crypto import encrypt_text
-from byte_api.models import ByteAttachment, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
+from byte_api.models import ByteAttachment, ByteOptimizationSettings, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
 from byte_api.native_adapters import ByteNativeError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -286,19 +287,33 @@ async def ingest(
         ),
     )
 
+    # Sampled dominance proof. The shadow baselines below issue real provider
+    # calls (billed to the user), so gate on the 2% sampler first, then honour
+    # the per-org av_dominance_probe_enabled opt-out before spending anything.
     if byte_av_dominance.should_probe():
-        probe = byte_av_dominance.probe_from_voice_intake(
-            provider_alias=selection.provider_alias,
-            model_ref=selection.model_ref,
-            full_cost_usd=full_cost_usd,
-            byte_cost_usd=byte_cost_usd,
-            provider_latency_ms=bridge_result.provider_latency_ms,
-            duration_ms=prep.duration_ms,
-            spoken_ms=spoken_ms,
-            trim_applied=trim_applied,
-            transcript_text=bridge_result.text or "",
-        )
-        await byte_av_dominance.record_probe(session, org_id=org_id, request_id=None, probe=probe)
+        opt = (
+            await session.execute(
+                select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id)
+            )
+        ).scalar_one_or_none()
+        if opt is None or bool(getattr(opt, "av_dominance_probe_enabled", True)):
+            strong_selection = await choose_tier(session, org_id=org_id, duration_ms=prep.duration_ms, slo_class="quality")
+            if isinstance(strong_selection, VoiceRouteFailure):
+                strong_selection = None
+            # A probe failure must never break ingest — the transcript is already persisted.
+            with contextlib.suppress(Exception):
+                await byte_av_dominance.measure_voice_baselines(
+                    org_id=org_id,
+                    attachment_id=str(attachment.id),
+                    byte_text=bridge_result.text or "",
+                    byte_cost_usd=byte_cost_usd,
+                    byte_latency_ms=bridge_result.provider_latency_ms,
+                    full_audio_bytes=audio_bytes,
+                    filename=attachment.filename or "audio.wav",
+                    byte_selection=selection,
+                    strong_selection=strong_selection,
+                    full_duration_ms=prep.duration_ms,
+                )
 
     return VoiceIngestResult(
         ok=True,

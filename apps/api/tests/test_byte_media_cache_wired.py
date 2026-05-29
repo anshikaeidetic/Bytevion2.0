@@ -172,3 +172,37 @@ def test_exact_qhash_guard_rejects_spoofed_hit(monkeypatch) -> None:
     different_qhash = _qhash("what is on the screen at the end")
     result = asyncio.run(_bmc.lookup(org_id=_ORG, fingerprint="collision_fp_007", qhash=different_qhash))
     assert result is None, "Guard must reject a hit whose stored _qhash doesn't match the requested qhash"
+
+
+# ---------------------------------------------------------------------------
+# Durability: a remembered answer survives an in-memory wipe (process restart)
+# via the ByteCacheEntry row, and rehydrates the fast path on lookup.
+# ---------------------------------------------------------------------------
+
+def test_db_persistence_survives_inmemory_wipe() -> None:
+    import byte_semantic_cache.engine as _eng
+    from byte_api.db import SessionLocal, engine, init_db
+    from byte_api.models import Base
+
+    fp = "db_persist_fp_008"
+    qh = _qhash("what survives a restart")
+    payload = {"answer": "the DB-backed entry", "tier": 2}
+
+    async def _run() -> None:
+        await init_db()
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with SessionLocal() as session:
+            await remember(org_id=_ORG, fingerprint=fp, qhash=qh, payload=payload, session=session)
+            await session.commit()
+        # Simulate a process restart: the in-memory layer is gone.
+        _eng._BUCKETS.clear()
+        # Without a session there is no DB to fall back to → miss after wipe.
+        assert await lookup(org_id=_ORG, fingerprint=fp, qhash=qh) is None
+        # With a session the durable row rehydrates the hit.
+        async with SessionLocal() as session:
+            hit = await lookup(org_id=_ORG, fingerprint=fp, qhash=qh, session=session)
+        assert hit is not None
+        assert hit.payload == payload
+
+    asyncio.run(_run())

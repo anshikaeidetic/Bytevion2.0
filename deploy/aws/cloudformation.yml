@@ -249,6 +249,8 @@ Resources:
               Value: !If [UseHttps, "1", "0"]
             - Name: BYTE_COMPRESSOR_ENABLED
               Value: "1"
+            - Name: BYTE_BATCH_ROUTING_ENABLED
+              Value: "1"
             - Name: BYTE_KV_CACHE_ENABLED
               Value: "1"
             - Name: BYTE_NATIVE_OUTCOME_ENABLED

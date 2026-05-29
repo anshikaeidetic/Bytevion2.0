@@ -11,6 +11,7 @@ weaker rolls up as `partial_win`, `tie`, or `loss`.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import random
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
+from .db import SessionLocal
 from .models import ByteMediaProbe
 
 WIN = "win"
@@ -191,13 +193,129 @@ def should_probe() -> bool:
     return random.random() < get_settings().av_probe_rate
 
 
-async def record_probe(session: AsyncSession, *, org_id: int, request_id: int | None, probe: ProbeResult) -> ByteMediaProbe:
+# Keyed by running-loop id: an asyncio.Semaphore binds to the loop it is first
+# awaited in, so a single global instance breaks across loops (e.g. test runs).
+_PROBE_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+
+
+def _probe_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    sem = _PROBE_SEMAPHORES.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(get_settings().av_probe_max_concurrency)
+        _PROBE_SEMAPHORES[key] = sem
+    return sem
+
+
+async def _shadow_transcribe(selection: Any, audio_bytes: bytes, filename: str) -> tuple[str, int] | None:
+    """Issue one real provider transcription for a baseline. Returns
+    (text, latency_ms), or None on any failure — a probe must never break ingest."""
+    from byte_audio import native_bridge as voice_native_bridge
+
+    try:
+        result = await voice_native_bridge.transcribe(
+            base_url=selection.base_url,
+            secret_key=selection.secret_key,
+            adapter_profile=selection.adapter_profile,
+            model_ref=selection.model_ref,
+            audio_bytes=audio_bytes,
+            filename=filename,
+        )
+    except Exception:
+        return None
+    return (result.text or ""), int(result.provider_latency_ms or 0)
+
+
+async def measure_voice_baselines(
+    *,
+    org_id: int,
+    attachment_id: str,
+    byte_text: str,
+    byte_cost_usd: float,
+    byte_latency_ms: int,
+    full_audio_bytes: bytes,
+    filename: str,
+    byte_selection: Any,
+    strong_selection: Any | None,
+    full_duration_ms: int,
+) -> ByteMediaProbe | None:
+    """Run real shadow baselines for one transcription and record the probe.
+
+    The probe row is written in its OWN session so a probe failure can never
+    poison the ingest transaction that persists the transcript.
+
+    - single-model: the SAME model Byte used, on the FULL (untrimmed) audio.
+      Isolates the silence-trim win and measures whether trimming changed the
+      transcript (accuracy = -WER vs the full-audio output, so a corrupted trim
+      drops below the floor and forfeits the win).
+    - multi-model: the strongest enabled voice model on the full audio. Isolates
+      the cheap-vs-strong cascade cost win. Two different models legitimately
+      produce different transcripts, so no cross-model accuracy delta is claimed
+      (neutral) — the cost win stands on its own.
+
+    Skips the multi baseline when only one voice model exists (the baselines
+    would collapse). Never raises — a probe failure must not affect ingest.
+    """
+    rate_minute = float(getattr(byte_selection, "estimated_cost_per_minute_usd", 0.0) or 0.0)
+    full_minutes = full_duration_ms / 60_000.0
+    async with _probe_semaphore():
+        single = BaselineResult()
+        single_shadow = await _shadow_transcribe(byte_selection, full_audio_bytes, filename)
+        if single_shadow is not None:
+            single_text, single_latency = single_shadow
+            single = BaselineResult(
+                provider=str(getattr(byte_selection, "provider_alias", "")),
+                alias=str(getattr(byte_selection, "model_ref", "")),
+                cost_usd=full_minutes * rate_minute,
+                latency_ms=single_latency,
+                output_hash=output_hash(single_text),
+                accuracy_score=-wer(single_text, byte_text),
+            )
+
+        multi = BaselineResult()
+        byte_model_ref = str(getattr(byte_selection, "model_ref", ""))
+        if strong_selection is not None and str(getattr(strong_selection, "model_ref", "")) != byte_model_ref:
+            multi_shadow = await _shadow_transcribe(strong_selection, full_audio_bytes, filename)
+            if multi_shadow is not None:
+                multi_text, multi_latency = multi_shadow
+                multi = BaselineResult(
+                    provider=str(getattr(strong_selection, "provider_alias", "")),
+                    alias=str(getattr(strong_selection, "model_ref", "")),
+                    cost_usd=full_minutes * float(getattr(strong_selection, "estimated_cost_per_minute_usd", 0.0) or 0.0),
+                    latency_ms=multi_latency,
+                    output_hash=output_hash(multi_text),
+                    accuracy_score=0.0,
+                )
+
+    if single.cost_usd is None and multi.cost_usd is None:
+        return None
+    probe = ProbeResult(
+        modality="audio",
+        qclass="transcription",
+        provider_chosen=f"{getattr(byte_selection, 'provider_alias', '')}/{byte_model_ref}",
+        byte_cost_usd=byte_cost_usd,
+        byte_latency_ms=byte_latency_ms,
+        byte_output_hash=output_hash(byte_text),
+        single_model=single,
+        multi_model=multi,
+        accuracy_method="wer_shadow",
+        judge_model="",
+    )
+    async with SessionLocal() as probe_session:
+        row = await record_probe(probe_session, org_id=org_id, request_id=None, probe=probe, attachment_id=attachment_id)
+        await probe_session.commit()
+    return row
+
+
+async def record_probe(session: AsyncSession, *, org_id: int, request_id: int | None, probe: ProbeResult, attachment_id: str = "") -> ByteMediaProbe:
     single_cost_delta, single_latency_delta = probe._signed(probe.single_model)
     multi_cost_delta, multi_latency_delta = probe._signed(probe.multi_model)
     row = ByteMediaProbe(
         id=probe.id,
         org_id=org_id,
         request_id=request_id,
+        attachment_id=attachment_id,
         modality=probe.modality,
         qclass=probe.qclass,
         provider_chosen=probe.provider_chosen,

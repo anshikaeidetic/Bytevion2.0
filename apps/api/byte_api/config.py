@@ -120,13 +120,13 @@ class Settings:
         self.stream_interceptor_enabled = os.getenv("BYTE_STREAM_INTERCEPTOR_ENABLED", "1") == "1"
         self.prefix_immutability_enabled = os.getenv("BYTE_PREFIX_IMMUTABILITY_ENABLED", "1") == "1"
         self.token_economics_enabled = os.getenv("BYTE_TOKEN_ECONOMICS_ENABLED", "1") == "1"
-        self.batch_routing_enabled = os.getenv("BYTE_BATCH_ROUTING_ENABLED", "0") == "1"
+        self.batch_routing_enabled = os.getenv("BYTE_BATCH_ROUTING_ENABLED", "1") == "1"
         self.self_consistency_enabled = os.getenv("BYTE_SELF_CONSISTENCY_ENABLED", "0") == "1"
         self.self_consistency_samples = max(2, min(int(os.getenv("BYTE_SELF_CONSISTENCY_SAMPLES", "3")), 7))
         self.self_consistency_confidence_threshold = max(0.0, min(1.0, float(os.getenv("BYTE_SELF_CONSISTENCY_CONFIDENCE_THRESHOLD", "0.7"))))
         self.parallel_hedging_enabled = os.getenv("BYTE_PARALLEL_HEDGING_ENABLED", "0") == "1"
         self.semantic_cache_enabled = os.getenv("BYTE_SEMANTIC_CACHE_ENABLED", "1") == "1"
-        self.semantic_cache_similarity_floor = max(0.5, min(1.0, float(os.getenv("BYTE_SEMANTIC_CACHE_SIMILARITY_FLOOR", "0.88"))))
+        self.semantic_cache_similarity_floor = max(0.5, min(1.0, float(os.getenv("BYTE_SEMANTIC_CACHE_SIMILARITY_FLOOR", "0.93"))))
         # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
         # the kill switch defaults to off in any environment unless explicitly enabled.
         self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"

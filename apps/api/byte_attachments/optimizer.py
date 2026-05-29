@@ -289,8 +289,18 @@ def distill_tier(doc: CanonicalDocument, question: str, tier: str, *, budget_rat
 
 
 def distill(doc: CanonicalDocument, question: str) -> DistillResult:
-    """Question-conditioned distillation -- the default T1 tier."""
-    return distill_tier(doc, question, "T1_selected")
+    """Question-conditioned distillation -- the default T1 tier.
+
+    When the selected slice covers too few of the question's terms the
+    answer-bearing section was probably dropped (common on multi-part
+    questions). Escalate to the broader tier when that genuinely improves
+    coverage, so compression never quietly costs accuracy vs a direct call."""
+    result = distill_tier(doc, question, "T1_selected")
+    if result.coverage < 0.5 and result.tier_index < 2:
+        broader = distill_tier(doc, question, "T2_broad")
+        if broader.coverage > result.coverage:
+            return broader
+    return result
 
 
 def _budget_text(text: str, budget_tokens: int) -> str:

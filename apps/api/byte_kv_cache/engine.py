@@ -114,7 +114,7 @@ def _message_text(messages: list[dict]) -> str:
             content = content_raw.strip()
         elif isinstance(content_raw, list):
             content = "\n".join(
-                str(item.get("text") or "") for item in content_raw if isinstance(item, dict)
+                str(item.get("text") or item.get("content") or "") for item in content_raw if isinstance(item, dict)
             ).strip()
         else:
             content = str(content_raw or "").strip()

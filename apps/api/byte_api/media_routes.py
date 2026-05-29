@@ -738,7 +738,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     # Tier 0: cache hit — zero provider cost on repeat questions.
     img_fingerprint = artifact.phash_8x8 or attachment_id
     qhash = byte_media_cache.question_hash(question)
-    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash)
+    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, session=session)
     if cache_result is not None:
         return {**cache_result.payload, "cache_hit": True, "tier": 0}
 
@@ -781,7 +781,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
             "used_ocr_only_path": True,
             "reason": plan.reason,
         }
-        await byte_media_cache.remember(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, payload=result)
+        await byte_media_cache.remember(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, payload=result, session=session)
         return result
 
     # Tier 2+ needs the original bytes — validate now (whitespace-tolerant).
@@ -870,7 +870,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         "used_ocr_only_path": False,
         "reason": plan.reason,
     }
-    await byte_media_cache.remember(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, payload=result)
+    await byte_media_cache.remember(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, payload=result, session=session)
     return result
 
 
@@ -955,7 +955,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
 
     # Tier 0: semantic cache — zero provider cost on repeat questions.
     qhash = byte_media_cache.question_hash(question)
-    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=attachment_id, qhash=qhash)
+    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=attachment_id, qhash=qhash, session=session)
     if cache_result is not None:
         return {**cache_result.payload, "cache_hit": True, "tier": 0}
 
@@ -1070,7 +1070,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         "provider_latency_ms": elapsed_ms,
         "reason": plan.reason,
     }
-    await byte_media_cache.remember(org_id=org_id, fingerprint=attachment_id, qhash=qhash, payload=response)
+    await byte_media_cache.remember(org_id=org_id, fingerprint=attachment_id, qhash=qhash, payload=response, session=session)
     return response
 
 

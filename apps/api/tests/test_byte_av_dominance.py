@@ -112,6 +112,92 @@ def test_dominance_respects_accuracy_floor(monkeypatch: pytest.MonkeyPatch) -> N
     assert probe.dominance_status() == PARTIAL_WIN
 
 
+class _Sel:
+    """Duck-typed stand-in for a VoiceRouteChoice."""
+
+    def __init__(self, model_ref: str, rate: float, provider: str = "byte_compatible") -> None:
+        self.model_ref = model_ref
+        self.estimated_cost_per_minute_usd = rate
+        self.provider_alias = provider
+        self.base_url = "http://provider.test"
+        self.secret_key = "k"
+        self.adapter_profile = "byte_compatible"
+
+
+def test_measure_voice_baselines_records_distinct_real_baselines(monkeypatch: pytest.MonkeyPatch) -> None:
+    org_id = _bootstrap_org_id()
+    byte_sel = _Sel("whisper-cheap", 0.006)
+    strong_sel = _Sel("whisper-strong", 0.020)
+
+    async def fake_shadow(selection, audio_bytes, filename):
+        if selection.model_ref == "whisper-cheap":
+            return ("the quick brown fox", 500)
+        return ("the quick brown fox jumped over", 900)
+
+    monkeypatch.setattr(byte_av_dominance, "_shadow_transcribe", fake_shadow)
+
+    async def go() -> None:
+        row = await byte_av_dominance.measure_voice_baselines(
+            org_id=org_id,
+            attachment_id="att-distinct-1",
+            byte_text="the quick brown fox",
+            byte_cost_usd=0.003,
+            byte_latency_ms=300,
+            full_audio_bytes=b"RIFFfake",
+            filename="a.wav",
+            byte_selection=byte_sel,
+            strong_selection=strong_sel,
+            full_duration_ms=60_000,
+        )
+        assert row is not None
+        # single-model: same model, full minute @ 0.006; multi: strong @ 0.020 — NOT identical.
+        assert row.single_model_baseline_cost_usd == pytest.approx(0.006)
+        assert row.multi_model_baseline_cost_usd == pytest.approx(0.020)
+        assert row.single_model_baseline_cost_usd != row.multi_model_baseline_cost_usd
+        assert row.single_model_baseline_alias == "whisper-cheap"
+        assert row.multi_model_baseline_alias == "whisper-strong"
+        # byte transcript == full-audio single transcript → WER 0 → no accuracy regression.
+        assert row.single_model_accuracy_score == pytest.approx(0.0)
+        assert row.attachment_id == "att-distinct-1"
+        assert row.single_model_signed_cost_delta == pytest.approx(0.003)
+        assert row.multi_model_signed_cost_delta == pytest.approx(0.017)
+
+    asyncio.run(go())
+
+
+def test_single_model_accuracy_reflects_trim_divergence(monkeypatch: pytest.MonkeyPatch) -> None:
+    org_id = _bootstrap_org_id()
+    byte_sel = _Sel("whisper-cheap", 0.006)
+
+    async def fake_shadow(selection, audio_bytes, filename):
+        # Full-audio transcript; the trimmed byte transcript dropped most words.
+        return ("the quick brown fox jumps over the lazy dog", 500)
+
+    monkeypatch.setattr(byte_av_dominance, "_shadow_transcribe", fake_shadow)
+
+    async def go() -> None:
+        row = await byte_av_dominance.measure_voice_baselines(
+            org_id=org_id,
+            attachment_id="att-divergent-2",
+            byte_text="the dog",
+            byte_cost_usd=0.001,
+            byte_latency_ms=120,
+            full_audio_bytes=b"RIFFfake",
+            filename="a.wav",
+            byte_selection=byte_sel,
+            strong_selection=None,
+            full_duration_ms=60_000,
+        )
+        assert row is not None
+        # Trimming corrupted the transcript → negative accuracy past the floor.
+        assert row.single_model_accuracy_score is not None
+        assert row.single_model_accuracy_score < -0.05
+        # Only one voice model → multi baseline collapses to absent.
+        assert row.multi_model_baseline_cost_usd is None
+
+    asyncio.run(go())
+
+
 def test_record_probe_persists_and_summary_rolls_up() -> None:
     org_id = _bootstrap_org_id()
 
