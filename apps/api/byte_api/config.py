@@ -53,6 +53,10 @@ class Settings:
             for value in os.getenv("BYTE_WEB_ORIGIN", "http://127.0.0.1:3000").split(",")
             if value.strip()
         ]
+        self.web_app_url = (
+            os.getenv("BYTE_WEB_APP_URL", "").strip().rstrip("/")
+            or (self.cors_origins[0] if self.cors_origins else "")
+        )
         self.hsts_enabled = os.getenv("BYTE_HSTS_ENABLED", str(int(production))) == "1"
         self.router_cache_dir = os.getenv("BYTE_ROUTER_CACHE_DIR", ".byte-router-cache")
         self.router_artifact_config = os.getenv("BYTE_ROUTER_ARTIFACT_CONFIG", "")

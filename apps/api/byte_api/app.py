@@ -67,6 +67,7 @@ from .schemas import (
     KVCachePlanOut,
     KVCachePolicyCreate,
     KVCachePolicyOut,
+    OptimizationOverrides,
     RequestOut,
     RouterDecisionOut,
     RouterDecisionRequest,
@@ -82,6 +83,7 @@ from .schemas import (
 )
 from .security import configure_security
 from .services import (
+    anthropic_to_chat_request,
     brand_scan_summary,
     compress_messages,
     compressor_health,
@@ -104,6 +106,7 @@ from .services import (
     execute_chat,
     execute_chat_stream,
     execute_kv_cache_plan,
+    execute_messages_stream,
     execute_sandbox,
     kv_cache_health,
     list_calibration_runs,
@@ -119,6 +122,7 @@ from .services import (
     metrics_summary,
     poll_chat_batch,
     resolve_client_key,
+    rotate_client_key,
     run_calibration,
     run_evaluation,
     sandbox_health,
@@ -189,11 +193,39 @@ def key_out(item: ByteClientKey) -> KeyOut:
         id=item.id,
         name=item.name,
         key_prefix=item.key_prefix,
+        preset=item.preset,
         active=item.active,
         last_used_at=serialize_dt(item.last_used_at) if item.last_used_at else None,
         expires_at=serialize_dt(item.expires_at) if item.expires_at else None,
         created_at=serialize_dt(item.created_at),
     )
+
+
+def _apply_key_profile(payload: ChatRequest, key: ByteClientKey) -> None:
+    """Apply a Byte key's stored optimization profile when the caller sent none.
+
+    Precedence: an explicit per-request optimization_overrides wins; otherwise the
+    key's profile applies; otherwise the org default. This lets env-only harnesses
+    (Claude Code, Codex, Cursor) get a per-integration profile via their key.
+    """
+    if payload.optimization_overrides is not None:
+        return
+    data: dict[str, Any] = {}
+    raw = getattr(key, "optimization_overrides_json", "") or ""
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    if not data and getattr(key, "preset", None):
+        data = {"preset": key.preset}
+    if data:
+        try:
+            payload.optimization_overrides = OptimizationOverrides(**data)
+        except Exception:
+            payload.optimization_overrides = None
 
 
 def _json_value(raw: str, fallback: Any) -> Any:
@@ -539,9 +571,10 @@ def kv_cache_event_out(item: ByteKVCacheEvent) -> KVCacheEventOut:
 
 async def require_api_key(
     authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
     session: AsyncSession = Depends(get_session),
 ) -> ByteClientKey:
-    key = await resolve_client_key(session, authorization)
+    key = await resolve_client_key(session, authorization or x_api_key)
     if key is None:
         raise HTTPException(status_code=401, detail="BYTE_KEY_REQUIRED")
     return key
@@ -881,7 +914,20 @@ def create_app() -> FastAPI:
 
     @app.post("/api/v1/keys", response_model=KeyCreateOut)
     async def add_key(payload: KeyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
-        raw, record = await create_client_key(session, payload.name, created_by=current.id if current else "", org_id=getattr(current, "org_id", None))
+        overrides_json = ""
+        if payload.optimization_overrides:
+            try:
+                overrides_json = json.dumps(OptimizationOverrides(**payload.optimization_overrides).model_dump(exclude_none=True))
+            except Exception:
+                raise HTTPException(status_code=400, detail="BYTE_OPTIMIZATION_OVERRIDES_INVALID")
+        raw, record = await create_client_key(
+            session,
+            payload.name,
+            created_by=current.id if current else "",
+            org_id=getattr(current, "org_id", None),
+            preset=payload.preset,
+            optimization_overrides_json=overrides_json,
+        )
         return KeyCreateOut(key=raw, record=key_out(record))
 
     @app.get("/api/v1/keys", response_model=list[KeyOut])
@@ -900,6 +946,14 @@ def create_app() -> FastAPI:
         await session.delete(record)
         await session.commit()
         return {"status": "deleted", "id": str(key_id)}
+
+    @app.post("/api/v1/keys/{key_id}/rotate", response_model=KeyCreateOut)
+    async def rotate_key(key_id: int, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
+        try:
+            raw, record = await rotate_client_key(session, key_id, org_id=getattr(current, "org_id", 0) or 0)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_KEY_NOT_FOUND")
+        return KeyCreateOut(key=raw, record=key_out(record))
 
     @app.get("/api/v1/router/health")
     async def router_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
@@ -1043,6 +1097,7 @@ def create_app() -> FastAPI:
 
     @app.post("/v1/chat/completions", response_model=None)
     async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse:
+        _apply_key_profile(payload, api_key)
         if payload.stream:
             return StreamingResponse(execute_chat_stream(session, payload, "byte_compatible", org_id=api_key.org_id), media_type="text/event-stream")
         try:
@@ -1071,6 +1126,7 @@ def create_app() -> FastAPI:
             max_tokens=payload.get("max_tokens"),
             stream=False,
         )
+        _apply_key_profile(request, api_key)
         try:
             content, metrics = await execute_chat(session, request, "byte_completion", org_id=api_key.org_id)
         except LookupError:
@@ -1083,6 +1139,32 @@ def create_app() -> FastAPI:
             "model": request.model,
             "choices": [{"index": 0, "text": content, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]},
+        }
+
+    @app.post("/v1/messages", response_model=None)
+    async def compatible_messages(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse:
+        try:
+            request = anthropic_to_chat_request(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        _apply_key_profile(request, api_key)
+        if request.stream:
+            return StreamingResponse(execute_messages_stream(session, request, org_id=api_key.org_id), media_type="text/event-stream")
+        try:
+            content, metrics = await execute_chat(session, request, "byte_messages_compat", org_id=api_key.org_id)
+        except LookupError:
+            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "id": f"msg_byte-{metrics['request_id']}",
+            "type": "message",
+            "role": "assistant",
+            "model": payload.get("model") or request.model,
+            "content": [{"type": "text", "text": content}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": metrics["tokens_in"], "output_tokens": metrics["tokens_out"]},
         }
 
     @app.post("/v1/embeddings", response_model=None)

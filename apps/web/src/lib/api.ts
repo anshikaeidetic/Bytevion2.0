@@ -437,6 +437,14 @@ export const ByteAPI = {
     logout: () => request<void>("/auth/logout", { method: "POST" }),
     me: () => request<{ user: User; org: Organization }>("/auth/me"),
   },
+  device: {
+    approve: (user_code: string) =>
+      request<{ status: string; client_name: string }>("/auth/device/approve", { method: "POST", body: { user_code } }),
+    info: (user_code: string) =>
+      request<{ user_code: string; client_name: string; status: string }>(
+        `/auth/device/info?user_code=${encodeURIComponent(user_code)}`,
+      ),
+  },
   account: {
     reset: () => request<JsonRecord>("/account/reset", { method: "POST" }),
     clearMemory: () => request<JsonRecord>("/session-memory/clear", { method: "POST" }),

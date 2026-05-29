@@ -6,7 +6,7 @@ from typing import Any
 
 _SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp", "worktrees"}
 _SKIP_SUFFIXES = {".pyc", ".db", ".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".exe", ".exe~", ".dll", ".pack", ".gz", ".mod", ".sum"}
-_SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo"}
+_SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo", "oclif.manifest.json"}
 _LEGAL_ALLOWLIST = {
     "legal/THIRD_PARTY_NOTICES.md",
     "legal/ENGINE_SOURCE_MANIFEST.md",
@@ -19,6 +19,7 @@ _CODE_ALLOWLIST = {
     "apps/web/app",
     "apps/web/src",
     "engines",
+    "packages/cli/src",
 }
 _ISOLATED_PREFIXES = {
     "apps/api/alembic",

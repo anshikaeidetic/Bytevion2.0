@@ -46,6 +46,7 @@ SKIP_FILENAMES = {
     "coverage.json",
     "package-lock.json",
     "tsconfig.tsbuildinfo",
+    "oclif.manifest.json",
 }
 SKIP_PREFIXES = {
     "apps/api/alembic",

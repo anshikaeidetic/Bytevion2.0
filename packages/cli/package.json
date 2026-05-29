@@ -1,0 +1,48 @@
+{
+  "name": "@bytevion/cli",
+  "version": "0.1.0",
+  "description": "Byte — control your LLM optimization gateway from the terminal.",
+  "author": "Byte",
+  "license": "UNLICENSED",
+  "bin": {
+    "byte": "./bin/run.js"
+  },
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "/bin",
+    "/dist",
+    "/oclif.manifest.json"
+  ],
+  "dependencies": {
+    "@oclif/core": "^4.0.0",
+    "cli-table3": "^0.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "oclif": "^4.14.0",
+    "typescript": "^5.5.0"
+  },
+  "oclif": {
+    "bin": "byte",
+    "dirname": "byte",
+    "commands": "./dist/commands",
+    "topicSeparator": " ",
+    "topics": {
+      "keys": { "description": "Create, list, rotate, and revoke Byte API keys" },
+      "providers": { "description": "Manage upstream provider keys (bring your own key)" },
+      "opt": { "description": "Inspect and tune optimizations" },
+      "batch": { "description": "Run offline, cost-optimized batch jobs" },
+      "sessions": { "description": "List and revoke terminal sessions" },
+      "integrate": { "description": "Wire a coding harness or SDK to Byte" }
+    }
+  },
+  "scripts": {
+    "build": "tsc -b && oclif manifest",
+    "clean": "tsc -b --clean",
+    "prepack": "npm run build",
+    "postpack": "node -e \"require('fs').rmSync('oclif.manifest.json',{force:true})\""
+  }
+}

@@ -114,12 +114,15 @@ class EngineRunOut(EngineLaunchPlanOut):
 
 class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
+    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "manual"] | None = None
+    optimization_overrides: dict[str, Any] | None = None
 
 
 class KeyOut(BaseModel):
     id: int
     name: str
     key_prefix: str
+    preset: str | None = None
     active: bool
     last_used_at: str | None = None
     expires_at: str | None = None

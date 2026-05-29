@@ -18,6 +18,7 @@ import {
   Moon,
   SquaresFour,
   Sun,
+  Terminal,
 } from "@phosphor-icons/react";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import type { HealthResponse, LiveStats, User, Organization } from "@/lib/types";
@@ -27,6 +28,7 @@ import { asText, ms, percent } from "@/lib/format";
 const navItems = [
   { href: "/dashboard", label: "Dashboard", icon: SquaresFour },
   { href: "/setup", label: "Setup", icon: PlugsConnected },
+  { href: "/onboarding", label: "CLI", icon: Terminal },
   { href: "/models", label: "Models", icon: Circuitry },
   { href: "/keys", label: "Keys", icon: Key },
   { href: "/chat", label: "Chat", icon: ChatCircleText },

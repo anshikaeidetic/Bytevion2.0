@@ -45,6 +45,22 @@ def hash_secret(value: str) -> str:
     return hash_client_key(value)
 
 
+_USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def new_cli_token() -> str:
+    return "byte_cli_" + secrets.token_urlsafe(32)
+
+
+def new_device_code() -> str:
+    return "byte_dc_" + secrets.token_urlsafe(32)
+
+
+def new_user_code() -> str:
+    raw = "".join(secrets.choice(_USER_CODE_ALPHABET) for _ in range(8))
+    return f"{raw[:4]}-{raw[4:]}"
+
+
 def secure_equal(left: str, right: str) -> bool:
     return hmac.compare_digest(left, right)
 

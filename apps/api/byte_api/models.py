@@ -129,6 +129,39 @@ class ByteRefreshToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ByteDeviceAuthorization(Base):
+    __tablename__ = "byte_device_authorizations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_code_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    user_code: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("byte_organizations.id"), nullable=True, index=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("byte_users.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    client_name: Mapped[str] = mapped_column(String(160), default="")
+    interval_seconds: Mapped[int] = mapped_column(Integer, default=5)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteCliToken(Base):
+    __tablename__ = "byte_cli_tokens"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("byte_users.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    token_prefix: Mapped[str] = mapped_column(String(32), default="")
+    name: Mapped[str] = mapped_column(String(160), default="CLI")
+    scope: Mapped[str] = mapped_column(String(40), default="cli")
+    client_name: Mapped[str] = mapped_column(String(160), default="")
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ByteEndpoint(Base):
     __tablename__ = "byte_endpoints"
     __table_args__ = (UniqueConstraint("org_id", "label", name="uq_byte_endpoints_org_label"),)
@@ -273,6 +306,8 @@ class ByteClientKey(Base):
     name: Mapped[str] = mapped_column(String(160))
     key_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     key_prefix: Mapped[str] = mapped_column(String(32))
+    preset: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    optimization_overrides_json: Mapped[str] = mapped_column(Text, default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

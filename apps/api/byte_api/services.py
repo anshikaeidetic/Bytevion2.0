@@ -3255,16 +3255,64 @@ async def create_alias(session: AsyncSession, endpoint_id: int, alias: str, mode
     await audit(session, "byte.alias.created", alias)
     return item
 
-async def create_client_key(session: AsyncSession, name: str, created_by: str = "", org_id: int | None = None) -> tuple[str, ByteClientKey]:
+async def create_client_key(
+    session: AsyncSession,
+    name: str,
+    created_by: str = "",
+    org_id: int | None = None,
+    preset: str | None = None,
+    optimization_overrides_json: str = "",
+) -> tuple[str, ByteClientKey]:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else org_id
     raw = new_client_key()
-    record = ByteClientKey(org_id=selected_org_id, created_by=created_by, name=name, key_hash=hash_client_key(raw), key_prefix=raw[:24])
+    record = ByteClientKey(
+        org_id=selected_org_id,
+        created_by=created_by,
+        name=name,
+        key_hash=hash_client_key(raw),
+        key_prefix=raw[:24],
+        preset=preset,
+        optimization_overrides_json=optimization_overrides_json or "",
+    )
     session.add(record)
     await session.commit()
     await session.refresh(record)
     await audit(session, "byte.key.created", name)
     return raw, record
+
+async def rotate_client_key(session: AsyncSession, key_id: int, org_id: int) -> tuple[str, ByteClientKey]:
+    record = await session.get(ByteClientKey, key_id)
+    if record is None or record.org_id != org_id:
+        raise LookupError("BYTE_KEY_NOT_FOUND")
+    raw = new_client_key()
+    record.key_hash = hash_client_key(raw)
+    record.key_prefix = raw[:24]
+    record.active = True
+    record.last_used_at = None
+    await session.commit()
+    await session.refresh(record)
+    await audit(session, "byte.key.rotated", record.name)
+    return raw, record
+
+async def rotate_model_connection_secret(session: AsyncSession, org_id: int, connection_id: int, api_key: str) -> ByteModelConnection:
+    connection = await get_model_connection(session, org_id, connection_id)
+    cleaned = normalize_provider_secret(api_key)
+    last4 = cleaned[-4:] if len(cleaned) >= 4 else "****"
+    connection.secret_cipher = encrypt_text(cleaned)
+    connection.secret_last4 = last4
+    connection.status = "configured"
+    connection.last_error = ""
+    if connection.endpoint_id:
+        endpoint = await session.get(ByteEndpoint, connection.endpoint_id)
+        if endpoint is not None and endpoint.org_id == org_id:
+            endpoint.secret_cipher = encrypt_text(cleaned)
+            endpoint.secret_last4 = last4
+            endpoint.status = "ready"
+    await session.commit()
+    await session.refresh(connection)
+    await audit(session, "byte.connection.rotated", connection.label)
+    return connection
 
 async def resolve_client_key(session: AsyncSession, raw: str | None) -> ByteClientKey | None:
     if not raw:
@@ -9557,6 +9605,93 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
             }
             yield f"data: {json.dumps(body)}\n\n".encode()
             yield b"data: [DONE]\n\n"
+
+def _anthropic_flatten_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                parts.append(str(block))
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                parts.append(str(block.get("text", "")))
+            elif btype == "tool_result":
+                inner = block.get("content")
+                parts.append(_anthropic_flatten_content(inner) if inner is not None else "")
+            elif btype == "tool_use":
+                parts.append(json.dumps({"tool_use": block.get("name", ""), "input": block.get("input", {})}))
+            else:
+                parts.append(f"[{btype or 'block'}]")
+        return "\n".join(part for part in parts if part)
+    return str(content or "")
+
+def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
+    """Translate an Anthropic Messages API body into Byte's ChatRequest.
+
+    Content blocks are flattened to a string because ByteMessage.content is a
+    plain string; v1 keeps text + stringified tool blocks, full tool-call
+    passthrough is a follow-up.
+    """
+    messages: list[dict[str, str]] = []
+    system = body.get("system")
+    if system:
+        messages.append({"role": "system", "content": _anthropic_flatten_content(system)})
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in {"user", "assistant"}:
+            role = "user"
+        messages.append({"role": role, "content": _anthropic_flatten_content(msg.get("content"))})
+    if not messages:
+        raise ValueError("BYTE_MESSAGES_EMPTY")
+    stop = body.get("stop_sequences")
+    return ChatRequest(
+        model=str(body.get("model") or "byte-default"),
+        messages=messages,
+        temperature=body.get("temperature"),
+        max_tokens=body.get("max_tokens"),
+        top_p=body.get("top_p"),
+        stop=stop if isinstance(stop, str | list) else None,
+        stream=bool(body.get("stream")),
+    )
+
+async def execute_messages_stream(session: AsyncSession, request: ChatRequest, org_id: int | None = None) -> AsyncIterator[bytes]:
+    message_id = f"msg_byte-{uuid4().hex[:24]}"
+    model = request.model
+
+    def sse(event: str, data: dict[str, Any]) -> bytes:
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+    def opening() -> list[bytes]:
+        return [
+            sse("message_start", {"type": "message_start", "message": {"id": message_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}),
+            sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ]
+
+    started = False
+    errored = False
+    async for event in execute_chat_stream_events(session, request, "byte_messages_compat", org_id=org_id):
+        if errored:
+            # drain the source generator to completion so it closes cleanly
+            continue
+        if not started and (event.get("delta") or event.get("error") or event.get("done")):
+            started = True
+            for chunk in opening():
+                yield chunk
+        if event.get("delta"):
+            yield sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": event["delta"]}})
+        elif event.get("error"):
+            yield sse("error", {"type": "error", "error": {"type": "api_error", "message": str(event["error"])}})
+            errored = True
+        elif event.get("done"):
+            metrics = dict(event.get("metrics") or {})
+            yield sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+            yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": int(metrics.get("tokens_out", 0) or 0)}})
+            yield sse("message_stop", {"type": "message_stop"})
 
 def _reasoning_governor_should_cap(request: ChatRequest, optimizations: dict[str, Any]) -> bool: return bool(optimizations.get("reasoning_governor")) and not _protected_generation_intent(request)
 async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime
 from math import ceil
@@ -17,6 +18,7 @@ from byte_sandbox import (
 from fastapi import (
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -33,11 +35,15 @@ from .attachments import expand_request_attachments_full
 from .auth import (
     CurrentUser,
     access_token_for,
+    approve_device_authorization,
     clear_refresh_cookie,
     cookie_refresh_token,
     current_user_from_authorization,
+    device_authorization_info,
+    issue_cli_token,
     issue_refresh_token,
     login_user,
+    poll_device_authorization,
     public_org,
     public_user,
     refresh_access_token,
@@ -46,11 +52,12 @@ from .auth import (
     revoke_refresh_token,
     set_refresh_cookie,
     signup_user,
+    start_device_authorization,
 )
 from .byte_batch import poll_provider_batch, submit_provider_batch
 from .byte_method_trace import byte_method_summary
 from .config import get_settings
-from .crypto import decrypt_text
+from .crypto import decrypt_text, hash_secret
 from .db import SessionLocal, get_session
 from .dominance_benchmark import run_dominance_optimization_benchmark
 from .models import (
@@ -58,6 +65,7 @@ from .models import (
     ByteBatchJob,
     ByteChatMessage,
     ByteChatSession,
+    ByteCliToken,
     ByteCodeProject,
     ByteEndpoint,
     ByteModelCapabilityObservation,
@@ -131,6 +139,7 @@ from .services import (
     optimization_settings_public,
     refresh_pricing_status,
     resolve_alias,
+    rotate_model_connection_secret,
     serialize_dt,
     update_optimization_settings,
     update_provider_model,
@@ -152,6 +161,19 @@ class AuthCreate(BaseModel):
 class AuthLogin(BaseModel):
     email: str = Field(min_length=3, max_length=320, pattern=r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
     password: str = Field(min_length=8, max_length=256)
+
+class DeviceStartIn(BaseModel):
+    client_name: str = Field(default="", max_length=160)
+
+class DeviceTokenIn(BaseModel):
+    device_code: str = Field(min_length=1, max_length=256)
+
+class DeviceApproveIn(BaseModel):
+    user_code: str = Field(min_length=1, max_length=32)
+
+class CliTokenCreateIn(BaseModel):
+    name: str = Field(default="CLI service token", min_length=1, max_length=160)
+    scope: str = Field(default="ci", pattern=r"^(cli|ci)$")
 
 class ChatSessionCreate(BaseModel):
     title: str = Field(default="New session", max_length=240)
@@ -305,6 +327,9 @@ class ModelConnectionCreate(BaseModel):
     base_url: str | None = Field(default=None, max_length=2048)
     adapter_mode: str | None = Field(default=None, max_length=80)
     default_model_prefix: str | None = Field(default=None, max_length=80)
+
+class ProviderRotateIn(BaseModel):
+    api_key: str = Field(min_length=1, max_length=4096)
 
 class GatewayProfile(BaseModel):
     mode: str
@@ -2386,6 +2411,31 @@ async def _reset_workspace_rows(session: AsyncSession, current: CurrentUser) -> 
         deleted[table] = int(result.rowcount or 0)
     return deleted
 
+# Coarse per-instance guard on the unauthenticated device-code endpoints. The
+# device_code itself is a 256-bit secret and polling is throttled per-row via
+# slow_down, so this only caps start/poll volume per IP. Multi-instance global
+# limits would need a shared store (Redis) — tracked as a follow-up.
+_DEVICE_RATE_WINDOW_SECONDS = 60
+_DEVICE_RATE_MAX = 60
+_DEVICE_RATE_MAX_KEYS = 4096
+_device_rate_state: dict[str, tuple[float, int]] = {}
+
+
+async def _device_rate_limit(request: Request) -> None:
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    window_start, count = _device_rate_state.get(ip, (now, 0))
+    if now - window_start > _DEVICE_RATE_WINDOW_SECONDS:
+        window_start, count = now, 0
+    count += 1
+    _device_rate_state[ip] = (window_start, count)
+    if len(_device_rate_state) > _DEVICE_RATE_MAX_KEYS:
+        for key in [k for k, (ts, _c) in _device_rate_state.items() if now - ts > _DEVICE_RATE_WINDOW_SECONDS]:
+            _device_rate_state.pop(key, None)
+    if count > _DEVICE_RATE_MAX:
+        raise HTTPException(status_code=429, detail="BYTE_RATE_LIMITED")
+
+
 def register_product_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/signup")
     async def auth_signup(payload: AuthCreate, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
@@ -2437,6 +2487,127 @@ def register_product_routes(app: FastAPI) -> None:
         if user is None or org is None:
             raise HTTPException(status_code=401, detail="BYTE_AUTH_INVALID")
         return {"user": public_user(user), "org": public_org(org)}
+
+    @app.post("/api/v1/auth/device/start")
+    async def auth_device_start(
+        payload: DeviceStartIn,
+        _rate: None = Depends(_device_rate_limit),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        result = await start_device_authorization(session, client_name=payload.client_name)
+        return {
+            "device_code": result.device_code,
+            "user_code": result.user_code,
+            "verification_uri": result.verification_uri,
+            "verification_uri_complete": result.verification_uri_complete,
+            "interval": result.interval,
+            "expires_in": result.expires_in,
+        }
+
+    @app.post("/api/v1/auth/device/token")
+    async def auth_device_token(
+        payload: DeviceTokenIn,
+        _rate: None = Depends(_device_rate_limit),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        status, data = await poll_device_authorization(session, payload.device_code)
+        if status == "approved" and data is not None:
+            return data
+        raise HTTPException(status_code=400, detail=status)
+
+    @app.get("/api/v1/auth/device/info")
+    async def auth_device_info(
+        user_code: str = Query(..., max_length=32),
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        info = await device_authorization_info(session, user_code)
+        if info is None:
+            raise HTTPException(status_code=404, detail="BYTE_DEVICE_CODE_INVALID")
+        return info
+
+    @app.post("/api/v1/auth/device/approve")
+    async def auth_device_approve(
+        payload: DeviceApproveIn,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        try:
+            client_name = await approve_device_authorization(session, user=current, user_code=payload.user_code)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"status": "approved", "client_name": client_name}
+
+    @app.get("/api/v1/cli/sessions")
+    async def cli_sessions(
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> list[dict[str, Any]]:
+        result = await session.execute(
+            select(ByteCliToken)
+            .where(ByteCliToken.org_id == current.org_id, ByteCliToken.revoked.is_(False))
+            .order_by(ByteCliToken.id.desc())
+        )
+        return [
+            {
+                "id": item.id,
+                "name": item.name,
+                "scope": item.scope,
+                "token_prefix": item.token_prefix,
+                "client_name": item.client_name,
+                "last_used_at": serialize_dt(item.last_used_at) if item.last_used_at else None,
+                "expires_at": serialize_dt(item.expires_at) if item.expires_at else None,
+                "created_at": serialize_dt(item.created_at),
+            }
+            for item in result.scalars()
+        ]
+
+    @app.delete("/api/v1/cli/sessions/{token_id}")
+    async def cli_session_revoke(
+        token_id: str,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, str]:
+        record = await session.get(ByteCliToken, token_id)
+        if record is None or record.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_CLI_TOKEN_NOT_FOUND")
+        record.revoked = True
+        await session.commit()
+        return {"status": "revoked", "id": token_id}
+
+    @app.post("/api/v1/auth/cli/logout")
+    async def cli_logout(
+        current: CurrentUser = Depends(require_user),
+        authorization: str | None = Header(default=None),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, str]:
+        raw = (authorization or "").removeprefix("Bearer ").strip()
+        if raw.startswith("byte_cli_"):
+            result = await session.execute(select(ByteCliToken).where(ByteCliToken.token_hash == hash_secret(raw)))
+            record = result.scalar_one_or_none()
+            if record is not None and record.org_id == current.org_id:
+                record.revoked = True
+                await session.commit()
+        return {"status": "ok"}
+
+    @app.post("/api/v1/cli/tokens")
+    async def cli_token_create(
+        payload: CliTokenCreateIn,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        if current.role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="BYTE_FORBIDDEN")
+        raw, record = await issue_cli_token(session, user=current, scope=payload.scope, name=payload.name, client_name="ci")
+        return {
+            "token": raw,
+            "id": record.id,
+            "name": record.name,
+            "scope": record.scope,
+            "token_prefix": record.token_prefix,
+            "expires_at": serialize_dt(record.expires_at) if record.expires_at else None,
+            "created_at": serialize_dt(record.created_at),
+        }
 
     @app.post("/api/v1/account/reset")
     async def reset_account_workspace(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
@@ -2883,6 +3054,22 @@ def register_product_routes(app: FastAPI) -> None:
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_MODEL_CONNECTION_NOT_FOUND")
         return {"status": "ok", "id": connection_id, "deleted": deleted}
+
+    @app.patch("/api/v1/model-connections/{connection_id}")
+    async def rotate_model_connection(
+        connection_id: int,
+        payload: ProviderRotateIn,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        try:
+            item = await rotate_model_connection_secret(session, current.org_id, connection_id, payload.api_key)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_MODEL_CONNECTION_NOT_FOUND")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        models = await list_provider_models(session, current.org_id)
+        return _connection_out(item, sum(1 for model in models if model.connection_id == connection_id))
 
     @app.get("/api/v1/models")
     async def get_models(

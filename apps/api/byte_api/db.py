@@ -155,6 +155,8 @@ async def init_db() -> None:
                 "created_by": "VARCHAR(36) NOT NULL DEFAULT ''",
                 "last_used_at": "DATETIME",
                 "expires_at": "DATETIME",
+                "preset": "VARCHAR(40)",
+                "optimization_overrides_json": "TEXT NOT NULL DEFAULT ''",
             })
             await add_missing_columns("byte_code_projects", {
                 "active_path": "VARCHAR(240) NOT NULL DEFAULT ''",
