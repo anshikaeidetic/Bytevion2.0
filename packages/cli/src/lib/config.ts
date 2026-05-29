@@ -2,7 +2,10 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 import { configPath } from './paths'
 
-export const DEFAULT_BASE_URL = 'https://api.bytevion.com'
+// Production serves the dashboard, control plane (/api/v1) and gateway (/v1)
+// from a single host. api.bytevion.com is not provisioned, so default to the
+// live host; override per-profile with --base-url or BYTE_BASE_URL.
+export const DEFAULT_BASE_URL = 'https://admin.bytevion.com'
 export const DEFAULT_DASHBOARD_URL = 'https://admin.bytevion.com'
 
 export interface Profile {
