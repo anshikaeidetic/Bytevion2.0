@@ -215,6 +215,56 @@ def test_intake_tier_zero_hits_fingerprint_cache(monkeypatch: pytest.MonkeyPatch
     asyncio.run(go())
 
 
+def test_intake_probe_path_runs_without_breaking_ingest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the sampler fires, the probe path (real shadow baselines) executes but
+    is strictly best-effort: it must never break transcript persistence. The probe
+    runs in its OWN session/transaction, so on SQLite it cannot commit while
+    ingest's transaction is still open — which is exactly the isolation that
+    protects ingest (on Postgres both persist independently). The probe-row write
+    itself is unit-tested in test_byte_av_dominance; here we assert the integration
+    is safe and the path is exercised."""
+    from byte_api import byte_av_dominance
+
+    org_id = _bootstrap_org()
+    attachment, raw_audio = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+
+    async def fake_transcribe(**kwargs):  # type: ignore[no-untyped-def]
+        return voice_native_bridge.VoiceTranscribeResult(
+            text="hello byte. this is a test.",
+            language="en",
+            segments=[voice_native_bridge.VoiceSegmentPayload(seq=0, start_ms=0, end_ms=1500, text="hello byte.", confidence=0.95)],
+            provider_latency_ms=420,
+            raw={},
+        )
+
+    shadow_calls = {"n": 0}
+
+    async def fake_shadow(selection, audio_bytes, filename):  # type: ignore[no-untyped-def]
+        shadow_calls["n"] += 1
+        return ("hello byte. this is a test.", 700)
+
+    monkeypatch.setattr(voice_intake.voice_native_bridge, "transcribe", fake_transcribe)
+    monkeypatch.setattr(byte_av_dominance, "should_probe", lambda: True)
+    monkeypatch.setattr(byte_av_dominance, "_shadow_transcribe", fake_shadow)
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            result = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw_audio)
+            await session.commit()
+        assert result.ok is True
+        # The probe path was exercised (single-model shadow baseline attempted)...
+        assert shadow_calls["n"] >= 1
+        # ...and ingest persisted the transcript regardless of the probe outcome.
+        async with SessionLocal() as session:
+            transcripts = list(
+                (await session.execute(select(ByteVoiceTranscript).where(ByteVoiceTranscript.attachment_id == attachment.id))).scalars()
+            )
+            assert len(transcripts) == 1
+
+    asyncio.run(go())
+
+
 def test_intake_skips_silence_only_audio() -> None:
     org_id = _bootstrap_org()
     attachment, _ = asyncio.run(_seed_attachment_and_voice_connection(org_id))

@@ -198,6 +198,29 @@ def test_single_model_accuracy_reflects_trim_divergence(monkeypatch: pytest.Monk
     asyncio.run(go())
 
 
+def test_shadow_transcribe_returns_text_and_latency(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import byte_audio.native_bridge as nb
+
+    async def fake_transcribe(**kwargs):
+        return types.SimpleNamespace(text="hi there", provider_latency_ms=321)
+
+    monkeypatch.setattr(nb, "transcribe", fake_transcribe)
+    out = asyncio.run(byte_av_dominance._shadow_transcribe(_Sel("whisper-1", 0.006), b"audio", "a.wav"))
+    assert out == ("hi there", 321)
+
+
+def test_shadow_transcribe_returns_none_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import byte_audio.native_bridge as nb
+
+    async def boom(**kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(nb, "transcribe", boom)
+    assert asyncio.run(byte_av_dominance._shadow_transcribe(_Sel("whisper-1", 0.006), b"audio", "a.wav")) is None
+
+
 def test_record_probe_persists_and_summary_rolls_up() -> None:
     org_id = _bootstrap_org_id()
 
