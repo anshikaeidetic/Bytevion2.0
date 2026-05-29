@@ -4,6 +4,9 @@
   "description": "Byte — control your LLM optimization gateway from the terminal.",
   "author": "Byte",
   "license": "UNLICENSED",
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "byte": "./bin/run.js"
   },
@@ -28,6 +31,12 @@
   "oclif": {
     "bin": "byte",
     "dirname": "byte",
+    "targets": [
+      "win32-x64",
+      "linux-x64",
+      "darwin-x64",
+      "darwin-arm64"
+    ],
     "commands": "./dist/commands",
     "topicSeparator": " ",
     "topics": {
@@ -43,6 +52,7 @@
     "build": "tsc -b && oclif manifest",
     "clean": "tsc -b --clean",
     "prepack": "npm run build",
-    "postpack": "node -e \"require('fs').rmSync('oclif.manifest.json',{force:true})\""
+    "postpack": "node -e \"require('fs').rmSync('oclif.manifest.json',{force:true})\"",
+    "pack:tarballs": "oclif pack tarballs --no-xz"
   }
 }
