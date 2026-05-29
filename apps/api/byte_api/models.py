@@ -1315,6 +1315,10 @@ class ByteVideoRouteDecision(Base):
     frames_uploaded: Mapped[int] = mapped_column(Integer, default=0)
     tokens_avoided: Mapped[int] = mapped_column(Integer, default=0)
     decision_reason: Mapped[str] = mapped_column(String(240), default="")
+    byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    direct_cost_estimate_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_delta_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

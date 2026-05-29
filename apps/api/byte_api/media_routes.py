@@ -1061,6 +1061,19 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
             tier_used = 1
         provider_alias = choice.provider_alias
 
+    # Cost attribution (token-based, so it doesn't inherit the bytes-as-tokens
+    # coarseness of the image probe). byte tokens = uploaded frames at the vision
+    # per-frame rate + any transcript text sent. The naive direct baseline would
+    # have shipped `tokens_avoided` more input tokens (no keyframe gating / no
+    # transcript routing), so cost_delta is the per-request cost win.
+    _price = float(getattr(choice, "input_price_per_million", 0.0) or 0.0)
+    _transcript_chars = min(len(transcript_text), 8000) if tier_used == 1 else 0
+    _byte_tokens = frames_uploaded * _VIDEO_VISION_TOKENS_PER_FRAME + (_transcript_chars // 4)
+    byte_cost_usd = _video_token_cost_usd(_price, _byte_tokens)
+    direct_cost_estimate_usd = _video_token_cost_usd(_price, _byte_tokens + tokens_avoided)
+    cost_delta_usd = max(0.0, direct_cost_estimate_usd - byte_cost_usd)
+    dominance_status = "win" if cost_delta_usd > 1e-9 else "neutral"
+
     session.add(ByteVideoRouteDecision(
         request_id=None,
         attachment_id=attachment_id,
@@ -1073,6 +1086,10 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         frames_uploaded=frames_uploaded,
         tokens_avoided=tokens_avoided,
         decision_reason=plan.reason[:240],
+        byte_cost_usd=byte_cost_usd,
+        direct_cost_estimate_usd=direct_cost_estimate_usd,
+        cost_delta_usd=cost_delta_usd,
+        dominance_status=dominance_status,
     ))
     await session.commit()
 
@@ -1086,6 +1103,10 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         "frames_uploaded": frames_uploaded,
         "tokens_avoided": tokens_avoided,
         "provider_latency_ms": elapsed_ms,
+        "byte_cost_usd": byte_cost_usd,
+        "direct_cost_estimate_usd": direct_cost_estimate_usd,
+        "cost_delta_usd": cost_delta_usd,
+        "dominance_status": dominance_status,
         "reason": plan.reason,
     }
     await byte_media_cache.remember(org_id=org_id, fingerprint=attachment_id, qhash=qhash, payload=response, session=session)
@@ -1097,3 +1118,12 @@ def _estimate_cost_usd(input_price_per_million: float, bytes_uploaded: int) -> f
     # Image-token billing is provider-specific; this is a coarse signed-delta
     # input until the per-provider image-token math lands in byte_av_dominance.
     return float(bytes_uploaded) / 1_000_000.0 * float(input_price_per_million or 0.0) * 0.001
+
+
+# Approximate vision input tokens billed per low-detail keyframe; matches the
+# per-frame avoidance heuristic used when crediting transcript-only routing.
+_VIDEO_VISION_TOKENS_PER_FRAME = 85
+
+
+def _video_token_cost_usd(input_price_per_million: float, tokens: int) -> float:
+    return float(max(0, tokens)) / 1_000_000.0 * float(input_price_per_million or 0.0)

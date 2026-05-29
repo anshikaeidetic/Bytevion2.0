@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +15,10 @@ import (
 
 	byteruntime "byte-gateway/internal/private_runtime"
 )
+
+// streamIdleTimeout cancels a streaming upstream that goes quiet for too long,
+// so a stalled provider can't block the forwarding goroutine indefinitely.
+const streamIdleTimeout = 90 * time.Second
 
 type byteMessage struct {
 	Role    string `json:"role"`
@@ -146,10 +151,16 @@ func execute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
+	var streamCancel context.CancelFunc
 	if streamResponse {
-		// Streams may legitimately run longer than the non-streaming budget;
-		// rely on upstream-provider timeouts + client disconnect.
+		// Streams may legitimately run longer than the non-streaming budget, so
+		// drop the overall client timeout and instead guard against a stalled
+		// upstream with a per-chunk idle deadline (see streamPassThrough).
 		client.Timeout = 0
+		var ctx context.Context
+		ctx, streamCancel = context.WithCancel(r.Context())
+		defer streamCancel()
+		outbound = outbound.WithContext(ctx)
 	}
 	response, err := client.Do(outbound)
 	if err != nil {
@@ -162,7 +173,7 @@ func execute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if streamResponse {
-		streamPassThrough(w, response.Body, response.Header.Get("Content-Type"))
+		streamPassThrough(w, response.Body, response.Header.Get("Content-Type"), streamCancel)
 		return
 	}
 	raw, err := io.ReadAll(response.Body)
@@ -180,7 +191,7 @@ func execute(w http.ResponseWriter, r *http.Request) {
 // streamPassThrough forwards upstream chunks to the client with per-chunk
 // flushes. Bytevion's Python layer already knows how to parse the upstream's
 // SSE / chunked format -- the gateway's job here is to not buffer.
-func streamPassThrough(w http.ResponseWriter, body io.Reader, upstreamContentType string) {
+func streamPassThrough(w http.ResponseWriter, body io.Reader, upstreamContentType string, cancel context.CancelFunc) {
 	contentType := upstreamContentType
 	if contentType == "" {
 		contentType = "text/event-stream"
@@ -191,10 +202,21 @@ func streamPassThrough(w http.ResponseWriter, body io.Reader, upstreamContentTyp
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
+	// Idle watchdog: if the upstream stalls and sends no chunk within the idle
+	// window, cancel the request so body.Read unblocks instead of leaking this
+	// goroutine. The timer is reset on every chunk that arrives.
+	var idle *time.Timer
+	if cancel != nil {
+		idle = time.AfterFunc(streamIdleTimeout, cancel)
+		defer idle.Stop()
+	}
 	buf := make([]byte, 4096)
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
+			if idle != nil {
+				idle.Reset(streamIdleTimeout)
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}

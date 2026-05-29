@@ -30,7 +30,7 @@ from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chapters as video_chapters
-from . import keyframe_gate as video_keyframe_gate
+from . import decode_once as video_decode_once
 from . import ocr as video_ocr
 from . import preflight as video_preflight
 from . import scene_segmenter as video_scene_segmenter
@@ -66,10 +66,14 @@ async def ingest(
     if probe.duration_ms <= 0:
         return VideoIngestResult(ok=False, skipped_reason="empty_video", duration_ms=0)
 
-    # 2. Scene segmentation
-    scene_spans = video_scene_segmenter.segment(video_bytes)
+    # 2-3. Scene segmentation + keyframe extraction in a SINGLE decode pass
+    # (previously two separate av.open + full-decode passes over the same bytes).
+    scene_spans, candidates = video_decode_once.decode_scenes_and_keyframes(
+        video_bytes, per_scene_max=get_settings().video_keyframes_per_scene_max
+    )
     if not scene_spans:
         # Whole-video fallback so downstream still has a single segment to work on.
+        # (Only reached if the container couldn't be decoded — no candidates then.)
         scene_spans = [
             video_scene_segmenter.SceneSpan(
                 ordinal=0,
@@ -79,6 +83,7 @@ async def ingest(
                 peak_motion=probe.motion_density,
             )
         ]
+        candidates = []
 
     # Persist scenes first so keyframe rows can FK them.
     scene_id_by_ordinal: dict[int, int] = {}
@@ -97,16 +102,8 @@ async def ingest(
         await session.flush()
         scene_id_by_ordinal[span.ordinal] = int(row.id)
 
-    # 3. Keyframe gate
-    windows = [
-        video_keyframe_gate.SceneWindow(ordinal=s.ordinal, start_ms=s.start_ms, end_ms=s.end_ms)
-        for s in scene_spans
-    ]
-    candidates = video_keyframe_gate.extract_candidates(
-        video_bytes, windows, per_scene_max=get_settings().video_keyframes_per_scene_max
-    )
-
     # 4. OCR + persist keyframes + frame fingerprints
+    #    (candidates were produced by the single-pass decode above)
     ocr_results: list[video_ocr.OCRResult] = []
     keyframes_per_scene: dict[int, int] = {}
     for cand in candidates:

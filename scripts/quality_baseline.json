@@ -9,15 +9,15 @@
   },
   "oversized_files": {
     "apps/api/byte_api/app.py": 1158,
-    "apps/api/byte_api/media_routes.py": 1099,
-    "apps/api/byte_api/models.py": 1476,
+    "apps/api/byte_api/media_routes.py": 1129,
+    "apps/api/byte_api/models.py": 1480,
     "apps/api/byte_api/native_adapters.py": 1083,
     "apps/api/byte_api/product.py": 3703,
     "apps/api/byte_api/services.py": 9623,
     "apps/api/byte_api/single_model_governor.py": 896,
     "apps/web/src/components/ui/primitives.tsx": 910,
     "apps/web/src/features/portal-pages.tsx": 3128,
-    "engines/byte-gateway/main.go": 559
+    "engines/byte-gateway/main.go": 581
   },
   "python_complexity": {
     "apps/api/byte_api/app.py:create_app:550": 120,
@@ -26,6 +26,7 @@
     "apps/api/byte_api/byte_action_router.py:build_action_router_plan:136": 62,
     "apps/api/byte_api/byte_cascade.py:score_response_confidence:57": 22,
     "apps/api/byte_api/config.py:__init__:9": 21,
+    "apps/api/byte_api/media_routes.py:_video_question_impl:959": 23,
     "apps/api/byte_api/native_adapters.py:_attach_vision_images:545": 30,
     "apps/api/byte_api/native_adapters.py:_gateway_complete:930": 21,
     "apps/api/byte_api/native_adapters.py:stream:980": 57,
