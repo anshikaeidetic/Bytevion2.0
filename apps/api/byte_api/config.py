@@ -19,6 +19,18 @@ class Settings:
         self.refresh_token_expire_days = int(os.getenv("BYTE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
         self.cookie_secure = os.getenv("BYTE_COOKIE_SECURE", str(int(production))) == "1"
         self.cookie_domain = os.getenv("BYTE_COOKIE_DOMAIN", "").strip() or None
+        # Google sign-in (confidential authorization-code flow). Disabled until a client is configured.
+        self.google_client_id = os.getenv("BYTE_GOOGLE_CLIENT_ID", "").strip()
+        self.google_client_secret = os.getenv("BYTE_GOOGLE_CLIENT_SECRET", "").strip()
+        self.google_redirect_uri = os.getenv("BYTE_GOOGLE_REDIRECT_URI", "").strip()
+        # Multi-factor (TOTP) + data governance.
+        self.mfa_issuer = os.getenv("BYTE_MFA_ISSUER", "Byte").strip() or "Byte"
+        self.mfa_required_roles = [
+            value.strip()
+            for value in os.getenv("BYTE_MFA_REQUIRED_ROLES", "").split(",")
+            if value.strip()
+        ]
+        self.data_retention_days = max(0, int(os.getenv("BYTE_DATA_RETENTION_DAYS", "0")))
         self.margin_pct = float(os.getenv("BYTE_MARGIN_PCT", "0.20"))
         self.provider_cached_input_price_ratio = max(0.0, min(1.0, float(os.getenv("BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO", "0.5"))))
         self.api_url = os.getenv("BYTE_API_URL", os.getenv("NEXT_PUBLIC_BYTE_API_URL", "http://127.0.0.1:8010")).strip().rstrip("/")

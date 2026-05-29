@@ -11,16 +11,42 @@ from sqlalchemy import (
     LargeBinary,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from .crypto import decrypt_text, encrypt_text
 from .db import Base
 
 
 def _compat_name(*codes: int) -> str:
     return "".join(chr(code) for code in codes)
+
+
+class EncryptedText(TypeDecorator):
+    """A TEXT column transparently encrypted at rest with the Byte data key
+    (HIPAA §164.312(a)(2)(iv) / SOC 2 CC6). Reads tolerate legacy plaintext rows,
+    so enabling it on an existing column needs no backfill."""
+
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return encrypt_text(str(value))
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        if isinstance(value, str) and value.startswith("gAAAA"):
+            try:
+                return decrypt_text(value)
+            except ValueError:
+                return value
+        return value
 
 
 class Organization(Base):
@@ -32,6 +58,7 @@ class Organization(Base):
     plan: Mapped[str] = mapped_column(String(40), default="free")
     token_limit: Mapped[int] = mapped_column(Integer, default=1_000_000)
     media_pipeline_override: Mapped[str] = mapped_column(String(8), default="unset")
+    retention_days: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -114,6 +141,9 @@ class ByteUser(Base):
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(Text)
     role: Mapped[str] = mapped_column(String(40), default="member")
+    google_sub: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True, index=True)
+    mfa_secret: Mapped[str] = mapped_column(String(64), default="")
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -126,6 +156,10 @@ class ByteRefreshToken(Base):
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    ip_address: Mapped[str] = mapped_column(String(64), default="")
+    user_agent: Mapped[str] = mapped_column(String(320), default="")
+    client_name: Mapped[str] = mapped_column(String(160), default="")
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -631,7 +665,7 @@ class ByteChatMessage(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(ForeignKey("byte_chat_sessions.id"), index=True)
     role: Mapped[str] = mapped_column(String(20))
-    content: Mapped[str] = mapped_column(Text)
+    content: Mapped[str] = mapped_column(EncryptedText)
     panel: Mapped[str] = mapped_column(String(20), default="byte")
     model_used: Mapped[str] = mapped_column(String(120), default="")
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
@@ -665,6 +699,16 @@ class ByteAuditEvent(Base):
     org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
     action: Mapped[str] = mapped_column(String(120))
     target: Mapped[str] = mapped_column(String(160), default="")
+    # Actor + request context for an immutable, auditor-grade trail (SOC 2 CC7, HIPAA §164.312(b)).
+    user_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    actor_email: Mapped[str] = mapped_column(String(320), default="")
+    ip_address: Mapped[str] = mapped_column(String(64), default="")
+    user_agent: Mapped[str] = mapped_column(String(320), default="")
+    method: Mapped[str] = mapped_column(String(10), default="")
+    path: Mapped[str] = mapped_column(String(240), default="")
+    status: Mapped[str] = mapped_column(String(20), default="ok")
+    error_code: Mapped[str] = mapped_column(String(80), default="")
+    detail_json: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

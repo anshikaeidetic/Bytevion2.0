@@ -994,9 +994,55 @@ def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest 
         flags[key] = False
     return flags
 
-async def audit(session: AsyncSession, action: str, target: str = "") -> None:
-    org = await ensure_org(session)
-    session.add(ByteAuditEvent(org_id=org.id, action=action, target=target))
+async def audit(
+    session: AsyncSession,
+    action: str,
+    target: str = "",
+    *,
+    actor: Any = None,
+    org_id: int | None = None,
+    request: Any = None,
+    status: str = "ok",
+    error_code: str = "",
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """Append an immutable audit row. Captures actor + request context when provided;
+    keyword args are optional so the many internal positional callers are unchanged."""
+    if org_id is not None:
+        resolved_org = org_id
+    elif actor is not None and getattr(actor, "org_id", None) is not None:
+        resolved_org = actor.org_id
+    else:
+        resolved_org = (await ensure_org(session)).id
+    ip = ""
+    user_agent = ""
+    method = ""
+    path = ""
+    if request is not None:
+        client = getattr(request, "client", None)
+        ip = getattr(client, "host", "") or ""
+        try:
+            user_agent = (request.headers.get("user-agent") or "")[:320]
+            method = request.method
+            path = request.url.path
+        except AttributeError:
+            pass
+    session.add(
+        ByteAuditEvent(
+            org_id=resolved_org,
+            action=action,
+            target=(target or "")[:160],
+            user_id=(getattr(actor, "id", "") or "") if actor is not None else "",
+            actor_email=(getattr(actor, "email", "") or "") if actor is not None else "",
+            ip_address=ip[:64],
+            user_agent=user_agent,
+            method=method[:10],
+            path=path[:240],
+            status=status[:20],
+            error_code=error_code[:80],
+            detail_json=(json.dumps(detail, default=str)[:4000] if detail else ""),
+        )
+    )
     await session.commit()
 
 async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:

@@ -26,13 +26,14 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .attachments import expand_request_attachments_full
 from .auth import (
+    ASSIGNABLE_ROLES,
     CurrentUser,
     access_token_for,
     approve_device_authorization,
@@ -40,6 +41,12 @@ from .auth import (
     cookie_refresh_token,
     current_user_from_authorization,
     device_authorization_info,
+    find_or_create_google_user,
+    google_authorize_url,
+    google_exchange_code,
+    google_fetch_userinfo,
+    google_oauth_enabled,
+    google_state_token,
     issue_cli_token,
     issue_refresh_token,
     login_user,
@@ -47,17 +54,25 @@ from .auth import (
     public_org,
     public_user,
     refresh_access_token,
+    require_admin,
     require_user,
     require_user_or_dev,
     revoke_refresh_token,
     set_refresh_cookie,
     signup_user,
     start_device_authorization,
+    verify_google_state,
 )
 from .byte_batch import poll_provider_batch, submit_provider_batch
 from .byte_method_trace import byte_method_summary
 from .config import get_settings
-from .crypto import decrypt_text, hash_secret
+from .crypto import (
+    decrypt_text,
+    hash_secret,
+    new_totp_secret,
+    totp_provisioning_uri,
+    totp_verify,
+)
 from .db import SessionLocal, get_session
 from .dominance_benchmark import run_dominance_optimization_benchmark
 from .models import (
@@ -74,6 +89,7 @@ from .models import (
     ByteOptimizationPolicy,
     ByteOptimizationSettings,
     ByteProviderModel,
+    ByteRefreshToken,
     ByteRequest,
     ByteUser,
     ByteVerificationReceipt,
@@ -114,6 +130,7 @@ from .services import (
     AUTO_ROUTER_SELECTOR,
     approx_tokens,
     assert_compare_priced,
+    audit,
     auto_pair_roles,
     auto_pair_status,
     billing_quote_for_alias,
@@ -170,6 +187,15 @@ class DeviceTokenIn(BaseModel):
 
 class DeviceApproveIn(BaseModel):
     user_code: str = Field(min_length=1, max_length=32)
+
+class RoleUpdateIn(BaseModel):
+    role: str = Field(min_length=1, max_length=40)
+
+class MfaVerifyIn(BaseModel):
+    code: str = Field(min_length=6, max_length=10)
+
+class RetentionUpdateIn(BaseModel):
+    retention_days: int = Field(ge=0, le=3650)
 
 class CliTokenCreateIn(BaseModel):
     name: str = Field(default="CLI service token", min_length=1, max_length=160)
@@ -2438,23 +2464,28 @@ async def _device_rate_limit(request: Request) -> None:
 
 def register_product_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/signup")
-    async def auth_signup(payload: AuthCreate, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    async def auth_signup(payload: AuthCreate, request: Request, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         try:
             user, org = await signup_user(session, email=payload.email, password=payload.password, org_name=payload.org_name)
         except ValueError:
             raise HTTPException(status_code=400, detail="BYTE_SIGNUP_FAILED")
-        refresh = await issue_refresh_token(session, user)
+        refresh = await issue_refresh_token(session, user, request=request)
         set_refresh_cookie(response, refresh)
+        actor = CurrentUser(id=user.id, org_id=user.org_id, email=user.email, role=user.role)
+        await audit(session, "byte.auth.signup", user.email, actor=actor, request=request)
         return _auth_payload(user, org, refresh)
 
     @app.post("/api/v1/auth/login")
-    async def auth_login(payload: AuthLogin, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    async def auth_login(payload: AuthLogin, request: Request, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         try:
             user, org = await login_user(session, email=payload.email, password=payload.password)
         except ValueError:
+            await audit(session, "byte.auth.login", payload.email, request=request, status="failure", error_code="BYTE_AUTH_FAILED")
             raise HTTPException(status_code=401, detail="BYTE_AUTH_FAILED")
-        refresh = await issue_refresh_token(session, user)
+        refresh = await issue_refresh_token(session, user, request=request)
         set_refresh_cookie(response, refresh)
+        actor = CurrentUser(id=user.id, org_id=user.org_id, email=user.email, role=user.role)
+        await audit(session, "byte.auth.login", user.email, actor=actor, request=request)
         return _auth_payload(user, org, refresh)
 
     @app.post("/api/v1/auth/refresh")
@@ -2472,13 +2503,267 @@ def register_product_routes(app: FastAPI) -> None:
 
     @app.post("/api/v1/auth/logout")
     async def auth_logout(
+        request: Request,
         response: Response,
         refresh_token: str | None = Depends(cookie_refresh_token),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, str]:
         await revoke_refresh_token(session, refresh_token)
         clear_refresh_cookie(response)
+        await audit(session, "byte.auth.logout", "", request=request)
         return {"status": "ok"}
+
+    @app.get("/api/v1/auth/google/authorize")
+    async def auth_google_authorize(redirect_to: str = Query(default="", max_length=400)) -> dict[str, Any]:
+        if not google_oauth_enabled():
+            raise HTTPException(status_code=404, detail="BYTE_GOOGLE_DISABLED")
+        state = google_state_token(redirect_to)
+        return {"authorize_url": google_authorize_url(state), "state": state}
+
+    @app.get("/api/v1/auth/google/callback")
+    async def auth_google_callback(
+        request: Request,
+        response: Response,
+        session: AsyncSession = Depends(get_session),
+        code: str = Query(default="", max_length=2048),
+        state: str = Query(default="", max_length=4096),
+        error: str = Query(default="", max_length=200),
+    ) -> Any:
+        settings = get_settings()
+        web = (settings.web_app_url or "").rstrip("/")
+        if not google_oauth_enabled():
+            raise HTTPException(status_code=404, detail="BYTE_GOOGLE_DISABLED")
+        claims = verify_google_state(state)
+        if error or not code or claims is None:
+            if web:
+                return RedirectResponse(url=f"{web}/login?sso=google&status=error", status_code=303)
+            raise HTTPException(status_code=400, detail="BYTE_GOOGLE_STATE_INVALID")
+        try:
+            token = await google_exchange_code(code)
+            profile = await google_fetch_userinfo(str(token.get("access_token") or ""))
+            user, org = await find_or_create_google_user(
+                session,
+                sub=str(profile.get("sub") or ""),
+                email=str(profile.get("email") or ""),
+                name=str(profile.get("name") or ""),
+            )
+        except ValueError as exc:
+            await audit(session, "byte.auth.google", "", request=request, status="failure", error_code=str(exc))
+            if web:
+                return RedirectResponse(url=f"{web}/login?sso=google&status=error", status_code=303)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        refresh = await issue_refresh_token(session, user, request=request, client_name="Google")
+        set_refresh_cookie(response, refresh)
+        actor = CurrentUser(id=user.id, org_id=user.org_id, email=user.email, role=user.role)
+        await audit(session, "byte.auth.google", user.email, actor=actor, request=request)
+        redirect_to = str(claims.get("redirect_to") or "")
+        target = redirect_to if (redirect_to.startswith(web + "/") and web) else (f"{web}/login?sso=google&status=ok" if web else "")
+        if target:
+            redirect = RedirectResponse(url=target, status_code=303)
+            set_refresh_cookie(redirect, refresh)
+            return redirect
+        return _auth_payload(user, org, refresh)
+
+    @app.get("/api/v1/users")
+    async def list_org_users(
+        current: CurrentUser = Depends(require_admin),
+        session: AsyncSession = Depends(get_session),
+    ) -> list[dict[str, Any]]:
+        result = await session.execute(
+            select(ByteUser).where(ByteUser.org_id == current.org_id).order_by(ByteUser.created_at.asc())
+        )
+        return [
+            {"id": u.id, "email": u.email, "role": u.role, "mfa_enabled": bool(u.mfa_enabled), "google_linked": bool(u.google_sub)}
+            for u in result.scalars()
+        ]
+
+    @app.post("/api/v1/users/{user_id}/role")
+    async def set_user_role(
+        user_id: str,
+        payload: RoleUpdateIn,
+        request: Request,
+        current: CurrentUser = Depends(require_admin),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        new_role = payload.role.strip().lower()
+        if new_role not in ASSIGNABLE_ROLES:
+            raise HTTPException(status_code=400, detail="BYTE_ROLE_INVALID")
+        target = await session.get(ByteUser, user_id)
+        if target is None or target.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_USER_NOT_FOUND")
+        if (new_role == "owner" or target.role == "owner") and current.role != "owner":
+            raise HTTPException(status_code=403, detail="BYTE_OWNER_REQUIRED")
+        if target.role == "owner" and new_role != "owner":
+            owners = await session.execute(
+                select(ByteUser).where(ByteUser.org_id == current.org_id, ByteUser.role == "owner")
+            )
+            if len(list(owners.scalars())) <= 1:
+                raise HTTPException(status_code=400, detail="BYTE_LAST_OWNER")
+        before = target.role
+        target.role = new_role
+        await session.commit()
+        await audit(
+            session,
+            "byte.user.role_changed",
+            target.email,
+            actor=current,
+            request=request,
+            detail={"user_id": target.id, "from": before, "to": new_role},
+        )
+        return {"id": target.id, "email": target.email, "role": target.role}
+
+    @app.post("/api/v1/account/mfa/enroll")
+    async def mfa_enroll(
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        user = await session.get(ByteUser, current.id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="BYTE_USER_NOT_FOUND")
+        secret = new_totp_secret()
+        user.mfa_secret = secret
+        user.mfa_enabled = False
+        await session.commit()
+        return {"secret": secret, "otpauth_uri": totp_provisioning_uri(secret, account=user.email, issuer=get_settings().mfa_issuer)}
+
+    @app.post("/api/v1/account/mfa/verify")
+    async def mfa_verify(
+        payload: MfaVerifyIn,
+        request: Request,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        user = await session.get(ByteUser, current.id)
+        if user is None or not user.mfa_secret:
+            raise HTTPException(status_code=400, detail="BYTE_MFA_NOT_ENROLLED")
+        if not totp_verify(user.mfa_secret, payload.code):
+            await audit(session, "byte.mfa.verify", user.email, actor=current, request=request, status="failure", error_code="BYTE_MFA_INVALID")
+            raise HTTPException(status_code=400, detail="BYTE_MFA_INVALID")
+        user.mfa_enabled = True
+        await session.commit()
+        await audit(session, "byte.mfa.enabled", user.email, actor=current, request=request)
+        return {"mfa_enabled": True}
+
+    @app.post("/api/v1/account/mfa/disable")
+    async def mfa_disable(
+        payload: MfaVerifyIn,
+        request: Request,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        user = await session.get(ByteUser, current.id)
+        if user is None or not user.mfa_enabled:
+            raise HTTPException(status_code=400, detail="BYTE_MFA_NOT_ENABLED")
+        if not totp_verify(user.mfa_secret, payload.code):
+            raise HTTPException(status_code=400, detail="BYTE_MFA_INVALID")
+        user.mfa_enabled = False
+        user.mfa_secret = ""
+        await session.commit()
+        await audit(session, "byte.mfa.disabled", user.email, actor=current, request=request)
+        return {"mfa_enabled": False}
+
+    @app.get("/api/v1/account/sessions")
+    async def list_account_sessions(
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> list[dict[str, Any]]:
+        result = await session.execute(
+            select(ByteRefreshToken)
+            .where(ByteRefreshToken.user_id == current.id, ByteRefreshToken.revoked.is_(False))
+            .order_by(ByteRefreshToken.created_at.desc())
+        )
+        return [
+            {
+                "id": s.id,
+                "ip_address": s.ip_address,
+                "user_agent": s.user_agent,
+                "client_name": s.client_name,
+                "created_at": serialize_dt(s.created_at),
+                "last_used_at": serialize_dt(s.last_used_at) if s.last_used_at else None,
+                "expires_at": serialize_dt(s.expires_at),
+            }
+            for s in result.scalars()
+        ]
+
+    @app.delete("/api/v1/account/sessions/{session_id}")
+    async def revoke_account_session(
+        session_id: str,
+        request: Request,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, str]:
+        row = await session.get(ByteRefreshToken, session_id)
+        if row is None or row.user_id != current.id:
+            raise HTTPException(status_code=404, detail="BYTE_SESSION_NOT_FOUND")
+        row.revoked = True
+        await session.commit()
+        await audit(session, "byte.session.revoked", session_id, actor=current, request=request)
+        return {"status": "revoked"}
+
+    @app.get("/api/v1/account/export")
+    async def account_export(
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        user = await session.get(ByteUser, current.id)
+        org = await session.get(Organization, current.org_id)
+        if user is None or org is None:
+            raise HTTPException(status_code=404, detail="BYTE_USER_NOT_FOUND")
+        chat_result = await session.execute(select(ByteChatSession).where(ByteChatSession.user_id == current.id))
+        chats: list[dict[str, Any]] = []
+        for cs in chat_result.scalars():
+            msgs = await session.execute(
+                select(ByteChatMessage).where(ByteChatMessage.session_id == cs.id).order_by(ByteChatMessage.id.asc())
+            )
+            chats.append(
+                {
+                    "id": cs.id,
+                    "title": getattr(cs, "title", ""),
+                    "messages": [{"role": m.role, "content": m.content} for m in msgs.scalars()],
+                }
+            )
+        return {"user": public_user(user), "org": public_org(org), "chats": chats, "exported_at": serialize_dt(datetime.now(UTC))}
+
+    @app.delete("/api/v1/account")
+    async def account_delete(
+        request: Request,
+        response: Response,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        user = await session.get(ByteUser, current.id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="BYTE_USER_NOT_FOUND")
+        if user.role == "owner":
+            owners = await session.execute(
+                select(ByteUser).where(ByteUser.org_id == current.org_id, ByteUser.role == "owner")
+            )
+            if len(list(owners.scalars())) <= 1:
+                raise HTTPException(status_code=400, detail="BYTE_LAST_OWNER")
+        await _clear_chat_history_rows(session, current)
+        await session.execute(delete(ByteRefreshToken).where(ByteRefreshToken.user_id == current.id))
+        await session.execute(delete(ByteCliToken).where(ByteCliToken.user_id == current.id))
+        await session.execute(delete(ByteCodeProject).where(ByteCodeProject.user_id == current.id))
+        await session.delete(user)
+        await session.commit()
+        clear_refresh_cookie(response)
+        await audit(session, "byte.account.erased", current.email, org_id=current.org_id, request=request, detail={"user_id": current.id})
+        return {"status": "erased"}
+
+    @app.patch("/api/v1/org/retention")
+    async def set_org_retention(
+        payload: RetentionUpdateIn,
+        request: Request,
+        current: CurrentUser = Depends(require_admin),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        org = await session.get(Organization, current.org_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="BYTE_ORG_MISSING")
+        org.retention_days = payload.retention_days
+        await session.commit()
+        await audit(session, "byte.org.retention_changed", str(payload.retention_days), actor=current, request=request, detail={"retention_days": payload.retention_days})
+        return {"retention_days": org.retention_days}
 
     @app.get("/api/v1/auth/me")
     async def auth_me(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:

@@ -3,8 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlencode
 from uuid import uuid4
 
+import httpx
 from fastapi import Cookie, Depends, Header, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -71,15 +73,32 @@ def utc_datetime(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
-async def issue_refresh_token(session: AsyncSession, user: ByteUser) -> str:
+def _request_meta(request: Any) -> tuple[str, str]:
+    if request is None:
+        return "", ""
+    client = getattr(request, "client", None)
+    ip = (getattr(client, "host", "") or "")[:64]
+    try:
+        user_agent = (request.headers.get("user-agent") or "")[:320]
+    except AttributeError:
+        user_agent = ""
+    return ip, user_agent
+
+
+async def issue_refresh_token(session: AsyncSession, user: ByteUser, *, request: Any = None, client_name: str = "") -> str:
     settings = get_settings()
     raw = f"byte_rt_{uuid4().hex}{uuid4().hex}"
+    ip, user_agent = _request_meta(request)
     item = ByteRefreshToken(
         id=str(uuid4()),
         org_id=user.org_id,
         user_id=user.id,
         token_hash=hash_secret(raw),
         expires_at=datetime.now(UTC) + timedelta(days=settings.refresh_token_expire_days),
+        ip_address=ip,
+        user_agent=user_agent,
+        client_name=client_name[:160],
+        last_used_at=datetime.now(UTC),
     )
     session.add(item)
     await session.commit()
@@ -406,3 +425,139 @@ async def require_user_or_dev(
 
 async def cookie_refresh_token(byte_refresh: str | None = Cookie(default=None)) -> str | None:
     return byte_refresh
+
+
+# --- Role-based access control ---------------------------------------------------------
+# owner > admin > member ≈ billing > viewer. Capability checks compare against this rank
+# so adding a role later never silently widens access.
+ROLE_RANK = {"viewer": 0, "billing": 1, "member": 1, "admin": 2, "owner": 3}
+ADMIN_ROLES = ("owner", "admin")
+ASSIGNABLE_ROLES = ("owner", "admin", "member", "billing", "viewer")
+
+
+def role_at_least(role: str, minimum: str) -> bool:
+    return ROLE_RANK.get(role, 0) >= ROLE_RANK.get(minimum, 99)
+
+
+def require_min_role(minimum: str):
+    """Dependency factory: 403 unless the caller's role outranks `minimum`."""
+
+    async def _dep(current: CurrentUser = Depends(require_user)) -> CurrentUser:
+        if not role_at_least(current.role, minimum):
+            raise HTTPException(status_code=403, detail="BYTE_FORBIDDEN")
+        return current
+
+    return _dep
+
+
+require_admin = require_min_role("admin")
+
+
+# --- Google sign-in (server-side authorization-code flow) ------------------------------
+GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
+GOOGLE_STATE_TTL_SECONDS = 600
+_GOOGLE_STATE_PURPOSE = "byte_google_oauth"
+
+
+def google_oauth_enabled() -> bool:
+    settings = get_settings()
+    return bool(settings.google_client_id and settings.google_client_secret)
+
+
+def google_redirect_uri() -> str:
+    settings = get_settings()
+    return settings.google_redirect_uri or f"{settings.api_url}/api/v1/auth/google/callback"
+
+
+def google_state_token(redirect_to: str = "") -> str:
+    return create_access_token({"purpose": _GOOGLE_STATE_PURPOSE, "redirect_to": redirect_to}, GOOGLE_STATE_TTL_SECONDS)
+
+
+def verify_google_state(state: str | None) -> dict[str, Any] | None:
+    claims = decode_access_token(state or "")
+    if not claims or claims.get("purpose") != _GOOGLE_STATE_PURPOSE:
+        return None
+    return claims
+
+
+def google_authorize_url(state: str) -> str:
+    settings = get_settings()
+    params = {
+        "client_id": settings.google_client_id,
+        "redirect_uri": google_redirect_uri(),
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "access_type": "online",
+        "include_granted_scopes": "true",
+        "prompt": "select_account",
+    }
+    return f"{GOOGLE_AUTH_ENDPOINT}?{urlencode(params)}"
+
+
+async def google_exchange_code(code: str) -> dict[str, Any]:
+    settings = get_settings()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            GOOGLE_TOKEN_ENDPOINT,
+            data={
+                "code": code,
+                "client_id": settings.google_client_id,
+                "client_secret": settings.google_client_secret,
+                "redirect_uri": google_redirect_uri(),
+                "grant_type": "authorization_code",
+            },
+        )
+    if resp.status_code != 200:
+        raise ValueError("BYTE_GOOGLE_TOKEN_FAILED")
+    return resp.json()
+
+
+async def google_fetch_userinfo(access_token: str) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(GOOGLE_USERINFO_ENDPOINT, headers={"Authorization": f"Bearer {access_token}"})
+    if resp.status_code != 200:
+        raise ValueError("BYTE_GOOGLE_USERINFO_FAILED")
+    return resp.json()
+
+
+async def find_or_create_google_user(
+    session: AsyncSession, *, sub: str, email: str, name: str = ""
+) -> tuple[ByteUser, Organization]:
+    normalized = (email or "").lower().strip()
+    if not sub or not normalized:
+        raise ValueError("BYTE_GOOGLE_PROFILE_INVALID")
+    result = await session.execute(select(ByteUser).where(ByteUser.google_sub == sub))
+    user = result.scalar_one_or_none()
+    if user is None:
+        result = await session.execute(select(ByteUser).where(ByteUser.email == normalized))
+        user = result.scalar_one_or_none()
+        if user is not None and not user.google_sub:
+            user.google_sub = sub
+            await session.commit()
+    if user is None:
+        seed = name or normalized.split("@")[0]
+        org = Organization(name=seed or "Byte Workspace", slug=org_slug(seed))
+        session.add(org)
+        await session.flush()
+        user = ByteUser(
+            id=str(uuid4()),
+            org_id=org.id,
+            email=normalized,
+            password_hash=hash_password(uuid4().hex + uuid4().hex),
+            role="owner",
+            google_sub=sub,
+        )
+        session.add(user)
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise ValueError("BYTE_GOOGLE_LINK_FAILED") from exc
+    org = await session.get(Organization, user.org_id)
+    if org is None:
+        raise ValueError("BYTE_ORG_MISSING")
+    await session.refresh(user)
+    return user, org

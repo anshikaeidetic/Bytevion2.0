@@ -7,14 +7,17 @@ import { ByteApi } from '../lib/api'
 import { ByteError } from '../lib/errors'
 import { findIntegration, listIntegrations, type SettingsFile } from '../lib/integrations'
 import { detectShell, formatEnvBlock } from '../lib/shell'
+import { interactive } from '../lib/tty'
+import * as ui from '../lib/ui'
+import { withTimeout } from '../lib/util'
 
 export default class Integrate extends BaseCommand {
-  static description = 'Wire a coding harness or SDK to Byte (Claude Code, Codex, Cursor, Cline, Aider, OpenAI/Anthropic SDK).'
+  static description = 'Wire a coding harness or SDK to Byte (Claude Code, Codex, opencode, Cursor, Cline, Aider, …).'
 
   static examples = [
     '<%= config.bin %> integrate --list',
-    '<%= config.bin %> integrate codex',
-    '<%= config.bin %> integrate claude-code --write --preset lowest_latency',
+    '<%= config.bin %> integrate opencode --write',
+    '<%= config.bin %> integrate claude-code --write --model byte-2-deepseek-chat',
   ]
 
   static args = {
@@ -27,6 +30,7 @@ export default class Integrate extends BaseCommand {
     write: Flags.boolean({ description: 'Write tool config files (a timestamped .bak is kept)' }),
     yes: Flags.boolean({ char: 'y', description: 'Skip confirmation prompts' }),
     key: Flags.string({ description: 'Byte API key to use (defaults to the saved profile key)' }),
+    model: Flags.string({ description: 'Model id (byte alias) to wire (default byte-default)' }),
     preset: Flags.string({
       description: 'Apply this optimization preset to the org before wiring',
       options: ['balanced', 'max_savings', 'lowest_latency', 'reliability_first'],
@@ -35,18 +39,27 @@ export default class Integrate extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(Integrate)
-    if (flags.list || !args.target) {
-      return this.showList(flags)
+    if (flags.list) return this.showList(flags)
+
+    let target = args.target
+    if (!target) {
+      if (interactive() && !this.jsonEnabled()) {
+        target = await ui.select<string>({
+          message: 'Connect which tool?',
+          options: listIntegrations().map((i) => ({ value: i.key, label: i.title, hint: i.compat })),
+        })
+      } else {
+        return this.showList(flags)
+      }
     }
 
-    const integ = findIntegration(args.target)
-    if (!integ) {
-      return this.error(`Unknown target "${args.target}". Run \`byte integrate --list\`.`, { exit: 2 })
-    }
+    const integ = findIntegration(target)
+    if (!integ) return this.error(`Unknown target "${target}". Run \`byte integrate --list\`.`, { exit: 2 })
 
     const byteKey = flags.key || this.requireByteKey(flags)
     const base = this.baseUrlFrom(flags)
     const shell = detectShell(flags.shell)
+    const modelAlias = flags.model || 'byte-default'
 
     if (flags.preset) {
       this.requireToken(flags)
@@ -56,14 +69,11 @@ export default class Integrate extends BaseCommand {
     if (integ.compat === 'anthropic') {
       const exists = await this.messagesEndpointExists(base, byteKey)
       if (!exists) {
-        this.warn(
-          `${integ.title} needs Byte's Anthropic endpoint (/v1/messages), which did not respond. ` +
-            'The values below are correct once it is enabled on your gateway.',
-        )
+        this.warn(`${integ.title} needs Byte's Anthropic endpoint (/v1/messages). The values below are correct once it is enabled.`)
       }
     }
 
-    const result = integ.build({ baseUrl: base, byteKey })
+    const result = integ.build({ baseUrl: base, byteKey, modelAlias })
     if (!this.jsonEnabled()) {
       this.log(`Integrating ${integ.title} (${integ.compat}-compatible):`)
       this.log('')
@@ -74,9 +84,8 @@ export default class Integrate extends BaseCommand {
         for (const line of formatEnvBlock(shell, result.env).split('\n')) this.log(`    ${line}`)
       }
       if (result.settingsFile) {
-        if (flags.write) {
-          this.writeSettings(result.settingsFile)
-        } else {
+        if (flags.write) this.writeSettings(result.settingsFile)
+        else {
           this.log('')
           this.log(`  Tip: re-run with --write to update ${result.settingsFile.path} automatically.`)
         }
@@ -85,7 +94,7 @@ export default class Integrate extends BaseCommand {
       this.writeSettings(result.settingsFile)
     }
 
-    return { target: integ.key, compat: integ.compat, env: Object.fromEntries(result.env) }
+    return { target: integ.key, compat: integ.compat, model: modelAlias, env: Object.fromEntries(result.env) }
   }
 
   private writeSettings(file: SettingsFile): void {
@@ -106,23 +115,24 @@ export default class Integrate extends BaseCommand {
   }
 
   private async messagesEndpointExists(base: string, byteKey: string): Promise<boolean> {
-    try {
-      await new ByteApi(base).probeMessages(byteKey)
-      return true
-    } catch (err) {
-      // 404 means the endpoint is not deployed; any other status means it exists.
-      if (err instanceof ByteError) return err.status !== 404
-      return false
-    }
+    const probe = (async () => {
+      try {
+        await new ByteApi(base).probeMessages(byteKey)
+        return true
+      } catch (err) {
+        if (err instanceof ByteError) return err.status !== 404
+        return false
+      }
+    })()
+    // Never block the UX on a slow gateway; assume reachable on timeout.
+    return withTimeout(probe, 4000, true)
   }
 
   private async showList(flags: Record<string, any>): Promise<unknown> {
     const targets = listIntegrations()
     const key = flags.key || this.optionalByteKey(flags)
     let messagesReady: boolean | undefined
-    if (key) {
-      messagesReady = await this.messagesEndpointExists(this.baseUrlFrom(flags), key)
-    }
+    if (key) messagesReady = await this.messagesEndpointExists(this.baseUrlFrom(flags), key)
     const rows = targets.map((t) => ({
       target: t.key,
       title: t.title,
@@ -131,8 +141,8 @@ export default class Integrate extends BaseCommand {
     }))
     if (this.jsonEnabled()) return rows
     for (const r of rows) {
-      const status = r.ready === undefined ? 'unknown (sign in / create a key to probe)' : r.ready ? 'ready' : 'needs /v1/messages'
-      this.log(`${r.target.padEnd(14)} ${r.title.padEnd(16)} ${r.compat.padEnd(10)} ${status}`)
+      const status = r.ready === undefined ? 'sign in to probe' : r.ready ? 'ready' : 'needs /v1/messages'
+      this.log(`${r.target.padEnd(16)} ${r.title.padEnd(22)} ${r.compat.padEnd(10)} ${status}`)
     }
     return rows
   }

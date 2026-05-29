@@ -13,6 +13,12 @@ _LEGAL_ALLOWLIST = {
     "legal/byte_compressor.requirements.txt",
     "docs/legal/THIRD_PARTY_NOTICES.md",
 }
+# Interop/security docs that must name providers and identity providers as integration
+# targets (the same necessity that keeps packages/cli/src on the code allowlist).
+_DOC_ALLOWLIST = {
+    "SECURITY.md",
+    "packages/cli/README.md",
+}
 _CODE_ALLOWLIST = {
     "apps/api",
     "apps/web/lib",
@@ -77,7 +83,7 @@ def _terms(root: Path) -> list[str]:
 
 def _is_allowed(path: Path, root: Path, legal_allowlist: set[str]) -> bool:
     rel = path.relative_to(root).as_posix()
-    if rel in legal_allowlist or any(rel == prefix or rel.startswith(f"{prefix}/") for prefix in _ISOLATED_PREFIXES):
+    if rel in legal_allowlist or rel in _DOC_ALLOWLIST or any(rel == prefix or rel.startswith(f"{prefix}/") for prefix in _ISOLATED_PREFIXES):
         return True
     for prefix in _CODE_ALLOWLIST:
         if rel.startswith(prefix):

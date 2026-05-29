@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import secrets
+import struct
 import time
+from urllib.parse import quote, urlencode
 
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
@@ -28,6 +31,24 @@ def encrypt_text(value: str) -> str:
 def decrypt_text(value: str) -> str:
     try:
         return _fernet().decrypt(value.encode("utf-8")).decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("BYTE_DECRYPTION_FAILED") from exc
+
+
+def _fernet_for_org(org_id: int) -> Fernet:
+    # Per-tenant key: HMAC-SHA256(BYTE_SECRET, "byte-org-<id>"). Isolates one org's
+    # at-rest data (e.g. chat content / PHI) so a single derived key never spans tenants.
+    raw = hmac.new(get_settings().secret.encode("utf-8"), f"byte-org-{int(org_id)}".encode(), hashlib.sha256).digest()
+    return Fernet(base64.urlsafe_b64encode(raw))
+
+
+def encrypt_text_for_org(value: str, org_id: int) -> str:
+    return _fernet_for_org(org_id).encrypt(value.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_text_for_org(value: str, org_id: int) -> str:
+    try:
+        return _fernet_for_org(org_id).decrypt(value.encode("utf-8")).decode("utf-8")
     except InvalidToken as exc:
         raise ValueError("BYTE_DECRYPTION_FAILED") from exc
 
@@ -113,3 +134,55 @@ def decode_access_token(token: str) -> dict[str, object] | None:
     except jwt.PyJWTError:
         return None
     return claims if isinstance(claims, dict) else None
+
+
+# --- TOTP multi-factor (RFC 6238, SHA1/6-digit/30s) — implemented in-house so we add no
+# third-party dependency and the secret never leaves Byte's process. ---
+_TOTP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+_TOTP_STEP_SECONDS = 30
+_TOTP_DIGITS = 6
+
+
+def new_totp_secret(length: int = 32) -> str:
+    return "".join(secrets.choice(_TOTP_ALPHABET) for _ in range(length))
+
+
+def _b32_key(secret: str) -> bytes:
+    cleaned = (secret or "").strip().replace(" ", "").upper()
+    cleaned += "=" * ((8 - len(cleaned) % 8) % 8)
+    return base64.b32decode(cleaned)
+
+
+def _hotp(key: bytes, counter: int) -> str:
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = (
+        ((digest[offset] & 0x7F) << 24)
+        | (digest[offset + 1] << 16)
+        | (digest[offset + 2] << 8)
+        | digest[offset + 3]
+    )
+    return str(binary % (10**_TOTP_DIGITS)).zfill(_TOTP_DIGITS)
+
+
+def totp_now(secret: str, *, timestamp: int | None = None) -> str:
+    moment = int(timestamp if timestamp is not None else time.time())
+    return _hotp(_b32_key(secret), moment // _TOTP_STEP_SECONDS)
+
+
+def totp_verify(secret: str, code: str, *, timestamp: int | None = None, window: int = 1) -> bool:
+    cleaned = "".join(ch for ch in (code or "") if ch.isdigit())
+    if not secret or len(cleaned) != _TOTP_DIGITS:
+        return False
+    try:
+        key = _b32_key(secret)
+    except (ValueError, binascii.Error):
+        return False
+    base = int(timestamp if timestamp is not None else time.time()) // _TOTP_STEP_SECONDS
+    return any(secure_equal(_hotp(key, base + drift), cleaned) for drift in range(-window, window + 1))
+
+
+def totp_provisioning_uri(secret: str, *, account: str, issuer: str) -> str:
+    label = quote(f"{issuer}:{account}", safe="")
+    params = urlencode({"secret": secret, "issuer": issuer, "digits": _TOTP_DIGITS, "period": _TOTP_STEP_SECONDS, "algorithm": "SHA1"})
+    return f"otpauth://totp/{label}?{params}"

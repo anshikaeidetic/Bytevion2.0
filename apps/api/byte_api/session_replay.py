@@ -54,15 +54,17 @@ def _replay_content(messages: list[dict[str, Any]]) -> str:
 
 
 async def _assistant_for_content(session: AsyncSession, session_id: str, content: str) -> ByteChatMessage | None:
+    # Content is encrypted at rest with a non-deterministic cipher, so a SQL `content == ?`
+    # match never fires. Scan the session's recent assistant turns and compare the decrypted
+    # value in Python (a single session holds few turns, so this stays cheap).
     result = await session.execute(
         select(ByteChatMessage)
         .where(ByteChatMessage.session_id == session_id)
         .where(ByteChatMessage.role == "assistant")
-        .where(ByteChatMessage.content == content)
         .order_by(ByteChatMessage.created_at.desc(), ByteChatMessage.id.desc())
-        .limit(1)
+        .limit(50)
     )
-    return result.scalar_one_or_none()
+    return next((row for row in result.scalars() if row.content == content), None)
 
 
 def _assistant_metrics(assistant: ByteChatMessage) -> dict[str, Any]:

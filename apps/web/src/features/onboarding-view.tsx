@@ -10,6 +10,17 @@ import { Button, Field, InlineError, Panel, ReadinessStepper, StatusPill, Succes
 const INSTALL_CMD = "npm i -g @bytevion/cli";
 const LOGIN_CMD = "byte login";
 
+const COMMANDS: { cmd: string; desc: string }[] = [
+  { cmd: "byte", desc: "Interactive home menu (run with no arguments)" },
+  { cmd: "byte setup", desc: "Guided wizard: sign in, connect a provider, create a key, wire a tool" },
+  { cmd: "byte providers add --provider deepseek --api-key …", desc: "Connect an upstream provider with your own key (BYOK)" },
+  { cmd: "byte keys create my-key --preset lowest_latency", desc: "Mint a Byte API key with an optimization preset" },
+  { cmd: "byte integrate <tool> --write", desc: "Wire Claude Code, Codex, opencode, Cursor, Cline, Aider, …" },
+  { cmd: 'byte run "hello from byte"', desc: "Send a one-off prompt through the gateway" },
+  { cmd: "byte usage", desc: "Cost savings, latency, and request volume" },
+  { cmd: "byte doctor", desc: "Check auth, provider, and gateway health" },
+];
+
 function CodeReveal({ label, value, copied, onCopy }: { label: string; value: string; copied: boolean; onCopy: () => void }) {
   return (
     <div className="border border-accent/40 bg-accent-soft p-3">
@@ -95,8 +106,8 @@ export function OnboardingView() {
                 complete: status === "approved",
               },
               {
-                label: "Run byte init",
-                detail: "Add a provider key, choose a preset, and create your Byte API key.",
+                label: "Run byte setup",
+                detail: "Add a provider key, choose a preset, create your Byte API key, and wire a tool.",
                 complete: false,
               },
             ]}
@@ -123,6 +134,21 @@ export function OnboardingView() {
           <div className="mt-4">
             <InlineError message={error} />
           </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Command reference" eyebrow="all commands">
+          <ul className="grid gap-2.5 sm:grid-cols-2">
+            {COMMANDS.map((item) => (
+              <li key={item.cmd} className="border border-line bg-background/60 p-3">
+                <code className="block break-all font-mono text-sm text-foreground">{item.cmd}</code>
+                <p className="mt-1 text-xs leading-5 text-muted">{item.desc}</p>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-4 text-xs leading-5 text-muted">
+            Run <code className="font-mono">byte --help</code> for the full reference, or{" "}
+            <code className="font-mono">byte integrate --list</code> to see every supported tool.
+          </p>
         </Panel>
       </div>
     </div>

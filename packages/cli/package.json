@@ -1,6 +1,6 @@
 {
   "name": "@bytevion/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Byte — control your LLM optimization gateway from the terminal.",
   "author": "Byte",
   "license": "UNLICENSED",
@@ -20,8 +20,10 @@
     "/oclif.manifest.json"
   ],
   "dependencies": {
+    "@clack/prompts": "^1.5.0",
     "@oclif/core": "^4.0.0",
-    "cli-table3": "^0.6.5"
+    "cli-table3": "^0.6.5",
+    "picocolors": "^1.1.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -31,6 +33,9 @@
   "oclif": {
     "bin": "byte",
     "dirname": "byte",
+    "hooks": {
+      "init": "./dist/hooks/init/home"
+    },
     "targets": [
       "win32-x64",
       "linux-x64",
@@ -40,12 +45,24 @@
     "commands": "./dist/commands",
     "topicSeparator": " ",
     "topics": {
-      "keys": { "description": "Create, list, rotate, and revoke Byte API keys" },
-      "providers": { "description": "Manage upstream provider keys (bring your own key)" },
-      "opt": { "description": "Inspect and tune optimizations" },
-      "batch": { "description": "Run offline, cost-optimized batch jobs" },
-      "sessions": { "description": "List and revoke terminal sessions" },
-      "integrate": { "description": "Wire a coding harness or SDK to Byte" }
+      "keys": {
+        "description": "Create, list, rotate, and revoke Byte API keys"
+      },
+      "providers": {
+        "description": "Manage upstream provider keys (bring your own key)"
+      },
+      "opt": {
+        "description": "Inspect and tune optimizations"
+      },
+      "batch": {
+        "description": "Run offline, cost-optimized batch jobs"
+      },
+      "sessions": {
+        "description": "List and revoke terminal sessions"
+      },
+      "integrate": {
+        "description": "Wire a coding harness or SDK to Byte"
+      }
     }
   },
   "scripts": {

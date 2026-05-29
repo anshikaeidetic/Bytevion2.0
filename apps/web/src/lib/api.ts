@@ -436,6 +436,25 @@ export const ByteAPI = {
     refresh: () => request<{ access_token: string }>("/auth/refresh", { method: "POST", token: null }),
     logout: () => request<void>("/auth/logout", { method: "POST" }),
     me: () => request<{ user: User; org: Organization }>("/auth/me"),
+    googleAuthorize: (redirect_to?: string) =>
+      request<{ authorize_url: string; state: string }>(
+        `/auth/google/authorize${redirect_to ? `?redirect_to=${encodeURIComponent(redirect_to)}` : ""}`,
+        { token: null },
+      ),
+  },
+  users: {
+    list: async () => unwrapArray<User & { mfa_enabled: boolean; google_linked: boolean }>(await request<unknown>("/users"), "users"),
+    setRole: (id: string, role: string) => request<{ id: string; email: string; role: string }>(`/users/${id}/role`, { method: "POST", body: { role } }),
+  },
+  security: {
+    sessions: async () => unwrapArray<JsonRecord>(await request<unknown>("/account/sessions"), "sessions"),
+    revokeSession: (id: string) => request<{ status: string }>(`/account/sessions/${id}`, { method: "DELETE" }),
+    mfaEnroll: () => request<{ secret: string; otpauth_uri: string }>("/account/mfa/enroll", { method: "POST" }),
+    mfaVerify: (code: string) => request<{ mfa_enabled: boolean }>("/account/mfa/verify", { method: "POST", body: { code } }),
+    mfaDisable: (code: string) => request<{ mfa_enabled: boolean }>("/account/mfa/disable", { method: "POST", body: { code } }),
+    exportData: () => request<JsonRecord>("/account/export"),
+    deleteAccount: () => request<{ status: string }>("/account", { method: "DELETE" }),
+    setRetention: (retention_days: number) => request<{ retention_days: number }>("/org/retention", { method: "PATCH", body: { retention_days } }),
   },
   device: {
     approve: (user_code: string) =>

@@ -1,7 +1,8 @@
 import { Args, Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
-import { promptHidden } from '../../lib/util'
+import { interactive } from '../../lib/tty'
+import * as ui from '../../lib/ui'
 
 export default class ProvidersRotate extends BaseCommand {
   static description = 'Replace the upstream API key on a provider connection (keeps imported models).'
@@ -18,8 +19,10 @@ export default class ProvidersRotate extends BaseCommand {
     const { args, flags } = await this.parse(ProvidersRotate)
     this.requireToken(flags)
     let apiKey = flags['api-key']
-    if (!apiKey) apiKey = await promptHidden('New upstream provider API key: ')
-    if (!apiKey) return this.error('A provider API key is required.', { exit: 2 })
+    if (!apiKey && interactive() && !this.jsonEnabled()) {
+      apiKey = await ui.password({ message: 'New upstream provider API key', validate: (v) => (v.trim() ? undefined : 'Required') })
+    }
+    if (!apiKey) return this.error('Missing --api-key.', { exit: 2 })
     const res: any = await this.api(flags).providersRotate(args.id, apiKey)
     if (!this.jsonEnabled()) this.log(`Rotated provider key on connection ${args.id} (now ****${res.secret_last4 ?? '????'}).`)
     return res

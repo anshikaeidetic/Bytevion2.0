@@ -1,41 +1,90 @@
 import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
-import { promptHidden } from '../../lib/util'
+import { PROVIDER_PRESETS, findPreset } from '../../lib/providers'
+import { interactive } from '../../lib/tty'
+import * as ui from '../../lib/ui'
 
 export default class ProvidersAdd extends BaseCommand {
-  static description = 'Add an upstream provider key (BYOK). Byte stores it encrypted and can auto-import models.'
+  static description = 'Connect an upstream provider key (BYOK). Byte stores it encrypted and imports models.'
 
-  static examples = ['<%= config.bin %> providers add', '<%= config.bin %> providers add --api-key sk-... --label "OpenAI prod"']
+  static examples = [
+    '<%= config.bin %> providers add --provider deepseek --api-key sk-...',
+    '<%= config.bin %> providers add --provider custom --provider-base-url https://api.example.com/v1 --api-key ...',
+  ]
 
   static flags = {
+    provider: Flags.string({ description: 'Provider preset id (openai, deepseek, anthropic, …)' }),
     'api-key': Flags.string({ description: 'Upstream provider API key', env: 'BYTE_PROVIDER_KEY' }),
-    mode: Flags.string({ description: 'Gateway mode for this provider', default: 'byte_auto' }),
-    label: Flags.string({ description: 'A label for this connection' }),
-    'no-fetch': Flags.boolean({ description: 'Skip auto-importing the provider model list' }),
+    'provider-base-url': Flags.string({ description: 'Custom base URL (for --provider custom or to override)' }),
+    mode: Flags.string({ description: 'Gateway mode (byte_compatible/byte_messages/byte_generative)' }),
+    label: Flags.string({ description: 'Label for this connection' }),
+    'no-fetch': Flags.boolean({ description: 'Skip auto-importing the model list' }),
   }
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(ProvidersAdd)
     this.requireToken(flags)
-    let apiKey = flags['api-key']
-    if (!apiKey) apiKey = await promptHidden('Upstream provider API key: ')
-    if (!apiKey) return this.error('A provider API key is required.', { exit: 2 })
+    const api = this.api(flags)
 
-    const body: Record<string, unknown> = {
-      api_key: apiKey,
-      gateway_mode: flags.mode,
-      auto_fetch: !flags['no-fetch'],
+    let preset = flags.provider ? findPreset(flags.provider) : undefined
+    if (flags.provider && !preset) {
+      return this.error(`Unknown provider "${flags.provider}". Run \`byte providers add --help\` for the list.`, { exit: 2 })
     }
+    let baseUrl = flags['provider-base-url'] || preset?.base_url
+    let mode = flags.mode || preset?.gateway_mode || 'byte_compatible'
+    let apiKey = flags['api-key']
+
+    if (interactive() && !this.jsonEnabled() && (!preset || !baseUrl || !apiKey)) {
+      if (!preset) {
+        const id = await ui.select<string>({
+          message: 'Which provider?',
+          options: PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label, hint: p.advanced ? 'advanced' : undefined })),
+        })
+        preset = findPreset(id)!
+        baseUrl = preset.base_url
+        mode = preset.gateway_mode
+      }
+      if (preset.custom || !baseUrl) {
+        baseUrl = await ui.text({ message: 'Provider base URL', placeholder: 'https://api.example.com/v1', validate: (v) => (v.startsWith('http') ? undefined : 'Must be a URL') })
+      }
+      if (preset.advanced && preset.note) await ui.log.warn(preset.note)
+      if (!apiKey) apiKey = await ui.password({ message: `${preset.label} API key`, validate: (v) => (v.trim() ? undefined : 'Required') })
+    }
+
+    if (!apiKey) return this.error('Missing --api-key (or run interactively).', { exit: 2 })
+    if (!baseUrl) return this.error('Missing provider base URL — pass --provider <preset> or --provider-base-url.', { exit: 2 })
+
+    const body: Record<string, unknown> = { api_key: apiKey, gateway_mode: mode, base_url: baseUrl, auto_fetch: !flags['no-fetch'] }
     if (flags.label) body.label = flags.label
 
-    const res: any = await this.api(flags).providersAdd(body)
-    if (!this.jsonEnabled()) {
-      const id = res.id ?? res.connection?.id
-      const imported = res.fetch_result?.imported ?? res.imported ?? 0
-      this.log(`Provider connection added (id ${id}). Models imported: ${imported}.`)
-      this.log('Next: `byte keys create <name>` then `byte integrate <harness>`.')
+    if (interactive() && !this.jsonEnabled()) {
+      const spin = await ui.spinner()
+      spin.start('Connecting provider…')
+      let res: any
+      try {
+        res = await api.providersAdd(body)
+      } catch (err) {
+        spin.stop('Connection failed.')
+        throw err
+      }
+      const models: any[] = res.fetch_result?.models ?? res.models ?? []
+      spin.stop(`Connected — ${models.length} model(s) imported.`)
+      if (models.length) {
+        const alias = await ui.select<string>({
+          message: 'Model id to use in your tools',
+          options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
+        })
+        await ui.note(alias, 'Model id (use this everywhere)')
+      }
+      return res
     }
+
+    const res: any = await api.providersAdd(body)
+    if (this.jsonEnabled()) return res
+    const id = res.id ?? res.connection?.id
+    const imported = res.fetch_result?.imported ?? res.imported ?? 0
+    this.log(`Provider connection added (id ${id}). Models imported: ${imported}.`)
     return res
   }
 }
