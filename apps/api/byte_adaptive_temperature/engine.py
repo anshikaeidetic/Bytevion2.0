@@ -24,6 +24,7 @@ _INTENT_BANDS: dict[str, tuple[float, float, float]] = {
     "code_example": (0.1, 0.5, 0.2),
     "code_generation_long": (0.0, 0.4, 0.1),
     "short_answer": (0.0, 0.6, 0.2),
+    "analysis": (0.0, 0.5, 0.3),
     "explanation": (0.2, 0.8, 0.5),
     "chat": (0.4, 1.0, 0.7),
     "creative": (0.7, 1.4, 1.0),

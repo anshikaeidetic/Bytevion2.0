@@ -8,7 +8,7 @@ _PREAMBLE_PATTERNS: re.Pattern[str] = re.compile(
     r"^(?:Sure[!,.]|Of course[!,.]|Certainly[!,.]|Absolutely[!,.]|Great question[!,.]|"
     r"I'd be happy to|I can help|Let me help|Here(?:'s| is) (?:the|a|an|my)|"
     r"I understand|Thank you for|Good question|No problem)\s*",
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE,
 )
 
 _TRAILING_SUMMARY_PATTERNS: re.Pattern[str] = re.compile(

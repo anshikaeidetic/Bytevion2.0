@@ -2,11 +2,21 @@ from __future__ import annotations
 
 from byte_output_compiler.engine import (
     ByteOutputContract,
+    _strip_preamble,
     compile_output_contract,
     expand_compiled_output,
     inject_output_contract,
     output_compiler_metrics,
 )
+
+
+def test_strip_preamble_only_strips_leading_not_midtext() -> None:
+    # A genuine leading preamble is removed.
+    assert _strip_preamble("Sure! The answer is 42 and it matters here.") == "The answer is 42 and it matters here."
+    # A preamble phrase that merely starts a mid-response line must be left intact —
+    # re.MULTILINE previously let ^ match mid-text and corrupted the answer.
+    body = "The deploy runs in two ordered steps to stay safe.\nSure, then it restarts the service."
+    assert _strip_preamble(body) == body
 
 
 def _messages(user_text: str) -> list[dict]:

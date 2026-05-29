@@ -800,6 +800,14 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     if isinstance(choice, image_provider_arb.ImageProviderFailure):
         raise HTTPException(status_code=409, detail=choice.reason or "BYTE_IMAGE_PROVIDER_UNAVAILABLE")
     sweet = for_profile(choice.adapter_profile)
+    # Honor the router's tier-specific resolution, but only to downscale further
+    # than the provider sweet spot (Tier 2 → 512). Never upscale past the sweet
+    # spot: per provider docs, bigger images cost more without improving answer
+    # quality, so capping at the sweet spot keeps the cost win without accuracy loss.
+    if 0 < plan.target_short_side_px < sweet.short_side_px:
+        from dataclasses import replace as _dc_replace
+
+        sweet = _dc_replace(sweet, short_side_px=plan.target_short_side_px, reason=f"tier{plan.tier}_{sweet.reason}")
     try:
         preflighted = image_preflight_mod.preflight(image_bytes, sweet)
     except ValueError as exc:
@@ -928,7 +936,17 @@ def _decode_keyframe_frames(kf_rows: list, adapter_profile: str) -> list[dict]:
         if not row.bytes_uri or row.bytes_uri.startswith("http"):
             continue
         try:
-            raw = decrypt_text(row.bytes_uri).encode("latin-1") if row.bytes_uri else None
+            uri = row.bytes_uri
+            if uri.startswith("data:"):
+                # Keyframes are stored verbatim as inline data URIs at intake
+                # (byte_video.intake._inline_thumb_uri), NOT encrypted. Decode the
+                # base64 payload directly — running decrypt_text on plaintext raised
+                # and silently dropped every frame, so vision Q&A saw no image.
+                _, _, b64payload = uri.partition(",")
+                raw = _b64.b64decode(b64payload) if b64payload else None
+            else:
+                # Encrypted-blob fallback (e.g. object-store ciphertext path).
+                raw = decrypt_text(uri).encode("latin-1")
             if not raw:
                 continue
             pf = _img_pf.preflight(raw, _sp(adapter_profile))

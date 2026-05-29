@@ -774,7 +774,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "default_mode": settings.default_mode,
         "cache_mode": cache_mode,
         "routing": bool(settings.routing_enabled),
-        "compression": bool(settings.compression_enabled),
+        "compression": bool(getattr(settings, "compression_enabled", True)),
         "context_reuse": bool(settings.context_reuse_enabled),
         "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
         "native_outcomes": bool(settings.native_outcomes_enabled),
@@ -793,10 +793,10 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "code_delta": bool(getattr(settings, "code_delta_enabled", True)),
         "tool_contract": bool(getattr(settings, "tool_contract_enabled", True)),
         "output_contract": bool(getattr(settings, "output_contract_enabled", True)),
-        "work_graph": bool(getattr(settings, "work_graph_enabled", False)),
-        "answer_change_detector": bool(getattr(settings, "answer_change_detector_enabled", False)),
+        "work_graph": bool(getattr(settings, "work_graph_enabled", True)),
+        "answer_change_detector": bool(getattr(settings, "answer_change_detector_enabled", True)),
         "claim_level_cascade": bool(getattr(settings, "claim_level_cascade_enabled", False)),
-        "deterministic_verifier": bool(getattr(settings, "deterministic_verifier_enabled", False)),
+        "deterministic_verifier": bool(getattr(settings, "deterministic_verifier_enabled", True)),
         "reasoning_governor": bool(getattr(settings, "reasoning_governor_enabled", True)),
         "typed_context": bool(getattr(settings, "typed_context_enabled", True)),
         "section_reuse": _proof_setting_enabled(settings, "section_reuse"),
@@ -7986,7 +7986,7 @@ async def _record_chat_metrics(
         + input_tokens_removed
         + schema_tokens_avoided
         + output_tokens_avoided
-        + provider_cached_tokens
+        + (0 if provider_call_skipped else provider_cached_tokens)
         + max(0, int(provider_payload_compiler.get("tokens_avoided") or 0))
         + max(0, int(session_memory.get("tokens_saved") or 0))
         + max(0, int(tool_result_cache.get("tokens_saved") or 0))

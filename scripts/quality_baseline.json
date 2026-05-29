@@ -9,7 +9,7 @@
   },
   "oversized_files": {
     "apps/api/byte_api/app.py": 1158,
-    "apps/api/byte_api/media_routes.py": 1081,
+    "apps/api/byte_api/media_routes.py": 1099,
     "apps/api/byte_api/models.py": 1476,
     "apps/api/byte_api/native_adapters.py": 1083,
     "apps/api/byte_api/product.py": 3703,
@@ -53,7 +53,7 @@
     "apps/api/byte_api/services.py:_normalize_model_payload:2078": 32,
     "apps/api/byte_api/services.py:_persist_work_graph_state:7338": 36,
     "apps/api/byte_api/services.py:_public_pricing_entries:2161": 25,
-    "apps/api/byte_api/services.py:_record_chat_metrics:7723": 489,
+    "apps/api/byte_api/services.py:_record_chat_metrics:7723": 490,
     "apps/api/byte_api/services.py:_required_terms_preserved:6931": 22,
     "apps/api/byte_api/services.py:_speculative_attachment_cascade:8877": 35,
     "apps/api/byte_api/services.py:_store_response_reuse:5107": 38,

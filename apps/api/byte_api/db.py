@@ -104,7 +104,7 @@ async def init_db() -> None:
                 "default_mode": "VARCHAR(40) NOT NULL DEFAULT 'balanced'",
                 "cache_mode": "VARCHAR(40) NOT NULL DEFAULT 'hybrid'",
                 "routing_enabled": "BOOLEAN NOT NULL DEFAULT 1",
-                "compression_enabled": "BOOLEAN NOT NULL DEFAULT 0",
+                "compression_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "context_reuse_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "provider_cache_signals_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "native_outcomes_enabled": "BOOLEAN NOT NULL DEFAULT 1",

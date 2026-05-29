@@ -207,9 +207,11 @@ def find_cheapest_channel(
     for candidate in candidates:
         if not candidate.get("enabled", True):
             continue
-        # Skip providers with an open circuit breaker
+        # Skip providers with an open circuit breaker. An empty endpoint can't be
+        # breaker-checked and can't be routed to, so skip it rather than letting a
+        # tripped/unknown host be selected just because its price looks cheapest.
         _endpoint = candidate.get("endpoint_url") or candidate.get("base_url") or ""
-        if _endpoint and breaker_is_open(_endpoint):
+        if not _endpoint or breaker_is_open(_endpoint):
             continue
         if candidate["alias"] == current_alias:
             continue

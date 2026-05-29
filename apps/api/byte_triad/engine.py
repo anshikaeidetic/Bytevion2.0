@@ -354,7 +354,7 @@ def estimate_triad_decision(
     section_cert = _certificate_for("section_delta", certificates)
     if work_enabled and existing_verified_claims > 0 and prompt_tokens >= 96 and section_cert.certified:
         byte_added = min(320, 48 + existing_verified_claims * 8)
-        saved = max(section_cert.avg_tokens_saved, min(int(prompt_tokens * 0.45), existing_verified_claims * 72) - byte_added)
+        saved = min(int(prompt_tokens * 0.45), max(section_cert.avg_tokens_saved, min(int(prompt_tokens * 0.45), existing_verified_claims * 72) - byte_added))
         candidates.append((
             "section_delta",
             byte_added,

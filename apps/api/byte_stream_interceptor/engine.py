@@ -196,11 +196,15 @@ def _track_structure(state: InterceptorState, token: str) -> None:
             if state.json_detected and state.bracket_depth == 0 and state.brace_depth == 0 and state.total_chars > 10:
                 state.json_root_closed = True
 
-    text_so_far = "".join(state.tokens)
-    fence_count = text_so_far.count("```")
-    if fence_count != state.code_fence_count:
-        state.code_fence_count = fence_count
-        state.in_code_block = fence_count % 2 == 1
+    # Fence parity can only change when a backtick arrives, so skip the O(n)
+    # re-join on plain-prose tokens — otherwise this is O(n^2) over the stream.
+    # Any backtick (including one completing a boundary-split ```) triggers a
+    # full, exact recount, so behavior is unchanged.
+    if "`" in (state.tokens[-1] if state.tokens else ""):
+        fence_count = "".join(state.tokens).count("```")
+        if fence_count != state.code_fence_count:
+            state.code_fence_count = fence_count
+            state.in_code_block = fence_count % 2 == 1
 
     if (
         state.brace_depth == 0

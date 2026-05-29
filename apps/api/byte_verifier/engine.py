@@ -350,7 +350,7 @@ def _sql_verifier(
         verifier_type="sql",
         claim_id=claim.claim_id,
         passed=passed,
-        score=0.9,
+        score=0.9 if passed else 0.0,
         details=details,
     )
 
