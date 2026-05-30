@@ -108,15 +108,24 @@ def test_count_tokens_heuristic_for_claude() -> None:
 
 
 def test_count_tokens_import_failed_falls_back() -> None:
-    # tiktoken genuinely not installed in this venv -> ImportError path sets the
-    # failure flag and the heuristic is used even for a gpt model.
+    # Force the ImportError path regardless of whether tiktoken is installed: a None
+    # entry in sys.modules makes `import tiktoken` raise ImportError, which sets the
+    # failure flag and makes count_tokens use the heuristic even for a gpt model.
     _reset_tiktoken_state()
-    sys.modules.pop("tiktoken", None)
-    messages = [{"role": "user", "content": "count me"}]
-    result = bt.count_tokens(messages, model_ref="gpt-4")
-    assert result == bt._approx_tokens(bt._flat_text(messages))
-    assert bt._TIKTOKEN_IMPORT_FAILED is True
-    _reset_tiktoken_state()
+    had = "tiktoken" in sys.modules
+    saved = sys.modules.get("tiktoken")
+    sys.modules["tiktoken"] = None
+    try:
+        messages = [{"role": "user", "content": "count me"}]
+        result = bt.count_tokens(messages, model_ref="gpt-4")
+        assert result == bt._approx_tokens(bt._flat_text(messages))
+        assert bt._TIKTOKEN_IMPORT_FAILED is True
+    finally:
+        if had:
+            sys.modules["tiktoken"] = saved
+        else:
+            sys.modules.pop("tiktoken", None)
+        _reset_tiktoken_state()
 
 
 # ---------------------------------------------------------------------------
