@@ -36,6 +36,7 @@ const navItems = [
   { href: "/code", label: "Code", icon: Code },
   { href: "/requests", label: "Requests", icon: ListMagnifyingGlass },
   { href: "/operations", label: "Operations", icon: Database },
+  { href: "/mcp", label: "MCP", icon: PlugsConnected },
   { href: "/settings", label: "Settings", icon: GearSix },
 ];
 

@@ -119,6 +119,7 @@ from .services import (
     list_sandbox_profiles,
     list_sandbox_runs,
     list_workflow_runs,
+    maybe_run_agentic,
     metrics_summary,
     poll_chat_batch,
     resolve_client_key,
@@ -729,27 +730,6 @@ def create_app() -> FastAPI:
             status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
             raise HTTPException(status_code=status_code, detail=code) from exc
 
-    @app.get("/api/v1/batch/{provider}/{batch_id}")
-    async def get_batch_status(
-        provider: str,
-        batch_id: str,
-        alias: str,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        try:
-            return await poll_chat_batch(
-                session,
-                alias_name=alias,
-                provider=provider,
-                batch_id=batch_id,
-                org_id=getattr(current, "org_id", None),
-            )
-        except ValueError as exc:
-            code = str(exc).split(":", 1)[0] or "BYTE_BATCH_POLL_FAILED"
-            status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
-            raise HTTPException(status_code=status_code, detail=code) from exc
-
     @app.get("/api/v1/engine/status")
     async def get_engine_status(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         return await engine_runtime_status(session, org_id=getattr(current, "org_id", None))
@@ -1101,16 +1081,24 @@ def create_app() -> FastAPI:
         if payload.stream:
             return StreamingResponse(execute_chat_stream(session, payload, "byte_compatible", org_id=api_key.org_id), media_type="text/event-stream")
         try:
-            content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=api_key.org_id)
+            agentic = await maybe_run_agentic(session, payload, "byte_compatible", api_key.org_id)
+            if agentic is not None:
+                content, metrics = agentic
+            else:
+                content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=api_key.org_id)
         except LookupError:
             raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        tool_calls = metrics.get("tool_calls") or []
+        message: dict[str, Any] = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
         return {
             "id": f"byte-{metrics['request_id']}",
             "object": "chat.completion",
             "model": payload.model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
             "usage": {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]},
         }
 
@@ -1156,13 +1144,26 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        tool_calls = metrics.get("tool_calls") or []
+        blocks: list[dict[str, Any]] = []
+        if content:
+            blocks.append({"type": "text", "text": content})
+        for call in tool_calls:
+            fn = call.get("function") or {}
+            try:
+                arguments = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                arguments = {}
+            blocks.append({"type": "tool_use", "id": call.get("id") or "", "name": fn.get("name") or "", "input": arguments})
+        if not blocks:
+            blocks = [{"type": "text", "text": content}]
         return {
             "id": f"msg_byte-{metrics['request_id']}",
             "type": "message",
             "role": "assistant",
             "model": payload.get("model") or request.model,
-            "content": [{"type": "text", "text": content}],
-            "stop_reason": "end_turn",
+            "content": blocks,
+            "stop_reason": "tool_use" if tool_calls else "end_turn",
             "stop_sequence": None,
             "usage": {"input_tokens": metrics["tokens_in"], "output_tokens": metrics["tokens_out"]},
         }
@@ -1232,6 +1233,31 @@ def create_app() -> FastAPI:
         return await metrics_summary(session, org_id=getattr(current, "org_id", None))
 
     register_product_routes(app)
+
+    # Registered AFTER the product routes so the specific GET /api/v1/batch/jobs/{job_id}
+    # (defined in register_product_routes) is matched before this generic provider-batch
+    # poll route. Otherwise "jobs" binds to {provider} here and the handler 422s on the
+    # missing alias query — which broke `byte batch poll`.
+    @app.get("/api/v1/batch/{provider}/{batch_id}")
+    async def get_batch_status(
+        provider: str,
+        batch_id: str,
+        alias: str,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        try:
+            return await poll_chat_batch(
+                session,
+                alias_name=alias,
+                provider=provider,
+                batch_id=batch_id,
+                org_id=getattr(current, "org_id", None),
+            )
+        except ValueError as exc:
+            code = str(exc).split(":", 1)[0] or "BYTE_BATCH_POLL_FAILED"
+            status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
+            raise HTTPException(status_code=status_code, detail=code) from exc
     register_attachment_routes(app, require_api_key)
     register_media_routes(app)
     return app

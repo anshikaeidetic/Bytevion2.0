@@ -62,6 +62,22 @@ class Organization(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ByteMcpServer(Base):
+    # Per-org registry of upstream MCP servers Byte can host. Auth headers are stored
+    # encrypted; the row never carries a plaintext secret. Opt-in (BYTE_MCP_AWARE_ENABLED).
+    __tablename__ = "byte_mcp_servers"
+    __table_args__ = (UniqueConstraint("org_id", "name", name="uq_byte_mcp_servers_org_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    url: Mapped[str] = mapped_column(String(500), default="")
+    transport: Mapped[str] = mapped_column(String(20), default="http")
+    headers_cipher: Mapped[str] = mapped_column(Text, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ByteOptimizationSettings(Base):
     __tablename__ = "byte_optimization_settings"
     __table_args__ = (UniqueConstraint("org_id", name="uq_byte_optimization_settings_org"),)

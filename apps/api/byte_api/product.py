@@ -64,10 +64,12 @@ from .auth import (
     verify_google_state,
 )
 from .byte_batch import poll_provider_batch, submit_provider_batch
+from .byte_mcp import McpClient, McpServer
 from .byte_method_trace import byte_method_summary
 from .config import get_settings
 from .crypto import (
     decrypt_text,
+    encrypt_text,
     hash_secret,
     new_totp_secret,
     totp_provisioning_uri,
@@ -83,6 +85,7 @@ from .models import (
     ByteCliToken,
     ByteCodeProject,
     ByteEndpoint,
+    ByteMcpServer,
     ByteModelCapabilityObservation,
     ByteModelConnection,
     ByteOptimizationBenchmarkRun,
@@ -3258,6 +3261,60 @@ def register_product_routes(app: FastAPI) -> None:
         for item in models:
             counts[item.connection_id] = counts.get(item.connection_id, 0) + 1
         return {"connections": [_connection_out(item, counts.get(item.id, 0)) for item in connections]}
+
+    @app.get("/api/v1/mcp/servers")
+    async def list_mcp_servers(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        rows = (await session.execute(select(ByteMcpServer).where(ByteMcpServer.org_id == current.org_id).order_by(ByteMcpServer.id))).scalars().all()
+        return {"servers": [{"id": row.id, "name": row.name, "url": row.url, "transport": row.transport, "enabled": row.enabled, "created_at": serialize_dt(row.created_at)} for row in rows]}
+
+    @app.post("/api/v1/mcp/servers")
+    async def add_mcp_server(payload: dict[str, Any], current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        name = str(payload.get("name") or "").strip()
+        url = str(payload.get("url") or "").strip()
+        if not name or not url:
+            raise HTTPException(status_code=400, detail="BYTE_MCP_NAME_URL_REQUIRED")
+        existing = (await session.execute(select(ByteMcpServer).where(ByteMcpServer.org_id == current.org_id, ByteMcpServer.name == name[:80]))).scalar_one_or_none()
+        if existing is not None:
+            raise HTTPException(status_code=400, detail="BYTE_MCP_SERVER_EXISTS")
+        headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+        row = ByteMcpServer(
+            org_id=current.org_id,
+            name=name[:80],
+            url=url[:500],
+            transport=str(payload.get("transport") or "http")[:20],
+            headers_cipher=encrypt_text(json.dumps(headers)) if headers else "",
+            enabled=True,
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"id": row.id, "name": row.name, "url": row.url, "transport": row.transport, "enabled": row.enabled}
+
+    @app.delete("/api/v1/mcp/servers/{server_id}")
+    async def remove_mcp_server(server_id: int, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, str]:
+        row = await session.get(ByteMcpServer, server_id)
+        if row is None or row.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_MCP_SERVER_NOT_FOUND")
+        await session.delete(row)
+        await session.commit()
+        return {"status": "ok", "id": str(server_id)}
+
+    @app.post("/api/v1/mcp/servers/{server_id}/test")
+    async def test_mcp_server(server_id: int, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        row = await session.get(ByteMcpServer, server_id)
+        if row is None or row.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_MCP_SERVER_NOT_FOUND")
+        headers: dict[str, Any] = {}
+        if row.headers_cipher:
+            try:
+                headers = json.loads(decrypt_text(row.headers_cipher))
+            except Exception:
+                headers = {}
+        try:
+            tools = await McpClient().list_tools_openai(McpServer(name=row.name, url=row.url, headers=headers), use_cache=False)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=getattr(exc, "code", "BYTE_MCP_TEST_FAILED"))
+        return {"status": "ok", "tools": len(tools), "tool_names": [t["function"]["name"] for t in tools][:50]}
 
     @app.get("/api/v1/model-gateway/models")
     async def provider_gateway_models(request: Request, _current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:

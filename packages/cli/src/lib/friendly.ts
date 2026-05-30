@@ -36,6 +36,16 @@ export function friendlyError(err: ByteError): Friendly {
       why: 'The provider URL or key looks unreachable right now — your connection is still saved.',
       next: 'byte providers test',
     },
+    BYTE_AUTO_PAIR_INCOMPLETE: {
+      issue: 'Compare needs a baseline↔Byte model pair.',
+      why: 'No two priced models have comparison enabled yet, so there is nothing to compare against.',
+      next: 'byte providers compare --all',
+    },
+    BYTE_MODEL_COMPARE_DISABLED: {
+      issue: 'Comparison is turned off for this model.',
+      why: 'A model must have comparison enabled to run the direct-vs-Byte lanes.',
+      next: 'byte providers compare <alias>',
+    },
     BYTE_DEVICE_DENIED: {
       issue: 'Sign-in was declined in the browser.',
       why: 'The device approval was rejected or closed.',

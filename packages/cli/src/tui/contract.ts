@@ -85,3 +85,47 @@ export type WizardResult =
   | { status: 'fallback' }
   | { status: 'cancelled' }
   | { status: 'done'; summary: WizardSummary }
+
+export interface DashRequest {
+  model: string
+  status: string
+  latencyMs: number
+  tokens: number
+  cache?: string
+}
+
+export interface DashLayer {
+  label: string
+  active: boolean
+}
+
+export interface DashData {
+  email?: string
+  org?: string
+  gateway: 'healthy' | 'down' | 'unknown'
+  mode?: string
+  requests: number
+  cacheHitRate: number
+  savedTotal: number
+  tokensTotal: number
+  costTotal: number
+  savingsSeries: number[]
+  providers: number
+  models: number
+  recent: DashRequest[]
+  layers: DashLayer[]
+}
+
+export interface DashPorts {
+  refresh(): Promise<DashData>
+}
+
+export interface DashIslandProps {
+  data: DashData
+  ports: DashPorts
+  plainColor: boolean
+  ascii: boolean
+  version: string
+}
+
+export type DashResult = { status: 'fallback' } | { status: 'exit' }

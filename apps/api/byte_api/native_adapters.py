@@ -203,6 +203,7 @@ class ByteNativeResult:
     model: str = ""
     finish_reason: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -211,6 +212,7 @@ class ByteNativeDelta:
     usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str = ""
     done: bool = False
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _from_codes(codes: list[int]) -> str:
@@ -401,6 +403,39 @@ def _message_text(content: Any) -> str:
     return str(content or "")
 
 
+def _openai_tool_defs(generation: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = generation.get("tools")
+    return [tool for tool in raw if isinstance(tool, dict)] if isinstance(raw, list) else []
+
+
+def _anthropic_tool_choice(choice: Any) -> dict[str, Any] | None:
+    if choice is None:
+        return None
+    if isinstance(choice, str):
+        if choice == "required":
+            return {"type": "any"}
+        if choice == "none":
+            return {"type": "none"}
+        return {"type": "auto"}
+    if isinstance(choice, dict):
+        fn = choice.get("function") if isinstance(choice.get("function"), dict) else None
+        name = fn.get("name") if fn else choice.get("name")
+        if name:
+            return {"type": "tool", "name": str(name)}
+    return {"type": "auto"}
+
+
+def _gemini_tool_mode(choice: Any) -> str:
+    if isinstance(choice, str):
+        if choice == "required":
+            return "ANY"
+        if choice == "none":
+            return "NONE"
+    elif isinstance(choice, dict):
+        return "ANY"
+    return "AUTO"
+
+
 def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any], model_ref: str, *, stream: bool = False) -> dict[str, Any]:
     system_parts: list[str] = []
     body_messages: list[dict[str, Any]] = []
@@ -433,6 +468,23 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         body["stream"] = True
     if generation.get("adaptive_effort"):
         body["output_config"] = {"effort": generation["adaptive_effort"]}
+    converted_tools: list[dict[str, Any]] = []
+    for tool in _openai_tool_defs(generation):
+        if isinstance(tool.get("input_schema"), dict):
+            converted_tools.append({key: tool[key] for key in ("name", "description", "input_schema") if key in tool})
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else None
+        if fn and fn.get("name"):
+            converted_tools.append({
+                "name": str(fn.get("name")),
+                "description": str(fn.get("description") or ""),
+                "input_schema": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
+            })
+    if converted_tools:
+        body["tools"] = converted_tools
+        choice = _anthropic_tool_choice(generation.get("tool_choice"))
+        if choice is not None:
+            body["tool_choice"] = choice
     return body
 
 
@@ -469,6 +521,18 @@ def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         body["generationConfig"] = generation_config
     if generation.get("cached_content_name"):
         body["cachedContent"] = generation["cached_content_name"]
+    declarations: list[dict[str, Any]] = []
+    for tool in _openai_tool_defs(generation):
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else (tool if tool.get("name") else None)
+        if fn and fn.get("name"):
+            declarations.append({
+                "name": str(fn.get("name")),
+                "description": str(fn.get("description") or ""),
+                "parameters": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
+            })
+    if declarations:
+        body["tools"] = [{"functionDeclarations": declarations}]
+        body["toolConfig"] = {"functionCallingConfig": {"mode": _gemini_tool_mode(generation.get("tool_choice"))}}
     return body
 
 
@@ -788,6 +852,43 @@ def _generate_content(payload: dict[str, Any]) -> tuple[str, str]:
     return text, str(first.get("finishReason") or "")
 
 
+def _extract_tool_calls(payload: dict[str, Any], profile: str) -> list[dict[str, Any]]:
+    """Surface upstream tool/function calls in the OpenAI tool_calls shape, regardless of provider dialect."""
+    if profile == BYTE_MESSAGES:
+        blocks = payload.get("content") if isinstance(payload.get("content"), list) else []
+        calls: list[dict[str, Any]] = []
+        for index, block in enumerate(blocks):
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                calls.append({
+                    "id": str(block.get("id") or f"call_{index}"),
+                    "type": "function",
+                    "function": {"name": str(block.get("name") or ""), "arguments": json.dumps(block.get("input") or {})},
+                })
+        return calls
+    if profile == BYTE_GENERATIVE:
+        candidates = payload.get("candidates") if isinstance(payload.get("candidates"), list) else []
+        calls = []
+        if candidates and isinstance(candidates[0], dict):
+            content = candidates[0].get("content") if isinstance(candidates[0].get("content"), dict) else {}
+            parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+            for index, part in enumerate(parts):
+                fc = part.get("functionCall") if isinstance(part, dict) else None
+                if isinstance(fc, dict):
+                    calls.append({
+                        "id": f"call_{index}",
+                        "type": "function",
+                        "function": {"name": str(fc.get("name") or ""), "arguments": json.dumps(fc.get("args") or {})},
+                    })
+        return calls
+    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
+    if choices and isinstance(choices[0], dict):
+        message = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        raw_calls = message.get("tool_calls")
+        if isinstance(raw_calls, list):
+            return [call for call in raw_calls if isinstance(call, dict)]
+    return []
+
+
 async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> ByteNativeResult:
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     base_url = str(payload.get("endpoint_url") or default_base_url(profile)).strip().rstrip("/")
@@ -812,8 +913,9 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
         lp_mean = extract_logprob_mean(response)
         if lp_mean is not None:
             usage = {**usage, "logprob_mean": lp_mean}
-    result = ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response)
-    if not result.content and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE} and not payload.get("_byte_no_empty_stream_fallback"):
+    tool_calls = _extract_tool_calls(response, profile)
+    result = ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response, tool_calls=tool_calls)
+    if not result.content and not result.tool_calls and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE} and not payload.get("_byte_no_empty_stream_fallback"):
         streamed = await _empty_compatible_stream_fallback(payload, timeout_seconds)
         if streamed.content:
             return streamed
@@ -840,7 +942,9 @@ def _compatible_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
     message = first.get("message") if isinstance(first.get("message"), dict) else {}
     text = delta.get("content") if isinstance(delta.get("content"), str) else message.get("content") if isinstance(message.get("content"), str) else ""
-    return ByteNativeDelta(delta=str(text or ""), usage=usage, finish_reason=str(first.get("finish_reason") or ""))
+    raw_tool_calls = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else message.get("tool_calls") if isinstance(message.get("tool_calls"), list) else []
+    tool_calls = [call for call in raw_tool_calls if isinstance(call, dict)]
+    return ByteNativeDelta(delta=str(text or ""), usage=usage, finish_reason=str(first.get("finish_reason") or ""), tool_calls=tool_calls)
 
 
 async def _empty_compatible_stream_fallback(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:

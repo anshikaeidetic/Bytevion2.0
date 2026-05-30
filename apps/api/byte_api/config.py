@@ -136,6 +136,19 @@ class Settings:
         self.stream_interceptor_enabled = os.getenv("BYTE_STREAM_INTERCEPTOR_ENABLED", "1") == "1"
         self.prefix_immutability_enabled = os.getenv("BYTE_PREFIX_IMMUTABILITY_ENABLED", "1") == "1"
         self.token_economics_enabled = os.getenv("BYTE_TOKEN_ECONOMICS_ENABLED", "1") == "1"
+        # Tool-call round-trips: forward tool defs to every adapter and surface tool_calls back to the
+        # client. A tool-call turn legitimately carries empty text, so the gateway must not treat it as
+        # an empty/failed response. Default on (correctness); kill-switch for safe rollback.
+        self.tool_call_passthrough_enabled = os.getenv("BYTE_TOOL_CALL_PASSTHROUGH_ENABLED", "1") == "1"
+        # Max tool definitions kept after semantic gating (the rest are dropped to cut schema
+        # tokens and recover tool-selection accuracy). Default 6; raise for tool-heavy agents.
+        self.tool_gate_max_k = max(1, int(os.getenv("BYTE_TOOL_GATE_MAX_K", "6")))
+        # MCP host + agentic execution. Both opt-in and independent: with these off the
+        # gateway is a pure passthrough. When on (and the org has MCP servers), Byte hosts
+        # those servers' tools, lets the model call them, executes the calls, and loops.
+        self.mcp_aware_enabled = os.getenv("BYTE_MCP_AWARE_ENABLED", "0") == "1"
+        self.agentic_exec_enabled = os.getenv("BYTE_AGENTIC_EXEC_ENABLED", "0") == "1"
+        self.agentic_max_iterations = max(1, int(os.getenv("BYTE_AGENTIC_MAX_ITERATIONS", "8")))
         self.batch_routing_enabled = os.getenv("BYTE_BATCH_ROUTING_ENABLED", "1") == "1"
         self.self_consistency_enabled = os.getenv("BYTE_SELF_CONSISTENCY_ENABLED", "0") == "1"
         self.self_consistency_samples = max(2, min(int(os.getenv("BYTE_SELF_CONSISTENCY_SAMPLES", "3")), 7))

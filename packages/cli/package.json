@@ -1,6 +1,6 @@
 {
   "name": "@bytevion/cli",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Byte — control your LLM optimization gateway from the terminal.",
   "author": "Byte",
   "license": "UNLICENSED",
@@ -58,6 +58,9 @@
       },
       "providers": {
         "description": "Manage upstream provider keys (bring your own key)"
+      },
+      "mcp": {
+        "description": "Register and manage MCP servers Byte hosts for your models"
       },
       "opt": {
         "description": "Inspect and tune optimizations"

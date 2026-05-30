@@ -1,6 +1,8 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+import { codexConfigPath, zedSettingsPath } from './paths'
+
 export type Compat = 'openai' | 'anthropic'
 
 export interface IntegrationContext {
@@ -11,6 +13,8 @@ export interface IntegrationContext {
 
 export interface SettingsFile {
   path: string
+  // Native format of the target config. Defaults to JSON; Codex uses TOML.
+  format?: 'json' | 'toml'
   apply: (existing: any) => any
 }
 
@@ -64,8 +68,21 @@ const INTEGRATIONS: Integration[] = [
     title: 'Codex CLI',
     compat: 'openai',
     build: (ctx) => ({
-      env: openaiEnv(ctx),
-      instructions: ['Codex CLI uses OPENAI_BASE_URL + OPENAI_API_KEY (or ~/.codex/config.toml). Set the env vars below, then run codex.'],
+      env: [['BYTE_API_KEY', ctx.byteKey]],
+      instructions: [
+        `Wires the "byte" provider in ${codexConfigPath()} (model: ${ctx.modelAlias}).`,
+        'Export BYTE_API_KEY (above) so Codex reads it via env_key.',
+      ],
+      settingsFile: {
+        path: codexConfigPath(),
+        format: 'toml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const providers = { ...(cfg.model_providers ?? {}) }
+          providers.byte = { ...(providers.byte ?? {}), name: 'Byte', base_url: `${ctx.baseUrl}/v1`, wire_api: 'chat', env_key: 'BYTE_API_KEY' }
+          return { ...cfg, model_provider: 'byte', model: ctx.modelAlias, model_providers: providers }
+        },
+      },
     }),
   },
   {
@@ -163,8 +180,23 @@ const INTEGRATIONS: Integration[] = [
     title: 'Zed',
     compat: 'openai',
     build: (ctx) => ({
-      env: [],
-      instructions: ['Zed → settings.json, add a custom LLM provider with:', `  "api_url": "${ctx.baseUrl}/v1"`, `  API key set via Zed’s key prompt; model ${ctx.modelAlias}`],
+      env: [['BYTE_API_KEY', ctx.byteKey]],
+      instructions: [
+        `Wires an OpenAI-compatible "byte" provider in ${zedSettingsPath()} (model ${ctx.modelAlias}).`,
+        'Enter the BYTE_API_KEY (above) when Zed prompts for the provider key.',
+      ],
+      settingsFile: {
+        path: zedSettingsPath(),
+        format: 'json',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const languageModels = { ...(cfg.language_models ?? {}) }
+          const openaiCompatible = { ...(languageModels.openai_compatible ?? {}) }
+          openaiCompatible.byte = { ...(openaiCompatible.byte ?? {}), api_url: `${ctx.baseUrl}/v1`, available_models: [{ name: ctx.modelAlias }] }
+          languageModels.openai_compatible = openaiCompatible
+          return { ...cfg, language_models: languageModels }
+        },
+      },
     }),
   },
   {

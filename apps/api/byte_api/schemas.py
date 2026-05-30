@@ -155,12 +155,19 @@ def _parse_inline_image_ref(url: str) -> dict[str, Any] | None:
 
 
 class ByteMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     # Accept both plain text and the OpenAI/Anthropic multimodal content array.
     # The validator flattens the array to text (so the whole optimization pipeline
     # keeps seeing a string) and stashes the images on a private attr that
     # prepare_chat_payload reads — never serialized back to the provider.
-    content: str | list[dict[str, Any]]
+    content: str | list[dict[str, Any]] | None = None
+    # Tool-call round-trips: an assistant turn may carry tool_calls (with empty
+    # content), and a tool-result turn carries tool_call_id (+ optional name).
+    # All optional so ordinary chat turns serialize unchanged via
+    # model_dump(exclude_none=True), which drops these keys when unset.
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
     _byte_images: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
     @model_validator(mode="after")

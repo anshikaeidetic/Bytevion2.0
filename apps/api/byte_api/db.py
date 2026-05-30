@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 
 from sqlalchemy import text
@@ -608,5 +610,12 @@ async def init_db() -> None:
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
-    async with SessionLocal() as session:
+    # On a streaming client disconnect the request task is cancelled mid-yield; guard
+    # teardown so a closing/cancelled aiosqlite connection can't surface as an unhandled
+    # ASGI error ("Connection closed").
+    session = SessionLocal()
+    try:
         yield session
+    finally:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await session.close()

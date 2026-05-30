@@ -506,6 +506,12 @@ export const ByteAPI = {
     create: (name: string) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body: { name } }),
     remove: (id: string) => request<void>(`/keys/${id}`, { method: "DELETE" }),
   },
+  mcp: {
+    list: async () => unwrapArray<JsonRecord>(await request<unknown>("/mcp/servers"), "servers"),
+    add: (body: JsonRecord) => request<JsonRecord>("/mcp/servers", { method: "POST", body }),
+    remove: (id: string) => request<JsonRecord>(`/mcp/servers/${id}`, { method: "DELETE" }),
+    test: (id: string) => request<JsonRecord>(`/mcp/servers/${id}/test`, { method: "POST" }),
+  },
   optimizations: {
     overview: async () => normalizeOptimizations(await request<unknown>("/optimizations")),
     update: (body: JsonRecord) => request<JsonRecord>("/optimizations", { method: "PATCH", body }),

@@ -121,6 +121,33 @@ export class ByteApi {
     return this.request('PATCH', `/api/v1/models/${id}`, { body: { enabled: true } })
   }
 
+  modelsList() {
+    return this.request('GET', '/api/v1/models')
+  }
+
+  // Toggle direct-vs-Byte comparison eligibility. Two priced models with compare on
+  // form the auto-pair `byte compare` needs; one is enough for `byte compare --model <alias>`.
+  modelCompare(id: number, on: boolean) {
+    return this.request('PATCH', `/api/v1/models/${id}`, { body: { compare_enabled: on } })
+  }
+
+  // --- MCP servers (Byte-hosted) ---
+  mcpServers() {
+    return this.request('GET', '/api/v1/mcp/servers')
+  }
+
+  mcpAdd(body: Record<string, unknown>) {
+    return this.request('POST', '/api/v1/mcp/servers', { body })
+  }
+
+  mcpRemove(id: number) {
+    return this.request('DELETE', `/api/v1/mcp/servers/${id}`)
+  }
+
+  mcpTest(id: number) {
+    return this.request('POST', `/api/v1/mcp/servers/${id}/test`, { body: {} })
+  }
+
   // --- optimizations ---
   optShow() {
     return this.request('GET', '/api/v1/optimizations')
@@ -137,6 +164,10 @@ export class ByteApi {
 
   dashboard() {
     return this.request('GET', '/api/v1/dashboard/summary')
+  }
+
+  requests() {
+    return this.request('GET', '/api/v1/requests')
   }
 
   cacheStats() {

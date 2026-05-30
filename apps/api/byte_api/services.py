@@ -93,12 +93,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
+from .byte_agentic import run_agentic_loop
 from .byte_cascade import (
     CascadePolicy,
     run_sufficiency_oracle,
     score_context_sufficiency,
     score_response_confidence,
 )
+from .byte_mcp import McpClient, McpManager, McpServer
 from .byte_method_trace import build_byte_method_trace
 from .byte_skeleton import (
     SkeletonPolicy,
@@ -175,6 +177,7 @@ from .models import (
     ByteKVCacheChunk,
     ByteKVCacheEvent,
     ByteKVCachePolicy,
+    ByteMcpServer,
     ByteMetricSnapshot,
     ByteModelCapabilityObservation,
     ByteModelConnection,
@@ -6492,10 +6495,12 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
         optimizations["tool_contract_metrics"] = {"status": "preserved", "schema_tokens_avoided": 0, "tools_before": len(tools), "tools_after": len(tools)}
         return
     before = approx_tokens(json.dumps(tools, ensure_ascii=False, default=str))
-    if len(tools) > 6:
+    max_k = get_settings().tool_gate_max_k
+    fallback_k = max(1, max_k - 2)
+    if len(tools) > max_k:
         prompt_terms = set(semantic_terms(request_prompt(request), limit=80))
         scored = [(len(prompt_terms & set(semantic_terms(json.dumps(t, ensure_ascii=False, sort_keys=True, default=str), limit=80))), t) for t in tools]
-        kept = [t for _, t in sorted(scored, key=lambda item: -item[0])[:6]] if any(s for s, _ in scored) else tools[:4]
+        kept = [t for _, t in sorted(scored, key=lambda item: -item[0])[:max_k]] if any(s for s, _ in scored) else tools[:fallback_k]
     else:
         kept = list(tools)
     kept = [_compress_tool_schema(t) for t in kept]
@@ -6717,7 +6722,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["provider_arbitrage_metrics"] = {"status": "error"}
     capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
     optimizations["model_capability_profile"] = capability_profile
-    request_messages = [message.model_dump() for message in request.messages]
+    request_messages = [message.model_dump(exclude_none=True) for message in request.messages]
     optimizations["direct_baseline_prompt_tokens"] = _direct_baseline_prompt_tokens(request, request_messages)
     optimizations["response_reuse_lookup_messages"] = [dict(item) for item in request_messages]
     context_kind = str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} or _request_has_code_block(request) else "chat"))
@@ -7215,11 +7220,15 @@ async def _complete_with_provider_fallback(
     fallback = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
     try:
         result = await native_complete(payload, get_settings().request_timeout_seconds)
-        if not str(result.content or "").strip():
+        tool_calls = list(getattr(result, "tool_calls", None) or [])
+        allow_empty = bool(tool_calls) and get_settings().tool_call_passthrough_enabled
+        if not str(result.content or "").strip() and not allow_empty:
             raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
         telemetry = dict(result.usage)
         if result.finish_reason:
             telemetry["finish_reason"] = result.finish_reason
+        if tool_calls:
+            telemetry["tool_calls"] = tool_calls
         return result.content, telemetry, "", fallback, original_alias
     except ByteNativeError as exc:
         routed = await complete_routing_error_fallback(session=session, org_id=org_id, request=request, original_alias=original_alias, error_code=exc.code, fallback=fallback, optimizations=optimizations or {}, resolve_alias_fn=resolve_alias, direct_payload_for_alias_fn=_direct_payload_for_alias, native_complete_fn=native_complete, timeout_seconds=get_settings().request_timeout_seconds) if request is not None else None
@@ -7235,7 +7244,8 @@ async def _complete_with_provider_fallback(
         fallback["alias"] = str(config["alias"])
         try:
             result = await native_complete(_fallback_payload(payload, config), get_settings().request_timeout_seconds)
-            if not str(result.content or "").strip():
+            tool_calls = list(getattr(result, "tool_calls", None) or [])
+            if not str(result.content or "").strip() and not (tool_calls and get_settings().tool_call_passthrough_enabled):
                 raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
         except ByteNativeError as exc:
             last_error = exc
@@ -7246,6 +7256,8 @@ async def _complete_with_provider_fallback(
         telemetry = dict(result.usage)
         if result.finish_reason:
             telemetry["finish_reason"] = result.finish_reason
+        if tool_calls:
+            telemetry["tool_calls"] = tool_calls
         fallback["status"] = "used"
         selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias)
         return result.content, telemetry, "", fallback, selected_alias
@@ -9347,7 +9359,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     optimizations["pre_work_claims"] = []
                     optimizations["pre_verification_results"] = []
                     optimizations["verification_status"] = "direct_baseline"
-            if selected_alias.alias == alias.alias:
+            if selected_alias.alias == alias.alias and not (isinstance(telemetry, dict) and telemetry.get("tool_calls")):
                 store_started = time.perf_counter()
                 await _store_response_reuse(
                     session,
@@ -9413,7 +9425,88 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         optimizations=optimizations,
         output_content=content,
     )
+    if isinstance(telemetry, dict) and telemetry.get("tool_calls"):
+        metrics["tool_calls"] = list(telemetry.get("tool_calls") or [])
     return content, metrics
+
+
+_MCP_CLIENT: McpClient | None = None
+
+
+def _shared_mcp_client() -> McpClient:
+    global _MCP_CLIENT
+    if _MCP_CLIENT is None:
+        _MCP_CLIENT = McpClient()
+    return _MCP_CLIENT
+
+
+async def _load_mcp_servers(session: AsyncSession, org_id: int) -> list[McpServer]:
+    rows = (await session.execute(select(ByteMcpServer).where(ByteMcpServer.org_id == org_id, ByteMcpServer.enabled.is_(True)))).scalars().all()
+    servers: list[McpServer] = []
+    for row in rows:
+        headers: dict[str, str] = {}
+        if row.headers_cipher:
+            try:
+                headers = json.loads(decrypt_text(row.headers_cipher))
+            except Exception:
+                headers = {}
+        servers.append(McpServer(name=row.name, url=row.url, headers=headers))
+    return servers
+
+
+async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface: str, org_id: int) -> tuple[str, dict[str, Any]] | None:
+    """Flag-gated agentic path. When agentic exec + MCP are enabled and the org has MCP
+    servers, host those servers' tools, let the model call them, execute the calls (parallel
+    within a turn), and loop to a final answer. Returns None to fall through to normal
+    passthrough — so a normal request never touches this path."""
+    settings = get_settings()
+    if not (settings.agentic_exec_enabled and settings.mcp_aware_enabled):
+        return None
+    servers = await _load_mcp_servers(session, org_id)
+    if not servers:
+        return None
+    manager = McpManager(_shared_mcp_client(), servers)
+    try:
+        mcp_tools = await manager.aggregate_tools()
+    except Exception:
+        return None
+    if not mcp_tools:
+        return None
+    merged_tools = list(request.tools or []) + mcp_tools
+    captured: dict[str, Any] = {}
+
+    async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        turn = ChatRequest(
+            model=request.model,
+            messages=[ByteMessage(**message) for message in messages],
+            tools=tools,
+            tool_choice=request.tool_choice,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            metadata=request.metadata or {},
+        )
+        content, metrics = await execute_chat(session, turn, surface, org_id=org_id)
+        captured["metrics"] = metrics
+        return {"content": content, "tool_calls": metrics.get("tool_calls") or []}
+
+    async def tool_exec(name: str, arguments: dict[str, Any]) -> str:
+        if McpManager.is_mcp_tool(name):
+            return await manager.call(name, arguments)
+        return f"Byte does not host a tool named '{name}'."
+
+    base_messages = [message.model_dump(exclude_none=True) for message in request.messages]
+    result = await run_agentic_loop(
+        messages=base_messages,
+        tools=merged_tools,
+        model_call=model_call,
+        tool_exec=tool_exec,
+        max_iterations=settings.agentic_max_iterations,
+    )
+    metrics = dict(captured.get("metrics") or {})
+    metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
+    metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    return result.content, metrics
+
 
 async def _stream_coalescing_join(key: str, enabled: bool) -> tuple[bool, asyncio.Queue[dict[str, Any]] | None, int]:
     if not enabled:
@@ -9456,6 +9549,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     telemetry: dict[str, Any] = {}
     fallback: dict[str, Any] = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
     content_parts: list[str] = []
+    tool_call_seen = False
     _si_state: InterceptorState | None = None
     started = time.perf_counter()
     first_delta_at: float | None = None
@@ -9545,6 +9639,10 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             first_delta_at = first_delta_at or time.perf_counter()
                             content_parts.append(delta)
                             yield {"done": False, "delta": delta}
+                    elif item_type == "tool_calls":
+                        tool_call_seen = True
+                        first_delta_at = first_delta_at or time.perf_counter()
+                        yield {"done": False, "tool_calls": item.get("tool_calls") or []}
                     elif item_type == "final":
                         telemetry.update(dict(item.get("telemetry") or {}))
                         error_code = str(item.get("error_code") or "")
@@ -9595,6 +9693,12 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                                     telemetry.update(event.usage)
                                 if event.finish_reason:
                                     telemetry["finish_reason"] = event.finish_reason
+                                if getattr(event, "tool_calls", None):
+                                    emitted = True
+                                    tool_call_seen = True
+                                    first_delta_at = first_delta_at or time.perf_counter()
+                                    await _stream_coalescing_publish(stream_key, {"type": "tool_calls", "tool_calls": event.tool_calls}, committed=True)
+                                    yield {"done": False, "tool_calls": event.tool_calls}
                                 if event.delta:
                                     emitted = True
                                     first_delta_at = first_delta_at or time.perf_counter()
@@ -9686,7 +9790,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
                 except Exception:
                     optimizations["verification_status"] = "error"
-            if (selected_alias or alias).alias == alias.alias:
+            if (selected_alias or alias).alias == alias.alias and not tool_call_seen:
                 store_started = time.perf_counter()
                 await _store_response_reuse(
                     session,
@@ -9750,31 +9854,47 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     optimizations["output_contract_tokens_saved"] = 0
             tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
             _record_stream_interceptor(optimizations, _si_state, tokens_out)
-            metrics = await _record_chat_metrics(
-                session,
-                request=request,
-                requested_model=requested_model,
-                alias=selected_alias,
-                decision=decision,
-                surface=surface,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-                tokens_out=tokens_out,
-                status=status,
-                error_code=error_code,
-                compression=compression,
-                kv_cache=kv_cache,
-                        usage=telemetry,
-                org_id=org_id,
-                ttft_ms=int((first_delta_at - started) * 1000) if first_delta_at is not None else 0,
-                fallback=fallback,
-                optimizations=optimizations,
-                output_content=content,
-            )
+            # Shield the terminal write: if the client already disconnected, the request
+            # task is being cancelled — letting the DB write be cancelled mid-flight corrupts
+            # the aiosqlite connection (SQLAlchemy then logs "Exception terminating
+            # connection"). Shielding lets it commit atomically; suppress on a true abort so
+            # teardown never crashes (metrics keep their best-effort default).
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                metrics = await asyncio.shield(_record_chat_metrics(
+                    session,
+                    request=request,
+                    requested_model=requested_model,
+                    alias=selected_alias,
+                    decision=decision,
+                    surface=surface,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    tokens_out=tokens_out,
+                    status=status,
+                    error_code=error_code,
+                    compression=compression,
+                    kv_cache=kv_cache,
+                    usage=telemetry,
+                    org_id=org_id,
+                    ttft_ms=int((first_delta_at - started) * 1000) if first_delta_at is not None else 0,
+                    fallback=fallback,
+                    optimizations=optimizations,
+                    output_content=content,
+                ))
         yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
 
 async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surface: str = "byte_compatible", org_id: int | None = None) -> AsyncIterator[bytes]:
+    saw_tool_calls = False
     async for event in execute_chat_stream_events(session, request, surface, org_id=org_id):
-        if event.get("delta"):
+        if event.get("tool_calls"):
+            saw_tool_calls = True
+            body = {
+                "id": f"byte-stream-{uuid4().hex[:12]}",
+                "object": "chat.completion.chunk",
+                "model": request.model,
+                "choices": [{"index": 0, "delta": {"tool_calls": event["tool_calls"]}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(body)}\n\n".encode()
+        elif event.get("delta"):
             body = {
                 "id": f"byte-stream-{uuid4().hex[:12]}",
                 "object": "chat.completion.chunk",
@@ -9791,7 +9911,7 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
                 "id": f"byte-stream-{metrics.get('request_id') or uuid4().hex[:12]}",
                 "object": "chat.completion.chunk",
                 "model": request.model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if saw_tool_calls else "stop"}],
                 "usage": usage,
             }
             yield f"data: {json.dumps(body)}\n\n".encode()
@@ -9819,6 +9939,35 @@ def _anthropic_flatten_content(content: Any) -> str:
         return "\n".join(part for part in parts if part)
     return str(content or "")
 
+def _messages_tools_and_choice(body: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | dict[str, Any] | None]:
+    """Convert inbound Anthropic Messages tools + tool_choice into the OpenAI shape Byte uses internally."""
+    converted: list[dict[str, Any]] | None = None
+    raw_tools = body.get("tools")
+    if isinstance(raw_tools, list) and raw_tools:
+        converted = []
+        for tool in raw_tools:
+            if isinstance(tool, dict) and tool.get("name"):
+                converted.append({
+                    "type": "function",
+                    "function": {
+                        "name": str(tool.get("name")),
+                        "description": str(tool.get("description") or ""),
+                        "parameters": tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {"type": "object", "properties": {}},
+                    },
+                })
+    choice: str | dict[str, Any] | None = None
+    raw_choice = body.get("tool_choice")
+    if isinstance(raw_choice, dict):
+        choice_type = str(raw_choice.get("type") or "")
+        if choice_type == "any":
+            choice = "required"
+        elif choice_type == "tool" and raw_choice.get("name"):
+            choice = {"type": "function", "function": {"name": str(raw_choice.get("name"))}}
+        elif choice_type == "auto":
+            choice = "auto"
+    return converted, choice
+
+
 def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
     """Translate an Anthropic Messages API body into Byte's ChatRequest.
 
@@ -9840,6 +9989,7 @@ def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
     if not messages:
         raise ValueError("BYTE_MESSAGES_EMPTY")
     stop = body.get("stop_sequences")
+    tools, tool_choice = _messages_tools_and_choice(body)
     return ChatRequest(
         model=str(body.get("model") or "byte-default"),
         messages=messages,
@@ -9848,6 +9998,8 @@ def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
         top_p=body.get("top_p"),
         stop=stop if isinstance(stop, str | list) else None,
         stream=bool(body.get("stream")),
+        tools=tools,
+        tool_choice=tool_choice,
     )
 
 async def execute_messages_stream(session: AsyncSession, request: ChatRequest, org_id: int | None = None) -> AsyncIterator[bytes]:
@@ -9857,31 +10009,56 @@ async def execute_messages_stream(session: AsyncSession, request: ChatRequest, o
     def sse(event: str, data: dict[str, Any]) -> bytes:
         return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
 
-    def opening() -> list[bytes]:
-        return [
-            sse("message_start", {"type": "message_start", "message": {"id": message_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}),
-            sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ]
-
     started = False
     errored = False
+    text_open = False
+    text_index = 0
+    next_index = 0
+    tool_blocks: dict[int, int] = {}
+    stop_reason = "end_turn"
     async for event in execute_chat_stream_events(session, request, "byte_messages_compat", org_id=org_id):
         if errored:
             # drain the source generator to completion so it closes cleanly
             continue
-        if not started and (event.get("delta") or event.get("error") or event.get("done")):
+        if not started and (event.get("delta") or event.get("tool_calls") or event.get("error") or event.get("done")):
             started = True
-            for chunk in opening():
-                yield chunk
+            yield sse("message_start", {"type": "message_start", "message": {"id": message_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
         if event.get("delta"):
-            yield sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": event["delta"]}})
+            if not text_open:
+                text_index = next_index
+                next_index += 1
+                text_open = True
+                yield sse("content_block_start", {"type": "content_block_start", "index": text_index, "content_block": {"type": "text", "text": ""}})
+            yield sse("content_block_delta", {"type": "content_block_delta", "index": text_index, "delta": {"type": "text_delta", "text": event["delta"]}})
+        elif event.get("tool_calls"):
+            stop_reason = "tool_use"
+            if text_open:
+                yield sse("content_block_stop", {"type": "content_block_stop", "index": text_index})
+                text_open = False
+            for fragment in event.get("tool_calls") or []:
+                if not isinstance(fragment, dict):
+                    continue
+                openai_index = int(fragment.get("index") or 0)
+                fn = fragment.get("function") if isinstance(fragment.get("function"), dict) else {}
+                if openai_index not in tool_blocks:
+                    block_index = next_index
+                    next_index += 1
+                    tool_blocks[openai_index] = block_index
+                    yield sse("content_block_start", {"type": "content_block_start", "index": block_index, "content_block": {"type": "tool_use", "id": str(fragment.get("id") or ""), "name": str(fn.get("name") or ""), "input": {}}})
+                arguments = fn.get("arguments")
+                if arguments:
+                    yield sse("content_block_delta", {"type": "content_block_delta", "index": tool_blocks[openai_index], "delta": {"type": "input_json_delta", "partial_json": str(arguments)}})
         elif event.get("error"):
             yield sse("error", {"type": "error", "error": {"type": "api_error", "message": str(event["error"])}})
             errored = True
         elif event.get("done"):
             metrics = dict(event.get("metrics") or {})
-            yield sse("content_block_stop", {"type": "content_block_stop", "index": 0})
-            yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": int(metrics.get("tokens_out", 0) or 0)}})
+            if text_open:
+                yield sse("content_block_stop", {"type": "content_block_stop", "index": text_index})
+                text_open = False
+            for block_index in tool_blocks.values():
+                yield sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+            yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": int(metrics.get("tokens_out", 0) or 0)}})
             yield sse("message_stop", {"type": "message_stop"})
 
 def _reasoning_governor_should_cap(request: ChatRequest, optimizations: dict[str, Any]) -> bool: return bool(optimizations.get("reasoning_governor")) and not _protected_generation_intent(request)
