@@ -14,6 +14,7 @@ branch = true
 source = ["apps/api"]
 relative_files = true
 parallel = false
+concurrency = ["thread"]
 data_file = ".coverage"
 omit = [
   "apps/api/tests/*",
