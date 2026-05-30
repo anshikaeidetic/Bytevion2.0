@@ -114,6 +114,13 @@ export class ByteApi {
     return this.request('POST', `/api/v1/model-connections/${id}/fetch-models`, { body: {} })
   }
 
+  // Enable an imported provider model so the gateway can route to it. Imported models
+  // arrive disabled; without enabling at least one, the gateway returns
+  // BYTE_ALIAS_NOT_CONFIGURED. Setup/providers-add call this on the model the user picks.
+  modelEnable(id: number) {
+    return this.request('PATCH', `/api/v1/models/${id}`, { body: { enabled: true } })
+  }
+
   // --- optimizations ---
   optShow() {
     return this.request('GET', '/api/v1/optimizations')

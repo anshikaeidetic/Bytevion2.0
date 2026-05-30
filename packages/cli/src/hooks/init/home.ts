@@ -4,6 +4,7 @@ import { ByteApi } from '../../lib/api'
 import { DEFAULT_BASE_URL, getProfile, profileName } from '../../lib/config'
 import { getByteKey, getToken } from '../../lib/credentials'
 import { HomeData, loadHomeData, renderHome } from '../../lib/home'
+import { maskKey } from '../../lib/output'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -30,6 +31,31 @@ const hook: Hook<'init'> = async function (opts) {
     const loaded = await loadHomeData(api, byteKey, profile).catch(() => undefined)
     if (loaded) data = { ...data, ...loaded }
   }
+
+  // Full-screen Ink home dashboard + quick-actions menu, when the terminal supports it. Any
+  // failure inside the island returns {status:'fallback'} and we drop straight through to the
+  // existing clack dashboard below — nothing regresses.
+  const tui = require('../../lib/tui')
+  if (tui.useInk()) {
+    const res = await tui.renderHomeIsland({
+      signedIn,
+      data: { ...data, gateway: data.gateway ?? 'unknown', byteKeyMasked: maskKey(byteKey) },
+      plainColor: Boolean(process.env.NO_COLOR),
+      ascii: tui.computeAscii(),
+      version: this.config.version,
+    })
+    if (res.status === 'exit') {
+      await this.exit(0)
+      return
+    }
+    if (res.status === 'action') {
+      await this.config.runCommand(res.commandId, res.argv)
+      await this.exit(0)
+      return
+    }
+    // status === 'fallback' → continue to the clack dashboard.
+  }
+
   this.log(`\n${renderHome(data, signedIn)}\n`)
 
   const choice = await ui.select<string>({

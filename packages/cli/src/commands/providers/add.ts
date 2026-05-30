@@ -75,16 +75,22 @@ export default class ProvidersAdd extends BaseCommand {
           message: 'Model id to use in your tools',
           options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
         })
-        await ui.note(alias, 'Model id (use this everywhere)')
+        // Enable the chosen model so the gateway can serve it immediately.
+        const picked = models.find((m: any) => m.byte_alias === alias)
+        if (picked?.id) await api.modelEnable(picked.id).catch(() => undefined)
+        await ui.note(`${alias}\n\n${ui.theme.muted('Enabled and ready — use this id in your tools.')}`, 'Model id')
       }
       return res
     }
 
     const res: any = await api.providersAdd(body)
+    // Enable the first imported model so the gateway is usable right away.
+    const firstModel = (res.fetch_result?.models ?? res.models ?? [])[0]
+    if (firstModel?.id) await api.modelEnable(firstModel.id).catch(() => undefined)
     if (this.jsonEnabled()) return res
     const id = res.id ?? res.connection?.id
     const imported = res.fetch_result?.imported ?? res.imported ?? 0
-    this.log(`Provider connection added (id ${id}). Models imported: ${imported}.`)
+    this.log(`Provider connection added (id ${id}). Models imported: ${imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)
     return res
   }
 }

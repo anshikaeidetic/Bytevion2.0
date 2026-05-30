@@ -6,6 +6,7 @@ import { getByteKey, getToken, setByteKey } from '../lib/credentials'
 import { PRESET_CARDS } from '../lib/presets'
 import { PROVIDER_PRESETS, findPreset } from '../lib/providers'
 import { interactive } from '../lib/tty'
+import type { WizardPorts } from '../lib/tui'
 import * as ui from '../lib/ui'
 
 type ProviderResult = { alias?: string; status: 'connected' | 'saved' | 'skipped' | 'failed' }
@@ -39,6 +40,35 @@ export default class Setup extends BaseCommand {
 
     if (this.jsonEnabled() || !interactive()) {
       return this.runNonInteractive(flags, profile, base)
+    }
+
+    // Full-screen Ink wizard when the terminal supports it. Any failure inside the island
+    // returns {status:'fallback'} and we drop through to the clack flow below — no regression.
+    const tui = require('../lib/tui')
+    if (tui.useInk({ json: this.jsonEnabled() })) {
+      const ports = this.buildWizardPorts(flags, profile, base)
+      const res = await tui.renderWizardIsland({
+        plainColor: Boolean(process.env.NO_COLOR),
+        ascii: tui.computeAscii(),
+        version: this.config.version,
+        initial: { signedIn: Boolean(getToken(profile)), email: undefined, byteKey: getByteKey(profile) },
+        ports,
+        providerPresets: PROVIDER_PRESETS,
+        presetCards: PRESET_CARDS,
+      })
+      if (res.status === 'cancelled') return this.exit(130)
+      if (res.status === 'done') {
+        if (res.summary.connect) {
+          await this.config.runCommand('integrate', [
+            res.summary.connect,
+            '--write',
+            '--yes',
+            ...(res.summary.model ? ['--model', res.summary.model] : []),
+          ])
+        }
+        return res.summary
+      }
+      // status === 'fallback' → continue to the clack flow.
     }
 
     await ui.intro(ui.banner())
@@ -133,6 +163,63 @@ export default class Setup extends BaseCommand {
     return { status: 'setup_complete', profile, model: provider.alias, provider: provider.status, preset }
   }
 
+  // Adapts the existing auth + API surface into the WizardPorts the Ink island calls. Every port
+  // wraps a call the clack flow already uses, so both paths hit identical backend behavior.
+  private buildWizardPorts(flags: any, profile: string, base: string): WizardPorts {
+    const api = this.api(flags)
+    return {
+      signIn: async () => {
+        const r = await deviceLogin({ baseUrl: base, profile })
+        return { email: r.email }
+      },
+      listProviders: async () => {
+        const existing: any = await api.providersList().catch(() => ({ connections: [] }))
+        return existing.connections ?? (Array.isArray(existing) ? existing : [])
+      },
+      connectProvider: async (a) => {
+        const res: any = await api.providersAdd({
+          api_key: a.apiKey,
+          gateway_mode: flags.mode || a.mode,
+          base_url: a.baseUrl,
+          auto_fetch: true,
+        })
+        const fetchResult = res.fetch_result ?? {}
+        const models: any[] = res.models ?? fetchResult.models ?? []
+        const connId = res.id ?? res.connection?.id
+        const failed = fetchResult.status === 'error' || Boolean(res.fetch_error) || Boolean(fetchResult.last_error)
+        const status: 'connected' | 'saved' | 'failed' = failed && !models.length ? 'saved' : 'connected'
+        return {
+          status,
+          models,
+          connId,
+          error: failed ? String(fetchResult.last_error || res.fetch_error || 'Provider models could not be loaded.') : undefined,
+        }
+      },
+      rotateAndTest: async (connId, apiKey) => {
+        try {
+          await api.providersRotate(connId, apiKey)
+          const test: any = await api.providersTest(connId)
+          const models: any[] = test.models ?? []
+          return { models, error: models.length ? undefined : 'No models returned.' }
+        } catch (err: any) {
+          return { models: [], error: err?.message ?? String(err) }
+        }
+      },
+      enableModel: async (id) => {
+        await api.modelEnable(id).catch(() => undefined)
+      },
+      createByteKey: async (name, preset) => {
+        const res: any = await api.keysCreate({ name: name || 'cli', preset })
+        const key = String(res.key)
+        setByteKey(profile, key)
+        return { key }
+      },
+      applyPreset: async (preset) => {
+        await api.optPatch({ default_mode: preset }).catch(() => undefined)
+      },
+    }
+  }
+
   private async connectProvider(api: any, flags: any): Promise<ProviderResult> {
     const providerId = await ui.select<string>({
       message: 'Which provider?',
@@ -202,6 +289,10 @@ export default class Setup extends BaseCommand {
         message: 'Default model',
         options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
       })
+      // Enable the chosen model so the gateway can route to it right away. Imported models
+      // start disabled — without this the first `byte run` would hit BYTE_ALIAS_NOT_CONFIGURED.
+      const picked = models.find((m: any) => m.byte_alias === alias)
+      if (picked?.id) await api.modelEnable(picked.id).catch(() => undefined)
       return { alias, status: 'connected' }
     }
     return { status: 'saved' }
@@ -225,7 +316,10 @@ export default class Setup extends BaseCommand {
       const res: any = await api.providersAdd({ api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true })
       const fetchResult = res.fetch_result ?? {}
       imported = fetchResult.imported ?? res.imported ?? 0
-      chosenAlias = res.models?.[0]?.byte_alias
+      const firstModel = res.models?.[0]
+      chosenAlias = firstModel?.byte_alias
+      // Enable the first model so the gateway works immediately (imported models start disabled).
+      if (firstModel?.id) await api.modelEnable(firstModel.id).catch(() => undefined)
       if (fetchResult.status === 'error' || res.fetch_error) {
         providerStatus = 'saved'
         providerError = String(fetchResult.last_error || res.fetch_error)

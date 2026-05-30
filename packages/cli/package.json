@@ -23,11 +23,18 @@
     "@clack/prompts": "^1.5.0",
     "@oclif/core": "^4.0.0",
     "cli-table3": "^0.6.5",
-    "picocolors": "^1.1.1"
+    "ink": "^7.0.5",
+    "ink-spinner": "^5.0.0",
+    "ink-text-input": "^6.0.0",
+    "picocolors": "^1.1.1",
+    "react": "^19.2.6"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/react": "^19.2.15",
+    "ink-testing-library": "^4.0.0",
     "oclif": "^4.14.0",
+    "tsx": "^4.22.3",
     "typescript": "^5.5.0"
   },
   "oclif": {
@@ -66,7 +73,10 @@
     }
   },
   "scripts": {
-    "build": "tsc -b && oclif manifest",
+    "build": "tsc -b && node scripts/tui-pkg.js && oclif manifest",
+    "test": "npm run build && npm run test:unit && npm run test:tui",
+    "test:unit": "tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
+    "test:tui": "node --test \"src/**/*.test.mts\"",
     "clean": "tsc -b --clean",
     "prepublishOnly": "node -e \"const fs=require('fs');for(const f of (fs.existsSync('dist')?fs.readdirSync('dist'):[])){if(f.endsWith('.tar.gz')||f.endsWith('.tar.xz')||f.startsWith('SHA256SUMS'))fs.rmSync('dist/'+f,{force:true})}\"",
     "prepack": "npm run build",

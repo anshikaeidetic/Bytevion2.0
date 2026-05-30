@@ -12,7 +12,7 @@ export default class Run extends BaseCommand {
   }
 
   static flags = {
-    model: Flags.string({ description: 'Model or Byte alias', default: 'byte-default' }),
+    model: Flags.string({ description: 'Model or Byte alias (default: auto — routes to your enabled model)', default: 'auto' }),
     'max-tokens': Flags.integer({ description: 'Maximum output tokens' }),
   }
 

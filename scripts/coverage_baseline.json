@@ -42,7 +42,7 @@
     "apps/api/byte_api/savings_runtime.py": 91.75,
     "apps/api/byte_api/schemas.py": 95.8,
     "apps/api/byte_api/security.py": 100.0,
-    "apps/api/byte_api/services.py": 75.99,
+    "apps/api/byte_api/services.py": 76.08,
     "apps/api/byte_api/session_replay.py": 100.0,
     "apps/api/byte_api/single_model_governor.py": 88.04,
     "apps/api/byte_attachments/__init__.py": 100.0,
@@ -135,7 +135,7 @@
     "apps/api/byte_work_graph/engine.py": 81.68
   },
   "generated_by": "scripts/coverage_audit.py",
-  "overall_pct": 85.5,
+  "overall_pct": 85.53,
   "thresholds": {
     "new_file_floor_pct": 70.0,
     "overall_tolerance_pp": 0.5,

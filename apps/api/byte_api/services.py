@@ -2866,6 +2866,17 @@ async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteA
         return min(priced, key=lambda item: (item[0], item[1]))[2]
     return await first_enabled_alias(session, org_id)
 
+# Generic "use my Byte model" sentinels. Any client that sends one of these (or omits the
+# model) is routed to the org's enabled model via the auto-router instead of getting
+# BYTE_ALIAS_NOT_CONFIGURED — so every client type just works once a provider is connected.
+_BYTE_DEFAULT_MODEL_SENTINELS = frozenset({"", "byte", "byte-default", "byte-auto", "byte-router-auto", "default"})
+
+
+def _normalize_default_model(model: str | None) -> str:
+    name = str(model or "").strip()
+    return "auto" if name.lower() in _BYTE_DEFAULT_MODEL_SENTINELS else name
+
+
 async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> list[dict[str, Any]]:
     result = await session.execute(
         select(ByteAlias)
@@ -6581,7 +6592,7 @@ async def _apply_inline_vision(request: ChatRequest) -> ChatRequest:
 
 async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surface: str, org_id: int | None = None) -> tuple[Any, str, ByteAlias, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     decision = None
-    requested_model = request.model
+    requested_model = _normalize_default_model(request.model)
     selected_model = requested_model
     selected_org_id = int(org_id or (await ensure_org(session)).id)
     from .attachments import expand_request_attachments

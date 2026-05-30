@@ -43,6 +43,20 @@ def test_maximum_preset_enables_layers_latency_disables() -> None:
             assert mx_settings.get(layer) is True, layer
 
 
+def test_default_model_sentinels_route_to_auto() -> None:
+    # Any client that sends a generic Byte "use my model" sentinel (or omits the model)
+    # must route to the org's enabled model via the auto-router, not 503 with
+    # BYTE_ALIAS_NOT_CONFIGURED. Concrete model names pass through untouched.
+    from byte_api.services import _normalize_default_model
+
+    for sentinel in ("", "byte", "byte-default", "byte-auto", "byte-router-auto", "default", "BYTE-DEFAULT", "  byte-default  "):
+        assert _normalize_default_model(sentinel) == "auto", sentinel
+    assert _normalize_default_model("auto") == "auto"
+    assert _normalize_default_model("gpt-4o") == "gpt-4o"
+    assert _normalize_default_model("byte-3-deepseek-v4-pro") == "byte-3-deepseek-v4-pro"
+    assert _normalize_default_model(None) == "auto"
+
+
 def test_provider_add_with_unreachable_url_does_not_500() -> None:
     # A correct key + auto-fetch that fails must never surface a raw 500: the
     # connection is saved and the model import is reported as a best-effort warning.
