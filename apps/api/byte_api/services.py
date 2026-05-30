@@ -6686,7 +6686,22 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["routing_status"] = "inactive"
             optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
     decision, selected_model = await maybe_apply_alias_savings_route(session=session, org_id=selected_org_id, requested_model=requested_model, selected_model=selected_model, decision=decision, prompt=request_prompt(request), surface=surface, optimizations=optimizations, stream=bool(request.stream), resolve_alias_fn=resolve_alias, lowest_cost_enabled_alias_fn=lowest_cost_enabled_alias, billing_quote_for_alias_fn=billing_quote_for_alias, record_router_decision_fn=record_router_decision, policy_fn=_byte_step_policy)
-    alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
+    try:
+        alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
+    except LookupError as exc:
+        # Seamless fallback: a harness may request a model name that is not an enabled alias
+        # on this org (a disabled import, a renamed alias, or stale wiring). Route to the org's
+        # enabled model instead of failing -- the same "just works" contract the generic
+        # sentinels already get. A truly empty org still surfaces BYTE_ALIAS_NOT_CONFIGURED
+        # from lowest_cost_enabled_alias, which tells the user to enable a model.
+        if str(exc) != "BYTE_ALIAS_NOT_FOUND":
+            raise
+        fallback_alias = await lowest_cost_enabled_alias(session, selected_org_id)
+        optimizations["requested_alias_fallback"] = {"requested": selected_model, "routed_to": fallback_alias.alias}
+        if not optimizations.get("routing_reason"):
+            optimizations["routing_reason"] = "BYTE_REQUESTED_ALIAS_FALLBACK"
+        selected_model = fallback_alias.alias
+        alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)

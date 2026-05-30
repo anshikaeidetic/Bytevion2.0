@@ -511,6 +511,22 @@ def test_compatible_models_lists_org_aliases() -> None:
         assert empty.json()["data"][0]["id"] == "byte-router-auto"
 
 
+def test_compatible_chat_unknown_model_falls_back_to_enabled() -> None:
+    # A harness wired to a model name that is not an enabled alias on this org must route to
+    # the org's enabled model (seamless fallback), not fail with BYTE_ALIAS_NOT_FOUND.
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        key = _client_key(client, headers)
+        _configured_alias(client, headers)
+        completion = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "harness-default-not-on-this-org", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert completion.status_code == 200, completion.text
+        assert completion.json()["object"] == "chat.completion"
+
+
 def test_compatible_chat_completion_and_request_listing() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
