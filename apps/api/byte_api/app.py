@@ -1232,7 +1232,7 @@ def create_app() -> FastAPI:
         return await metrics_summary(session, org_id=getattr(current, "org_id", None))
 
     register_product_routes(app)
-    register_attachment_routes(app)
+    register_attachment_routes(app, require_api_key)
     register_media_routes(app)
     return app
 

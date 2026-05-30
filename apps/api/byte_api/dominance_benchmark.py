@@ -186,7 +186,7 @@ def _direct_overrides(cache_mode: str) -> OptimizationOverrides:
 
 
 def _optimized_overrides(same_model: bool, preset_name: str, cache_mode: str) -> OptimizationOverrides:
-    aggressive = preset_name == "max_savings"
+    aggressive = preset_name in {"max_savings", "maximum"}
     routed = not same_model
     return OptimizationOverrides(
         routing=routed, compression=True, context_reuse=True, provider_cache_signals=True, native_outcomes=True, provider_fallback=routed,
@@ -212,7 +212,7 @@ async def _requested_alias(session: AsyncSession, org_id: int, payload: Any) -> 
 
 def _mode(payload: Any, default_mode: str) -> str:
     selected = getattr(payload, "preset", None) or getattr(payload, "mode", None) or default_mode
-    return selected if selected in {"balanced", "max_savings", "lowest_latency", "reliability_first", "manual"} else "balanced"
+    return selected if selected in {"balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"} else "balanced"
 
 
 def _cache_mode(payload: Any, settings: Any) -> str:

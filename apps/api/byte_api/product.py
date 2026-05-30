@@ -3294,6 +3294,13 @@ def register_product_routes(app: FastAPI) -> None:
         except ValueError as exc:
             fetch_error = str(exc)
             result = {"imported": 0, "updated": 0, "verified": 0, "pending": 0}
+        except Exception:
+            # Auto-fetch is best-effort: the connection is already saved, so a model
+            # import failure must never 500 the request. Roll back the failed import
+            # and warn; the user can retry with `byte providers test <id>`.
+            await session.rollback()
+            fetch_error = "BYTE_MODEL_FETCH_FAILED"
+            result = {"imported": 0, "updated": 0, "verified": 0, "pending": 0}
         connections = await list_model_connections(session, current.org_id)
         connection = next(row for row in connections if row.id == item.id)
         models = await list_provider_models(session, current.org_id)
@@ -3321,6 +3328,9 @@ def register_product_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail="BYTE_MODEL_CONNECTION_NOT_FOUND")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            await session.rollback()
+            raise HTTPException(status_code=502, detail="BYTE_MODEL_FETCH_FAILED") from exc
         connections = await list_model_connections(session, current.org_id)
         connection = next(item for item in connections if item.id == connection_id)
         models = await list_provider_models(session, current.org_id)

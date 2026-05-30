@@ -22,8 +22,19 @@ export const theme = {
   bold: (s: string) => pc.bold(s),
 }
 
+// The Byte signature: a `›b_` prompt glyph and a cyan→blue gradient wordmark. picocolors
+// has no true gradient, so the letters step across a cyan→blue ramp; degrades to plain
+// text under NO_COLOR/BYTE_PLAIN. Kept in sync with the home dashboard wordmark.
 export function banner(): string {
-  return `${pc.dim('>')}${pc.bold(pc.cyan('b'))}${pc.dim('_')}  ${pc.bold('Byte')}`
+  const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
+  const mark = `${pc.dim('›')}${pc.bold(pc.cyanBright('b'))}${pc.dim('_')}`
+  if (plain) return `${mark} BYTE`
+  const ramp = [pc.cyanBright, pc.cyan, pc.blue, pc.blueBright]
+  const name = 'BYTE'
+    .split('')
+    .map((ch, i) => pc.bold(ramp[i % ramp.length](ch)))
+    .join('')
+  return `${mark}  ${name}`
 }
 
 function guard<T>(value: T | symbol, c: Clack): T {

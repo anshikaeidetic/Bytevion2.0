@@ -41,7 +41,7 @@ from .auth import CurrentUser, require_user
 from .config import get_settings
 from .crypto import decrypt_text, encrypt_text
 from .db import SessionLocal, get_session
-from .models import ByteAttachment, ByteVoiceRouteDecision, Organization
+from .models import ByteAttachment, ByteClientKey, ByteVoiceRouteDecision, Organization
 from .schemas import AttachmentOut, ByteMessage, ChatRequest
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
@@ -570,8 +570,11 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
     if prefix_hashes:
         extra_metadata["byte_dense_prefix_hash"] = content_sha256("".join(prefix_hashes).encode("utf-8"))
     images = _vision_images(documents, question=question, full=False)
-    if images:
-        extra_metadata["byte_vision_images"] = images
+    # Merge with any inline images already staged on the request (a /v1 request can
+    # carry both an attached doc and a pasted image) so neither source is dropped.
+    existing_vision = list((request.metadata or {}).get("byte_vision_images") or [])
+    if images or existing_vision:
+        extra_metadata["byte_vision_images"] = [*existing_vision, *images]
     av_ids = list(getattr(request, "attachment_ids", None) or [])
     if av_ids:
         av_metrics = await _voice_route_metrics(session, av_ids)
@@ -598,7 +601,7 @@ async def expand_request_attachments_full(session: AsyncSession, request: ChatRe
     return _inject_context(request, "\n\n".join(blocks), extra_metadata)
 
 
-def register_attachment_routes(app: FastAPI) -> None:
+def register_attachment_routes(app: FastAPI, require_api_key: Any) -> None:
     @app.post("/api/v1/attachments", response_model=AttachmentOut)
     async def upload_attachment(
         file: UploadFile,
@@ -654,6 +657,72 @@ def register_attachment_routes(app: FastAPI) -> None:
     ) -> dict[str, str]:
         record = await session.get(ByteAttachment, attachment_id)
         if record is None or record.org_id != current.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+        await session.delete(record)
+        await session.commit()
+        return {"status": "deleted", "id": attachment_id}
+
+    # ----- Client-key (/v1) attachment API -------------------------------------
+    # Lets a Byte API key — i.e. a coding harness, SDK, or conversational client —
+    # upload a doc/image/code file and then reference it via `attachment_ids` on a
+    # /v1 chat request, getting the full attachment stack (densify, dense-prefix,
+    # RAG budget, context distill, dependency context) per API. Org is the key's org,
+    # so uploads dedupe and reuse across the dashboard and every client in the org.
+    @app.post("/v1/attachments", response_model=AttachmentOut)
+    async def upload_attachment_api(
+        file: UploadFile,
+        api_key: ByteClientKey = Depends(require_api_key),
+        session: AsyncSession = Depends(get_session),
+    ) -> AttachmentOut:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="BYTE_ATTACHMENT_EMPTY")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise HTTPException(status_code=413, detail="BYTE_ATTACHMENT_TOO_LARGE")
+        record = await _store_attachment(
+            session,
+            org_id=api_key.org_id,
+            user_id="",
+            filename=file.filename or "file",
+            mime_type=file.content_type or "",
+            data=data,
+        )
+        return _attachment_out(record)
+
+    @app.get("/v1/attachments")
+    async def list_attachments_api(
+        api_key: ByteClientKey = Depends(require_api_key),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, list[AttachmentOut]]:
+        rows = (
+            await session.execute(
+                select(ByteAttachment)
+                .where(ByteAttachment.org_id == api_key.org_id)
+                .order_by(ByteAttachment.created_at.desc())
+                .limit(100)
+            )
+        ).scalars().all()
+        return {"attachments": [_attachment_out(row) for row in rows]}
+
+    @app.get("/v1/attachments/{attachment_id}", response_model=AttachmentOut)
+    async def get_attachment_api(
+        attachment_id: str,
+        api_key: ByteClientKey = Depends(require_api_key),
+        session: AsyncSession = Depends(get_session),
+    ) -> AttachmentOut:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None or record.org_id != api_key.org_id:
+            raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+        return _attachment_out(record)
+
+    @app.delete("/v1/attachments/{attachment_id}")
+    async def delete_attachment_api(
+        attachment_id: str,
+        api_key: ByteClientKey = Depends(require_api_key),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, str]:
+        record = await session.get(ByteAttachment, attachment_id)
+        if record is None or record.org_id != api_key.org_id:
             raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
         await session.delete(record)
         await session.commit()

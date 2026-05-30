@@ -3,9 +3,12 @@ import { Flags } from '@oclif/core'
 import { BaseCommand } from '../base'
 import { deviceLogin } from '../lib/auth'
 import { getByteKey, getToken, setByteKey } from '../lib/credentials'
+import { PRESET_CARDS } from '../lib/presets'
 import { PROVIDER_PRESETS, findPreset } from '../lib/providers'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
+
+type ProviderResult = { alias?: string; status: 'connected' | 'saved' | 'skipped' | 'failed' }
 
 export default class Setup extends BaseCommand {
   static description = 'Guided setup: sign in, connect a provider, create a Byte key, and wire a tool.'
@@ -20,9 +23,9 @@ export default class Setup extends BaseCommand {
     'provider-base-url': Flags.string({ description: 'Custom provider base URL (for --provider custom)' }),
     mode: Flags.string({ description: 'Gateway mode override (byte_compatible/byte_messages/byte_generative)' }),
     preset: Flags.string({
-      description: 'Optimization preset',
-      options: ['balanced', 'max_savings', 'lowest_latency', 'reliability_first'],
-      default: 'balanced',
+      description: 'Optimization mode',
+      options: ['maximum', 'balanced', 'max_savings', 'lowest_latency', 'reliability_first'],
+      default: 'maximum',
     }),
     'key-name': Flags.string({ description: 'Name for the Byte key', default: 'cli' }),
     'skip-provider': Flags.boolean({ description: 'Skip connecting a provider' }),
@@ -56,40 +59,49 @@ export default class Setup extends BaseCommand {
     }
 
     // 2) Connect a provider
-    let chosenAlias: string | undefined
+    let provider: ProviderResult = { status: 'skipped' }
     if (!flags['skip-provider']) {
       const existing: any = await api.providersList().catch(() => ({ connections: [] }))
       const conns: any[] = existing.connections ?? (Array.isArray(existing) ? existing : [])
       let addNew = true
       if (conns.length) {
-        addNew = (await ui.select<string>({
-          message: 'Provider',
-          options: [
-            { value: 'existing', label: `Use existing connection (${conns.length})` },
-            { value: 'new', label: 'Connect a new provider' },
-          ],
-        })) === 'new'
+        addNew =
+          (await ui.select<string>({
+            message: 'Provider',
+            options: [
+              { value: 'existing', label: `Use existing connection (${conns.length})` },
+              { value: 'new', label: 'Connect a new provider' },
+            ],
+          })) === 'new'
+        if (!addNew) provider = { status: 'connected' }
       }
       if (addNew) {
-        chosenAlias = await this.connectProvider(api, flags)
+        provider = await this.connectProvider(api, flags)
       }
     }
 
-    // 3) Create a Byte key
+    // 3) Choose the optimization mode
+    const preset = await ui.select<string>({
+      message: 'Optimization mode',
+      options: PRESET_CARDS.map((c) => ({ value: c.value, label: c.label, hint: c.hint })),
+      initialValue: PRESET_CARDS.some((c) => c.value === flags.preset) ? flags.preset : 'maximum',
+    })
+
+    // 4) Create a Byte key
     let byteKey = getByteKey(profile)
     if (!byteKey) {
       const name = await ui.text({ message: 'Name this Byte key', defaultValue: flags['key-name'] || 'cli' })
-      const res: any = await api.keysCreate({ name: name || 'cli', preset: flags.preset })
-      const created = String(res.key)
-      setByteKey(profile, created)
-      await ui.revealSecret('Your Byte API key', created)
+      const res: any = await api.keysCreate({ name: name || 'cli', preset })
+      byteKey = String(res.key)
+      setByteKey(profile, byteKey)
+      await ui.revealSecret('Your Byte API key', byteKey)
     }
 
-    // 4) Optimization preset
-    await api.optPatch({ default_mode: flags.preset }).catch(() => undefined)
-    await ui.log.success(`Optimizations: ${flags.preset} preset applied`)
+    // 5) Apply the optimization mode to the org
+    await api.optPatch({ default_mode: preset }).catch(() => undefined)
+    await ui.log.success(`Optimizations: ${preset} mode applied — every layer this mode enables now runs on each request.`)
 
-    // 5) Connect a tool
+    // 6) Connect a tool
     const connect = await ui.select<string>({
       message: 'Connect a coding tool now?',
       options: [
@@ -103,15 +115,25 @@ export default class Setup extends BaseCommand {
       ],
     })
     if (connect !== 'skip') {
-      const argv = [connect, '--write', '--yes', ...(chosenAlias ? ['--model', chosenAlias] : [])]
+      const argv = [connect, '--write', '--yes', ...(provider.alias ? ['--model', provider.alias] : [])]
       await this.config.runCommand('integrate', argv)
     }
 
-    await ui.outro(`${ui.theme.ok('Setup complete.')}  Next: ${ui.theme.accent('byte run "hello from byte"')} · ${ui.theme.accent('byte usage')}`)
-    return { status: 'setup_complete', profile, model: chosenAlias }
+    // Accurate close-out — never claim a provider is wired when it is not.
+    const tips: string[] = [`${ui.theme.accent('byte run "hello from byte"')}`, `${ui.theme.accent('byte usage')}`]
+    if (provider.status === 'saved') {
+      await ui.note(
+        `Your provider is saved but no model loaded yet. Fix the key/URL, then run ${ui.theme.accent('byte providers test')}.`,
+        'One thing left',
+      )
+    } else if (provider.status === 'skipped' && !flags['skip-provider']) {
+      tips.unshift(`${ui.theme.accent('byte providers add')}`)
+    }
+    await ui.outro(`${ui.theme.ok('Setup complete.')}  Next: ${tips.join(' · ')}`)
+    return { status: 'setup_complete', profile, model: provider.alias, provider: provider.status, preset }
   }
 
-  private async connectProvider(api: any, flags: any): Promise<string | undefined> {
+  private async connectProvider(api: any, flags: any): Promise<ProviderResult> {
     const providerId = await ui.select<string>({
       message: 'Which provider?',
       options: PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label, hint: p.advanced ? 'advanced' : undefined })),
@@ -130,27 +152,67 @@ export default class Setup extends BaseCommand {
 
     const spin = await ui.spinner()
     spin.start(`Connecting ${preset.label}…`)
+    let res: any
     try {
-      const res: any = await api.providersAdd({ api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true })
-      const models: any[] = res.fetch_result?.models ?? res.models ?? []
-      spin.stop(`Connected ${preset.label} — ${models.length} model(s) imported.`)
-      if (models.length) {
-        return ui.select<string>({
-          message: 'Default model',
-          options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
-        })
-      }
+      res = await api.providersAdd({ api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true })
     } catch (err: any) {
-      spin.stop('Provider connection failed.')
+      spin.stop('Could not save the provider connection.')
       await ui.log.error(err?.message ?? String(err))
+      return { status: 'failed' }
     }
-    return undefined
+    const connId = res.id ?? res.connection?.id
+    let fetchResult: any = res.fetch_result ?? {}
+    let models: any[] = res.models ?? fetchResult.models ?? []
+
+    // Retry / keep / skip loop — a failed model import never silently passes as success.
+    for (;;) {
+      const failed = fetchResult.status === 'error' || Boolean(res.fetch_error) || Boolean(fetchResult.last_error)
+      if (!failed || models.length) {
+        spin.stop(`Connected ${preset.label} — ${models.length} model(s) imported.`)
+        break
+      }
+      spin.stop(`Saved ${preset.label}, but its models could not be loaded.`)
+      await ui.log.warn(String(fetchResult.last_error || res.fetch_error || 'The provider URL or key looks unreachable right now.'))
+      const choice = await ui.select<string>({
+        message: 'What would you like to do?',
+        options: [
+          { value: 'retry', label: 'Re-enter the key and retry' },
+          { value: 'keep', label: 'Keep it — I will pick a model later' },
+          { value: 'skip', label: 'Skip the provider for now' },
+        ],
+      })
+      if (choice !== 'retry' || !connId) return { status: choice === 'skip' ? 'skipped' : 'saved' }
+      const retryKey = await ui.password({ message: `${preset.label} API key`, validate: (v) => (v.trim() ? undefined : 'Required') })
+      spin.start('Retrying…')
+      try {
+        await api.providersRotate(connId, retryKey)
+        const test: any = await api.providersTest(connId)
+        models = test.models ?? []
+        fetchResult = { status: models.length ? 'ok' : 'error', last_error: models.length ? null : 'No models returned.' }
+        res = { ...res, fetch_error: undefined }
+      } catch (err: any) {
+        models = []
+        fetchResult = { status: 'error', last_error: err?.message ?? String(err) }
+        res = { ...res, fetch_error: undefined }
+      }
+    }
+
+    if (models.length) {
+      const alias = await ui.select<string>({
+        message: 'Default model',
+        options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
+      })
+      return { alias, status: 'connected' }
+    }
+    return { status: 'saved' }
   }
 
   private async runNonInteractive(flags: any, profile: string, base: string): Promise<unknown> {
     this.requireToken(flags)
     const api = this.api(flags)
     let imported = 0
+    let providerStatus: ProviderResult['status'] = flags['skip-provider'] ? 'skipped' : 'skipped'
+    let providerError: string | undefined
     let chosenAlias: string | undefined
     const key = flags['provider-key']
     if (key && !flags['skip-provider']) {
@@ -161,19 +223,35 @@ export default class Setup extends BaseCommand {
         return this.error('Provide --provider <preset> or --provider-base-url for the upstream provider.', { exit: 2 })
       }
       const res: any = await api.providersAdd({ api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true })
-      imported = res.fetch_result?.imported ?? res.imported ?? 0
-      chosenAlias = res.fetch_result?.models?.[0]?.byte_alias
+      const fetchResult = res.fetch_result ?? {}
+      imported = fetchResult.imported ?? res.imported ?? 0
+      chosenAlias = res.models?.[0]?.byte_alias
+      if (fetchResult.status === 'error' || res.fetch_error) {
+        providerStatus = 'saved'
+        providerError = String(fetchResult.last_error || res.fetch_error)
+      } else {
+        providerStatus = 'connected'
+      }
     }
     await api.optPatch({ default_mode: flags.preset }).catch(() => undefined)
     const keyRes: any = await api.keysCreate({ name: flags['key-name'] || 'cli', preset: flags.preset })
     setByteKey(profile, keyRes.key)
     if (flags.connect) {
-      await this.config.runCommand('integrate', [flags.connect, '--write', '--yes', ...(chosenAlias ? ['--model', chosenAlias] : [])])
+      const argv = [flags.connect, '--write', '--yes', ...(chosenAlias ? ['--model', chosenAlias] : [])]
+      await this.config.runCommand('integrate', argv)
     }
     if (!this.jsonEnabled()) {
       this.log(`Byte key: ${keyRes.key}`)
       this.log(`Provider models imported: ${imported}`)
+      if (providerStatus === 'saved') this.log(`Provider saved but models not loaded: ${providerError ?? 'unreachable'}. Run \`byte providers test\`.`)
     }
-    return { byte_key: keyRes.key, provider_models_imported: imported, preset: flags.preset, model: chosenAlias }
+    return {
+      byte_key: keyRes.key,
+      provider_models_imported: imported,
+      provider: providerStatus,
+      provider_error: providerError,
+      preset: flags.preset,
+      model: chosenAlias,
+    }
   }
 }

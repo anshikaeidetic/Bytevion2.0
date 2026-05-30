@@ -4,6 +4,7 @@ import { ByteApi } from './lib/api'
 import { DEFAULT_BASE_URL, getProfile, profileName } from './lib/config'
 import { getByteKey, getToken } from './lib/credentials'
 import { ByteError } from './lib/errors'
+import { friendlyError, renderErrorPanel } from './lib/friendly'
 
 export abstract class BaseCommand extends Command {
   static enableJsonFlag = true
@@ -48,7 +49,13 @@ export abstract class BaseCommand extends Command {
 
   protected async catch(err: Error & { exitCode?: number }): Promise<unknown> {
     if (err instanceof ByteError) {
-      return this.error(err.message, { code: err.code, exit: err.exit })
+      // --json callers want the machine-readable oclif error; humans get a panel that
+      // says what broke, why, and the exact next command — then we exit with the code.
+      if (this.jsonEnabled()) {
+        return this.error(err.message, { code: err.code, exit: err.exit })
+      }
+      this.logToStderr(renderErrorPanel(friendlyError(err)))
+      return this.exit(err.exit)
     }
     return super.catch(err)
   }

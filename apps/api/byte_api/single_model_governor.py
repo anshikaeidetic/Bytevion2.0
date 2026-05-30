@@ -224,7 +224,7 @@ def govern_reasoning_payload(
     if capability.get("supports_reasoning_effort"):
         effort_map = {1: "minimal", 2: "minimal", 3: "low", 4: "low", 5: "low",
                       6: "medium", 7: "medium", 8: "medium", 9: "high", 10: "high"}
-        if preset in {"max_savings", "lowest_latency"}:
+        if preset in {"max_savings", "lowest_latency", "maximum"}:
             effort_map.update({3: "minimal", 4: "minimal", 5: "low", 6: "low", 7: "medium"})
         effort = effort_map.get(level, "medium")
         next_payload["reasoning_effort"] = effort
@@ -234,7 +234,7 @@ def govern_reasoning_payload(
             1: 0, 2: 128, 3: 256, 4: 512, 5: 1024,
             6: 2048, 7: 4096, 8: 8192, 9: -1, 10: -1,
         }
-        if preset in {"max_savings", "lowest_latency"}:
+        if preset in {"max_savings", "lowest_latency", "maximum"}:
             budget_map.update({2: 0, 3: 128, 4: 256, 5: 512, 6: 1024, 7: 2048, 8: 4096})
         budget_tokens = budget_map.get(level, 1024)
         next_payload["thinking_budget"] = budget_tokens
@@ -283,7 +283,7 @@ def govern_output_payload(
     next_payload = dict(payload)
     current = next_payload.get("max_tokens")
     if current is None:
-        if preset in {"balanced", "max_savings", "lowest_latency"}:
+        if preset in {"balanced", "max_savings", "lowest_latency", "maximum"}:
             next_payload["max_tokens"] = cap
             return next_payload, {"status": "bounded", "cap": cap, "tokens_saved": 0}
         return payload, {"status": "skipped", "tokens_saved": 0}
@@ -536,7 +536,7 @@ def _byte_local_splitter(
     lines = text.splitlines()
     if len(lines) < 80:
         return text, {"status": "skipped", "tokens_saved": 0}
-    max_lines = 80 if preset in {"max_savings", "lowest_latency"} else 140 if preset == "balanced" else 220
+    max_lines = 80 if preset in {"max_savings", "lowest_latency", "maximum"} else 140 if preset == "balanced" else 220
     keep: set[int] = set()
     structural_re = re.compile(
         r"^\s*(?:from\s+\S+\s+import|import\s+\S+|class\s+\w+|def\s+\w+|async\s+def\s+\w+|"
@@ -608,7 +608,7 @@ def _adaptive_many_shot_select(text: str, *, query_text: str, preset: str) -> tu
         terms = set(semantic_terms(block, limit=96))
         score = len(terms & query_terms)
         segments.append((score, index, block))
-    cap = 3 if preset == "max_savings" else 4 if preset == "lowest_latency" else 6
+    cap = 3 if preset in {"max_savings", "maximum"} else 4 if preset == "lowest_latency" else 6
     selected_indexes = sorted(index for _score, index, _block in sorted(segments, key=lambda item: (-item[0], item[1]))[:cap])
     if len(selected_indexes) >= len(segments):
         return text, {"status": "within_budget", "tokens_saved": 0, "shots_before": len(segments), "shots_after": len(segments)}
@@ -636,7 +636,7 @@ def _byte_prompt_distill(
 ) -> tuple[str, dict[str, Any]]:
     before = approx_tokens(text)
     metrics = {"status": "skipped", "tokens_saved": 0, "dictionary_status": "skipped", "dictionary_tokens_saved": 0}
-    floor = 560 if preset == "max_savings" else 720 if preset == "lowest_latency" else 1100
+    floor = 560 if preset in {"max_savings", "maximum"} else 720 if preset == "lowest_latency" else 1100
     if preset == "reliability_first" or before < floor or _protected_generation(text, intent_class):
         return text, metrics
     encoded, dictionary = _byte_dictionary_distill(text)
@@ -696,7 +696,7 @@ def _byte_salience_distill(text: str, *, query_text: str, preset: str) -> tuple[
     if len(units) < 14:
         return text, {"status": "skipped", "tokens_saved": 0}
     before = approx_tokens(text)
-    budget_ratio = 0.42 if preset == "max_savings" else 0.5 if preset == "lowest_latency" else 0.62
+    budget_ratio = 0.42 if preset in {"max_savings", "maximum"} else 0.5 if preset == "lowest_latency" else 0.62
     budget = max(320, int(before * budget_ratio))
     query_terms = set(semantic_terms(query_text, limit=96))
     selected = _select_distill_units(units, query_terms, budget)
@@ -838,7 +838,10 @@ def _difficulty_score_from_prompt(prompt: str, intent_class: str) -> float:
 
 
 def conciseness_system_prompt(messages: list[dict[str, Any]], intent_class: str, preset: str) -> str | None:
-    if intent_class in {"full_generation", "creative"} or preset not in {"max_savings", "balanced", "lowest_latency"}:
+    # Conciseness instructions never help when the output is already schema-bounded
+    # (structured/JSON) — they only add prompt cost. Skipping keeps the no-opportunity
+    # dominance guarantee (Byte never makes a request more expensive than going direct).
+    if intent_class in {"full_generation", "creative", "structured_output"} or preset not in {"max_savings", "balanced", "lowest_latency", "maximum"}:
         return None
     prompt = "\n".join(_message_text(item) for item in messages if str(item.get("role") or "user") != "system")
     return "Be concise. Answer directly without preamble, caveats, or unnecessary elaboration." if _difficulty(prompt, intent_class) == "simple" else None
@@ -851,7 +854,7 @@ def _protected_generation(prompt: str, intent_class: str) -> bool:
 
 def _output_cap(intent_class: str, preset: str, has_response_format: bool) -> int:
     if has_response_format or intent_class == "structured_output":
-        if preset == "max_savings":
+        if preset in {"max_savings", "maximum"}:
             return 384
         if preset == "lowest_latency":
             return 320
@@ -859,12 +862,12 @@ def _output_cap(intent_class: str, preset: str, has_response_format: bool) -> in
             return 768
         return 512
     if intent_class == "short_answer":
-        return 160 if preset == "max_savings" else 192 if preset == "lowest_latency" else 320 if preset == "reliability_first" else 256
+        return 160 if preset in {"max_savings", "maximum"} else 192 if preset == "lowest_latency" else 320 if preset == "reliability_first" else 256
     if intent_class == "code_example":
         return 1024
     if intent_class == "code_edit":
         return 1536
-    if preset == "max_savings":
+    if preset in {"max_savings", "maximum"}:
         return 640
     if preset == "lowest_latency":
         return 512

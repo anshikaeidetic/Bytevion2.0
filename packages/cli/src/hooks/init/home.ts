@@ -1,13 +1,15 @@
 import { Hook } from '@oclif/core'
 
-import { getProfile, profileName } from '../../lib/config'
-import { getToken } from '../../lib/credentials'
+import { ByteApi } from '../../lib/api'
+import { DEFAULT_BASE_URL, getProfile, profileName } from '../../lib/config'
+import { getByteKey, getToken } from '../../lib/credentials'
+import { HomeData, loadHomeData, renderHome } from '../../lib/home'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
 // oclif runs init hooks before it would print help. Bare `byte` (no command) in a real
-// terminal opens an interactive home menu; anything else (a command, a pipe, CI, --help)
-// returns and lets oclif behave normally.
+// terminal opens the live home dashboard + an interactive menu; anything else (a command,
+// a pipe, CI, --help) returns and lets oclif behave normally.
 const hook: Hook<'init'> = async function (opts) {
   if (opts.id !== undefined) return
   const argv = opts.argv ?? []
@@ -16,10 +18,19 @@ const hook: Hook<'init'> = async function (opts) {
 
   const profile = profileName()
   const prof = getProfile(profile)
-  const signedIn = Boolean(getToken(profile))
-  const status = signedIn ? ui.theme.muted(`signed in · ${prof.email ?? prof.org_name ?? profile}`) : ui.theme.muted('not signed in')
+  const token = getToken(profile)
+  const signedIn = Boolean(token)
+  const byteKey = getByteKey(profile)
 
-  await ui.intro(`${ui.banner()}   ${status}`)
+  // Live, branded home dashboard. Every cell is best-effort: an unreachable service or a
+  // signed-out profile degrades to a dim placeholder rather than blocking the screen.
+  let data: HomeData = { savingsSeries: [], savedTotal: 0, tokensTotal: 0, byteKey, gateway: 'unknown' }
+  if (signedIn) {
+    const api = new ByteApi(prof.base_url || DEFAULT_BASE_URL, token)
+    const loaded = await loadHomeData(api, byteKey, profile).catch(() => undefined)
+    if (loaded) data = { ...data, ...loaded }
+  }
+  this.log(`\n${renderHome(data, signedIn)}\n`)
 
   const choice = await ui.select<string>({
     message: 'What would you like to do?',

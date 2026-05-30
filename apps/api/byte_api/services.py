@@ -222,6 +222,7 @@ from .native_adapters import (
 from .native_adapters import (
     stream as native_stream,
 )
+from .provider_capabilities import filter_candidates_by_capability
 from .request_metrics import build_layer_deltas, build_optimization_layers
 from .route_repair import attempt_verified_efficient_route_repair
 from .savings_runtime import (
@@ -250,7 +251,7 @@ _compressor_adapter = ByteModelAdapter()
 AUTO_ROUTER_SELECTOR = "byte-router/auto"
 AUTO_ROUTER_PROFILE = "auto"
 AUTO_ROUTER_THRESHOLD = 0.56
-COST_FIRST_PRESETS = {"max_savings", "lowest_latency"}
+COST_FIRST_PRESETS = {"max_savings", "lowest_latency", "maximum"}
 WORK_GRAPH_MAX_CLAIMS = 96
 WORK_GRAPH_REUSE_STATES = {"verified", "passed"}
 _SLO_LOCK = asyncio.Lock()
@@ -695,8 +696,9 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
         batch_offline_enabled=True,
         runtime_evidence_enabled=True,
         multi_model_routing_enabled=True,
-        reasoning_budget_gate_enabled=False,
-        prediction_prepared_tokens_enabled=False,
+        reasoning_budget_gate_enabled=True,
+        prediction_prepared_tokens_enabled=True,
+        claim_level_cascade_enabled=True,
         provider_payload_compiler_enabled=True,
         session_memory_enabled=True,
         verifier_receipts_v2_enabled=True,
@@ -914,7 +916,7 @@ def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest 
                 flags[canonical_key] = bool(value)
     flags["preset"] = preset
     flags["cache_mode"] = optimization_cache_mode(settings, request)
-    if preset in {"balanced", "max_savings", "lowest_latency", "reliability_first"}:
+    if preset in {"balanced", "max_savings", "lowest_latency", "reliability_first", "maximum"}:
         for key in (
             "prefix_cache",
             "verified_reuse",
@@ -932,7 +934,7 @@ def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest 
                 flags[key] = _proof_setting_enabled(settings, key)
             elif getattr(settings, OPTIMIZATION_FIELDS[key], True):
                 flags[key] = True
-    if preset in {"max_savings", "lowest_latency"}:
+    if preset in {"max_savings", "lowest_latency", "maximum"}:
         for key in (
             "context_reuse",
             "provider_cache_signals",
@@ -957,7 +959,7 @@ def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest 
                 flags[key] = _proof_setting_enabled(settings, key)
             elif getattr(settings, OPTIMIZATION_FIELDS[key], True):
                 flags[key] = True
-        if preset == "max_savings" and getattr(settings, "provider_fallback_enabled", False):
+        if preset in {"max_savings", "maximum"} and getattr(settings, "provider_fallback_enabled", False):
             flags["provider_fallback"] = True
         if preset == "lowest_latency":
             flags["cache_mode"] = "hybrid"
@@ -2751,7 +2753,7 @@ def _byte_step_policy(
     long_context = tokens >= 1800
     risk_score = min(1.0, 0.16 * len(risk_hits) + (0.18 if long_context else 0.0) + (0.12 if decision_score >= 0.82 else 0.0))
     cheap_confidence = min(1.0, savings_pct + max(0.0, 0.82 - decision_score) * 0.65 + (0.12 if quality_fallback_available else 0.0))
-    if preset == "max_savings":
+    if preset in {"max_savings", "maximum"}:
         min_confidence = 0.34 if quality_fallback_available else 0.52
         max_risk = 0.82 if quality_fallback_available else 0.42
     elif preset == "lowest_latency":
@@ -2806,7 +2808,7 @@ async def decide_auto_route(
         raise LookupError("BYTE_AUTO_PAIR_NO_SAVINGS")
     preset_name = str(preset or "balanced")
     savings_pct = ((baseline_cost - efficiency_cost) / baseline_cost) if baseline_cost > 0 else 0.0
-    savings_floor = VERIFIED_ROUTE_SAVINGS_FLOOR if preset_name in {"balanced", "max_savings", "lowest_latency"} else 1.0
+    savings_floor = VERIFIED_ROUTE_SAVINGS_FLOOR if preset_name in {"balanced", "max_savings", "lowest_latency", "maximum"} else 1.0
     if savings_pct < savings_floor:
         raise LookupError("BYTE_AUTO_PAIR_SAVINGS_FLOOR")
     threshold = 0.86 if preset_name == "balanced" else AUTO_ROUTER_THRESHOLD
@@ -3004,6 +3006,7 @@ async def fetch_connection_models(session: AsyncSession, org_id: int, connection
     verified = 0
     pending = 0
     pricing_cache: dict[str, Any] = {}
+    used_aliases: set[str] = set()
     for item in discovered:
         model_id = item["model_id"]
         alias_slug = _provider_alias_slug(model_id, item["display_label"])
@@ -3020,6 +3023,25 @@ async def fetch_connection_models(session: AsyncSession, org_id: int, connection
             )
         )
         provider_model = model_result.scalar_one_or_none()
+        # byte_alias is unique per (org_id, byte_alias). Reuse this connection-model's
+        # stable alias; for a new model, suffix until free so a second connection or a
+        # slug clash can never abort the whole import with a 500.
+        if provider_model is not None and provider_model.byte_alias:
+            byte_alias = provider_model.byte_alias
+        else:
+            base_alias = byte_alias
+            attempt = 1
+            while byte_alias in used_aliases or (
+                await session.execute(
+                    select(ByteProviderModel.id).where(
+                        ByteProviderModel.org_id == org_id,
+                        ByteProviderModel.byte_alias == byte_alias,
+                    )
+                )
+            ).scalar_one_or_none() is not None:
+                attempt += 1
+                byte_alias = f"{base_alias[:112]}-{attempt}"
+        used_aliases.add(byte_alias)
         alias_result = await session.execute(select(ByteAlias).where(ByteAlias.alias == byte_alias, ByteAlias.org_id == org_id))
         alias = alias_result.scalar_one_or_none()
         input_price = item["input_price_per_million"]
@@ -3821,8 +3843,18 @@ async def execute_kv_cache_plan(
                     byte_count=int(placement["byte_count"]),
                     reuse_count=0,
                 )
-                session.add(row)
-                rows_by_key[key] = row
+                if await _add_cache_row(session, row):
+                    rows_by_key[key] = row
+                else:
+                    existing_chunk = (
+                        await session.execute(
+                            select(ByteKVCacheChunk)
+                            .where(ByteKVCacheChunk.org_id == selected_org_id)
+                            .where(ByteKVCacheChunk.chunk_key == key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing_chunk is not None:
+                        rows_by_key[key] = existing_chunk
         elif not bool(placement.get("admitted", True)):
             placement["reuse_count"] = 0
         else:
@@ -3842,8 +3874,18 @@ async def execute_kv_cache_plan(
                 byte_count=int(placement["byte_count"]),
                 reuse_count=0,
             )
-            session.add(row)
-            rows_by_key[key] = row
+            if await _add_cache_row(session, row):
+                rows_by_key[key] = row
+            else:
+                existing_chunk = (
+                    await session.execute(
+                        select(ByteKVCacheChunk)
+                        .where(ByteKVCacheChunk.org_id == selected_org_id)
+                        .where(ByteKVCacheChunk.chunk_key == key)
+                    )
+                ).scalar_one_or_none()
+                if existing_chunk is not None:
+                    rows_by_key[key] = existing_chunk
             placement["reuse_count"] = 0
     event = ByteKVCacheEvent(
         org_id=selected_org_id,
@@ -4585,8 +4627,8 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
         return messages
 
     preset = str(optimizations.get("preset") or "balanced")
-    default_chunks = 4 if preset in {"max_savings", "lowest_latency"} else 8 if preset == "balanced" else 12
-    default_budget = 900 if preset == "max_savings" else 1000 if preset == "lowest_latency" else 1600 if preset == "balanced" else 2400
+    default_chunks = 4 if preset in {"max_savings", "lowest_latency", "maximum"} else 8 if preset == "balanced" else 12
+    default_budget = 900 if preset in {"max_savings", "maximum"} else 1000 if preset == "lowest_latency" else 1600 if preset == "balanced" else 2400
     max_chunks = max(1, min(int(metadata.get("rag_max_chunks") or default_chunks), 16))
     max_tokens = max(256, min(int(metadata.get("rag_token_budget") or default_budget), 12000))
     # Pre-rank chunks with a stronger lexical scorer (BM25-lite) before the
@@ -5198,6 +5240,19 @@ async def _lookup_response_reuse(
         "semantic_risk_state": "safe_semantic",
     }
 
+async def _add_cache_row(session: AsyncSession, row: Any) -> bool:
+    """Insert a uniquely-constrained cache row under a savepoint. Returns False on
+    a unique conflict — a concurrent identical request won the race — instead of
+    raising, so a best-effort cache write can never turn a finished response into a
+    500. Callers decide whether to re-fetch the winner or simply skip."""
+    try:
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
+        return True
+    except IntegrityError:
+        return False
+
 async def _store_response_reuse(
     session: AsyncSession,
     *,
@@ -5269,6 +5324,7 @@ async def _store_response_reuse(
     )
     row = existing_result.scalar_one_or_none()
     ttl_hours = 12 if any(term in _canonical_text(prompt_text) for term in {"status", "version", "release"}) else 72
+    inserted = False
     if row is None:
         row = ByteCacheEntry(
             org_id=org_id,
@@ -5282,8 +5338,26 @@ async def _store_response_reuse(
             quality_guard_state="quality_held",
             expires_at=now + timedelta(hours=ttl_hours),
         )
-        session.add(row)
-    else:
+        try:
+            # Insert under a savepoint so a concurrent identical request racing the
+            # same (org_id, alias, cache_key) surfaces as a catchable conflict
+            # (uq_byte_cache_entry_key) instead of a duplicate row or a raw 500.
+            async with session.begin_nested():
+                session.add(row)
+                await session.flush()
+            inserted = True
+        except IntegrityError:
+            row = (
+                await session.execute(
+                    select(ByteCacheEntry)
+                    .where(ByteCacheEntry.org_id == org_id)
+                    .where(ByteCacheEntry.alias == alias.alias)
+                    .where(ByteCacheEntry.cache_key == cache_key)
+                    .order_by(ByteCacheEntry.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+    if not inserted and row is not None:
         row.answer_cipher = encrypt_text(content)
         row.prompt_hash = _response_cache_key("", "", "", messages, request)
         row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
@@ -5295,7 +5369,9 @@ async def _store_response_reuse(
     await _update_cache_threshold(session, org_id, intent_class, semantic_risk_state, quality_passed=True)
     # Mirror the stored answer into the in-memory semantic cache (opt-in) so
     # the next semantically-similar prompt can short-circuit before the DB.
-    if get_settings().semantic_cache_enabled:
+    # Honor the request's cache_mode on the write side too: a normal-mode key
+    # does no semantic reuse, so it should not populate the semantic cache.
+    if get_settings().semantic_cache_enabled and str(optimizations.get("cache_mode") or "hybrid") in {"semantic", "hybrid"}:
         from byte_semantic_cache import record_semantic_response
         record_semantic_response(
             org_id=int(org_id),
@@ -5544,7 +5620,10 @@ async def _store_session_memory(
             )
             row = existing.scalar_one_or_none()
             if row is None:
-                session.add(
+                # Skip on a unique conflict: a concurrent request stored the same
+                # fact (fact_key is the canonical-fact hash), so there is nothing to add.
+                await _add_cache_row(
+                    session,
                     ByteSessionMemory(
                         id=str(uuid4()),
                         org_id=org_id,
@@ -5558,7 +5637,7 @@ async def _store_session_memory(
                         source_request_id=request_id,
                         status="ready",
                         updated_at=now,
-                    )
+                    ),
                 )
             else:
                 row.fact_cipher = encrypt_text(fact)
@@ -5633,7 +5712,10 @@ async def _apply_tool_result_cache(
                 reused.append(f"{tool_name}: {cached[:1200]}")
                 tokens_saved += int(row.token_count or approx_tokens(cached))
                 continue
-        session.add(
+        # Skip on a unique conflict: a concurrent request cached the same tool call
+        # (same org_id/tool_name/args_hash), so the deterministic result is already stored.
+        await _add_cache_row(
+            session,
             ByteToolResultCache(
                 org_id=org_id,
                 tool_name=tool_name,
@@ -5643,7 +5725,7 @@ async def _apply_tool_result_cache(
                 token_count=approx_tokens(result_text),
                 ttl_seconds=ttl_seconds,
                 expires_at=now + timedelta(seconds=ttl_seconds),
-            )
+            ),
         )
         stored += 1
     if reused:
@@ -6448,6 +6530,55 @@ def _direct_baseline_prompt_tokens(request: ChatRequest, messages: list[dict[str
     tool_tokens = approx_tokens(json.dumps(request.tools, ensure_ascii=False, sort_keys=True, default=str)) if request.tools else 0
     return max(0, message_tokens + retrieval_tokens + tool_tokens)
 
+def _request_has_code_block(request: ChatRequest) -> bool:
+    """Detect a fenced code block in the request so a coding harness hitting the
+    plain /v1 gateway (surface byte_compatible, no context_kind metadata) still
+    engages the code-context optimizations. A triple-backtick fence is an
+    unambiguous signal — it never appears in conversational chat prompts."""
+    for message in request.messages:
+        text = _message_text_for_core(message.model_dump())
+        if "```" in text:
+            return True
+    return False
+
+async def _apply_inline_vision(request: ChatRequest) -> ChatRequest:
+    """Optimize and stage inline images parsed from a multimodal /v1 request.
+
+    Images arrive as OpenAI vision parts (`/v1/chat/completions`) or Anthropic image
+    blocks (`/v1/messages`); ByteMessage flattens text out and stashes the raw images
+    on each message. Each base64 image is preflighted (EXIF-strip + downscale + JPEG
+    re-encode) so the provider sees the smaller, cheaper payload, then merged into
+    metadata["byte_vision_images"] where the per-provider vision attach and the
+    streaming path already pick it up. An un-decodable image passes through untouched
+    so a request never fails because of one odd image."""
+    raw_images: list[dict[str, Any]] = []
+    for message in request.messages:
+        raw_images.extend(getattr(message, "_byte_images", None) or [])
+    b64_images = [image for image in raw_images if image.get("b64")]
+    if not b64_images:
+        return request
+    import base64 as _base64
+
+    from byte_image import preflight as _image_preflight
+    from byte_image.sweet_spots import for_profile as _for_profile
+
+    sweet = _for_profile("byte_auto")
+    optimized: list[dict[str, Any]] = []
+    for image in b64_images:
+        b64 = str(image.get("b64") or "")
+        try:
+            preflighted = _image_preflight.preflight(_base64.b64decode(b64), sweet)
+            optimized.append({
+                "b64": _base64.b64encode(preflighted.encoded_bytes).decode("ascii"),
+                "media_type": "image/jpeg",
+                "bytes_original": int(preflighted.size_bytes_original),
+                "bytes_normalized": int(preflighted.size_bytes_normalized),
+            })
+        except Exception:
+            optimized.append({"b64": b64, "media_type": str(image.get("media_type") or "image/jpeg")})
+    existing = list((request.metadata or {}).get("byte_vision_images") or [])
+    return request.model_copy(update={"metadata": {**dict(request.metadata or {}), "byte_vision_images": [*existing, *optimized]}})
+
 async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surface: str, org_id: int | None = None) -> tuple[Any, str, ByteAlias, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     decision = None
     requested_model = request.model
@@ -6455,6 +6586,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     selected_org_id = int(org_id or (await ensure_org(session)).id)
     from .attachments import expand_request_attachments
 
+    request = await _apply_inline_vision(request)
     request = await expand_request_attachments(session, request, selected_org_id)
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
@@ -6545,6 +6677,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if get_settings().provider_arbitrage_enabled:
         try:
             arb_aliases = await _arbitrage_alias_candidates(session, selected_org_id)
+            if bool(getattr(opt_settings, "capability_route_planner_enabled", True)):
+                arb_aliases = filter_candidates_by_capability(arb_aliases, request)
             arb_registry = build_arbitrage_registry(arb_aliases)
             arb_result = find_cheapest_channel(
                 arb_registry,
@@ -6575,7 +6709,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     request_messages = [message.model_dump() for message in request.messages]
     optimizations["direct_baseline_prompt_tokens"] = _direct_baseline_prompt_tokens(request, request_messages)
     optimizations["response_reuse_lookup_messages"] = [dict(item) for item in request_messages]
-    context_kind = str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} else "chat"))
+    context_kind = str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} or _request_has_code_block(request) else "chat"))
     intent_class = _intent_class(request)
     optimizations["intent_class"] = intent_class
     optimizations["complete_generation_protected"] = intent_class == "full_generation"; apply_simple_cache_first_path_for_request(request=request, optimizations=optimizations, explicit_overrides=explicit_overrides, request_prompt_fn=request_prompt, metadata_rag_chunks_fn=_metadata_rag_chunks, protected_generation_fn=_protected_generation_intent)

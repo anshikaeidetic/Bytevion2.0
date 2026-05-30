@@ -51,7 +51,7 @@ async def attempt_verified_efficient_route_repair(
     first_tokens_out: int,
     original_state: str,
 ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
-    if not enabled or preset not in {"max_savings", "lowest_latency", "balanced"}:
+    if not enabled or preset not in {"max_savings", "lowest_latency", "balanced", "maximum"}:
         return None
     try:
         repaired = await attempt_efficient_route_repair(

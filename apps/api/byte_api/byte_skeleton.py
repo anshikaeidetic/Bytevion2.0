@@ -89,7 +89,7 @@ def assemble_response(sections: list[tuple[str, str, dict[str, Any]]]) -> tuple[
 def estimated_output_tokens(intent_class: str, prompt_tokens: int, preset: str) -> int:
     if intent_class == "full_generation":
         base = max(800, min(4096, int(prompt_tokens * 1.5)))
-        return base if preset != "max_savings" else int(base * 0.6)
+        return base if preset not in {"max_savings", "maximum"} else int(base * 0.6)
     if intent_class == "analysis":
         return max(600, min(2048, int(prompt_tokens * 0.8)))
     return max(200, min(1024, int(prompt_tokens * 0.5)))

@@ -35,7 +35,7 @@ async def maybe_apply_alias_savings_route(
     if requested_model in {"auto", AUTO_ROUTER_SELECTOR} or is_router_selector(requested_model):
         return decision, selected_model
     optimizations["routing_status"] = "single_model"
-    if not optimizations.get("routing") or str(optimizations.get("preset") or "balanced") not in {"balanced", "max_savings", "lowest_latency"}:
+    if not optimizations.get("routing") or str(optimizations.get("preset") or "balanced") not in {"balanced", "max_savings", "lowest_latency", "maximum"}:
         return decision, selected_model
     try:
         alias_decision, baseline_alias, policy = await _decide_alias_savings_route(
@@ -143,7 +143,7 @@ async def _verified_savings_pct(
 
 
 def _savings_floor(preset_name: str) -> float:
-    if preset_name in {"balanced", "max_savings", "lowest_latency"}:
+    if preset_name in {"balanced", "max_savings", "lowest_latency", "maximum"}:
         return VERIFIED_ROUTE_SAVINGS_FLOOR
     return 1.0
 
@@ -153,7 +153,7 @@ def _force_verified_savings_policy(policy: dict[str, Any], preset_name: str, sav
         return policy
     if savings_pct < VERIFIED_ROUTE_SAVINGS_FLOOR:
         return {**policy, "selected_policy": "precision", "blocked_reason": "verified savings below 25 percent"}
-    if preset_name == "max_savings" and quality_fallback_available:
+    if preset_name in {"max_savings", "maximum"} and quality_fallback_available:
         return {**policy, "selected_policy": "efficiency", "forced_reason": "verified_25pct_savings_with_quality_fallback"}
     if preset_name == "lowest_latency":
         return {**policy, "selected_policy": "efficiency", "forced_reason": "verified_25pct_savings_latency_lane"}
@@ -193,7 +193,7 @@ def _expected_route_latency_delta_ms(prompt: str, savings_pct: float) -> int:
 
 
 def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:
-    if preset_name not in {"balanced", "max_savings", "lowest_latency", "reliability_first"}:
+    if preset_name not in {"balanced", "max_savings", "lowest_latency", "reliability_first", "maximum"}:
         return
     for field in (
         "compression_enabled",
@@ -229,12 +229,12 @@ def apply_mode_runtime_defaults(settings: Any, preset_name: str) -> None:
     ):
         setattr(settings, field, True)
     settings.cache_mode = "normal" if preset_name == "reliability_first" else "hybrid"
-    settings.context_distill_enabled = preset_name in {"balanced", "max_savings"}
+    settings.context_distill_enabled = preset_name in {"balanced", "max_savings", "maximum"}
     settings.output_bound_enabled = preset_name != "reliability_first"
-    settings.claim_level_cascade_enabled = preset_name == "max_savings"
-    settings.reasoning_budget_gate_enabled = preset_name == "max_savings"
-    settings.prediction_prepared_tokens_enabled = preset_name == "max_savings"
-    settings.code_delta_enabled = preset_name == "max_savings"
+    settings.claim_level_cascade_enabled = preset_name in {"max_savings", "maximum"}
+    settings.reasoning_budget_gate_enabled = preset_name in {"max_savings", "maximum"}
+    settings.prediction_prepared_tokens_enabled = preset_name in {"max_savings", "maximum"}
+    settings.code_delta_enabled = preset_name in {"max_savings", "maximum"}
     if preset_name == "lowest_latency":
         settings.output_bound_enabled = True
         settings.reasoning_governor_enabled = True

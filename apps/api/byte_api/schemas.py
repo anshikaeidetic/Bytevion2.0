@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 class EndpointCreate(BaseModel):
@@ -114,7 +114,7 @@ class EngineRunOut(EngineLaunchPlanOut):
 
 class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
-    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "manual"] | None = None
+    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
     optimization_overrides: dict[str, Any] | None = None
 
 
@@ -134,13 +134,73 @@ class KeyCreateOut(BaseModel):
     record: KeyOut
 
 
+def _parse_inline_image_ref(url: str) -> dict[str, Any] | None:
+    """Parse an OpenAI-style image reference into a provider-agnostic descriptor.
+
+    Accepts data URLs (`data:image/png;base64,...`) and remote URLs. Returns a
+    `{"b64", "media_type"}` or `{"url"}` dict, or None when the reference is unusable.
+    """
+    url = (url or "").strip()
+    if not url:
+        return None
+    if url.startswith("data:"):
+        header, _, data = url.partition(",")
+        if not data or ";base64" not in header:
+            return None
+        media_type = header[5:].split(";", 1)[0] or "image/jpeg"
+        return {"b64": data, "media_type": media_type}
+    if url.startswith(("http://", "https://")):
+        return {"url": url}
+    return None
+
+
 class ByteMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
-    content: str
+    # Accept both plain text and the OpenAI/Anthropic multimodal content array.
+    # The validator flattens the array to text (so the whole optimization pipeline
+    # keeps seeing a string) and stashes the images on a private attr that
+    # prepare_chat_payload reads — never serialized back to the provider.
+    content: str | list[dict[str, Any]]
+    _byte_images: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+
+    @model_validator(mode="after")
+    def _flatten_multimodal_content(self) -> ByteMessage:
+        if not isinstance(self.content, list):
+            return self
+        texts: list[str] = []
+        images: list[dict[str, Any]] = []
+        for part in self.content:
+            if isinstance(part, str):
+                texts.append(part)
+                continue
+            if not isinstance(part, dict):
+                continue
+            kind = str(part.get("type") or "")
+            if kind in {"text", "input_text"}:
+                texts.append(str(part.get("text") or ""))
+            elif kind in {"image_url", "input_image"}:
+                ref = part.get("image_url")
+                ref_url = ref.get("url") if isinstance(ref, dict) else ref
+                parsed = _parse_inline_image_ref(str(ref_url or ""))
+                if parsed:
+                    images.append(parsed)
+            elif kind == "image":
+                source = part.get("source")
+                if isinstance(source, dict):
+                    source_type = str(source.get("type") or "")
+                    if source_type == "base64" and source.get("data"):
+                        images.append({"b64": str(source["data"]), "media_type": str(source.get("media_type") or "image/jpeg")})
+                    elif source_type == "url":
+                        parsed = _parse_inline_image_ref(str(source.get("url") or ""))
+                        if parsed:
+                            images.append(parsed)
+        self.content = "\n".join(text for text in texts if text).strip()
+        self._byte_images = images
+        return self
 
 
 class OptimizationOverrides(BaseModel):
-    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "manual"] | None = None
+    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
     cache_mode: Literal["normal", "semantic", "hybrid"] | None = None
     routing: bool | None = None
     compression: bool | None = None

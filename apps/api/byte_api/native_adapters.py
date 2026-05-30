@@ -496,10 +496,10 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
 
 
 _VISION_MODEL_MARKERS = (
-    "gpt-4o", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "chatgpt-4o",
+    "gpt-4o", "gpt-4-turbo", "gpt-4-vision", "gpt-4.1", "gpt-4.5", "gpt-5", "chatgpt-4o",
     "o4", "vision", "-vl", "vl-", "pixtral", "llava", "internvl",
-    "gemma-3", "gemma3", "phi-4", "phi-3.5-vision", "llama-3.2", "llama3.2",
-    "molmo", "aya-vision", "mistral-small-3",
+    "gemma-3", "gemma3", "phi-4", "phi-3.5-vision", "llama-3.2", "llama3.2", "llama-4", "llama4",
+    "molmo", "aya-vision", "mistral-small-3", "mistral-medium-3", "kimi-vl", "step-1v",
 )
 # o1/o3 are reasoning-only models that reject image content — keep separate.
 _REASONING_ONLY_MARKERS = ("o1", "o1-preview", "o1-mini", "o3", "o3-mini")

@@ -8,7 +8,7 @@ from typing import Any
 QUALITY_GATE_PASS_STATES = {"quality_held", "quality_improved", "passed_verification"}
 QUALITY_GATE_CACHE_STATES = {"quality_held", "quality_improved", "passed_basic"}
 
-OPTIMIZATION_MODES = {"balanced", "max_savings", "lowest_latency", "reliability_first", "manual"}
+OPTIMIZATION_MODES = {"balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"}
 CACHE_MODES = {"normal", "semantic", "hybrid"}
 
 OPTIMIZATION_FIELDS = {

@@ -68,7 +68,7 @@ class ByteOptimizationSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
-    default_mode: Mapped[str] = mapped_column(String(40), default="balanced")
+    default_mode: Mapped[str] = mapped_column(String(40), default="maximum")
     cache_mode: Mapped[str] = mapped_column(String(40), default="hybrid")
     routing_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     compression_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -83,10 +83,10 @@ class ByteOptimizationSettings(Base):
     deep_context_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     work_graph_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     answer_change_detector_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    claim_level_cascade_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    claim_level_cascade_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     deterministic_verifier_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     reasoning_governor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    typed_context_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    typed_context_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     prefix_cache_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     response_cache_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     semantic_reuse_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -94,9 +94,9 @@ class ByteOptimizationSettings(Base):
     step_reuse_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     dictionary_compression_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     dependency_context_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    code_delta_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    tool_contract_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    output_contract_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    code_delta_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    tool_contract_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    output_contract_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     section_reuse_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     context_distill_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     output_bound_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -107,8 +107,8 @@ class ByteOptimizationSettings(Base):
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     batch_offline_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    reasoning_budget_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    prediction_prepared_tokens_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    reasoning_budget_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    prediction_prepared_tokens_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     provider_payload_compiler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     session_memory_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     verifier_receipts_v2_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -714,6 +714,7 @@ class ByteAuditEvent(Base):
 
 class ByteCacheEntry(Base):
     __tablename__ = "byte_cache_entries"
+    __table_args__ = (UniqueConstraint("org_id", "alias", "cache_key", name="uq_byte_cache_entry_key"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)

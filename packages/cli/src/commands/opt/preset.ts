@@ -1,15 +1,16 @@
 import { Args } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
+import { PRESET_VALUES, presetCard } from '../../lib/presets'
 
 export default class OptPreset extends BaseCommand {
-  static description = 'Apply an optimization preset for the whole org.'
+  static description = 'Apply an optimization mode for the whole org (maximum, balanced, max_savings, lowest_latency, reliability_first).'
 
   static args = {
     preset: Args.string({
-      description: 'Preset to apply',
+      description: 'Mode to apply',
       required: true,
-      options: ['balanced', 'max_savings', 'lowest_latency', 'reliability_first'],
+      options: PRESET_VALUES,
     }),
   }
 
@@ -17,7 +18,10 @@ export default class OptPreset extends BaseCommand {
     const { args, flags } = await this.parse(OptPreset)
     this.requireToken(flags)
     const res = await this.api(flags).optPatch({ default_mode: args.preset })
-    if (!this.jsonEnabled()) this.log(`Optimization preset set to "${args.preset}".`)
+    if (!this.jsonEnabled()) {
+      const card = presetCard(args.preset)
+      this.log(`Optimization mode set to "${args.preset}".${card ? ` ${card.blurb}` : ''}`)
+    }
     return res
   }
 }

@@ -31,11 +31,11 @@ class CascadePolicy:
             return CascadePolicy(False, 1.0, preset, "routing_inactive")
         if selected_lane == "efficiency":
             return CascadePolicy(False, 1.0, preset, "already_efficiency")
-        if selected_lane == "precision" and preset not in {"max_savings", "lowest_latency"}:
+        if selected_lane == "precision" and preset not in {"max_savings", "lowest_latency", "maximum"}:
             return CascadePolicy(False, 1.0, preset, "routing_chose_precision")
         if intent_class in {"full_generation", "creative"}:
             return CascadePolicy(False, 1.0, preset, "full_generation")
-        threshold = 0.50 if preset == "max_savings" else 0.55
+        threshold = 0.50 if preset in {"max_savings", "maximum"} else 0.55
         return CascadePolicy(True, threshold, preset)
 
     def as_dict(self) -> dict[str, Any]:
