@@ -3059,6 +3059,34 @@ def register_product_routes(app: FastAPI) -> None:
             "post": max(0, int(row.byte_overhead_ms or 0)),
         }
         detail["error_code"] = row.error_code
+        # Per-request metric breakdown for `bytevion metrics <id>` and the web detail panel.
+        # Recomputed from the stored raw/byte cost so percentages stay internally consistent:
+        # savings_usd = raw - byte, savings_pct = savings/raw (guarded for raw == 0).
+        raw_cost = float(row.raw_cost_usd if row.raw_cost_usd is not None else (row.cost_usd or 0.0))
+        byte_cost = float(row.byte_cost_usd if row.byte_cost_usd is not None else (row.cost_usd or 0.0))
+        savings = raw_cost - byte_cost
+        tokens_in = int(row.tokens_in or 0)
+        tokens_out = int(row.tokens_out or 0)
+        layer_fields = (
+            ("routing", row.routing_savings_usd),
+            ("compression", row.compression_savings_usd),
+            ("cache", row.cache_savings_usd),
+            ("runtime", row.runtime_savings_usd),
+            ("single_model", getattr(row, "single_model_savings_usd", 0.0)),
+            ("same_model", getattr(row, "same_model_savings_usd", 0.0)),
+            ("multi_model", getattr(row, "multi_model_savings_usd", 0.0)),
+            ("unattributed", row.unattributed_savings_usd),
+        )
+        detail["cost"] = {"raw_usd": round(raw_cost, 8), "byte_usd": round(byte_cost, 8), "savings_usd": round(savings, 8), "savings_pct": round((savings / raw_cost * 100.0) if raw_cost > 0 else 0.0, 4)}
+        detail["tokens"] = {"in": tokens_in, "out": tokens_out, "total": tokens_in + tokens_out, "cached_in": int(row.cached_input_tokens or 0)}
+        detail["latency"] = {"total_ms": int(row.latency_ms or 0), "ttft_ms": int(row.ttft_ms or 0), "saved_ms": int(row.latency_saved_ms or 0)}
+        detail["cache"] = {"layer": row.cache_layer or "miss", "kv_hit_rate": float(row.kv_hit_rate or 0.0)}
+        detail["layers"] = [{"layer": name, "savings_usd": round(float(value or 0.0), 8)} for name, value in layer_fields if float(value or 0.0) > 0.0]
+        detail["dominance_status"] = str(getattr(row, "dominance_status", "") or "")
+        detail["quality_gate_state"] = str(getattr(row, "quality_gate_state", "") or "")
+        detail["requested_model"] = row.alias
+        detail["routed_model"] = row.selected_alias or row.alias
+        detail["finish_reason"] = str(getattr(row, "finish_reason", "") or "")
         return detail
 
     @app.get("/api/v1/requests/{request_id}/decision-trace")

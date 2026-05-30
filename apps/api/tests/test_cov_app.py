@@ -527,6 +527,43 @@ def test_compatible_chat_unknown_model_falls_back_to_enabled() -> None:
         assert completion.json()["object"] == "chat.completion"
 
 
+def test_contract_aliases_resolve() -> None:
+    # The public alias contract (auto/fast/deep/cheap/code) must always resolve to an enabled
+    # model, regardless of which native model is enabled underneath.
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        key = _client_key(client, headers)
+        _configured_alias(client, headers)
+        kh = {"Authorization": f"Bearer {key}"}
+        for model in ("auto", "cheap", "fast", "deep", "code"):
+            r = client.post("/v1/chat/completions", headers=kh, json={"model": model, "messages": [{"role": "user", "content": "hi"}]})
+            assert r.status_code == 200, f"{model}: {r.text}"
+            assert r.json()["object"] == "chat.completion"
+
+
+def test_request_detail_metrics_breakdown() -> None:
+    # GET /api/v1/requests/{id} returns a per-request breakdown whose cost math is internally
+    # consistent: savings_usd == raw - byte and savings_pct == savings/raw (guarded).
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        key = _client_key(client, headers)
+        alias = _configured_alias(client, headers)
+        client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json={"model": alias, "messages": [{"role": "user", "content": "hi"}]})
+        listing = client.get("/api/v1/requests", headers=headers).json()
+        rows = listing if isinstance(listing, list) else listing.get("requests", [])
+        assert rows, "expected at least one recorded request"
+        detail = client.get(f"/api/v1/requests/{rows[0]['id']}", headers=headers)
+        assert detail.status_code == 200, detail.text
+        cost = detail.json()["cost"]
+        assert abs(cost["savings_usd"] - (cost["raw_usd"] - cost["byte_usd"])) < 1e-6
+        expected_pct = (cost["savings_usd"] / cost["raw_usd"] * 100.0) if cost["raw_usd"] > 0 else 0.0
+        assert abs(cost["savings_pct"] - expected_pct) < 1e-3
+        tokens = detail.json()["tokens"]
+        assert tokens["total"] == tokens["in"] + tokens["out"]
+        missing = client.get("/api/v1/requests/999999", headers=headers)
+        assert missing.status_code == 404 and missing.json()["detail"] == "BYTE_REQUEST_NOT_FOUND"
+
+
 def test_compatible_chat_completion_and_request_listing() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)

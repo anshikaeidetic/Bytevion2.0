@@ -9,7 +9,8 @@ export default class Sync extends BaseCommand {
   static examples = ['<%= config.bin %> sync', '<%= config.bin %> sync --model byte-2-deepseek-v4-flash']
 
   static flags = {
-    model: Flags.string({ description: 'Model id (byte alias) to wire (defaults to the last wired model)' }),
+    model: Flags.string({ description: 'Model to wire (default: the last wired model, or auto)' }),
+    all: Flags.boolean({ description: 'Re-apply to every wired tool (this is the default)' }),
     yes: Flags.boolean({ char: 'y', description: 'Skip confirmation prompts' }),
   }
 
@@ -20,10 +21,10 @@ export default class Sync extends BaseCommand {
     const wiring = getWiring(profile)
     const tools = wiring.tools || []
     if (!tools.length) {
-      if (!this.jsonEnabled()) this.log('No wired tools yet. Run `byte connect` first.')
+      if (!this.jsonEnabled()) this.log(`No wired tools yet. Run \`${this.config.bin} connect\` first.`)
       return { synced: [] }
     }
-    const model = flags.model || wiring.model
+    const model = flags.model || wiring.model || 'auto'
     if (flags.model) setSelectedModel(profile, flags.model)
 
     const synced: string[] = []

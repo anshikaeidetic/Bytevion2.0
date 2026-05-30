@@ -2869,10 +2869,29 @@ async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteA
         return min(priced, key=lambda item: (item[0], item[1]))[2]
     return await first_enabled_alias(session, org_id)
 
+async def strongest_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
+    # "deep"/"code" contract aliases: approximate the most capable enabled model by the
+    # highest output price (stronger models cost more to run). Deterministic on ties (lowest
+    # id), and raises BYTE_ALIAS_NOT_CONFIGURED only when nothing is enabled.
+    result = await session.execute(
+        select(ByteAlias)
+        .where(ByteAlias.org_id == org_id)
+        .where(ByteAlias.enabled.is_(True))
+        .order_by(ByteAlias.id.asc())
+    )
+    aliases = list(result.scalars().all())
+    if not aliases:
+        raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
+    return max(aliases, key=lambda a: (float(a.output_price_per_million or 0.0), -(int(a.id or 0))))
+
 # Generic "use my Byte model" sentinels. Any client that sends one of these (or omits the
 # model) is routed to the org's enabled model via the auto-router instead of getting
 # BYTE_ALIAS_NOT_CONFIGURED — so every client type just works once a provider is connected.
 _BYTE_DEFAULT_MODEL_SENTINELS = frozenset({"", "byte", "byte-default", "byte-auto", "byte-router-auto", "default"})
+# Stable public alias contract. Harnesses default to these instead of raw native model names,
+# so swapping the underlying provider/model never produces BYTE_ALIAS_NOT_FOUND. "auto" routes
+# via the matrix router; the rest resolve by intent over the org's enabled models.
+_CONTRACT_DIRECT_ALIASES = frozenset({"cheap", "fast", "deep", "code"})
 
 
 def _normalize_default_model(model: str | None) -> str:
@@ -4383,7 +4402,16 @@ def _intent_class(request: ChatRequest) -> str:
     return "unknown"
 
 def _protected_generation_intent(request: ChatRequest) -> bool:
-    return _intent_class(request) in {"full_generation", "code_example", "code_edit"}
+    if _intent_class(request) in {"full_generation", "code_example", "code_edit"}:
+        return True
+    # Protect coding sessions even when the latest turn has no code keyword. Once the
+    # conversation contains code, follow-ups ("add a feature", "now handle X") are generation
+    # too and must not be reasoning-capped into a truncated answer.
+    for message in request.messages:
+        text = message.content if isinstance(message.content, str) else ""
+        if "```" in text or "public class " in text or "import java" in text or "\ndef " in text or text.lstrip().startswith("def "):
+            return True
+    return False
 
 def _short_form_intent(request: ChatRequest) -> bool:
     prompt = request_prompt(request).lower()
@@ -6655,6 +6683,15 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
             optimizations["routing_status"] = "inactive"
             optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
+    elif str(requested_model).lower() in _CONTRACT_DIRECT_ALIASES:
+        # Public alias contract: resolve by intent over the org's enabled models. cheap/fast
+        # pick the lowest-cost model; deep/code pick the most capable. Always resolves when an
+        # enabled model exists, else raises BYTE_ALIAS_NOT_CONFIGURED.
+        contract = str(requested_model).lower()
+        optimizations["contract_alias"] = contract
+        optimizations["routing_status"] = "active"
+        selector = strongest_enabled_alias if contract in {"deep", "code"} else lowest_cost_enabled_alias
+        selected_model = (await selector(session, selected_org_id)).alias
     elif is_router_selector(requested_model):
         if optimizations["routing"]:
             profile_slug = parse_router_selector(requested_model)

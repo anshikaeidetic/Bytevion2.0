@@ -170,6 +170,10 @@ export class ByteApi {
     return this.request('GET', '/api/v1/requests')
   }
 
+  requestDetail(id: string | number) {
+    return this.request('GET', `/api/v1/requests/${encodeURIComponent(String(id))}`)
+  }
+
   cacheStats() {
     return this.request('GET', '/api/v1/cache/stats')
   }

@@ -34,7 +34,7 @@ export default class Integrate extends BaseCommand {
     write: Flags.boolean({ description: 'Write tool config files (a timestamped .bak is kept)' }),
     yes: Flags.boolean({ char: 'y', description: 'Skip confirmation prompts' }),
     key: Flags.string({ description: 'Byte API key to use (defaults to the saved profile key)' }),
-    model: Flags.string({ description: 'Model id (byte alias) to wire (default byte-default)' }),
+    model: Flags.string({ description: 'Model to wire (default: auto — Byte routes to your enabled model)' }),
     preset: Flags.string({
       description: 'Apply this optimization preset to the org before wiring',
       options: ['balanced', 'max_savings', 'lowest_latency', 'reliability_first'],
@@ -59,12 +59,12 @@ export default class Integrate extends BaseCommand {
     }
 
     const integ = findIntegration(target)
-    if (!integ) return this.error(`Unknown target "${target}". Run \`byte integrate --list\`.`, { exit: 2 })
+    if (!integ) return this.error(`Unknown target "${target}". Run \`${this.config.bin} integrate --list\`.`, { exit: 2 })
 
     const byteKey = flags.key || this.requireByteKey(flags)
     const base = this.baseUrlFrom(flags)
     const shell = detectShell(flags.shell)
-    const modelAlias = flags.model || 'byte-default'
+    const modelAlias = flags.model || 'auto'
 
     if (flags.preset) {
       this.requireToken(flags)
@@ -159,7 +159,7 @@ export default class Integrate extends BaseCommand {
     const rows = detectTools().map((d) => {
       let wired = false
       const integ = findIntegration(d.key)
-      const file = integ?.build({ baseUrl: base, byteKey, modelAlias: 'byte-default' }).settingsFile
+      const file = integ?.build({ baseUrl: base, byteKey, modelAlias: 'auto' }).settingsFile
       if (file && existsSync(file.path)) {
         try {
           wired = readFileSync(file.path, 'utf8').toLowerCase().includes('byte')

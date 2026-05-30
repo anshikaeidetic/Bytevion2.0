@@ -2964,6 +2964,31 @@ export function RequestsView() {
           {selected ? (
             <>
               <TraceNav rows={rows} selected={selected} onJump={(id) => void detail(id)} />
+              {(() => {
+                const cost = (selected.cost ?? {}) as JsonRecord;
+                const tokens = (selected.tokens ?? {}) as JsonRecord;
+                const latency = (selected.latency ?? {}) as JsonRecord;
+                const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
+                return (
+                  <div className="mb-4 grid gap-3">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <Metric label="Savings" value={`${readNumber(cost, "savings_pct").toFixed(1)}%`} detail={`${currency(readNumber(cost, "raw_usd"))} → ${currency(readNumber(cost, "byte_usd"))}`} />
+                      <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
+                      <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
+                      <Metric label="Verdict" value={readString(selected, "dominance_status") || "—"} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
+                    </div>
+                    {layers.length ? (
+                      <div className="flex flex-wrap gap-2">
+                        {layers.map((layer, index) => (
+                          <span key={`${readString(layer, "layer")}-${index}`} className="border border-line bg-background/60 px-2 py-1 text-xs text-muted">
+                            {readString(layer, "layer")} <span className="font-mono text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()}
               <div className="grid gap-4 xl:grid-cols-[0.7fr_1.3fr]">
                 <EvidenceRail title="Request metrics" status={proofStatusLabel(selected)}>
                   <ByteProofPanel proof={selected} diagnostics={selected} />
