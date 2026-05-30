@@ -89,6 +89,8 @@ export function OnboardingView() {
           </div>
           <p className="mt-4 text-xs leading-5 text-muted">
             Requires Node.js 20+. <code className="font-mono">byte login</code> prints a verification code and opens this page to approve.
+            Every command also runs as <code className="font-mono">bytevion</code> — use that if <code className="font-mono">byte</code> is already
+            taken on your system (after upgrading, reinstall with <code className="font-mono">npm i -g @bytevion/cli</code> so the new command links).
           </p>
         </Panel>
 
