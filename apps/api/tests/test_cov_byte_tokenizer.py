@@ -128,6 +128,38 @@ def test_count_tokens_import_failed_falls_back() -> None:
         _reset_tiktoken_state()
 
 
+def test_tiktoken_for_returns_cached_encoder() -> None:
+    # Second lookup for the same model returns the cached encoder (early return),
+    # covered deterministically so the result does not depend on whether the real
+    # tiktoken is installed in the environment.
+    _reset_tiktoken_state()
+    had = "tiktoken" in sys.modules
+    saved = sys.modules.get("tiktoken")
+    _install_fake_tiktoken(encoder=_FakeEncoder())
+    try:
+        first = bt._tiktoken_for("gpt-4")
+        second = bt._tiktoken_for("gpt-4")
+        assert first is second
+        assert bt._TIKTOKEN_ENCODERS["gpt-4"] is first
+    finally:
+        if had:
+            sys.modules["tiktoken"] = saved
+        else:
+            sys.modules.pop("tiktoken", None)
+        _reset_tiktoken_state()
+
+
+def test_tiktoken_for_short_circuits_after_import_failed() -> None:
+    # When a prior import already failed, the flag short-circuits to None without
+    # retrying the import (covers the early-return guard).
+    _reset_tiktoken_state()
+    bt._TIKTOKEN_IMPORT_FAILED = True
+    try:
+        assert bt._tiktoken_for("gpt-4") is None
+    finally:
+        _reset_tiktoken_state()
+
+
 # ---------------------------------------------------------------------------
 # count_tokens — tiktoken success path (fake module installed)
 # ---------------------------------------------------------------------------
