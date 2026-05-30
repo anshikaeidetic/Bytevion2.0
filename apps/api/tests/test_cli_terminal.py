@@ -99,6 +99,18 @@ def test_messages_endpoint_auth_and_error_shapes() -> None:
         # x-api-key (Anthropic SDK style) authenticates; no provider configured -> 503
         via_x = client.post("/v1/messages", json=body, headers={"x-api-key": byte_key})
         assert via_x.status_code == 503 and via_x.json()["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        # Error body is Anthropic-shaped so SDK clients can parse it, with detail retained.
+        via_x_body = via_x.json()
+        assert via_x_body["type"] == "error" and via_x_body["error"]["message"] == "BYTE_ALIAS_NOT_CONFIGURED"
+
+        # The OpenAI-compatible surface returns an OpenAI-shaped error object (so Cline,
+        # Cursor, opencode and litellm can parse it) while retaining the legacy detail key.
+        oai = client.post("/v1/chat/completions", json=body, headers={"x-api-key": byte_key})
+        assert oai.status_code == 503
+        oai_body = oai.json()
+        assert oai_body["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert oai_body["error"]["message"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert oai_body["error"]["type"] == "byte_gateway_error" and oai_body["error"]["code"] == "BYTE_ALIAS_NOT_CONFIGURED"
 
         # Authorization bearer (Claude Code ANTHROPIC_AUTH_TOKEN style) authenticates too
         via_bearer = client.post("/v1/messages", json=body, headers={"Authorization": f"Bearer {byte_key}"})

@@ -1,6 +1,6 @@
 {
   "name": "@bytevion/cli",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Byte — control your LLM optimization gateway from the terminal.",
   "author": "Byte",
   "license": "UNLICENSED",

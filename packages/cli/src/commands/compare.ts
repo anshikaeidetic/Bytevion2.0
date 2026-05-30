@@ -9,6 +9,43 @@ const usd = (v: unknown): string => `$${num(v).toFixed(6)}`
 const tokensOf = (m: any): number => num(m?.tokens_in) + num(m?.tokens_out)
 const pad = (s: string, n: number): string => s.padEnd(n)
 
+const QUALITY_PASS = new Set(['quality_held', 'quality_improved', 'passed_verification'])
+
+// The gateway scores each lane's quality in isolation; a soft "failed_verification" means
+// an automated claim check was inconclusive, not that the answer is wrong or worse than
+// direct. Render it as unverified rather than a scary raw state.
+const qualityLabel = (s: string): string => {
+  switch (s) {
+    case 'quality_held':
+    case 'quality_improved':
+    case 'passed_verification':
+      return 'held'
+    case 'failed_verification':
+      return 'unverified (auto-check inconclusive)'
+    case 'review':
+      return 'needs review'
+    case 'failed_guard':
+      return 'failed — output unusable'
+    case 'not_measured':
+      return 'not measured'
+    default:
+      return s
+  }
+}
+
+const verdictLine = (dominance: string, quality: string, savingsPct: number, latencySaved: number): string => {
+  const cheaper = savingsPct > 0
+  const faster = latencySaved > 0
+  const held = QUALITY_PASS.has(quality)
+  if (dominance === 'dominant') return ui.theme.ok('Byte wins — cheaper, faster, quality held')
+  if (dominance === 'regressed') return ui.theme.bad('Regressed — direct was the better choice here')
+  if (cheaper || faster) {
+    const wins = [cheaper ? `${savingsPct.toFixed(0)}% cheaper` : '', faster ? `${Math.abs(latencySaved)}ms faster` : ''].filter(Boolean).join(', ')
+    return ui.theme.ok(`Byte wins — ${wins}`) + (held ? '' : ui.theme.muted(' · quality unverified'))
+  }
+  return ui.theme.muted('Neutral — no clear difference')
+}
+
 export default class Compare extends BaseCommand {
   static description = 'Prove the win: run a prompt direct vs through Byte and compare cost, latency, and quality.'
 
@@ -69,9 +106,8 @@ export default class Compare extends BaseCommand {
     const sign = latencySaved >= 0 ? '−' : '+'
     this.log(`  Savings    ${usd(savings)} (${savingsPct.toFixed(1)}%)`)
     this.log(`  Latency    ${sign}${Math.abs(latencySaved)} ms`)
-    this.log(`  Quality    ${quality}`)
-    const verdict = dominance === 'dominant' ? ui.theme.ok('Byte wins (dominant)') : ui.theme.warn(dominance)
-    this.log(`  Verdict    ${verdict}`)
+    this.log(`  Quality    ${qualityLabel(quality)}`)
+    this.log(`  Verdict    ${verdictLine(dominance, quality, savingsPct, latencySaved)}`)
     this.log('')
 
     return { direct, byte, summary }

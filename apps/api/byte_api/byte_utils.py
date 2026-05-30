@@ -224,16 +224,29 @@ def normalize_quality_gate_state(value: str | None) -> str:
 def byte_dominance_status(cost_delta_usd: float, latency_delta_ms: int, quality_gate_state: str, token_delta: int = 0) -> str:
     quality_state = normalize_quality_gate_state(quality_gate_state)
     quality_ok = quality_state in QUALITY_GATE_PASS_STATES
+    # A hard guard failure (empty, malformed, or missing required structure) means the
+    # output is unusable -- that is a genuine regression. A soft miss (an unverified claim
+    # or a needs-review flag) still leaves a usable answer, so it must not be branded a
+    # regression when Byte was cheaper or faster: the absolute quality gate scores one lane
+    # in isolation and never compared the two, so "regressed" would wrongly read as
+    # "worse than direct".
+    quality_broken = quality_state == "failed_guard"
     cost_better = cost_delta_usd < -0.0000001
     latency_better = latency_delta_ms < 0
     token_better = token_delta > 0
     cost_worse = cost_delta_usd > 0.0000001
     latency_worse = latency_delta_ms > 0
-    if not quality_ok or (cost_worse and latency_worse):
+    if quality_broken or (cost_worse and latency_worse):
         return "regressed"
-    if quality_ok and cost_better and latency_better:
-        return "dominant"
-    if quality_ok and (cost_better or latency_better or token_better):
+    if quality_ok:
+        if cost_better and latency_better:
+            return "dominant"
+        if cost_better or latency_better or token_better:
+            return "partial"
+        return "neutral"
+    # Output is usable but quality was not certified: a cost or latency win is a partial
+    # win (never "dominant" -- parity was not proven), otherwise the result is neutral.
+    if cost_better or latency_better or token_better:
         return "partial"
     return "neutral"
 

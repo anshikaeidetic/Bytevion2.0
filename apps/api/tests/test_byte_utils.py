@@ -132,6 +132,16 @@ def test_byte_dominance_status_neutral() -> None:
     assert byte_dominance_status(0.0, 0, "quality_held") == "neutral"
 
 
+def test_byte_dominance_status_soft_miss_is_not_regressed() -> None:
+    # A soft verification miss (or needs-review) on a cheaper+faster, usable answer is a
+    # partial win -- "regressed" is reserved for unusable output (failed_guard) or a true
+    # cost+latency loss. This is what stops a clear cost/latency win from being mislabeled.
+    assert byte_dominance_status(-0.01, -100, "failed_verification") == "partial"
+    assert byte_dominance_status(-0.01, -100, "review") == "partial"
+    assert byte_dominance_status(0.01, 100, "failed_verification") == "regressed"
+    assert byte_dominance_status(0.0, 0, "failed_verification") == "neutral"
+
+
 def test_translate_legacy_flags_recursive_context() -> None:
     result = translate_legacy_flags({"recursive_context": True, "compression": True})
     assert "context_distill" in result

@@ -9903,7 +9903,13 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
             }
             yield f"data: {json.dumps(body)}\n\n".encode()
         elif event.get("error"):
-            yield f"data: {json.dumps({'error': event['error']})}\n\n".encode()
+            # OpenAI-compatible error frame: clients (Cline, Cursor, opencode, litellm)
+            # parse a union of {choices:[...]} | {error:{message,type,code}}. A bare string
+            # error breaks that union, so always emit the object shape and a terminal [DONE].
+            code = str(event["error"] or "BYTE_GATEWAY_ERROR")
+            err_body = {"error": {"message": code, "type": "byte_gateway_error", "code": code}}
+            yield f"data: {json.dumps(err_body)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
         elif event.get("done"):
             metrics = dict(event.get("metrics") or {})
             usage = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}

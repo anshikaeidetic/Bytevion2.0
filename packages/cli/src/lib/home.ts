@@ -84,7 +84,13 @@ export async function loadHomeData(api: ByteApi, byteKey: string | undefined, fa
     providers: conns.length || undefined,
     models: models || undefined,
     byteKey,
-    gateway: health ? (health.status === 'ok' || health.ok ? 'healthy' : 'down') : 'unknown',
+    // The control plane reports a ready gateway as status:"ready" (and mirrors it in
+    // health.gateway). Accept "ready"/"ok"/ok so a healthy gateway is never shown as down.
+    gateway: health
+      ? health.status === 'ready' || health.status === 'ok' || health.gateway === 'ready' || health.gateway === 'ok' || health.ok
+        ? 'healthy'
+        : 'down'
+      : 'unknown',
     savingsSeries: series.map((p) => num(p.savings_usd)),
     savedTotal: series.reduce((a, p) => a + num(p.savings_usd), 0),
     tokensTotal: series.reduce((a, p) => a + num(p.tokens_in) + num(p.tokens_out), 0),

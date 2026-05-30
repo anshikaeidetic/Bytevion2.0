@@ -11,10 +11,12 @@ from byte_sandbox import (
     ByteSandboxTimeout,
     ByteSandboxUnavailable,
 )
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from byte_api.byte_utils import native_kv_tier
 
@@ -200,6 +202,36 @@ def key_out(item: ByteClientKey) -> KeyOut:
         expires_at=serialize_dt(item.expires_at) if item.expires_at else None,
         created_at=serialize_dt(item.created_at),
     )
+
+
+def _openai_error(code: str, status_code: int) -> JSONResponse:
+    """OpenAI-shaped gateway error. OpenAI-compatible clients parse a union of a normal
+    completion and {error:{message,type,code}}; FastAPI's default {detail:...} body fails
+    that union, which is what leaves Cline/Cursor/opencode showing an unparseable error.
+    The legacy ``detail`` key is kept alongside so first-party callers that read it (the
+    Byte CLI, existing tooling) keep working unchanged."""
+    return JSONResponse(status_code=status_code, content={"error": {"message": code, "type": "byte_gateway_error", "code": code}, "detail": code})
+
+
+def _anthropic_error(code: str, status_code: int) -> JSONResponse:
+    """Anthropic Messages-shaped gateway error for the /v1/messages surface, with the
+    legacy ``detail`` key retained for first-party callers."""
+    return JSONResponse(status_code=status_code, content={"type": "error", "error": {"type": "byte_gateway_error", "message": code}, "detail": code})
+
+
+async def _gateway_http_error(request: Request, exc: StarletteHTTPException) -> Response:
+    """Shape every gateway (/v1/*) HTTP error into an envelope OpenAI/Anthropic-compatible
+    clients and SDKs (opencode, Cursor, Cline, Continue, Zed, Aider, litellm, the OpenAI and
+    Anthropic SDKs) can parse, instead of a bare {detail:...}. Covers auth, not-found, and
+    provider errors uniformly across every harness and native provider. Control-plane
+    (/api/v1/*) routes keep FastAPI's default response, and the detail key is preserved by
+    the helpers so first-party callers are unaffected."""
+    if request.url.path.startswith("/v1/"):
+        code = exc.detail if isinstance(exc.detail, str) else "BYTE_GATEWAY_ERROR"
+        if request.url.path.startswith("/v1/messages"):
+            return _anthropic_error(code, exc.status_code)
+        return _openai_error(code, exc.status_code)
+    return await http_exception_handler(request, exc)
 
 
 def _apply_key_profile(payload: ChatRequest, key: ByteClientKey) -> None:
@@ -585,6 +617,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan)
     configure_security(app, settings)
+    app.add_exception_handler(StarletteHTTPException, _gateway_http_error)
 
     @app.get("/api/v1/health")
     async def health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
@@ -1076,7 +1109,7 @@ def create_app() -> FastAPI:
         return {"object": "list", "data": data}
 
     @app.post("/v1/chat/completions", response_model=None)
-    async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse:
+    async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
         _apply_key_profile(payload, api_key)
         if payload.stream:
             return StreamingResponse(execute_chat_stream(session, payload, "byte_compatible", org_id=api_key.org_id), media_type="text/event-stream")
@@ -1087,9 +1120,9 @@ def create_app() -> FastAPI:
             else:
                 content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=api_key.org_id)
         except LookupError:
-            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+            return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            return _openai_error(str(exc), 400)
         tool_calls = metrics.get("tool_calls") or []
         message: dict[str, Any] = {"role": "assistant", "content": content}
         if tool_calls:
@@ -1103,7 +1136,7 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/completions", response_model=None)
-    async def compatible_completion(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any]:
+    async def compatible_completion(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | JSONResponse:
         prompt = payload.get("prompt", "")
         if isinstance(prompt, list):
             prompt = "\n".join(str(item) for item in prompt)
@@ -1118,9 +1151,9 @@ def create_app() -> FastAPI:
         try:
             content, metrics = await execute_chat(session, request, "byte_completion", org_id=api_key.org_id)
         except LookupError:
-            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+            return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            return _openai_error(str(exc), 400)
         return {
             "id": f"byte-{metrics['request_id']}",
             "object": "text_completion",
@@ -1130,20 +1163,20 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/messages", response_model=None)
-    async def compatible_messages(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse:
+    async def compatible_messages(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
         try:
             request = anthropic_to_chat_request(payload)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            return _anthropic_error(str(exc), 400)
         _apply_key_profile(request, api_key)
         if request.stream:
             return StreamingResponse(execute_messages_stream(session, request, org_id=api_key.org_id), media_type="text/event-stream")
         try:
             content, metrics = await execute_chat(session, request, "byte_messages_compat", org_id=api_key.org_id)
         except LookupError:
-            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+            return _anthropic_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            return _anthropic_error(str(exc), 400)
         tool_calls = metrics.get("tool_calls") or []
         blocks: list[dict[str, Any]] = []
         if content:
