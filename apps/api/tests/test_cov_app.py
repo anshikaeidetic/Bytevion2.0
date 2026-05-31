@@ -398,6 +398,17 @@ def test_router_profile_missing_alias_is_404() -> None:
         assert response.json()["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
 
 
+def test_router_train_insufficient_data_returns_400() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        # A brand-new org has no compare-pair outcomes, so training has nothing to learn from:
+        # the endpoint must resolve the caller's org, call the trainer, and surface the shortfall
+        # as a clean 400 rather than a 500.
+        response = client.post("/api/v1/router/train", headers=headers, json={"kind": "byte_matrix"})
+        assert response.status_code == 400, response.text
+        assert "INSUFFICIENT" in response.json()["detail"]
+
+
 def test_decide_unknown_profile_is_404() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)

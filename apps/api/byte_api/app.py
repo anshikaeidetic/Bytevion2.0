@@ -105,6 +105,7 @@ from .services import (
     ensure_default_engine_profile,
     ensure_default_sandbox_profile,
     ensure_engine_alias,
+    ensure_org,
     execute_chat,
     execute_chat_stream,
     execute_kv_cache_plan,
@@ -140,6 +141,7 @@ from .services import (
     stop_engine_runtime,
     stop_sidecar,
     submit_chat_as_batch,
+    train_router_model,
 )
 
 
@@ -1045,6 +1047,31 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/router/evaluations", response_model=list[EvaluationOut], dependencies=[Depends(require_user_or_dev)])
     async def get_evaluations(session: AsyncSession = Depends(get_session)) -> list[EvaluationOut]:
         return [evaluation_out(item) for item in await list_evaluation_runs(session)]
+
+    @app.post("/api/v1/router/train", response_model=None)
+    async def train_router(
+        payload: dict[str, Any] | None = None,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """Train the per-org learned router from compare-pair outcomes and promote shadow->active
+        when it beats the heuristic on a held-out time split. Idempotent: each call writes one new
+        versioned model row and only flips it live if it clears the gate."""
+        kind = str((payload or {}).get("kind") or "byte_matrix")
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            item = await train_router_model(session, int(org_id), kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "kind": item.kind,
+            "version": item.version,
+            "status": item.status,
+            "auc": item.auc,
+            "holdout_pgr": item.holdout_pgr,
+            "n_train": item.n_train,
+            "promoted": item.status == "active",
+        }
 
     @app.get("/api/v1/router/workflow-runs", response_model=list[WorkflowRunOut], dependencies=[Depends(require_user_or_dev)])
     async def workflow_runs(session: AsyncSession = Depends(get_session)) -> list[WorkflowRunOut]:

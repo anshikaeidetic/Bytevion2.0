@@ -4374,9 +4374,10 @@ async def _load_learned_router_model(session: AsyncSession, org_id: int, kind: s
 
 async def train_router_model(session: AsyncSession, org_id: int, kind: str = "byte_matrix", *, min_train: int | None = None) -> ByteRouterModel:
     """Train a per-org learned win-probability router from compare-pair outcomes and store it
-    as a shadow model. Label: strong was worth it (efficiency lost) when dominance regressed;
-    efficiency sufficed when it held quality. Promotion to active is gated separately."""
-    from byte_router.learned import serialize, train_win_model
+    as a shadow model, then promote it to active when it beats the heuristic on a held-out
+    split. Label: strong was worth it (efficiency lost) when dominance regressed; efficiency
+    sufficed when it held quality."""
+    from byte_router.learned import _auc, serialize, train_win_model, win_probability
     rows = (await session.execute(
         select(ByteRequest)
         .where(ByteRequest.org_id == org_id)
@@ -4409,8 +4410,22 @@ async def train_router_model(session: AsyncSession, org_id: int, kind: str = "by
         select(ByteRouterModel).where(ByteRouterModel.org_id == org_id, ByteRouterModel.kind == kind).order_by(ByteRouterModel.version.desc()).limit(1)
     )).scalar_one_or_none()
     version = int(getattr(last, "version", 0) or 0) + 1
-    model = train_win_model(examples, org_id=int(org_id), kind=kind, version=version)
-    item = ByteRouterModel(org_id=org_id, kind=kind, version=version, status="shadow", model_json=serialize(model), n_train=model.n_train, auc=model.auc)
+    # Time-split holdout: train on the older majority, evaluate model-vs-heuristic on the newest
+    # ~20%. Promote shadow->active only when the learned model clears the AUC floor AND strictly
+    # beats the heuristic on the holdout, so prod only ever routes by a model proven on real
+    # outcomes (otherwise it stays shadow and _load falls back to cold-start = heuristic).
+    n_test = max(1, len(examples) // 5)
+    holdout, train_ex = (examples[:n_test], examples[n_test:]) if len(examples) - n_test >= 2 else (examples, examples)
+    model = train_win_model(train_ex, org_id=int(org_id), kind=kind, version=version)
+    score_key = {"byte_matrix": "score_matrix", "byte_classifier": "score_classifier", "byte_rank": "score_rank", "byte_reason": "score_reason"}.get(kind, "score_matrix")
+    h_labels = [int(ex["label"]) for ex in holdout]
+    model_auc = round(_auc(h_labels, [win_probability(model, ex["features"]) for ex in holdout]), 5)
+    heuristic_auc = round(_auc(h_labels, [float((ex.get("features") or {}).get(score_key, 0.0) or 0.0) for ex in holdout]), 5)
+    promote = model_auc >= get_settings().router_learned_min_auc and model_auc > heuristic_auc
+    if promote:
+        for prior in (await session.execute(select(ByteRouterModel).where(ByteRouterModel.org_id == org_id, ByteRouterModel.kind == kind, ByteRouterModel.status == "active"))).scalars().all():
+            prior.status = "retired"
+    item = ByteRouterModel(org_id=org_id, kind=kind, version=version, status=("active" if promote else "shadow"), model_json=serialize(model), n_train=model.n_train, auc=model_auc, holdout_pgr=round(model_auc - heuristic_auc, 5))
     session.add(item)
     await session.commit()
     _LEARNED_ROUTER_CACHE.pop((int(org_id), kind), None)
