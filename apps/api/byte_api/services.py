@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import math
+import random
 import re
 import shutil
 import subprocess
@@ -99,6 +100,7 @@ from .byte_cascade import (
     run_sufficiency_oracle,
     score_context_sufficiency,
     score_response_confidence,
+    should_escalate,
 )
 from .byte_mcp import McpClient, McpManager, McpServer
 from .byte_method_trace import build_byte_method_trace
@@ -187,6 +189,8 @@ from .models import (
     ByteProviderModel,
     ByteRequest,
     ByteRouterDecision,
+    ByteRouterModel,
+    ByteRouterPolicy,
     ByteRouterProfile,
     ByteSandboxProfile,
     ByteSandboxRun,
@@ -779,6 +783,11 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "default_mode": settings.default_mode,
         "cache_mode": cache_mode,
         "routing": bool(settings.routing_enabled),
+        "router_learned": bool(getattr(settings, "router_learned_enabled", True)),
+        "router_cascade": bool(getattr(settings, "router_cascade_enabled", True)),
+        "router_bandit": bool(getattr(settings, "router_bandit_enabled", True)),
+        "router_nway": bool(getattr(settings, "router_nway_enabled", True)),
+        "router_knn": bool(getattr(settings, "router_knn_enabled", True)),
         "compression": bool(getattr(settings, "compression_enabled", True)),
         "context_reuse": bool(settings.context_reuse_enabled),
         "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
@@ -2715,6 +2724,48 @@ async def auto_pair_status(session: AsyncSession, org_id: int, *, compare_only: 
         "model_count": len(rows),
     }
 
+async def enabled_model_candidates(session: AsyncSession, org_id: int) -> list[dict[str, Any]]:
+    """The full enabled+verified-priced candidate set for N-way routing (Phase 4), parallel to
+    auto_pair_status but WITHOUT the collapse to cheapest/priciest. Same eligibility filter
+    (enabled provider model, verified pricing, not the internal dev model, enabled alias,
+    unit_cost > 0). Returns one dict per row with the baseline/efficiency role tags (priciest =
+    baseline, cheapest = efficiency, the rest = mid). Empty list when none qualify."""
+    query = select(ByteProviderModel).where(
+        ByteProviderModel.org_id == org_id,
+        ByteProviderModel.enabled.is_(True),
+        ByteProviderModel.pricing_status == "verified",
+    )
+    result = await session.execute(query.order_by(ByteProviderModel.id.desc()))
+    rows = [item for item in result.scalars() if not _is_internal_dev_model(item)]
+    enabled_aliases: dict[int, ByteAlias] = {}
+    for item in rows:
+        if not item.alias_id:
+            continue
+        alias = await session.get(ByteAlias, int(item.alias_id))
+        if alias is not None and alias.enabled:
+            enabled_aliases[item.id] = alias
+    rows = [item for item in rows if item.id in enabled_aliases and _model_unit_cost(item) > 0]
+    if not rows:
+        return []
+    baseline = max(rows, key=lambda item: (_model_unit_cost(item), item.output_price_per_million, item.id))
+    efficiency = min(rows, key=lambda item: (_model_unit_cost(item), item.output_price_per_million, item.id))
+    candidates: list[dict[str, Any]] = []
+    for item in rows:
+        if item.id == baseline.id:
+            role = "baseline"
+        elif item.id == efficiency.id:
+            role = "efficiency"
+        else:
+            role = "mid"
+        candidates.append({
+            "alias": enabled_aliases[item.id].alias,
+            "alias_obj": enabled_aliases[item.id],
+            "provider_model": item,
+            "unit_cost": _model_unit_cost(item),
+            "role": role,
+        })
+    return candidates
+
 async def auto_pair_roles(session: AsyncSession, org_id: int) -> dict[int, str]:
     status = await auto_pair_status(session, org_id)
     if not status.get("ready"):
@@ -2786,6 +2837,54 @@ def _byte_step_policy(
         "selected_policy": selected_policy,
     }
 
+# Phase 5 lowest_latency tilt: minimum normalized measured-latency gap (≈ this many ms at the
+# 4000ms scale) before the tilt fires, so jitter inside the deadband never flips the lane. The
+# quality guard caps how much measured pass-rate the faster lane may give up to win on latency.
+_CAPABILITY_LATENCY_TILT_DEADBAND = 0.05
+_CAPABILITY_LATENCY_TILT_PASS_GUARD = 0.10
+
+
+def _capability_latency_tilt(
+    cap: dict[str, float], current_lane: str, preset: str
+) -> tuple[str, dict[str, Any]]:
+    """Bounded measured-latency tilt for the lowest_latency preset. Returns the (possibly changed)
+    lane plus a trace. Only fires for preset == 'lowest_latency' with live observations
+    (cap_observed == 1.0); for every other preset it is a strict no-op so reliability_first /
+    balanced / max_savings are untouched. It only DOWN-tilts to efficiency when efficiency is both
+    meaningfully faster AND not materially worse on the verifier (so it never sends quality-critical
+    work to a fast-but-weak lane), and only UP-tilts to the strong baseline when the baseline is
+    meaningfully faster AND not the higher-error lane. The deadband prevents jitter from flipping
+    the lane. Additive: it tilts the pair lane already chosen, never the score."""
+    trace: dict[str, Any] = {
+        "applied": False,
+        "preset": preset,
+        "from_lane": current_lane,
+        "eff_latency_norm": round(float(cap.get("cap_eff_latency_norm", 0.0) or 0.0), 5),
+        "strong_latency_norm": round(float(cap.get("cap_strong_latency_norm", 0.0) or 0.0), 5),
+        "latency_gap_norm": round(float(cap.get("cap_latency_gap_norm", 0.0) or 0.0), 5),
+    }
+    if preset != "lowest_latency" or float(cap.get("cap_observed", 0.0) or 0.0) < 1.0:
+        trace["to_lane"] = current_lane
+        return current_lane, trace
+    # cap_latency_gap_norm = (eff_latency - strong_latency) / scale: positive => efficiency slower.
+    gap = float(cap.get("cap_latency_gap_norm", 0.0) or 0.0)
+    eff_pass = float(cap.get("cap_eff_pass_rate", 0.0) or 0.0)
+    strong_pass = float(cap.get("cap_strong_pass_rate", 0.0) or 0.0)
+    eff_error = float(cap.get("cap_eff_error_rate", 0.0) or 0.0)
+    strong_error = float(cap.get("cap_strong_error_rate", 0.0) or 0.0)
+    tilted = current_lane
+    if gap <= -_CAPABILITY_LATENCY_TILT_DEADBAND and current_lane == "precision":
+        # Efficiency is meaningfully faster: tilt down only if it does not give up too much quality.
+        if eff_pass >= strong_pass - _CAPABILITY_LATENCY_TILT_PASS_GUARD:
+            tilted = "efficiency"
+    elif gap >= _CAPABILITY_LATENCY_TILT_DEADBAND and current_lane == "efficiency":
+        # The strong baseline is meaningfully faster: tilt up only if it is not the higher-error lane.
+        if strong_error <= eff_error:
+            tilted = "precision"
+    trace["to_lane"] = tilted
+    trace["applied"] = tilted != current_lane
+    return tilted, trace
+
 async def decide_auto_route(
     session: AsyncSession,
     org_id: int,
@@ -2795,6 +2894,8 @@ async def decide_auto_route(
     preset: str = "balanced",
     quality_fallback_available: bool = True,
     policy_trace: dict[str, Any] | None = None,
+    intent_class: str = "unknown",
+    risk_state: str = "eligible",
 ) -> Any:
     status = await auto_pair_status(session, org_id)
     if not status.get("ready"):
@@ -2815,6 +2916,13 @@ async def decide_auto_route(
     if savings_pct < savings_floor:
         raise LookupError("BYTE_AUTO_PAIR_SAVINGS_FLOOR")
     threshold = 0.86 if preset_name == "balanced" else AUTO_ROUTER_THRESHOLD
+    # Phase 5: load the measured-capability features for the pair alongside the learned model.
+    # Returns '' (no key set) when the flag is off, so make_decision's merge is a no-op and the
+    # decision is byte-for-byte unchanged from the Phase-1 / heuristic path.
+    capability_json = await _load_capability_features(session, org_id, efficiency_alias, baseline_alias)
+    artifact_config: dict[str, Any] = {"byte_learned_model": await _load_learned_router_model(session, org_id, "byte_matrix")}
+    if capability_json:
+        artifact_config["byte_capability_features"] = capability_json
     decision = make_decision(
         profile_slug=AUTO_ROUTER_PROFILE,
         router_kind="byte_matrix",
@@ -2822,8 +2930,23 @@ async def decide_auto_route(
         strong_alias=baseline_alias,
         threshold=threshold,
         prompt=prompt,
-        artifact_config={},
+        artifact_config=artifact_config,
     )
+    # Phase 3 online policy: perturb the decision_score with a Thompson sample BEFORE the step
+    # policy consumes it (load-bearing order). off => no-op; shadow => log only; active => perturb.
+    org_opt = await ensure_optimization_settings(session, org_id)
+    # Phase 6 kNN blend: nudge decision_score toward the outcome of similar past queries before
+    # the bandit + step policy consume it. off => skip; shadow => log; active => blend + re-pick.
+    knn_trace: dict[str, Any] = {}
+    if get_settings().router_knn_mode != "off" and bool(getattr(org_opt, "router_knn_enabled", True)):
+        decision, knn_trace = await _apply_router_knn(session, int(org_id), decision, prompt, efficiency_alias, baseline_alias)
+        if policy_trace is not None and knn_trace:
+            policy_trace.update(knn_trace)
+    bandit_trace: dict[str, Any] = {}
+    if get_settings().router_bandit_mode != "off" and bool(getattr(org_opt, "router_bandit_enabled", True)):
+        decision, bandit_trace = await _apply_router_bandit(
+            session, org_id, decision, intent_class=intent_class, risk_state=risk_state, preset=preset_name,
+        )
     policy = _byte_step_policy(
         prompt=prompt,
         preset=preset_name,
@@ -2833,12 +2956,135 @@ async def decide_auto_route(
     )
     if policy_trace is not None:
         policy_trace.update({**policy, "verified_route_floor": VERIFIED_ROUTE_SAVINGS_FLOOR})
+        if bandit_trace:
+            policy_trace.update(bandit_trace)
     if policy["selected_policy"] == "efficiency" and decision.selected_alias == baseline_alias:
         decision = replace(decision, selected_alias=efficiency_alias, selected_lane="efficiency", threshold=1.0)
     elif policy["selected_policy"] == "precision" and decision.selected_alias == efficiency_alias:
         decision = replace(decision, selected_alias=baseline_alias, selected_lane="precision", threshold=0.0)
-    await record_router_decision(session, decision, surface)
-    return decision
+    # Phase 5 measured-latency tilt: for the lowest_latency preset, nudge the already-chosen pair
+    # lane toward the lower-measured-latency alias when live observations exist. Bounded + gated by
+    # the capability flag (capability_json is '' when off, so this whole block is a no-op) and the
+    # min-requests floor (baked into capability_features). Never fires for any other preset, so
+    # reliability_first stays a pure quality pick. Records the measured latency in the policy trace.
+    if capability_json and get_settings().router_capability_features and preset_name == "lowest_latency":
+        try:
+            cap = json.loads(capability_json)
+        except (TypeError, json.JSONDecodeError):
+            cap = {}
+        if isinstance(cap, dict) and cap:
+            tilted_lane, tilt_trace = _capability_latency_tilt(cap, decision.selected_lane, preset_name)
+            if policy_trace is not None:
+                policy_trace["capability_latency_tilt"] = tilt_trace
+            if tilted_lane != decision.selected_lane:
+                if tilted_lane == "efficiency":
+                    decision = replace(decision, selected_alias=efficiency_alias, selected_lane="efficiency", threshold=1.0)
+                else:
+                    decision = replace(decision, selected_alias=baseline_alias, selected_lane="precision", threshold=0.0)
+    # Phase 4 N-way routing: generalise the 2-model pair to an argmax over ALL enabled+verified-
+    # priced candidates ranked by quality-per-dollar / quality-per-second. off => skipped entirely
+    # (served alias is exactly the pair pick above). shadow => rank + record the trace but route by
+    # the pair. active => serve the argmax. Any error or < min candidates keeps the pair decision
+    # (never worse than today). KEEPS profile_slug==AUTO_ROUTER_PROFILE and the {efficiency,precision}
+    # lane invariant so CascadePolicy.for_request and routing_baseline_alias stay correct.
+    if get_settings().router_nway_mode != "off" and bool(getattr(org_opt, "router_nway_enabled", True)):
+        decision = await _apply_nway_route(
+            session, org_id, decision,
+            baseline_alias=baseline_alias,
+            prompt_tokens=prompt_tokens,
+            expected_output_tokens=expected_output_tokens,
+            preset=preset_name,
+            policy_trace=policy_trace,
+        )
+    recorded = await record_router_decision(session, decision, surface)
+    return replace(decision, decision_id=int(getattr(recorded, "id", 0) or 0))
+
+
+async def _apply_nway_route(
+    session: AsyncSession,
+    org_id: int,
+    decision: Any,
+    *,
+    baseline_alias: str,
+    prompt_tokens: int,
+    expected_output_tokens: int,
+    preset: str,
+    policy_trace: dict[str, Any] | None,
+) -> Any:
+    """Rank all enabled+verified-priced candidates and (in active mode) serve the argmax. Returns
+    the possibly-rewritten ByteDecision; on any failure or too-few candidates returns the input
+    decision unchanged. The ranking always uses decision.decision_score (the Phase 1 / heuristic
+    point estimate) as the difficulty signal so harder prompts up-weight stronger aliases."""
+    settings = get_settings()
+    try:
+        from byte_router import ranking
+
+        candidates = await enabled_model_candidates(session, org_id)
+        if len(candidates) < settings.router_nway_min_candidates:
+            return decision  # auto-fallback to the 2-model pair
+        # One bulk capability lookup for every candidate alias.
+        alias_names = [str(c["alias"]) for c in candidates]
+        obs_rows = (await session.execute(
+            select(ByteModelCapabilityObservation).where(
+                ByteModelCapabilityObservation.org_id == org_id,
+                ByteModelCapabilityObservation.alias.in_(alias_names),
+            )
+        )).scalars().all()
+        obs_by_alias = {str(row.alias): row for row in obs_rows}
+        ranking_input: list[dict[str, Any]] = []
+        for cand in candidates:
+            quote = await billing_quote_for_alias(
+                session, prompt_tokens, expected_output_tokens, cand["alias_obj"]
+            )
+            obs = obs_by_alias.get(str(cand["alias"]))
+            ranking_input.append({
+                "alias": str(cand["alias"]),
+                "role": str(cand["role"]),
+                "unit_cost": float(cand["unit_cost"]),
+                "cost_usd": float(quote["cost_usd"]),
+                "avg_latency_ms": float(getattr(obs, "avg_latency_ms", 0.0) or 0.0) if obs else 0.0,
+                "verifier_pass_rate": float(getattr(obs, "verifier_pass_rate", 0.0) or 0.0) if obs else 0.0,
+                "request_count": int(getattr(obs, "request_count", 0) or 0) if obs else 0,
+            })
+        try:
+            features = json.loads(getattr(decision, "feature_json", "") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            features = {}
+        ranked = ranking.rank_models(
+            ranking_input,
+            features if isinstance(features, dict) else {},
+            float(getattr(decision, "decision_score", 0.0) or 0.0),
+            preset,
+            min_alias_requests=settings.router_nway_min_alias_requests,
+        )
+        if not ranked:
+            return decision
+        top = ranked[0]
+        if policy_trace is not None:
+            policy_trace["nway"] = {
+                "mode": settings.router_nway_mode,
+                "preset": preset,
+                "candidate_count": len(ranked),
+                "selected_alias": top.alias,
+                "pair_alias": decision.selected_alias,
+                "ranking": [r.model_dump() for r in ranked],
+            }
+        # shadow => record the trace only; the served alias stays the 2-model pick.
+        if settings.router_nway_mode != "active":
+            return decision
+        nway_alias = top.alias
+        if nway_alias == decision.selected_alias:
+            return decision
+        is_baseline = nway_alias == baseline_alias
+        return replace(
+            decision,
+            selected_alias=nway_alias,
+            selected_lane="precision" if is_baseline else "efficiency",
+            threshold=0.0 if is_baseline else 1.0,
+        )
+    except Exception:
+        # Never worse than the 2-model decision on any N-way error.
+        return decision
 
 async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
     result = await session.execute(
@@ -4009,8 +4255,363 @@ async def record_router_decision(session: AsyncSession, decision: Any, surface: 
     await session.refresh(item)
     return item
 
+# Phase 1 learned router: short-TTL per-(org,kind) cache of the serialized model JSON, so the
+# hot path injects it into make_decision without a DB hit each request.
+_LEARNED_ROUTER_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_LEARNED_ROUTER_TTL = 60.0
+
+
+def _artifact_with_learned(base: Any, model_json: str, capability_json: str = "") -> dict[str, Any]:
+    if isinstance(base, dict):
+        cfg = dict(base)
+    else:
+        try:
+            loaded = json.loads(base or "")
+            cfg = dict(loaded) if isinstance(loaded, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            cfg = {}
+    if model_json:
+        cfg["byte_learned_model"] = model_json
+    if capability_json:
+        cfg["byte_capability_features"] = capability_json
+    return cfg
+
+
+# Phase 5 measured-capability features: short-TTL per-(org, efficiency_alias, strong_alias) cache
+# of the serialized capability-feature JSON, mirroring _LEARNED_ROUTER_CACHE. The two observation
+# rows are EWMA-updated each request anyway, so a ~60s TTL bounds staleness after a provider
+# regresses while keeping the hot path off the DB.
+_CAPABILITY_FEATURE_CACHE: dict[tuple[int, str, str], tuple[float, str]] = {}
+_CAPABILITY_FEATURE_TTL = 60.0
+
+
+def _obs_to_dict(row: Any) -> dict[str, float] | None:
+    if row is None:
+        return None
+    return {
+        "avg_latency_ms": float(getattr(row, "avg_latency_ms", 0.0) or 0.0),
+        "avg_ttft_ms": float(getattr(row, "avg_ttft_ms", 0.0) or 0.0),
+        "verifier_pass_rate": float(getattr(row, "verifier_pass_rate", 0.0) or 0.0),
+        "error_rate": float(getattr(row, "error_rate", 0.0) or 0.0),
+        "avg_cost_usd": float(getattr(row, "avg_cost_usd", 0.0) or 0.0),
+        "request_count": int(getattr(row, "request_count", 0) or 0),
+    }
+
+
+async def _load_capability_features(
+    session: AsyncSession, org_id: int, efficiency_alias: str, strong_alias: str
+) -> str:
+    """Serialized measured-capability feature JSON for the (efficiency, strong) alias pair, or ''
+    to keep the cost-proxy / Phase-1 behaviour. Reads the two ByteModelCapabilityObservation rows
+    and runs engine.capability_features() with the per-alias request_count floor. Returns '' when
+    the flag is off, when either alias is missing/under-observed (cost-proxy fallback), or on any
+    error — so a missing/empty payload always falls back to today's path."""
+    settings = get_settings()
+    if not settings.router_capability_features:
+        return ""
+    key = (int(org_id), str(efficiency_alias), str(strong_alias))
+    now = time.monotonic()
+    cached = _CAPABILITY_FEATURE_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    payload = ""
+    try:
+        from byte_router import engine
+
+        rows = (await session.execute(
+            select(ByteModelCapabilityObservation).where(
+                ByteModelCapabilityObservation.org_id == org_id,
+                ByteModelCapabilityObservation.alias.in_([str(efficiency_alias), str(strong_alias)]),
+            )
+        )).scalars().all()
+        obs_by_alias = {str(row.alias): row for row in rows}
+        cap = engine.capability_features(
+            _obs_to_dict(obs_by_alias.get(str(efficiency_alias))),
+            _obs_to_dict(obs_by_alias.get(str(strong_alias))),
+            request_count_floor=settings.router_capability_min_requests,
+        )
+        payload = json.dumps(cap, sort_keys=True) if cap else ""
+    except Exception:
+        payload = ""
+    _CAPABILITY_FEATURE_CACHE[key] = (now + _CAPABILITY_FEATURE_TTL, payload)
+    return payload
+
+
+async def _load_learned_router_model(session: AsyncSession, org_id: int, kind: str) -> str:
+    """Serialized learned-router model JSON for (org, kind), or '' to keep the heuristic.
+    active: the promoted model (cold-start if none yet, so a new org is never worse than the
+    heuristic). shadow: the latest model so its score is logged for comparison; '' if none."""
+    mode = get_settings().router_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _LEARNED_ROUTER_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    # Per-org opt-out (default on): if the customer disabled the learned router in settings,
+    # fall back to the heuristic. Cached with the same TTL so it stays off the hot path.
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "router_learned_enabled", True)):
+        _LEARNED_ROUTER_CACHE[key] = (now + _LEARNED_ROUTER_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteRouterModel)
+        .where(ByteRouterModel.org_id == org_id, ByteRouterModel.kind == kind, ByteRouterModel.status.in_(statuses))
+        .order_by(ByteRouterModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        from byte_router.learned import cold_start_model, serialize
+        payload = serialize(cold_start_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _LEARNED_ROUTER_CACHE[key] = (now + _LEARNED_ROUTER_TTL, payload)
+    return payload
+
+
+async def train_router_model(session: AsyncSession, org_id: int, kind: str = "byte_matrix", *, min_train: int | None = None) -> ByteRouterModel:
+    """Train a per-org learned win-probability router from compare-pair outcomes and store it
+    as a shadow model. Label: strong was worth it (efficiency lost) when dominance regressed;
+    efficiency sufficed when it held quality. Promotion to active is gated separately."""
+    from byte_router.learned import serialize, train_win_model
+    rows = (await session.execute(
+        select(ByteRequest)
+        .where(ByteRequest.org_id == org_id)
+        .where(ByteRequest.compare_side == "byte")
+        .where(ByteRequest.is_comparison.is_(True))
+        .order_by(ByteRequest.id.desc())
+        .limit(5000)
+    )).scalars().all()
+    examples: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            feat = json.loads(row.router_feature_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(feat, dict) or not feat or str(row.status or "") == "error":
+            continue
+        dom = str(row.dominance_status or "")
+        qstate = normalize_quality_gate_state(str(row.quality_gate_state or ""))
+        if dom == "regressed":
+            label = 1
+        elif dom in {"dominant", "partial", "neutral"} and qstate in QUALITY_GATE_PASS_STATES:
+            label = 0
+        else:
+            continue
+        examples.append({"features": feat, "label": label, "weight": max(0.1, float(row.quality_guard_score or 0.5))})
+    floor = get_settings().router_learned_min_train if min_train is None else int(min_train)
+    if len(examples) < floor:
+        raise ValueError("BYTE_ROUTER_INSUFFICIENT_TRAINING_DATA")
+    last = (await session.execute(
+        select(ByteRouterModel).where(ByteRouterModel.org_id == org_id, ByteRouterModel.kind == kind).order_by(ByteRouterModel.version.desc()).limit(1)
+    )).scalar_one_or_none()
+    version = int(getattr(last, "version", 0) or 0) + 1
+    model = train_win_model(examples, org_id=int(org_id), kind=kind, version=version)
+    item = ByteRouterModel(org_id=org_id, kind=kind, version=version, status="shadow", model_json=serialize(model), n_train=model.n_train, auc=model.auc)
+    session.add(item)
+    await session.commit()
+    _LEARNED_ROUTER_CACHE.pop((int(org_id), kind), None)
+    return item
+
+
+# Phase 3 online router policy. Scope = (intent_class, risk_state, preset, kind), the same
+# convention the cache-threshold / adaptive-policy nudges use, so the decision-time draw and the
+# realized-outcome update key the exact same posterior row.
+def _router_bandit_scope(org_id: int, intent_class: str, risk_state: str, preset: str, kind: str) -> str:
+    return _scope_hash(str(org_id), intent_class or "unknown", risk_state or "eligible", preset or "balanced", kind or "byte_matrix")
+
+
+# Sigmoid nudge clamp: the online nudge to the Phase 1 score moves the perturbation by at most
+# this magnitude per direction so an accumulated bias cannot dominate the learned estimate.
+_ROUTER_NUDGE_CAP = 0.25
+_ROUTER_NUDGE_LR = 0.02
+
+
+async def _apply_router_bandit(
+    session: AsyncSession,
+    org_id: int,
+    decision: Any,
+    *,
+    intent_class: str,
+    risk_state: str,
+    preset: str,
+    kind: str = "byte_matrix",
+) -> tuple[Any, dict[str, Any]]:
+    """Draw a Thompson sample for the (intent_class, risk_state, preset) scope and blend it with
+    the Phase 1 decision_score. In active mode (with enough samples) returns a decision whose
+    decision_score is the bounded perturbation; in shadow mode returns the decision unchanged but
+    records the sampled / blended scores in the trace. Any failure leaves the Phase 1 decision
+    untouched (the heuristic terminal fallback is never disturbed)."""
+    settings = get_settings()
+    mode = settings.router_bandit_mode
+    trace: dict[str, Any] = {"router_bandit_mode": mode}
+    if mode == "off":
+        return decision, trace
+    try:
+        from byte_router import bandit
+        point_score = float(getattr(decision, "decision_score", 0.0) or 0.0)
+        scope_hash = _router_bandit_scope(org_id, intent_class, risk_state, preset, kind)
+        row = (await session.execute(
+            select(ByteRouterPolicy)
+            .where(ByteRouterPolicy.org_id == org_id, ByteRouterPolicy.scope_hash == scope_hash, ByteRouterPolicy.action_key == "route_strong")
+            .limit(1)
+        )).scalar_one_or_none()
+        alpha_strong = float(getattr(row, "alpha_strong", 1.0) or 1.0)
+        beta_strong = float(getattr(row, "beta_strong", 1.0) or 1.0)
+        alpha_eff = float(getattr(row, "alpha_eff", 1.0) or 1.0)
+        beta_eff = float(getattr(row, "beta_eff", 1.0) or 1.0)
+        n_samples = int(getattr(row, "n_samples", 0) or 0)
+        nudge_bias = max(-_ROUTER_NUDGE_CAP, min(_ROUTER_NUDGE_CAP, float(getattr(row, "nudge_bias", 0.0) or 0.0)))
+        sampled = bandit.thompson_sample_strong(alpha_strong, beta_strong, alpha_eff, beta_eff, random.Random())
+        blended = bandit.posterior_blend(point_score + nudge_bias, sampled, n_samples, settings.router_bandit_explore_pct)
+        trace.update({
+            "router_bandit_scope": scope_hash,
+            "router_bandit_sampled_strong": round(sampled, 5),
+            "router_bandit_point_score": round(point_score, 5),
+            "router_bandit_blended_score": round(blended, 5),
+            "router_bandit_n_samples": n_samples,
+            "router_bandit_nudge_bias": round(nudge_bias, 5),
+        })
+        # Defer to the Phase 1 point estimate until the arm has enough samples, and only perturb
+        # the routed score under active mode. shadow records the sample yet routes by Phase 1.
+        if mode == "active" and n_samples >= settings.router_bandit_min_samples:
+            trace["router_bandit_applied"] = True
+            return replace(decision, decision_score=round(blended, 5)), trace
+        trace["router_bandit_applied"] = False
+        return decision, trace
+    except Exception:
+        # Fallback chain: policy -> Phase 1 point estimate -> heuristic. Never let a malformed
+        # posterior disturb the decision the learned/heuristic path already produced.
+        trace["router_bandit_applied"] = False
+        trace["router_bandit_error"] = True
+        return decision, trace
+
+
+async def _update_router_policy(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    intent_class: str,
+    risk_state: str,
+    preset: str,
+    kind: str,
+    action: str,
+    reward_value: float,
+) -> int:
+    """Upsert the (intent_class, risk_state, preset) posterior from a realized reward, modeled on
+    _update_cache_threshold / _update_adaptive_policy. A non-negative reward is an efficiency win
+    (strong was not worth it); a negative reward is a strong win. The chosen arm's Beta params are
+    bumped by 1 + |reward| and the online nudge is moved toward the reward, both clamped. Returns
+    the new version. Does not commit (the caller's finalizer / compare commit covers it)."""
+    from byte_router import bandit
+    scope_hash = _router_bandit_scope(org_id, intent_class, risk_state, preset, kind)
+    row = (await session.execute(
+        select(ByteRouterPolicy)
+        .where(ByteRouterPolicy.org_id == org_id, ByteRouterPolicy.scope_hash == scope_hash, ByteRouterPolicy.action_key == "route_strong")
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is None:
+        row = ByteRouterPolicy(
+            org_id=org_id, scope_hash=scope_hash, intent_class=(intent_class or "unknown")[:40],
+            risk_state=(risk_state or "eligible")[:40], preset=(preset or "balanced")[:40],
+            kind=(kind or "byte_matrix")[:80], action_key="route_strong",
+        )
+        session.add(row)
+    reward = max(-1.0, min(1.0, float(reward_value)))
+    magnitude = 1.0 + abs(reward)
+    efficiency_won = bandit.to_action(reward) == 1
+    if efficiency_won:
+        # Efficiency held quality at lower cost -> the strong lane was not worth it: the strong
+        # arm "lost" and the efficiency arm "won".
+        row.beta_strong = float(row.beta_strong or 1.0) + magnitude
+        row.alpha_eff = float(row.alpha_eff or 1.0) + magnitude
+        row.wins = int(row.wins or 0) + 1
+    else:
+        # The strong lane was worth it (efficiency regressed) -> the strong arm won.
+        row.alpha_strong = float(row.alpha_strong or 1.0) + magnitude
+        row.beta_eff = float(row.beta_eff or 1.0) + magnitude
+        row.losses = int(row.losses or 0) + 1
+    # Nudge the Phase 1 score additively toward routing strong when the strong lane keeps winning
+    # (negative reward) and away from it when efficiency keeps holding (positive reward).
+    nudge = float(row.nudge_bias or 0.0) - _ROUTER_NUDGE_LR * reward
+    row.nudge_bias = max(-_ROUTER_NUDGE_CAP, min(_ROUTER_NUDGE_CAP, nudge))
+    row.n_samples = int(row.n_samples or 0) + 1
+    row.reward_sum = float(row.reward_sum or 0.0) + reward
+    row.version = int(row.version or 1) + 1
+    row.updated_at = datetime.now(UTC)
+    return int(row.version or 1)
+
+
+_KNN_EXEMPLAR_CACHE: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+_KNN_EXEMPLAR_TTL = 120.0
+
+
+async def _load_knn_exemplars(session: AsyncSession, org_id: int) -> list[dict[str, Any]]:
+    """Recent compare-pair outcomes as kNN exemplars: {features, label}. label = strong was
+    worth it (1) when efficiency regressed, else 0. Short-TTL cached off the hot path."""
+    now = time.monotonic()
+    cached = _KNN_EXEMPLAR_CACHE.get(int(org_id))
+    if cached and cached[0] > now:
+        return cached[1]
+    rows = (await session.execute(
+        select(ByteRequest)
+        .where(ByteRequest.org_id == org_id)
+        .where(ByteRequest.compare_side == "byte")
+        .where(ByteRequest.is_comparison.is_(True))
+        .order_by(ByteRequest.id.desc())
+        .limit(500)
+    )).scalars().all()
+    exemplars: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            feat = json.loads(row.router_feature_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(feat, dict) or not feat:
+            continue
+        dom = str(row.dominance_status or "")
+        if dom == "regressed":
+            label = 1
+        elif dom in {"dominant", "partial", "neutral"}:
+            label = 0
+        else:
+            continue
+        exemplars.append({"features": feat, "label": label})
+    _KNN_EXEMPLAR_CACHE[int(org_id)] = (now + _KNN_EXEMPLAR_TTL, exemplars)
+    return exemplars
+
+
+async def _apply_router_knn(session: AsyncSession, org_id: int, decision: Any, prompt: str, efficient_alias: str, baseline_alias: str) -> tuple[Any, dict[str, Any]]:
+    """Blend decision_score toward the kNN vote of similar past queries. shadow => log only;
+    active => blend + re-pick the lane. No-op below the exemplar floor."""
+    from byte_router.engine import feature_vector
+    from byte_router.knn import knn_score
+    settings = get_settings()
+    exemplars = await _load_knn_exemplars(session, org_id)
+    if len(exemplars) < settings.router_knn_min_exemplars:
+        return decision, {"router_knn": "insufficient_exemplars", "router_knn_count": len(exemplars)}
+    p_strong, weight = knn_score(exemplars, feature_vector(prompt), k=settings.router_knn_k)
+    w_eff = settings.router_knn_blend * weight
+    base = float(getattr(decision, "decision_score", 0.0) or 0.0)
+    blended = round(max(0.0, min(1.0, (1.0 - w_eff) * base + w_eff * p_strong)), 5)
+    trace = {"router_knn_mode": settings.router_knn_mode, "router_knn_p_strong": p_strong, "router_knn_weight": weight, "router_knn_base": base, "router_knn_blended": blended, "router_knn_count": len(exemplars)}
+    if settings.router_knn_mode == "active":
+        use_strong = blended >= float(getattr(decision, "threshold", 0.5) or 0.5)
+        decision = replace(decision, decision_score=blended, selected_alias=(baseline_alias if use_strong else efficient_alias), selected_lane=("precision" if use_strong else "efficiency"))
+    return decision, trace
+
+
 async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run") -> Any:
     profile = await get_router_profile(session, profile_slug)
+    # Phase 5: measured-capability features for this profile's alias pair (efficiency vs strong),
+    # threaded through _artifact_with_learned alongside the learned model. '' when the flag is off,
+    # so the artifact_config and the resulting decision are unchanged from the Phase-1 path.
+    capability_json = await _load_capability_features(
+        session, int(profile.org_id), profile.efficient_alias, profile.strong_alias
+    )
     decision = make_decision(
         profile_slug=profile.slug,
         router_kind=profile.router_kind,
@@ -4018,10 +4619,14 @@ async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, su
         strong_alias=profile.strong_alias,
         threshold=profile.threshold,
         prompt=prompt,
-        artifact_config=profile.artifact_config_json,
+        artifact_config=_artifact_with_learned(
+            profile.artifact_config_json,
+            await _load_learned_router_model(session, int(profile.org_id), profile.router_kind),
+            capability_json,
+        ),
     )
-    await record_router_decision(session, decision, surface)
-    return decision
+    recorded = await record_router_decision(session, decision, surface)
+    return replace(decision, decision_id=int(getattr(recorded, "id", 0) or 0))
 
 async def run_calibration(session: AsyncSession, profile_slug: str, target_strong_route_pct: float, samples: list[str]) -> ByteCalibrationRun:
     profile = await get_router_profile(session, profile_slug)
@@ -6671,6 +7276,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     preset=str(optimizations.get("preset") or "balanced"),
                     quality_fallback_available=not bool(request.stream),
                     policy_trace=auto_route_policy,
+                    intent_class=_intent_class(request),
+                    risk_state=_semantic_risk_state_for_prompt(request_prompt(request), _intent_class(request)),
                 )
                 optimizations["auto_route_policy"] = auto_route_policy
                 selected_model = decision.selected_alias
@@ -6706,6 +7313,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                         preset=str(optimizations.get("preset") or "balanced"),
                         quality_fallback_available=not bool(request.stream),
                         policy_trace=auto_route_policy,
+                        intent_class=_intent_class(request),
+                        risk_state=_semantic_risk_state_for_prompt(request_prompt(request), _intent_class(request)),
                     )
                     optimizations["auto_route_policy"] = auto_route_policy
                     selected_model = decision.selected_alias
@@ -7961,6 +8570,134 @@ async def _maybe_parallel_hedge(
     return winner_result.content, telemetry, winner_alias
 
 
+async def _maybe_cascade_hedge(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    alias: ByteAlias,
+    org_id: int,
+    optimizations: dict[str, Any],
+    decision: Any,
+) -> tuple[str, dict[str, Any], ByteAlias] | None:
+    """Hedged variant of the verified cascade for the accuracy path. Fires the cheap
+    and strong aliases concurrently; if the cheap answer finishes and clears the verified
+    accept test, the strong call is cancelled and the cheap answer shipped (banking
+    cascade_savings_usd, ~0 added latency). Otherwise the strong answer is shipped with
+    cascade_escalated set and the discarded cheap cost carried. Gated on
+    router_cascade_hedge AND accuracy mode (not on a preset), so it is a no-op by default.
+    Any error returns None so the existing serial path (or strong path) runs."""
+    if request.stream:
+        return None
+    settings = get_settings()
+    if not settings.router_cascade_hedge or settings.router_cascade_mode != "accuracy":
+        return None
+    if decision is None:
+        return None
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    policy = CascadePolicy.for_escalation(
+        preset=str(optimizations.get("preset") or "balanced"),
+        routing_status=str(optimizations.get("routing_status") or ""),
+        is_stream=bool(request.stream),
+        selected_lane=str(getattr(decision, "selected_lane", "") or "") if decision else "",
+        intent_class=intent_class,
+        mode=settings.router_cascade_mode,
+    )
+    if not policy.enabled or not policy.escalate_allowed:
+        return None
+    try:
+        pair = await auto_pair_status(session, org_id)
+    except Exception:
+        return None
+    if not pair.get("ready"):
+        return None
+    eff = pair.get("efficiency_alias")
+    strong = pair.get("baseline_alias")
+    if eff is None or strong is None or eff.alias == strong.alias or alias.alias == eff.alias:
+        return None
+    eff_endpoint = await session.get(ByteEndpoint, int(eff.endpoint_id))
+    strong_endpoint = await session.get(ByteEndpoint, int(strong.endpoint_id))
+    if eff_endpoint is None or strong_endpoint is None:
+        return None
+    if not await _cascade_escalation_within_budget(session, org_id):
+        # Over the escalation budget: a hedge would pay for the strong call up front, so
+        # defer to the serial path which respects the cap.
+        return None
+    timeout = settings.request_timeout_seconds
+    started = time.perf_counter()
+    eff_task = asyncio.create_task(native_complete(_direct_payload_for_alias(request, eff, eff_endpoint), timeout))
+    strong_task = asyncio.create_task(native_complete(_direct_payload_for_alias(request, strong, strong_endpoint), timeout))
+    pending = {eff_task, strong_task}
+    eff_result: Any = None
+    strong_result: Any = None
+    winner_alias: ByteAlias | None = None
+    winner_result: Any = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.cancelled():
+                    continue
+                try:
+                    result = task.result()
+                except Exception:
+                    continue
+                if task is eff_task:
+                    eff_result = result
+                else:
+                    strong_result = result
+            if eff_result is not None:
+                conf, _ = score_response_confidence(
+                    request_prompt(request), eff_result.content, intent_class=intent_class, finish_reason=str(eff_result.finish_reason or ""),
+                )
+                quality_pass = True
+                verifier_failed = False
+                if settings.router_cascade_verify:
+                    required_terms_preserved = _required_terms_preserved(request, eff_result.content, intent_class)
+                    quality_result = byte_quality_gate_v2(request=request, content=eff_result.content, intent_class=intent_class, status="ok", finish_reason=str(eff_result.finish_reason or ""), required_terms_preserved=required_terms_preserved, enabled=bool(optimizations.get("quality_guard", True)))
+                    quality_pass = normalize_quality_gate_state(str(quality_result.get("state") or "")) in QUALITY_GATE_PASS_STATES
+                    receipts = verifier_receipts_v3(request_prompt(request), eff_result.content, intent_class=intent_class, required_terms_preserved=required_terms_preserved, base_receipts=_verifier_receipts_v2(request, eff_result.content, intent_class, required_terms_preserved))
+                    verifier_failed = _verifier_receipt_status(receipts) == "needs_review"
+                if (conf >= policy.confidence_threshold) and quality_pass and not verifier_failed:
+                    winner_alias, winner_result = eff, eff_result
+                    break
+            # Cheap answer not yet known or rejected: ship the strong answer if it is ready.
+            if strong_result is not None and (eff_result is not None or not pending):
+                winner_alias, winner_result = strong, strong_result
+                break
+    finally:
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+    if winner_result is None or winner_alias is None:
+        optimizations["cascade_hedge_metrics"] = {"status": "rejected", "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+        return None
+    telemetry = dict(winner_result.usage)
+    telemetry["finish_reason"] = str(winner_result.finish_reason or "")
+    optimizations["cascade_hedge_metrics"] = {"status": "accepted", "winner_alias": winner_alias.alias, "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+    if winner_alias.alias == eff.alias:
+        optimizations["cascade_state"] = "accepted"
+        optimizations["routing_status"] = "cascade_efficiency"
+        optimizations["decision_reason"] = f"cascade hedge accepted -> {eff.alias}"
+        await _record_cascade_accept_savings(session, org_id=org_id, pair=pair, eff=eff, telemetry=telemetry, optimizations=optimizations)
+        return winner_result.content, telemetry, eff
+    # Strong won: count the discarded cheap call (if it produced one) as extra cost.
+    if eff_result is not None:
+        eff_tokens_in = int(usage_count(eff_result.usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+        eff_tokens_out = int(usage_count(eff_result.usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
+        eff_quote = await billing_quote_for_alias(session, eff_tokens_in, eff_tokens_out, eff)
+        telemetry["byte_extra_cost_usd"] = float(eff_quote.get("cost_usd") or 0.0)
+        telemetry["byte_extra_tokens_in"] = eff_tokens_in
+        telemetry["byte_extra_tokens_out"] = eff_tokens_out
+    optimizations["cascade_escalated"] = True
+    optimizations["cascade_state"] = "escalated"
+    optimizations["verification_status"] = "escalated"
+    optimizations["routing_status"] = "cascade_escalated"
+    optimizations["decision_reason"] = f"cascade hedge escalated -> {strong.alias}"
+    return winner_result.content, telemetry, strong
+
+
 async def _maybe_self_consistency(
     *,
     request: ChatRequest,
@@ -8392,6 +9129,32 @@ async def _record_chat_metrics(
         quality_guard_state=quality_guard_state,
         reason=triad_reason or str(optimizations.get("decision_reason") or ""),
     )
+    # Phase 3 online router policy: fold the realized outcome into the per-scope posterior. Only
+    # on the byte path (never direct) and only when a routing decision was actually made, scoped
+    # to the same (intent_class, risk_state, preset) keys the decision-time draw used. Gated off
+    # by default so production writes nothing. The compare finalizer (product.py) carries the
+    # stronger paired dueling signal; this single-lane update is weighted by the reward magnitude.
+    if get_settings().router_bandit_mode != "off" and "direct" not in surface and decision is not None:
+        from byte_router import bandit
+        _bandit_action = "route_strong" if str(getattr(decision, "selected_lane", "")) == "precision" else "route_efficiency"
+        _bandit_reward = bandit.reward(
+            quality_state=quality_guard_state,
+            quality_score=quality_guard_score,
+            cost_delta_usd=cost_delta_usd,
+            latency_delta_ms=latency_delta_ms,
+            ttft_ms=ttft_ms,
+            preset=str(optimizations.get("preset") or "balanced"),
+        )
+        await _update_router_policy(
+            session,
+            org_id=selected_org_id,
+            intent_class=intent_class,
+            risk_state=_semantic_risk_state_for_prompt(request_prompt(request), intent_class),
+            preset=str(optimizations.get("preset") or "balanced"),
+            kind=str(getattr(decision, "router_kind", "") or "byte_matrix"),
+            action=_bandit_action,
+            reward_value=_bandit_reward,
+        )
     method_exact_hit_tokens = exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0))
     method_semantic_hit_tokens = max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0)
     byte_method_trace = build_byte_method_trace(
@@ -8406,6 +9169,7 @@ async def _record_chat_metrics(
             "capability_route_reason": capability_route_reason,
             "capability_score": capability_score,
             "cascade_savings_usd": float(optimizations.get("cascade_savings_usd") or 0.0),
+            "cascade_escalated": bool(optimizations.get("cascade_escalated") or False),
             "claims_reused": int(optimizations.get("claims_reused") or 0),
             "coalesced_requests": coalesced_requests, "compression_status": str(compression.get("status", "")), "compression_tokens_saved": prompt_tokens_saved,
             "context_tokens_saved": context_tokens_saved,
@@ -8593,6 +9357,8 @@ async def _record_chat_metrics(
         error_code=error_code,
         router_profile=decision.profile_slug if decision else "",
         router_kind=decision.router_kind if decision else "",
+        router_decision_id=int(getattr(decision, "decision_id", 0) or 0) if decision else 0,
+        router_feature_json=str(getattr(decision, "feature_json", "{}") or "{}") if decision else "{}",
         selected_alias=alias.alias,
         decision_score=decision.decision_score if decision else 0.0,
         threshold=decision.threshold if decision else 0.0,
@@ -8692,6 +9458,7 @@ async def _record_chat_metrics(
         delta_only_tokens=int(optimizations.get("delta_only_tokens") or 0),
         verification_status=str(optimizations.get("verification_status") or ""),
         cascade_savings_usd=float(optimizations.get("cascade_savings_usd") or 0.0),
+        cascade_escalated=bool(optimizations.get("cascade_escalated") or False),
         reasoning_budget_tokens=int(optimizations.get("reasoning_budget_tokens") or 0),
         work_fingerprint=work_fingerprint,
         triad_state=triad_state,
@@ -9001,6 +9768,7 @@ async def _record_chat_metrics(
         "delta_only_tokens": int(optimizations.get("delta_only_tokens") or 0),
         "verification_status": str(optimizations.get("verification_status") or ""),
         "cascade_savings_usd": float(optimizations.get("cascade_savings_usd") or 0.0),
+        "cascade_escalated": bool(optimizations.get("cascade_escalated") or False),
         "reasoning_budget_tokens": int(optimizations.get("reasoning_budget_tokens") or 0),
         "triad_state": triad_state,
         "triad_mode": triad_mode,
@@ -9108,8 +9876,51 @@ async def _record_chat_metrics(
         "error_code": error_code,
     }
 
+async def _cascade_escalation_within_budget(session: AsyncSession, org_id: int) -> bool:
+    """Best-effort per-org rolling cap on the escalation share. Returns True when an
+    escalation is still within ``router_cascade_max_escalation_pct`` of recent auto
+    traffic. Any error fails open to ``True`` so the cap never breaks the request path;
+    a 1.0 cap short-circuits to True without a query."""
+    cap = float(get_settings().router_cascade_max_escalation_pct)
+    if cap >= 1.0:
+        return True
+    if cap <= 0.0:
+        return False
+    try:
+        since = datetime.now(UTC) - timedelta(hours=24)
+        total = (await session.execute(
+            select(func.count(ByteRequest.id)).where(
+                ByteRequest.org_id == org_id,
+                ByteRequest.created_at >= since,
+            )
+        )).scalar_one()
+        if not total:
+            return True
+        escalated = (await session.execute(
+            select(func.count(ByteRequest.id)).where(
+                ByteRequest.org_id == org_id,
+                ByteRequest.created_at >= since,
+                ByteRequest.cascade_escalated.is_(True),
+            )
+        )).scalar_one()
+        return (float(escalated) / float(total)) < cap
+    except Exception:
+        return True
+
+
 async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: ByteAlias, org_id: int, optimizations: dict[str, Any], decision: Any) -> tuple[str, dict[str, Any], ByteAlias] | None:
-    policy = CascadePolicy.for_request(preset=str(optimizations.get("preset") or "balanced"), routing_status=str(optimizations.get("routing_status") or ""), is_stream=bool(request.stream), selected_lane=str(getattr(decision, "selected_lane", "") or "") if decision else "", intent_class=str(optimizations.get("intent_class") or _intent_class(request)))
+    settings = get_settings()
+    if not bool(optimizations.get("router_cascade", True)):
+        return None  # per-org opt-out (default on)
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    policy = CascadePolicy.for_escalation(
+        preset=str(optimizations.get("preset") or "balanced"),
+        routing_status=str(optimizations.get("routing_status") or ""),
+        is_stream=bool(request.stream),
+        selected_lane=str(getattr(decision, "selected_lane", "") or "") if decision else "",
+        intent_class=intent_class,
+        mode=settings.router_cascade_mode,
+    )
     optimizations["cascade_policy"] = policy.as_dict()
     if not policy.enabled:
         return None
@@ -9127,27 +9938,176 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
         # into the cascade confidence signal. Other providers ignore the flag.
         if str(probe_payload.get("adapter_profile") or "") in {"byte_compatible", "byte_reasoning"}:
             probe_payload["logprobs"] = True
-        result = await native_complete(probe_payload, get_settings().request_timeout_seconds)
+        result = await native_complete(probe_payload, settings.request_timeout_seconds)
+        finish_reason = str(result.finish_reason or "")
         conf, sigs = score_response_confidence(
             request_prompt(request),
             result.content,
-            intent_class=str(optimizations.get("intent_class") or _intent_class(request)),
-            finish_reason=str(result.finish_reason or ""),
+            intent_class=intent_class,
+            finish_reason=finish_reason,
             logprob_mean=(result.usage.get("logprob_mean") if isinstance(result.usage.get("logprob_mean"), int | float) else None),
         )
-        optimizations["cascade_probe"] = {"confidence": round(conf, 4), "signals": {k: round(v, 4) for k, v in sigs.items()}, "threshold": policy.confidence_threshold, "probe_ms": int((time.perf_counter() - started) * 1000), "efficiency_alias": eff.alias}
-        if conf < policy.confidence_threshold:
-            optimizations["cascade_state"] = "rejected"
+        # Free deterministic verifier signal (consulted only for the escalate decision;
+        # inert in cost mode). Computed from a local receipt list so it never overwrites
+        # optimizations['verifier_v2_results'] which the final response block reads.
+        quality_pass = True
+        verifier_failed = False
+        if settings.router_cascade_verify:
+            required_terms_preserved = _required_terms_preserved(request, result.content, intent_class)
+            quality_result = byte_quality_gate_v2(
+                request=request,
+                content=result.content,
+                intent_class=intent_class,
+                status="ok",
+                finish_reason=finish_reason,
+                required_terms_preserved=required_terms_preserved,
+                enabled=bool(optimizations.get("quality_guard", True)),
+            )
+            quality_pass = normalize_quality_gate_state(str(quality_result.get("state") or "")) in QUALITY_GATE_PASS_STATES
+            receipts = verifier_receipts_v3(
+                request_prompt(request),
+                result.content,
+                intent_class=intent_class,
+                required_terms_preserved=required_terms_preserved,
+                base_receipts=_verifier_receipts_v2(request, result.content, intent_class, required_terms_preserved),
+            )
+            verifier_failed = _verifier_receipt_status(receipts) == "needs_review"
+        escalate, reason = should_escalate(confidence=conf, quality_pass=quality_pass, verifier_failed=verifier_failed, policy=policy)
+        optimizations["cascade_probe"] = {
+            "confidence": round(conf, 4),
+            "signals": {k: round(v, 4) for k, v in sigs.items()},
+            "threshold": policy.confidence_threshold,
+            "probe_ms": int((time.perf_counter() - started) * 1000),
+            "efficiency_alias": eff.alias,
+            "quality_pass": bool(quality_pass),
+            "verifier_failed": bool(verifier_failed),
+            "verify_consulted": bool(settings.router_cascade_verify),
+            "escalate": bool(escalate),
+            "decision_reason": reason,
+        }
+        # Cost mode (escalation disallowed) accepts on confidence alone -- byte-for-byte
+        # today's probe. Accuracy mode additionally requires the free verifier to pass, since
+        # a verifier-fail there becomes an escalation rather than a silent accept.
+        confident = conf >= policy.confidence_threshold
+        accept = (confident and quality_pass and not verifier_failed) if policy.escalate_allowed else confident
+        if accept:
+            # Cheap answer is good enough: keep it and bank the strong-vs-cheap delta.
+            tel = dict(result.usage)
+            tel["finish_reason"] = finish_reason
+            optimizations["cascade_state"] = "accepted"
+            optimizations["routing_status"] = "cascade_efficiency"
+            optimizations["decision_reason"] = "cascade probe accepted"
+            await _record_cascade_accept_savings(session, org_id=org_id, pair=pair, eff=eff, telemetry=tel, optimizations=optimizations)
+            return result.content, tel, eff
+        if policy.escalate_allowed and escalate:
+            escalated = await _cascade_escalate(
+                session,
+                request=request,
+                org_id=org_id,
+                decision=decision,
+                pair=pair,
+                eff=eff,
+                probe_alias=eff,
+                probe_usage=result.usage,
+                probe_finish_reason=finish_reason,
+                optimizations=optimizations,
+                reason=reason,
+            )
+            if escalated is not None:
+                return escalated
+            # Escalation could not resolve a distinct strong alias / failed: fall through
+            # so the existing strong path runs (behavior-preserving).
             return None
-        tel = dict(result.usage)
-        tel["finish_reason"] = str(result.finish_reason or "")
-        optimizations["cascade_state"] = "accepted"
-        optimizations["routing_status"] = "cascade_efficiency"
-        optimizations["decision_reason"] = "cascade probe accepted"
-        return result.content, tel, eff
+        # Cost-mode reject (or accuracy mode that chose accept-but-failed-only-confidence
+        # while escalation disabled): defer to the existing strong path.
+        optimizations["cascade_state"] = "rejected"
+        return None
     except Exception:
         optimizations["cascade_state"] = "error"
         return None
+
+
+async def _record_cascade_accept_savings(session: AsyncSession, *, org_id: int, pair: dict[str, Any], eff: ByteAlias, telemetry: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    """Bank the strong-vs-efficiency cost delta on a cascade accept. The cheap probe
+    answer is shipped, so the saving is the strong alias's would-be cost minus the
+    cheap alias's actual cost on the same token counts. Best-effort and non-fatal."""
+    try:
+        strong = pair.get("baseline_alias") if pair.get("ready") else None
+        if strong is None or strong.alias == eff.alias:
+            return
+        tokens_in = int(usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+        tokens_out = int(usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or 0)
+        strong_quote = await billing_quote_for_alias(session, tokens_in, tokens_out, strong)
+        eff_quote = await billing_quote_for_alias(session, tokens_in, tokens_out, eff)
+        delta = float(strong_quote.get("cost_usd") or 0.0) - float(eff_quote.get("cost_usd") or 0.0)
+        if delta > 0.0:
+            optimizations["cascade_savings_usd"] = float(optimizations.get("cascade_savings_usd") or 0.0) + delta
+    except Exception:
+        return
+
+
+async def _cascade_escalate(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    org_id: int,
+    decision: Any,
+    pair: dict[str, Any],
+    eff: ByteAlias,
+    probe_alias: ByteAlias,
+    probe_usage: dict[str, Any],
+    probe_finish_reason: str,
+    optimizations: dict[str, Any],
+    reason: str,
+) -> tuple[str, dict[str, Any], ByteAlias] | None:
+    """Route a failed cheap probe up to the strong alias. The discarded probe cost is
+    carried as byte_extra_cost so savings accounting stays honest (mirrors
+    _maybe_fallback_to_auto_pair_baseline). Returns None when no distinct strong alias
+    resolves or the escalation budget is spent, so the caller defers to the strong path."""
+    strong_alias = await routing_baseline_alias(
+        session=session,
+        org_id=org_id,
+        decision=decision,
+        optimizations=optimizations,
+        auto_router_profile=AUTO_ROUTER_PROFILE,
+        auto_pair_status_fn=auto_pair_status,
+        resolve_alias_fn=resolve_alias,
+    ) if decision is not None else None
+    if strong_alias is None and pair.get("ready"):
+        strong_alias = pair.get("baseline_alias")
+    if strong_alias is None or strong_alias.alias == probe_alias.alias:
+        optimizations["cascade_state"] = "escalation_no_target"
+        return None
+    if not await _cascade_escalation_within_budget(session, org_id):
+        optimizations["cascade_state"] = "escalation_capped"
+        return None
+    strong_endpoint = await session.get(ByteEndpoint, int(strong_alias.endpoint_id))
+    if strong_endpoint is None:
+        optimizations["cascade_state"] = "escalation_no_target"
+        return None
+    started = time.perf_counter()
+    strong_result = await native_complete(_direct_payload_for_alias(request, strong_alias, strong_endpoint), get_settings().request_timeout_seconds)
+    telemetry = dict(strong_result.usage)
+    telemetry["finish_reason"] = str(strong_result.finish_reason or "")
+    probe_tokens_in = int(usage_count(probe_usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+    probe_tokens_out = int(usage_count(probe_usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
+    probe_quote = await billing_quote_for_alias(session, probe_tokens_in, probe_tokens_out, probe_alias)
+    telemetry["byte_extra_cost_usd"] = float(probe_quote.get("cost_usd") or 0.0)
+    telemetry["byte_extra_tokens_in"] = probe_tokens_in
+    telemetry["byte_extra_tokens_out"] = probe_tokens_out
+    optimizations["cascade_escalated"] = True
+    optimizations["cascade_state"] = "escalated"
+    optimizations["verification_status"] = "escalated"
+    optimizations["routing_status"] = "cascade_escalated"
+    optimizations["decision_reason"] = f"cascade probe {reason}; escalated to {strong_alias.alias}"
+    optimizations["cascade_escalation"] = {
+        "from_alias": probe_alias.alias,
+        "to_alias": strong_alias.alias,
+        "reason": reason,
+        "probe_finish_reason": probe_finish_reason,
+        "escalate_ms": int((time.perf_counter() - started) * 1000),
+    }
+    return strong_result.content, telemetry, strong_alias
 
 async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], optimizations: dict[str, Any], timeout: float) -> tuple[str, dict[str, Any]] | None:
     intent = str(optimizations.get("intent_class") or _intent_class(request))
@@ -9354,7 +10314,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             elif hedge_hit is not None:
                 content, telemetry, selected_alias = hedge_hit
             else:
-                cascade_hit = await _cascade_probe(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
+                # Accuracy-mode hedged cascade (no-op unless router_cascade_hedge + accuracy).
+                cascade_hedge_hit = await _maybe_cascade_hedge(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
+                cascade_hit = cascade_hedge_hit or await _cascade_probe(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations, decision=decision)
                 if cascade_hit is not None:
                     content, telemetry, selected_alias = cascade_hit
                 else:

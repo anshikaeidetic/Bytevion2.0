@@ -13,6 +13,8 @@ class CascadePolicy:
     confidence_threshold: float
     preset: str
     reason: str = ""
+    escalate_allowed: bool = False
+    mode: str = "cost"
 
     @staticmethod
     def for_request(
@@ -38,8 +40,88 @@ class CascadePolicy:
         threshold = 0.50 if preset in {"max_savings", "maximum"} else 0.55
         return CascadePolicy(True, threshold, preset)
 
+    @staticmethod
+    def for_escalation(
+        *,
+        preset: str,
+        routing_status: str,
+        is_stream: bool,
+        selected_lane: str,
+        intent_class: str,
+        mode: str,
+    ) -> CascadePolicy:
+        """Cascade policy for the verified accuracy path. Reuses ``for_request``'s
+        disable rules so the cheap-first probe path is byte-for-byte the same, then
+        -- only when ``mode == 'accuracy'`` -- enables the escalation edge for the
+        two presets ``for_request`` deliberately disables (``reliability_first`` and
+        the default ``balanced`` lane). Streaming / routing-inactive / already-cheap /
+        full-generation+creative stay disabled in every mode, so accuracy mode can
+        only ever route a cheap answer *up* to the strong alias, never down."""
+        normalized_mode = (mode or "cost").strip().lower() or "cost"
+        if normalized_mode != "accuracy":
+            base = CascadePolicy.for_request(
+                preset=preset,
+                routing_status=routing_status,
+                is_stream=is_stream,
+                selected_lane=selected_lane,
+                intent_class=intent_class,
+            )
+            base.mode = normalized_mode
+            return base
+        # Hard disables that hold even in accuracy mode (never escalate these).
+        if is_stream:
+            return CascadePolicy(False, 1.0, preset, "streaming", False, normalized_mode)
+        if routing_status != "active":
+            return CascadePolicy(False, 1.0, preset, "routing_inactive", False, normalized_mode)
+        if selected_lane == "efficiency":
+            return CascadePolicy(False, 1.0, preset, "already_efficiency", False, normalized_mode)
+        if intent_class in {"full_generation", "creative"}:
+            return CascadePolicy(False, 1.0, preset, "full_generation", False, normalized_mode)
+        # reliability_first and balanced are the cases for_request force-disables; accuracy
+        # mode turns them into an escalate-allowed verified cascade.
+        threshold = 0.50 if preset in {"max_savings", "maximum"} else (0.86 if preset == "reliability_first" else 0.55)
+        return CascadePolicy(True, threshold, preset, "accuracy_escalation", True, normalized_mode)
+
     def as_dict(self) -> dict[str, Any]:
-        return {"enabled": self.enabled, "confidence_threshold": self.confidence_threshold, "preset": self.preset, "reason": self.reason}
+        return {
+            "enabled": self.enabled,
+            "confidence_threshold": self.confidence_threshold,
+            "preset": self.preset,
+            "reason": self.reason,
+            "escalate_allowed": self.escalate_allowed,
+            "mode": self.mode,
+        }
+
+
+def should_escalate(
+    *,
+    confidence: float,
+    quality_pass: bool,
+    verifier_failed: bool,
+    policy: CascadePolicy,
+) -> tuple[bool, str]:
+    """Decide whether a cheap probe answer should be escalated to the strong alias.
+
+    Pure and dependency-free (mirrors ``score_response_confidence``'s style) so it is
+    unit-testable without a DB or network. ``quality_pass`` is the already-normalized
+    verdict from the deterministic quality gate and ``verifier_failed`` the receipt
+    verdict, so the pass-state set is owned by the caller and never duplicated here.
+
+    Returns ``(escalate?, reason)``. In ``cost`` mode the answer is never escalated:
+    a low-confidence reject simply returns ``None`` upstream and the strong path runs
+    implicitly, exactly as it does today. Escalation is the only new control edge and
+    is one-directional (cheap -> strong), so accuracy can only rise."""
+    if not policy.enabled:
+        return False, policy.reason or "disabled"
+    if not policy.escalate_allowed:
+        return False, "cost_mode"
+    if confidence < policy.confidence_threshold:
+        return True, "low_confidence"
+    if verifier_failed:
+        return True, "verifier_failed"
+    if not quality_pass:
+        return True, "quality_gate"
+    return False, "accept"
 
 
 @dataclass(slots=True)

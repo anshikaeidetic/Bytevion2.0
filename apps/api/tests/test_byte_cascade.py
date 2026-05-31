@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import asyncio
 
-from byte_api.byte_cascade import run_sufficiency_oracle, score_context_sufficiency
+from byte_api.byte_cascade import (
+    CascadePolicy,
+    run_sufficiency_oracle,
+    score_context_sufficiency,
+    should_escalate,
+)
 
 
 def test_score_context_sufficiency_flags_abstention() -> None:
@@ -79,3 +84,79 @@ def test_run_sufficiency_oracle_handles_ask_failure() -> None:
         )
     )
     assert verdict.verdict == "uncertain"
+
+
+def _accuracy_policy(preset: str = "balanced") -> CascadePolicy:
+    return CascadePolicy.for_escalation(
+        preset=preset, routing_status="active", is_stream=False,
+        selected_lane="", intent_class="conversation", mode="accuracy",
+    )
+
+
+def test_should_escalate_cost_mode_never_escalates() -> None:
+    # cost mode == today: escalate_allowed is False, so even a zero-confidence,
+    # verifier-failed probe is never escalated (the strong path runs implicitly).
+    policy = CascadePolicy.for_escalation(
+        preset="balanced", routing_status="active", is_stream=False,
+        selected_lane="", intent_class="conversation", mode="cost",
+    )
+    escalate, reason = should_escalate(confidence=0.0, quality_pass=False, verifier_failed=True, policy=policy)
+    assert escalate is False
+    assert reason == "cost_mode"
+
+
+def test_should_escalate_on_low_confidence() -> None:
+    policy = _accuracy_policy()
+    escalate, reason = should_escalate(confidence=0.10, quality_pass=True, verifier_failed=False, policy=policy)
+    assert escalate is True
+    assert reason == "low_confidence"
+
+
+def test_should_escalate_on_verifier_failed() -> None:
+    policy = _accuracy_policy()
+    escalate, reason = should_escalate(confidence=0.99, quality_pass=True, verifier_failed=True, policy=policy)
+    assert escalate is True
+    assert reason == "verifier_failed"
+
+
+def test_should_escalate_keeps_when_pass_and_confident() -> None:
+    policy = _accuracy_policy()
+    escalate, reason = should_escalate(confidence=0.95, quality_pass=True, verifier_failed=False, policy=policy)
+    assert escalate is False
+    assert reason == "accept"
+
+
+def test_for_escalation_enables_reliability_first_only_in_accuracy_mode() -> None:
+    # cost mode matches for_request: reliability_first is disabled.
+    cost = CascadePolicy.for_escalation(
+        preset="reliability_first", routing_status="active", is_stream=False,
+        selected_lane="", intent_class="conversation", mode="cost",
+    )
+    base = CascadePolicy.for_request(
+        preset="reliability_first", routing_status="active", is_stream=False,
+        selected_lane="", intent_class="conversation",
+    )
+    assert cost.enabled is base.enabled is False
+    assert cost.escalate_allowed is False
+    # accuracy mode turns reliability_first into an escalate-allowed verified cascade.
+    accuracy = _accuracy_policy("reliability_first")
+    assert accuracy.enabled is True
+    assert accuracy.escalate_allowed is True
+
+
+def test_for_escalation_still_disables_streaming_and_full_generation() -> None:
+    streaming = CascadePolicy.for_escalation(
+        preset="balanced", routing_status="active", is_stream=True,
+        selected_lane="", intent_class="conversation", mode="accuracy",
+    )
+    assert streaming.enabled is False and streaming.escalate_allowed is False
+    creative = CascadePolicy.for_escalation(
+        preset="balanced", routing_status="active", is_stream=False,
+        selected_lane="", intent_class="creative", mode="accuracy",
+    )
+    assert creative.enabled is False and creative.escalate_allowed is False
+    already_efficiency = CascadePolicy.for_escalation(
+        preset="balanced", routing_status="active", is_stream=False,
+        selected_lane="efficiency", intent_class="conversation", mode="accuracy",
+    )
+    assert already_efficiency.enabled is False and already_efficiency.escalate_allowed is False

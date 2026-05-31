@@ -118,6 +118,13 @@ class ByteOptimizationSettings(Base):
     output_bound_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     runtime_evidence_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     multi_model_routing_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Byte Router phases — per-org opt-OUT, default ON. The env flag is the operator ceiling;
+    # a phase is active only when BOTH the env permits it AND the org keeps it enabled.
+    router_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    router_cascade_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    router_bandit_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    router_nway_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    router_knn_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     rag_budget_controller_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -439,6 +446,8 @@ class ByteRequest(Base):
     selected_alias: Mapped[str] = mapped_column(String(120), default="")
     decision_score: Mapped[float] = mapped_column(Float, default=0.0)
     threshold: Mapped[float] = mapped_column(Float, default=0.0)
+    router_decision_id: Mapped[int] = mapped_column(Integer, default=0)
+    router_feature_json: Mapped[str] = mapped_column(Text, default="{}")
     compressor_profile: Mapped[str] = mapped_column(String(80), default="")
     compression_status: Mapped[str] = mapped_column(String(40), default="")
     original_tokens: Mapped[int] = mapped_column(Integer, default=0)
@@ -516,6 +525,7 @@ class ByteRequest(Base):
     delta_only_tokens: Mapped[int] = mapped_column(Integer, default=0)
     verification_status: Mapped[str] = mapped_column(String(40), default="")
     cascade_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cascade_escalated: Mapped[bool] = mapped_column(Boolean, default=False)
     reasoning_budget_tokens: Mapped[int] = mapped_column(Integer, default=0)
     work_fingerprint: Mapped[str] = mapped_column(String(64), default="")
     triad_state: Mapped[str] = mapped_column(String(40), default="")
@@ -901,6 +911,60 @@ class ByteCalibrationRun(Base):
     metrics_json: Mapped[str] = mapped_column(Text, default="{}")
     status: Mapped[str] = mapped_column(String(40), default="complete")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteRouterModel(Base):
+    """Per-org learned win-probability router model (Phase 1). Serialized weights live in
+    model_json; status gates shadow→active promotion. Inert until BYTE_ROUTER_LEARNED_MODE
+    promotes a row to active for its (org, kind)."""
+
+    __tablename__ = "byte_router_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_matrix")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_router_models_org_kind_version"),)
+
+
+class ByteRouterPolicy(Base):
+    """Per-(intent_class, risk_state, preset) online router policy (Phase 3). Stores the
+    Beta-Bernoulli posteriors for the two arms (route-strong vs route-efficiency) and a small
+    online nudge to the Phase 1 score, mirroring ByteOptimizationPolicy / ByteCacheThreshold.
+    Inert until BYTE_ROUTER_BANDIT_MODE != off promotes the policy from data collection (shadow)
+    to score perturbation (active)."""
+
+    __tablename__ = "byte_router_policies"
+    __table_args__ = (UniqueConstraint("org_id", "scope_hash", "action_key", name="uq_byte_router_policies_scope"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    scope_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    intent_class: Mapped[str] = mapped_column(String(40), default="unknown")
+    risk_state: Mapped[str] = mapped_column(String(40), default="eligible")
+    preset: Mapped[str] = mapped_column(String(40), default="balanced")
+    kind: Mapped[str] = mapped_column(String(80), default="byte_matrix")
+    action_key: Mapped[str] = mapped_column(String(40), default="route_strong")
+    alpha_strong: Mapped[float] = mapped_column(Float, default=1.0)
+    beta_strong: Mapped[float] = mapped_column(Float, default=1.0)
+    alpha_eff: Mapped[float] = mapped_column(Float, default=1.0)
+    beta_eff: Mapped[float] = mapped_column(Float, default=1.0)
+    nudge_bias: Mapped[float] = mapped_column(Float, default=0.0)
+    n_samples: Mapped[int] = mapped_column(Integer, default=0)
+    wins: Mapped[int] = mapped_column(Integer, default=0)
+    losses: Mapped[int] = mapped_column(Integer, default=0)
+    reward_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
 class ByteEvaluationRun(Base):

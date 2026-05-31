@@ -3874,6 +3874,35 @@ def register_product_routes(app: FastAPI) -> None:
                             record.actual_cost_delta_usd = signed_cost_delta
                             record.actual_latency_delta_ms = signed_latency_delta
                             record.actual_tokens_saved = token_delta
+                            # Phase 3 dueling update: a compare pair observes both lanes, so it is
+                            # the cleanest preference label for the online router policy. Gated off
+                            # by default. Scope mirrors the decision-time keys (intent from the
+                            # byte-side request, risk from the persisted row, preset balanced for
+                            # compare). The reward sign decides which arm is reinforced.
+                            if get_settings().router_bandit_mode != "off" and not compare_failed:
+                                from byte_router import bandit
+
+                                from .services import _intent_class, _update_router_policy
+                                _duel_intent = _intent_class(_chat_request_for_compare(payload, byte_side=True))
+                                _duel_reward = bandit.reward(
+                                    quality_state=byte_quality_state,
+                                    quality_score=float(byte_metrics.get("quality_guard_score") or record.quality_guard_score or 0.5),
+                                    cost_delta_usd=signed_cost_delta,
+                                    latency_delta_ms=signed_latency_delta,
+                                    ttft_ms=int(byte_metrics.get("ttft_ms") or 0),
+                                    preset="balanced",
+                                )
+                                _duel_action = "route_strong" if bandit.to_action(_duel_reward) == 0 else "route_efficiency"
+                                await _update_router_policy(
+                                    byte_session,
+                                    org_id=current.org_id,
+                                    intent_class=_duel_intent,
+                                    risk_state=record.semantic_risk_state or "eligible",
+                                    preset="balanced",
+                                    kind=record.router_kind or "byte_matrix",
+                                    action=_duel_action,
+                                    reward_value=_duel_reward,
+                                )
                             await byte_session.commit()
                     yield f"data: {json.dumps({'panel': 'direct', 'done': True, 'metrics': direct_metrics})}\n\n".encode()
                     yield f"data: {json.dumps({'panel': 'byte', 'done': True, 'metrics': byte_metrics})}\n\n".encode()

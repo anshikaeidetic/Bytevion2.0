@@ -75,6 +75,62 @@ class Settings:
         self.router_workflow_dir = os.getenv("BYTE_ROUTER_WORKFLOW_DIR", ".byte-router-workflows")
         self.router_runtime_mode = os.getenv("BYTE_ROUTER_RUNTIME_MODE", "auto").strip().lower() or "auto"
         self.router_source_dir = os.getenv("BYTE_ROUTER_SOURCE_DIR", ".tools/engine-source/byte-router-source").strip()
+        # Phase 1 learned router. off|shadow|active (default shadow = compute + log, route by
+        # heuristic). The engine reads the same env var directly; keep them in sync.
+        self.router_learned_mode = os.getenv("BYTE_ROUTER_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.router_learned_min_train = int(os.getenv("BYTE_ROUTER_LEARNED_MIN_TRAIN", "200"))
+        self.router_learned_min_auc = float(os.getenv("BYTE_ROUTER_LEARNED_MIN_AUC", "0.60"))
+        # Phase 5 measured latency/capability features. Default OFF: production behaviour is
+        # byte-for-byte identical until enabled per-org. When on, the router augments the prompt
+        # features with each candidate alias's MEASURED behaviour (avg latency / verifier pass rate
+        # / error rate) from ByteModelCapabilityObservation, and the lowest_latency preset tilts
+        # toward the lower-measured-latency alias. Promote per-org only after Phase 1 is active.
+        self.router_capability_features = os.getenv("BYTE_ROUTER_CAPABILITY_FEATURES", "0") == "1"
+        # Per-alias request_count floor below which measured capability is treated as too noisy to
+        # steer routing (the cost-proxy fallback applies). Guards cold-start observations.
+        self.router_capability_min_requests = max(1, int(os.getenv("BYTE_ROUTER_CAPABILITY_MIN_REQUESTS", "20")))
+        # Phase 4 N-way routing. off|shadow|active (default off = no N-way code runs, the served
+        # alias is exactly the 2-model pair pick). shadow = rank all enabled+verified-priced
+        # candidates and record the trace in the policy trace, but still route by the pair (zero
+        # routing risk). active = serve the N-way argmax over quality-per-dollar / quality-per-second.
+        self.router_nway_mode = os.getenv("BYTE_ROUTER_NWAY_MODE", "off").strip().lower() or "off"
+        # Fewer than this many enabled+verified-priced candidates -> the N-way branch is a no-op and
+        # the 2-model pair decision stands (the pair is the terminal fallback).
+        self.router_nway_min_candidates = max(3, int(os.getenv("BYTE_ROUTER_NWAY_MIN_CANDIDATES", "3")))
+        # Per-alias request_count gate: below it the ranking uses the cost-proxy prior instead of
+        # trusting that alias's measured verifier_pass_rate (cold-start guard for under-observed arms).
+        self.router_nway_min_alias_requests = max(0, int(os.getenv("BYTE_ROUTER_NWAY_MIN_ALIAS_REQUESTS", "30")))
+        # Phase 3 online router policy. off|shadow|active (default off = no policy code runs, no
+        # DB writes, score and routing identical to the Phase 1 / heuristic path). shadow = draw a
+        # sample and write the per-scope posterior/reward updates but still route by the Phase 1
+        # point estimate (zero routing risk, data collection only). active = perturb the decision
+        # score with the drawn sample before the step policy consumes it.
+        self.router_bandit_mode = os.getenv("BYTE_ROUTER_BANDIT_MODE", "off").strip().lower() or "off"
+        # Upper bound on the score perturbation weight; decays with the per-scope sample count so
+        # exploration shrinks as the arm is learned and the policy converges to the point estimate.
+        self.router_bandit_explore_pct = max(0.0, min(1.0, float(os.getenv("BYTE_ROUTER_BANDIT_EXPLORE_PCT", "0.10"))))
+        # Below this per-scope sample count the active perturbation is suppressed (the policy
+        # defers to the Phase 1 point estimate) to avoid early-noise routing swings.
+        self.router_bandit_min_samples = max(0, int(os.getenv("BYTE_ROUTER_BANDIT_MIN_SAMPLES", "30")))
+        # Phase 2 verification cascade. off|cost|accuracy (default cost == today's cheap-first
+        # probe: keep the cheap answer when confident, else let the strong path run implicitly).
+        # accuracy adds the escalation edge (cheap fails the free verifier -> route up to the
+        # strong alias); it can only raise accuracy because it never down-routes.
+        self.router_cascade_mode = os.getenv("BYTE_ROUTER_CASCADE_MODE", "cost").strip().lower() or "cost"
+        # Consult the already-computed free verifier signal (quality gate + receipts) when
+        # deciding accept-vs-escalate. On by default but inert in cost mode (cost never escalates).
+        self.router_cascade_verify = os.getenv("BYTE_ROUTER_CASCADE_VERIFY", "1") == "1"
+        # Fire the cheap + strong aliases concurrently and ship the cheap one only if it passes
+        # the gate, cancelling the strong call. Off by default; only active under accuracy mode.
+        self.router_cascade_hedge = os.getenv("BYTE_ROUTER_CASCADE_HEDGE", "0") == "1"
+        # Per-org rolling cap on the escalation share for cost control. 1.0 == uncapped.
+        self.router_cascade_max_escalation_pct = max(0.0, min(1.0, float(os.getenv("BYTE_ROUTER_CASCADE_MAX_ESCALATION_PCT", "1.0"))))
+        # Phase 6 kNN router. off|shadow|active (default off). Blends the decision_score toward
+        # the outcome of similar past queries (feature-space kNN over stored router_feature_json).
+        self.router_knn_mode = os.getenv("BYTE_ROUTER_KNN_MODE", "off").strip().lower() or "off"
+        self.router_knn_min_exemplars = max(1, int(os.getenv("BYTE_ROUTER_KNN_MIN_EXEMPLARS", "25")))
+        self.router_knn_k = max(1, int(os.getenv("BYTE_ROUTER_KNN_K", "15")))
+        self.router_knn_blend = max(0.0, min(1.0, float(os.getenv("BYTE_ROUTER_KNN_BLEND", "0.35"))))
         self.compressor_enabled = os.getenv("BYTE_COMPRESSOR_ENABLED", "1") == "1"
         self.compressor_backend = os.getenv("BYTE_COMPRESSOR_BACKEND", "auto").strip().lower() or "auto"
         self.compressor_model_ref = os.getenv("BYTE_COMPRESSOR_MODEL_REF", "").strip()

@@ -45,6 +45,12 @@ OPTIMIZATION_FIELDS = {
     "adaptive_calibration": "adaptive_calibration_enabled",
     "capability_route_planner": "capability_route_planner_enabled",
     "output_contract_compiler": "output_contract_compiler_enabled",
+    # Byte Router phases — per-org opt-out toggles (default on); customer-controlled.
+    "router_learned": "router_learned_enabled",
+    "router_cascade": "router_cascade_enabled",
+    "router_bandit": "router_bandit_enabled",
+    "router_nway": "router_nway_enabled",
+    "router_knn": "router_knn_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {
