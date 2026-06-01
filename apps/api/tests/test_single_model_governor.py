@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from byte_api.native_adapters import provider_request_body
 from byte_api.single_model_governor import (
+    _difficulty_score,
+    _difficulty_score_from_prompt,
     apply_prompt_hints,
     build_evidence_sketch,
     compile_prompt_module,
@@ -10,6 +12,7 @@ from byte_api.single_model_governor import (
     model_capability_profile,
     verifier_receipts_v3,
 )
+from byte_reasoning.engine import byte_reasoning_difficulty
 
 
 def test_single_model_governor_compiles_prompt_cache_and_minimal_reasoning() -> None:
@@ -134,3 +137,35 @@ def test_prompt_distillation_reduces_long_same_model_context_without_losing_key_
     assert "src-19" in text
     assert "src-27" in text
     assert "Background 35" not in text
+
+
+def test_governor_difficulty_delegates_to_canonical_estimator() -> None:
+    # The governor's prompt scorer is a thin wrapper over the one canonical Byte estimator.
+    prompt = "Refactor the module and fix the failing concurrency test"
+    assert _difficulty_score_from_prompt(prompt, "code_edit") == byte_reasoning_difficulty(
+        [{"role": "user", "content": prompt}], "code_edit"
+    )[0]
+
+
+def test_governor_message_scorer_excludes_system_and_matches_canonical() -> None:
+    # _difficulty_score scores only the non-system turns, delegating to the shared estimator.
+    body = {"role": "user", "content": "Design a distributed consensus protocol with byzantine fault tolerance"}
+    messages = [{"role": "system", "content": "policy " * 200}, body]
+    assert _difficulty_score(messages, "full_generation") == byte_reasoning_difficulty([body], "full_generation")[0]
+
+
+def test_govern_reasoning_payload_contract_unchanged_after_unification() -> None:
+    # govern_reasoning_payload's external contract (effort tier on the easy default path) is
+    # preserved now that difficulty is single-sourced from byte_reasoning.engine.
+    messages = [{"role": "user", "content": "Summarize the incident handoff."}]
+    capability = model_capability_profile("byte_compatible", "gpt-5-mini")
+    _payload, reasoning = govern_reasoning_payload(
+        {"model_ref": "gpt-5-mini", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=capability,
+        messages=messages,
+        intent_class="short_answer",
+        preset="max_savings",
+    )
+    assert reasoning["status"] == "applied"
+    assert reasoning["applied"] == "reasoning_effort:minimal"
+    assert 1 <= reasoning["difficulty_level"] <= 10

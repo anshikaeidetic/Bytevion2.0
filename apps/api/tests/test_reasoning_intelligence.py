@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from byte_api.request_metrics import build_layer_deltas
 from byte_reasoning.engine import (
     _score_difficulty,
     compute_reasoning_budget,
@@ -227,3 +228,53 @@ def test_security_patterns_high_difficulty() -> None:
         "analysis",
     )
     assert score > 0.7
+
+
+def test_reasoning_attribution_uses_proxy_when_no_measured_tokens() -> None:
+    # Back-compat: with no measured reasoning tokens, attribution falls back to the budget proxy.
+    deltas = build_layer_deltas(
+        {
+            "optimizations": {"reasoning_budget_tokens": 2048},
+            "reasoning_governor": {"budget_tokens": 1500},
+        }
+    )
+    assert deltas["reasoning_budget_gate"] == 1500
+    assert deltas["reasoning_intelligence"] == 1500
+
+
+def test_reasoning_attribution_prefers_measured_tokens_from_usage() -> None:
+    # When the provider reported measured reasoning tokens, attribution uses the real axis.
+    deltas = build_layer_deltas(
+        {
+            "optimizations": {"reasoning_budget_tokens": 2048},
+            "reasoning_governor": {"budget_tokens": 1500},
+            "usage": {"reasoning_tokens": 777},
+        }
+    )
+    assert deltas["reasoning_budget_gate"] == 777
+    assert deltas["reasoning_intelligence"] == 777
+
+
+def test_reasoning_attribution_measured_gemini_thoughts_token_count() -> None:
+    # Gemini's thoughtsTokenCount (normalized to reasoning_tokens by the usage parser, but
+    # also accepted by its native key) counts as a measured value.
+    deltas = build_layer_deltas(
+        {
+            "optimizations": {},
+            "reasoning_governor": {},
+            "native_outcome": {"thoughtsTokenCount": 512},
+        }
+    )
+    assert deltas["reasoning_intelligence"] == 512
+
+
+def test_reasoning_attribution_zero_measured_falls_back_to_proxy() -> None:
+    # A zero/absent measured value must not zero out attribution — fall back to the proxy.
+    deltas = build_layer_deltas(
+        {
+            "optimizations": {"reasoning_budget_tokens": 99},
+            "reasoning_governor": {},
+            "usage": {"reasoning_tokens": 0},
+        }
+    )
+    assert deltas["reasoning_budget_gate"] == 99

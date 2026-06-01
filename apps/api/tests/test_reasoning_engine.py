@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from byte_answer_change.engine import ByteChangeReport
-from byte_reasoning.engine import compute_reasoning_budget
+from byte_reasoning.engine import (
+    _score_difficulty,
+    byte_reasoning_difficulty,
+    compute_reasoning_budget,
+)
 from byte_work_graph.engine import ByteClaim, build_claim
 
 
@@ -133,3 +137,63 @@ def test_convergence_threshold_increases_with_difficulty() -> None:
         model_max_tokens=4096,
     )
     assert hard.convergence_threshold >= easy.convergence_threshold
+
+
+def test_canonical_difficulty_returns_score_and_feature_vector() -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": "Prove the theorem using induction.\n```python\nx=1\n```\nIt must be exactly right. Why? How?",
+        }
+    ]
+    score, features = byte_reasoning_difficulty(messages, "analysis")
+    assert 0.0 <= score <= 1.0
+    # The feature vector is the extensible superset suitable for a future learned policy.
+    expected_keys = {
+        "intent_class",
+        "intent_base",
+        "total_tokens",
+        "last_user_tokens",
+        "code_fence_count",
+        "question_count",
+        "imperative_verb_count",
+        "hard_term_count",
+        "simple_term",
+        "lookup_term",
+        "format_conversion",
+        "multi_step",
+        "constraint_count",
+        "negation_count",
+        "is_trivial",
+        "score",
+    }
+    assert expected_keys <= set(features)
+    assert features["intent_class"] == "analysis"
+    assert features["code_fence_count"] == 1
+    assert features["question_count"] == 2
+    assert features["hard_term_count"] >= 1
+    assert features["constraint_count"] >= 1
+    assert abs(features["score"] - score) < 1e-6
+
+
+def test_score_difficulty_delegates_to_canonical_estimator() -> None:
+    messages = [{"role": "user", "content": "Design a fault-tolerant consensus protocol"}]
+    assert _score_difficulty(messages, "full_generation") == byte_reasoning_difficulty(messages, "full_generation")[0]
+
+
+def test_budget_exposes_difficulty_features_from_same_estimator() -> None:
+    messages = [{"role": "user", "content": "Implement a distributed cache with replication"}]
+    budget = compute_reasoning_budget(
+        messages=messages,
+        intent_class="full_generation",
+        model_max_tokens=8192,
+    )
+    score, features = byte_reasoning_difficulty(messages, "full_generation")
+    assert budget.difficulty_score == score
+    assert budget.difficulty_features == features
+
+
+def test_trivial_prompt_has_trivial_feature_flag() -> None:
+    score, features = byte_reasoning_difficulty([{"role": "user", "content": "hi"}], "conversation")
+    assert features["is_trivial"] == 1
+    assert score < 0.15

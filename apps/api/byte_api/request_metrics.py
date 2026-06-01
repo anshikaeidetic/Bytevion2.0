@@ -130,6 +130,36 @@ def _capability_status(values: Mapping[str, Any]) -> str:
     return reason if reason else "observed"
 
 
+def _measured_reasoning_tokens(values: Mapping[str, Any]) -> int:
+    """Measured provider thinking/reasoning tokens, when the usage parsers captured them.
+
+    Reads the real axis we optimize (Anthropic ``thinking_tokens`` / OpenAI-compatible
+    ``reasoning_tokens`` / Gemini ``thoughtsTokenCount``, all normalized to ``reasoning_tokens``
+    by the native usage parsers) from wherever the producer surfaced it. Returns 0 when no
+    measured value exists so the caller can fall back to the legacy budget proxy.
+    """
+    for source_key in ("usage", "native_outcome", "optimizations"):
+        source = _dict(values, source_key)
+        for token_key in ("reasoning_tokens", "thinking_tokens", "thoughtsTokenCount"):
+            measured = _int(source, token_key)
+            if measured > 0:
+                return measured
+    for token_key in ("reasoning_tokens", "thinking_tokens", "thoughtsTokenCount"):
+        measured = _int(values, token_key)
+        if measured > 0:
+            return measured
+    return 0
+
+
+def _reasoning_attribution(values: Mapping[str, Any], reasoning_governor: Mapping[str, Any], optimizations: Mapping[str, Any]) -> int:
+    # Attribute the MEASURED thinking/reasoning tokens when the provider reported them;
+    # fall back to the budget proxy only when no measured value exists (back-compat).
+    measured = _measured_reasoning_tokens(values)
+    if measured > 0:
+        return measured
+    return int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0)
+
+
 def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
     response_reuse = _dict(values, "response_reuse")
     optimizations = _dict(values, "optimizations")
@@ -215,7 +245,7 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "evidence_sketch": int(evidence_sketch.get("tokens_saved") or 0),
         "output_governor": int(output_governor.get("tokens_saved") or 0),
         "multi_model_routing": float(billing_summary.get("routing_savings_usd") or 0.0),
-        "reasoning_budget_gate": int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0),
+        "reasoning_budget_gate": _reasoning_attribution(values, reasoning_governor, optimizations),
         "claim_level_cascade": float(optimizations.get("cascade_savings_usd") or 0.0),
         "prediction_prepared_tokens": _int(values, "prediction_prepared_tokens"),
         "verification": str(optimizations.get("verification_status") or ""),
@@ -228,7 +258,7 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "capability_route_planner": _float(values, "capability_score"),
         "output_contract_compiler": _int(values, "output_contract_tokens_saved"),
         "provider_arbitrage": _float(optimizations, "provider_arbitrage_savings_pct") if provider_arbitrage_metrics.get("status") == "arbitraged" else 0.0,
-        "reasoning_intelligence": int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0),
+        "reasoning_intelligence": _reasoning_attribution(values, reasoning_governor, optimizations),
         "stream_interceptor": _nested_int(optimizations, "stream_interceptor_metrics", "estimated_tokens_saved"),
         "prefix_immutability": _nested_int(optimizations, "prefix_immutability_metrics", "stable_tokens"),
         "token_economics": _nested_int(optimizations, "token_economics_metrics", "prefill_tokens") + _nested_int(optimizations, "token_economics_metrics", "predicted_tokens"),

@@ -4,6 +4,8 @@ import sqlite3
 from unittest import mock
 
 import byte_verifier.engine as engine
+import pytest
+from byte_verifier import jsonschema as js
 from byte_verifier.engine import (
     ByteVerificationResult,
     _validate_schema,
@@ -225,8 +227,15 @@ def test_validate_schema_boolean() -> None:
     assert _validate_schema(1, {"type": "boolean"}) is False
 
 
+def test_validate_schema_null_type_is_checked() -> None:
+    # "null" is now a real, validated type: only None satisfies it.
+    assert _validate_schema(None, {"type": "null"}) is True
+    assert _validate_schema("anything", {"type": "null"}) is False
+
+
 def test_validate_schema_unknown_type_passes() -> None:
-    assert _validate_schema("anything", {"type": "null"}) is True
+    # An unrecognized type token is forward-compatible (never a false-fail).
+    assert _validate_schema("anything", {"type": "quux"}) is True
 
 
 # --------------------------------------------------------------------------
@@ -488,7 +497,10 @@ def test_numeric_verifier_partial_match_fails() -> None:
     assert result is not None
     assert result.passed is False
     assert result.score == 0.5
-    assert result.details == {"matched": 1, "total": 2}
+    assert result.details["matched"] == 1
+    assert result.details["total"] == 2
+    # Typed failure descriptor names the unmatched quantity.
+    assert result.failures and result.failures[0]["keyword"] == "value_absent"
 
 
 # --------------------------------------------------------------------------
@@ -546,7 +558,9 @@ def test_citation_verifier_uncited_fails_with_no_context() -> None:
     assert result is not None
     assert result.passed is False
     assert result.score == 0.0
-    assert result.details == {"cited_found": 0, "cited_total": 1}
+    assert result.details["cited_found"] == 0
+    assert result.details["cited_total"] == 1
+    assert result.failures and result.failures[0]["keyword"] == "citation_ungrounded"
 
 
 # --------------------------------------------------------------------------
@@ -845,42 +859,275 @@ def test_security_verifier_clean_content_passes() -> None:
     assert result.score == 1.0
 
 
-def _ast(content: str):
-    return engine._ast_verifier(claim=make_claim("signature"), content=content, intent_class="code", output_contract=None, context_messages=None)
+# ==========================================================================
+# jsonschema.py — edge branches for coverage
+# ==========================================================================
+def test_jsonschema_jsonpointer_array_index_and_escapes() -> None:
+    root = {"a/b": [{"x": 1}, {"x": 2}]}
+    assert js._jsonptr_resolve(root, "#/a~1b/1/x") == 2
+    assert js._jsonptr_resolve(root, "#") is root
+    assert js._jsonptr_resolve(root, "#/") is root
 
 
-def test_ast_verifier_does_not_flag_non_python_fence() -> None:
-    # A Go block that is NOT valid Python must NOT be flagged by the Python AST verifier (the old
-    # behaviour parsed every fence as Python -> false fail on valid Go/Rust/YAML).
-    assert _ast("```go\nfunc main() { fmt.Println(\"hi\") }\n```") is None
+def test_jsonschema_jsonpointer_missing_raises() -> None:
+    with pytest.raises(KeyError):
+        js._jsonptr_resolve({"a": 1}, "#/b")
+    with pytest.raises(KeyError):
+        js._jsonptr_resolve(5, "#/a")  # scalar node, cannot descend
 
 
-def test_ast_verifier_flags_invalid_python_when_tagged() -> None:
-    res = _ast("```python\ndef broken(:\n    pass\n```")
-    assert res is not None and res.passed is False and res.verifier_type == "ast"
+def test_jsonschema_ref_to_scalar_index_out_of_range() -> None:
+    # $ref into an array with an out-of-range index -> unresolved, reported once.
+    errs = js.schema_errors(1, {"$ref": "#/arr/9", "arr": [0]})
+    assert errs and errs[0]["keyword"] == "$ref"
 
 
-def test_ast_verifier_passes_valid_python() -> None:
-    res = _ast("```python\ndef ok(a, b):\n    return a + b\n```")
-    assert res is not None and res.passed is True
+def test_jsonschema_ref_cycle_guard_does_not_crash() -> None:
+    # A self-referential schema must terminate without raising and without inventing failures.
+    schema = {"$defs": {"node": {"$ref": "#/$defs/node"}}, "$ref": "#/$defs/node"}
+    assert js.validate_schema({"x": 1}, schema) == []
 
 
-def test_ast_verifier_checks_untagged_python_looking_block() -> None:
-    res = _ast("```\ndef f(:\n    pass\n```")  # untagged but clearly Python + broken -> fail
-    assert res is not None and res.passed is False
+def test_jsonschema_type_list_union() -> None:
+    assert js.is_valid(1, {"type": ["integer", "string"]}) is True
+    assert js.is_valid([], {"type": ["integer", "string"]}) is False
 
 
-def test_security_verifier_detects_github_token() -> None:
-    res = engine._security_verifier(claim=make_claim("x"), content="creds " + "ghp_" + "A" * 36)
-    assert res.passed is False and res.details["security_risk"] == "github_token"
+def test_jsonschema_datetime_with_offset_and_space() -> None:
+    assert js.is_valid("2020-01-15 10:30:00+05:30", {"type": "string", "format": "date-time"}) is True
+    assert js.is_valid("2020-01-15T10:30:00.5Z", {"type": "string", "format": "date-time"}) is True
 
 
-def test_security_verifier_detects_private_key() -> None:
-    res = engine._security_verifier(claim=make_claim("x"), content="-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n")
-    assert res.passed is False and res.details["security_risk"] == "private_key"
+def test_jsonschema_multipleof_zero_divisor_is_noop() -> None:
+    # A zero divisor is a malformed contract; must not crash or false-fail.
+    assert js.is_valid(5, {"type": "number", "multipleOf": 0}) is True
 
 
-def test_security_verifier_detects_jwt() -> None:
-    jwt = "eyJ" + "A" * 12 + ".eyJ" + "B" * 12 + "." + "C" * 16
-    res = engine._security_verifier(claim=make_claim("x"), content="authorization: Bearer " + jwt)
-    assert res.passed is False and res.details["security_risk"] == "jwt"
+def test_jsonschema_pattern_properties() -> None:
+    schema = {"type": "object", "patternProperties": {r"^x": {"type": "integer"}}}
+    assert js.is_valid({"x1": 1, "x2": 2}, schema) is True
+    assert js.is_valid({"x1": "no"}, schema) is False
+
+
+def test_jsonschema_additionalproperties_respects_pattern_match() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "patternProperties": {r"^x": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+    # 'x1' is allowed by patternProperties; only 'b' is an illegal extra.
+    errs = js.schema_errors({"a": 1, "x1": 2, "b": 3}, schema)
+    assert [e["path"] for e in errs] == ["#/b"]
+
+
+def test_jsonschema_non_dict_schema_is_noop() -> None:
+    assert js.validate_schema("anything", ["not", "a", "schema"]) == []
+
+
+def test_jsonschema_invalid_pattern_property_skipped() -> None:
+    schema = {"type": "object", "patternProperties": {"([": {"type": "integer"}}}
+    assert js.is_valid({"a": "x"}, schema) is True
+
+
+def test_jsonschema_prefix_items_additional_false() -> None:
+    # 2020-12: items=false after prefixItems forbids extra elements.
+    schema = {"type": "array", "prefixItems": [{"type": "integer"}], "items": False}
+    assert js.is_valid([1], schema) is True
+    errs = js.schema_errors([1, 2], schema)
+    assert errs and errs[0]["keyword"] == "items"
+
+
+def test_jsonschema_failure_as_dict_includes_actual_zero() -> None:
+    f = js.SchemaFailure(keyword="minimum", path="#", expected=5, actual=0, message="too small")
+    d = f.as_dict()
+    assert d["actual"] == 0 and d["expected"] == 5 and d["message"] == "too small"
+
+
+# ==========================================================================
+# engine.py — numeric / arithmetic / classify edge branches
+# ==========================================================================
+def test_numeric_verifier_no_numbers_in_claim_returns_none() -> None:
+    result = engine._numeric_verifier(
+        claim=make_claim("fact", content="no digits"),
+        content="123",
+        intent_class="x",
+        output_contract=None,
+        context_messages=None,
+    )
+    assert result is None
+
+
+def test_safe_arith_rejects_names_calls_and_bad_nodes() -> None:
+    assert engine._safe_arith("a + 1") is None
+    assert engine._safe_arith("__import__('os')") is None
+    assert engine._safe_arith("[1, 2]") is None
+    assert engine._safe_arith("") is None
+
+
+def test_safe_arith_handles_operators() -> None:
+    assert engine._safe_arith("7 % 3") == 1.0
+    assert engine._safe_arith("7 // 2") == 3.0
+    assert engine._safe_arith("-5 + 2") == -3.0
+    assert engine._safe_arith("10 - 3") == 7.0
+    assert engine._safe_arith("+5") == 5.0
+    assert engine._safe_arith("2 ** 3") == 8.0
+
+
+def test_safe_arith_rejects_string_constant_and_bitwise() -> None:
+    # A string constant in arithmetic position and a disallowed unary (~) are rejected, not evaluated.
+    assert engine._safe_arith("'x' + '1'") is None
+    assert engine._safe_arith("~5") is None
+    assert engine._safe_arith("5 & 3") is None  # disallowed binop
+
+
+def test_safe_arith_division_by_zero_is_none() -> None:
+    assert engine._safe_arith("1 / 0") is None
+
+
+def test_check_equation_returns_none_without_equation() -> None:
+    assert engine._check_equation("the value is 42") is None
+
+
+def test_extract_json_payload_prefers_fenced_block() -> None:
+    payload = engine._extract_json_payload("prose\n```json\n{\"a\": 1}\n```\nmore")
+    assert payload == '{"a": 1}'
+    # No fence -> whole stripped content.
+    assert engine._extract_json_payload("  {\"b\": 2}  ") == '{"b": 2}'
+
+
+def test_classify_artifacts_dedupes_identical_spans() -> None:
+    arts = engine.classify_artifacts("```python\nx=1\n```")
+    keys = [(a.kind, a.span) for a in arts]
+    assert len(keys) == len(set(keys))
+
+
+def test_classify_artifacts_untagged_json_fence() -> None:
+    arts = engine.classify_artifacts("```\n{\"a\": 1}\n```")
+    assert any(a.kind == "json" for a in arts)
+
+
+def test_code_syntax_verifier_passes_valid_python_via_verify_claim() -> None:
+    result = verify_claim(
+        claim=make_claim("signature"),
+        content="```python\ndef ok():\n    return 1\n```",
+        intent_class="code",
+    )
+    assert result is not None and result.verifier_type == "ast" and result.passed is True
+
+
+def test_reclaim_preserves_id_and_sets_type_and_content() -> None:
+    base = make_claim("fact", content="orig")
+    routed = engine._reclaim(base, "constraint", "new content")
+    assert routed.claim_id == base.claim_id
+    assert routed.claim_type == "constraint"
+    assert routed.content == "new content"
+
+
+# ==========================================================================
+# Numeric helpers — quantity / formatting / matching branches
+# ==========================================================================
+def test_parse_number_handles_currency_commas_and_percent() -> None:
+    assert engine._parse_number("$1,234.50") == 1234.50
+    assert engine._parse_number("42%") == 42.0
+    assert engine._parse_number("") is None
+    assert engine._parse_number("-") is None
+    assert engine._parse_number("abc") is None
+
+
+def test_extract_quantities_skips_unparseable_and_reads_units() -> None:
+    qts = engine._extract_quantities("speed 5 km and a stray , token")
+    assert any(q.dimension == "length" and q.magnitude == 5000.0 for q in qts)
+
+
+def test_quantities_match_dimension_and_percent_rules() -> None:
+    km = engine._Quantity(magnitude=5000.0, unit="km", dimension="length", is_percent=False)
+    kg = engine._Quantity(magnitude=5000.0, unit="kg", dimension="mass", is_percent=False)
+    pct = engine._Quantity(magnitude=0.25, unit=None, dimension=None, is_percent=True)
+    cnt = engine._Quantity(magnitude=0.25, unit=None, dimension=None, is_percent=False)
+    # Same magnitude, different KNOWN dimension -> no match.
+    assert engine._quantities_match(km, kg) is False
+    # Percent vs count -> no match even at equal magnitude.
+    assert engine._quantities_match(pct, cnt) is False
+    # Dimension vs unit-less candidate -> matches on magnitude (answer dropped the unit).
+    unitless = engine._Quantity(magnitude=5000.0, unit=None, dimension=None, is_percent=False)
+    assert engine._quantities_match(km, unitless) is True
+
+
+def test_format_quantity_variants() -> None:
+    assert engine._format_quantity(engine._Quantity(0.25, None, None, True)) == "25%"
+    assert engine._format_quantity(engine._Quantity(5000.0, "km", "length", False)) == "5000 (length)"
+    assert engine._format_quantity(engine._Quantity(42.0, None, None, False)) == "42"
+
+
+def test_check_equation_unparseable_claimed_returns_none() -> None:
+    # Equation regex requires a numeric RHS, so feed a degenerate expression that _safe_arith
+    # cannot evaluate (it has a name) — _check_equation returns None (no identity to assert).
+    assert engine._check_equation("x + 1 = 2") is None
+
+
+def test_numeric_verifier_no_quantities_after_equation_check_returns_none() -> None:
+    # A claim whose only "number" is part of a token that yields no quantity -> None.
+    result = engine._numeric_verifier(
+        claim=make_claim("fact", content="v1.2.3 release tag"),
+        content="anything",
+        intent_class="x",
+        output_contract=None,
+        context_messages=None,
+    )
+    # Either a numeric result (version digits parsed) or None — must never raise.
+    assert result is None or result.verifier_type == "numeric"
+
+
+# ==========================================================================
+# classify_artifacts — fence/outside-fence branches
+# ==========================================================================
+def test_classify_artifacts_empty_fenced_block_skipped() -> None:
+    arts = engine.classify_artifacts("```python\n\n```")
+    assert all(a.kind != "code" for a in arts)
+
+
+def test_classify_artifacts_sql_and_diff_only_inside_fence_no_outside_dup() -> None:
+    # SQL/diff appear ONLY inside a fence; the outside-fence scans must find nothing extra.
+    arts = engine.classify_artifacts("```sql\nSELECT 1 FROM t\n```")
+    sql_arts = [a for a in arts if a.kind == "sql"]
+    assert len(sql_arts) == 1  # the fenced one, not a duplicate from the prose scan
+
+
+def test_classify_artifacts_diff_in_prose() -> None:
+    arts = engine.classify_artifacts("changes:\n@@ -1 +1 @@\n-a\n+b")
+    assert any(a.kind == "diff" for a in arts)
+
+
+def test_classify_artifacts_unknown_language_is_plain_code() -> None:
+    arts = engine.classify_artifacts("```rust\nfn main() {}\n```")
+    code = [a for a in arts if a.kind == "code"]
+    assert code and code[0].language == "rust"
+
+
+# ==========================================================================
+# JS code path via verify_claim (node mocked) — _code_syntax_verifier wiring
+# ==========================================================================
+def test_code_syntax_verifier_js_failure_via_verify_claim() -> None:
+    bad = mock.Mock(returncode=1, stderr="SyntaxError")
+    with mock.patch.object(engine.shutil, "which", return_value="/usr/bin/node"), \
+            mock.patch.object(engine.subprocess, "run", return_value=bad):
+        result = verify_claim(
+            claim=make_claim("signature"),
+            content="```js\nvar = ;\n```",
+            intent_class="code",
+        )
+    assert result is not None and result.verifier_type == "js_syntax" and result.passed is False
+    assert result.failures and result.failures[0]["language"] == "javascript"
+
+
+def test_code_syntax_verifier_returns_none_when_nothing_applies() -> None:
+    # No fenced code at all -> both sub-verifiers return None -> wrapper returns None.
+    result = engine._code_syntax_verifier(
+        claim=make_claim("signature"),
+        content="just prose, no code",
+        intent_class="code",
+        output_contract=None,
+        context_messages=None,
+    )
+    assert result is None

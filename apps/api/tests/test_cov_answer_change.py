@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import math
+
+import byte_answer_change.equivalence as equivalence_mod
+from byte_answer_change import calibration as calib
 from byte_answer_change.engine import (
     ByteChangeReport,
     _message_texts,
     detect_answer_changes,
+)
+from byte_answer_change.equivalence import (
+    critical_change,
+    equivalence_signals,
 )
 from byte_work_graph.engine import (
     ByteClaim,
@@ -291,3 +299,430 @@ def test_change_report_uses_work_graph_type() -> None:
     # Sanity guard so the ByteWorkGraph import stays exercised.
     graph = ByteWorkGraph(graph_id="g", org_id=1, alias="a", claims=[], fingerprint="f")
     assert graph.graph_id == "g"
+
+
+# =====================================================================================
+# equivalence.equivalence_signals
+# =====================================================================================
+
+
+def test_signals_have_all_keys() -> None:
+    sig = equivalence_signals("hello world", "hello world")
+    assert set(sig.keys()) == {
+        "cosine",
+        "lexical_jaccard",
+        "determinant_delta",
+        "polarity_flip",
+        "entity_delta",
+        "number_delta",
+        "token_delta",
+    }
+
+
+def test_signals_identical_prompt_high_jaccard_no_flip() -> None:
+    sig = equivalence_signals(
+        "explain the caching layer", "explain the caching layer"
+    )
+    assert sig["lexical_jaccard"] == 1.0
+    assert sig["polarity_flip"] is False
+    assert sig["determinant_delta"] == 0
+    assert sig["number_delta"] == 0
+    assert sig["entity_delta"] == 0
+    assert sig["token_delta"] == 0.0
+
+
+def test_signals_cosine_none_without_local_embedder(monkeypatch) -> None:
+    # No embedder configured -> _embedding_cosine returns None (the lexical fallback drives).
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(emb, "embed_texts", lambda *a, **k: None)
+    sig = equivalence_signals("a b c", "a b c")
+    assert sig["cosine"] is None
+    assert sig["lexical_jaccard"] == 1.0
+
+
+def test_signals_cosine_used_when_embedder_available(monkeypatch) -> None:
+    import byte_rag.embedder as emb
+
+    # Two orthogonal unit vectors -> cosine 0.0; identical vectors -> 1.0. Patch embed_texts to
+    # return a fixed pair and let the real pure-Python cosine run.
+    monkeypatch.setattr(emb, "embed_texts", lambda texts, **k: [[1.0, 0.0], [1.0, 0.0]])
+    sig = equivalence_signals("foo", "bar")
+    assert sig["cosine"] == 1.0
+
+    monkeypatch.setattr(emb, "embed_texts", lambda texts, **k: [[1.0, 0.0], [0.0, 1.0]])
+    sig2 = equivalence_signals("foo", "bar")
+    assert sig2["cosine"] == 0.0
+
+
+def test_signals_embedder_exception_degrades_to_none(monkeypatch) -> None:
+    import byte_rag.embedder as emb
+
+    def _boom(*a, **k):
+        raise RuntimeError("model exploded")
+
+    monkeypatch.setattr(emb, "embed_texts", _boom)
+    sig = equivalence_signals("x y z", "x y z")
+    assert sig["cosine"] is None  # never raises
+
+
+def test_signals_embedder_empty_vectors_none(monkeypatch) -> None:
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(emb, "embed_texts", lambda texts, **k: [[], []])
+    assert equivalence_signals("p", "q")["cosine"] is None
+
+
+def test_polarity_flip_benefits_vs_risks() -> None:
+    sig = equivalence_signals(
+        "what are the benefits of remote work",
+        "what are the risks of remote work",
+    )
+    assert sig["polarity_flip"] is True
+
+
+def test_polarity_flip_enable_vs_disable() -> None:
+    sig = equivalence_signals("enable the feature flag", "disable the feature flag")
+    assert sig["polarity_flip"] is True
+
+
+def test_polarity_flip_negation_present_one_side() -> None:
+    sig = equivalence_signals("frameworks that support async", "frameworks without async support")
+    assert sig["polarity_flip"] is True
+
+
+def test_polarity_flip_include_vs_exclude() -> None:
+    sig = equivalence_signals("include the tax in totals", "exclude the tax in totals")
+    assert sig["polarity_flip"] is True
+
+
+def test_no_polarity_flip_for_paraphrase() -> None:
+    sig = equivalence_signals(
+        "describe how the cache stores entries",
+        "explain the way the cache keeps entries",
+    )
+    assert sig["polarity_flip"] is False
+
+
+def test_polarity_flip_with_vs_without() -> None:
+    assert equivalence_signals("deploy with logging", "deploy without logging")["polarity_flip"]
+
+
+def test_polarity_flip_ascending_vs_descending() -> None:
+    assert equivalence_signals("sort ascending", "sort descending")["polarity_flip"]
+
+
+def test_polarity_flip_pros_vs_cons() -> None:
+    assert equivalence_signals("list pros of x", "list cons of x")["polarity_flip"]
+
+
+def test_polarity_flip_min_vs_max() -> None:
+    assert equivalence_signals("use the min value", "use the max value")["polarity_flip"]
+
+
+def test_polarity_flip_show_vs_hide() -> None:
+    assert equivalence_signals("show the panel", "hide the panel")["polarity_flip"]
+
+
+def test_polarity_flip_contraction_dont() -> None:
+    # "don't cache" vs "do cache": the negation cue is present on exactly one side.
+    assert equivalence_signals("don't cache the result", "do cache the result")["polarity_flip"]
+
+
+def test_no_polarity_flip_both_negated() -> None:
+    # Both prompts negate identically -> no flip (the negation set matches).
+    assert (
+        equivalence_signals("deploy without logging", "deploy without logging")["polarity_flip"]
+        is False
+    )
+
+
+def test_number_delta_detects_changed_quantity() -> None:
+    sig = equivalence_signals("scale to 5 nodes", "scale to 9 nodes")
+    assert sig["number_delta"] >= 1
+
+
+def test_number_delta_zero_when_same_numbers() -> None:
+    sig = equivalence_signals("retry 3 times after 30 seconds", "retry 3 times after 30 seconds")
+    assert sig["number_delta"] == 0
+
+
+def test_number_delta_handles_thousands_and_percent() -> None:
+    sig = equivalence_signals("increase by 10%", "increase by 20%")
+    assert sig["number_delta"] >= 1
+    # Thousands separators are normalized so 1,000 == 1000 is NOT a change.
+    same = equivalence_signals("budget is 1,000 dollars", "budget is 1000 dollars")
+    assert same["number_delta"] == 0
+
+
+def test_entity_delta_quoted_swap() -> None:
+    sig = equivalence_signals('summarize "Acme report"', 'summarize "Globex report"')
+    assert sig["entity_delta"] >= 1
+
+
+def test_entity_delta_capitalized_swap() -> None:
+    sig = equivalence_signals("deploy to AWS today", "deploy to Azure today")
+    assert sig["entity_delta"] >= 1
+
+
+def test_entity_delta_zero_when_same_entities() -> None:
+    sig = equivalence_signals('migrate "Service A" now', 'migrate "Service A" now')
+    assert sig["entity_delta"] == 0
+
+
+def test_determinant_delta_version_change() -> None:
+    sig = equivalence_signals("upgrade to v2.1.0", "upgrade to v2.2.0")
+    assert sig["determinant_delta"] >= 1
+
+
+def test_determinant_delta_url_change() -> None:
+    sig = equivalence_signals(
+        "fetch https://example.com/a", "fetch https://example.com/b"
+    )
+    assert sig["determinant_delta"] >= 1
+
+
+def test_determinant_delta_date_change() -> None:
+    sig = equivalence_signals("report for 2025-01-01", "report for 2025-02-01")
+    assert sig["determinant_delta"] >= 1
+
+
+def test_token_delta_normalized() -> None:
+    sig = equivalence_signals("short prompt", "a much longer prompt with more words here")
+    assert 0.0 < sig["token_delta"] <= 1.0
+
+
+def test_signals_never_raise_on_garbage() -> None:
+    # Odd / empty inputs must not raise and must return the fixed key set.
+    for a, b in [("", ""), ("x", ""), ("", "y"), ("   ", "  ")]:
+        sig = equivalence_signals(a, b)
+        assert "polarity_flip" in sig
+        assert isinstance(sig["polarity_flip"], bool)
+
+
+def test_signals_lexical_fallback_when_semantic_terms_unavailable(monkeypatch) -> None:
+    # Force the lazy semantic_terms import to fail -> _fallback_terms drives lexical_jaccard.
+    monkeypatch.setattr(
+        equivalence_mod, "_semantic_term_set", lambda text: equivalence_mod._fallback_terms(text)
+    )
+    sig = equivalence_signals("the quick brown fox", "the quick brown fox")
+    assert sig["lexical_jaccard"] == 1.0
+
+
+def test_fallback_terms_drops_stopwords() -> None:
+    terms = equivalence_mod._fallback_terms("the cache stores the entries")
+    assert "the" not in terms
+    assert "cache" in terms and "stores" in terms
+
+
+def test_jaccard_helper_edges() -> None:
+    assert equivalence_mod._jaccard(set(), set()) == 1.0
+    assert equivalence_mod._jaccard({"a"}, set()) == 0.0
+    assert equivalence_mod._jaccard({"a", "b"}, {"a"}) == 0.5
+
+
+# =====================================================================================
+# equivalence.critical_change
+# =====================================================================================
+
+
+def test_critical_change_on_polarity() -> None:
+    assert critical_change({"polarity_flip": True, "entity_delta": 0, "number_delta": 0}) is True
+
+
+def test_critical_change_on_entity() -> None:
+    assert critical_change({"polarity_flip": False, "entity_delta": 2, "number_delta": 0}) is True
+
+
+def test_critical_change_on_number() -> None:
+    assert critical_change({"polarity_flip": False, "entity_delta": 0, "number_delta": 1}) is True
+
+
+def test_no_critical_change_when_clean() -> None:
+    assert (
+        critical_change(
+            {
+                "polarity_flip": False,
+                "entity_delta": 0,
+                "number_delta": 0,
+                "determinant_delta": 3,  # determinant alone is NOT a hard veto
+            }
+        )
+        is False
+    )
+
+
+def test_critical_change_on_non_dict() -> None:
+    # Defensive: a non-dict implies "treat as changed" (never-worse).
+    assert critical_change(None) is True  # type: ignore[arg-type]
+
+
+# =====================================================================================
+# calibration.ReuseCalibrator
+# =====================================================================================
+
+
+def test_cold_start_reproduces_constant_threshold() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.88)
+    assert cal.source == "cold_start"
+    # NEVER-WORSE floor: at the default delta the reuse decision flips at the incumbent constant.
+    # Just below 0.88 -> not reusable; at/above 0.88 -> reusable (deterministic, no exploration).
+    assert cal.should_reuse(0.86, explore=0.0) is False
+    assert cal.should_reuse(0.90, explore=0.0) is True
+    # The calibrated boundary at the default delta equals the incumbent threshold.
+    assert math.isclose(cal.calibrated_threshold(delta=calib._DEFAULT_DELTA), 0.88, abs_tol=1e-6)
+    # Pr is monotone increasing in similarity (slope >= 0).
+    assert cal.probability_correct(0.70) < cal.probability_correct(0.95)
+
+
+def test_should_reuse_respects_delta_bound() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.85)
+    # A very low similarity is never reusable regardless of delta.
+    assert cal.should_reuse(0.10, delta=0.05, explore=0.0) is False
+    # A very high similarity clears even a tight delta (deterministic: no exploration).
+    assert cal.should_reuse(0.999, delta=0.05, explore=0.0) is True
+
+
+def test_tighter_delta_requires_higher_similarity() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.85)
+    loose = cal.calibrated_threshold(delta=0.20)
+    tight = cal.calibrated_threshold(delta=0.01)
+    assert tight > loose
+
+
+def test_calibrated_threshold_matches_probability_boundary() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.80)
+    delta = 0.05
+    s = cal.calibrated_threshold(delta=delta)
+    # At the calibrated threshold, Pr(correct|s) ~= 1 - delta.
+    assert math.isclose(cal.probability_correct(s), 1.0 - delta, abs_tol=1e-6)
+
+
+def test_explore_only_declines_never_reuses_false_positive() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.85)
+    # With explore forced to 1.0, an otherwise-reusable hit is always DECLINED (safe).
+    assert cal.should_reuse(0.999, delta=0.05, explore=1.0) is False
+    # A non-reusable similarity is still declined regardless of explore.
+    assert cal.should_reuse(0.10, delta=0.05, explore=1.0) is False
+
+
+def test_explore_probability_decays_with_observations() -> None:
+    cal = calib.cold_start_calibrator()
+    early = cal.explore_probability()
+    for _ in range(20):
+        cal.observe(0.9, True, reused=True)
+    late = cal.explore_probability()
+    assert late < early
+    assert 0.0 <= late <= 0.5
+
+
+def test_observe_moves_threshold_toward_correct_region() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.90)
+    # Repeatedly observe that similarity 0.80 STILL yields a correct reuse -> the decision point
+    # should drop below the cold 0.90 so 0.80 becomes (more) reusable.
+    for _ in range(200):
+        cal.observe(0.80, True)
+    assert cal.probability_correct(0.80) > 0.5
+    assert cal.t < 0.90
+    assert cal.source == "trained"
+
+
+def test_observe_raises_threshold_on_bad_reuse() -> None:
+    cal = calib.cold_start_calibrator(cold_threshold=0.80)
+    # Observing that 0.85 similarity gave a WRONG answer should push the decision point up.
+    start_t = cal.t
+    for _ in range(200):
+        cal.observe(0.85, False)
+    assert cal.t > start_t
+
+
+def test_gamma_stays_non_negative() -> None:
+    cal = calib.cold_start_calibrator()
+    # Feed contradictory labels; gamma must never go negative (monotonicity guard).
+    for i in range(100):
+        cal.observe(0.5 + 0.4 * (i % 2), bool(i % 2))
+    assert cal.gamma >= 0.0
+    assert cal.gamma <= 60.0
+
+
+def test_history_is_bounded() -> None:
+    cal = calib.cold_start_calibrator()
+    for i in range(200):
+        cal.observe(0.5, i % 2 == 0)
+    assert len(cal.history) <= ReuseCalibrator_HISTORY_CAP()
+
+
+def ReuseCalibrator_HISTORY_CAP() -> int:
+    return calib.ReuseCalibrator._HISTORY_CAP
+
+
+def test_observe_counts_increment() -> None:
+    cal = calib.cold_start_calibrator()
+    cal.observe(0.9, True, reused=True)
+    cal.observe(0.9, False, reused=True)
+    cal.observe(0.9, True, reused=False)
+    assert cal.observe_count == 3
+    assert cal.correct_count == 2
+    assert cal.reuse_count == 2
+
+
+def test_serialize_roundtrip() -> None:
+    cal = calib.cold_start_calibrator(org_id=7, intent_class="code", risk_state="eligible")
+    for _ in range(10):
+        cal.observe(0.88, True)
+    blob = calib.serialize(cal)
+    assert isinstance(blob, str)
+    restored = calib.deserialize(blob)
+    assert restored is not None
+    assert restored.org_id == 7
+    assert restored.intent_class == "code"
+    assert math.isclose(restored.t, cal.t, abs_tol=1e-9)
+    assert math.isclose(restored.gamma, cal.gamma, abs_tol=1e-9)
+    assert restored.observe_count == cal.observe_count
+
+
+def test_deserialize_from_dict() -> None:
+    cal = calib.cold_start_calibrator(org_id=3)
+    restored = calib.deserialize(cal.model_dump())
+    assert restored is not None
+    assert restored.org_id == 3
+
+
+def test_deserialize_none_and_garbage() -> None:
+    assert calib.deserialize(None) is None
+    assert calib.deserialize("") is None
+    assert calib.deserialize("not json") is None
+    assert calib.deserialize("{}") is None  # no "t" key
+    assert calib.deserialize({"no_t_key": 1}) is None
+
+
+def test_deserialize_clamps_out_of_range() -> None:
+    restored = calib.deserialize({"t": 5.0, "gamma": -3.0})
+    assert restored is not None
+    assert 0.0 <= restored.t <= 1.0
+    assert restored.gamma >= 0.0
+
+
+def test_delta_is_clamped() -> None:
+    cal = calib.cold_start_calibrator()
+    # delta >= 0.5 would reuse on a coin flip; it is clamped below 0.5.
+    assert cal.should_reuse(0.5, delta=0.99, explore=0.0) in (True, False)
+    # A 0.5-similarity at the cold center has Pr ~= 0.5; with a clamped huge delta it can reuse,
+    # but the threshold helper must still return a value in [0, 1].
+    assert 0.0 <= cal.calibrated_threshold(delta=0.99) <= 1.0
+
+
+def test_flat_calibration_threshold_is_ceiling() -> None:
+    cal = calib.cold_start_calibrator()
+    cal.gamma = 0.0
+    # Flat Pr == 0.5 everywhere < 1 - delta -> nothing reusable -> threshold reported as 1.0.
+    assert cal.calibrated_threshold(delta=0.05) == 1.0
+    assert cal.should_reuse(1.0, delta=0.05, explore=0.0) is False
+
+
+def test_should_reuse_default_explore_is_stochastic_but_safe() -> None:
+    # Without an explicit explore override, a high-similarity reuse decision is either True or a safe
+    # exploratory False — never an unsafe True on a low score.
+    cal = calib.cold_start_calibrator(cold_threshold=0.85)
+    for _ in range(50):
+        assert cal.should_reuse(0.10, delta=0.05) is False

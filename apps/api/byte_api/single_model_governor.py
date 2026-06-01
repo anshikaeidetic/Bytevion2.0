@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from byte_reasoning.engine import byte_reasoning_difficulty
+
 from .byte_utils import approx_tokens, prompt_hash, semantic_terms
 from .native_adapters import (
     BYTE_COMPATIBLE,
@@ -784,8 +786,15 @@ def _difficulty(prompt: str, intent_class: str) -> str:
 
 
 def _difficulty_score(messages: list[dict[str, Any]], intent_class: str) -> float:
-    prompt = "\n".join(_message_text(item) for item in messages if str(item.get("role") or "user") != "system")
-    return _difficulty_score_from_prompt(prompt, intent_class)
+    # Delegate to the single canonical Byte difficulty estimator (byte_reasoning.engine),
+    # preserving the long-standing governor behaviour of scoring only the non-system turns.
+    body = [
+        {"role": str(item.get("role") or "user"), "content": _message_text(item)}
+        for item in messages
+        if str(item.get("role") or "user") != "system"
+    ]
+    score, _features = byte_reasoning_difficulty(body, intent_class)
+    return score
 
 
 def _difficulty_level_from_score(score: float) -> int:
@@ -793,58 +802,11 @@ def _difficulty_level_from_score(score: float) -> int:
 
 
 def _difficulty_score_from_prompt(prompt: str, intent_class: str) -> float:
-    lowered = prompt.lower()
-    tokens = approx_tokens(prompt)
-    score = 0.35
-
-    intent_scores = {"full_generation": 0.70, "code_edit": 0.55, "analysis": 0.60,
-                     "code_example": 0.45, "explanation": 0.35, "conversation": 0.20,
-                     "short_answer": 0.15, "structured_output": 0.30, "other": 0.35}
-    score = intent_scores.get(intent_class, 0.35)
-
-    trivial_re = re.compile(r"^(?:hi|hello|hey|thanks|ok|yes|no|sure)\s*[!.?]?\s*$", re.I)
-    if trivial_re.match(prompt.strip()):
-        return 0.05
-
-    if tokens < 60:
-        score -= 0.15
-    elif tokens < 200:
-        score -= 0.05
-    elif tokens > 3000:
-        score += 0.15
-    elif tokens > 1500:
-        score += 0.10
-
-    hard_terms = ("proof", "prove", "derive", "theorem", "algorithm complexity",
-                  "time complexity", "dynamic programming", "concurrent", "deadlock",
-                  "distributed system", "security vulnerability", "cryptographic",
-                  "architecture", "system design", "tradeoff", "edge case",
-                  "mathematical", "equation", "formal verification")
-    hard_count = sum(1 for t in hard_terms if t in lowered)
-    score += min(0.25, 0.06 * hard_count)
-
-    simple_terms = ("summarize", "rewrite", "classify", "extract", "format",
-                    "list", "convert", "translate", "rename", "what is", "define")
-    if any(t in lowered for t in simple_terms) and hard_count == 0:
-        score -= 0.12
-
-    multi_step = sum(1 for p in ("step by step", "first", "then", "finally",
-                                  "compare and contrast", "pros and cons")
-                     if p in lowered)
-    score += min(0.12, 0.04 * multi_step)
-
-    code_blocks = prompt.count("```") // 2
-    score += min(0.12, 0.04 * code_blocks)
-
-    question_count = prompt.count("?")
-    if question_count >= 3:
-        score += min(0.08, 0.02 * question_count)
-
-    constraint_count = sum(1 for t in ("must", "required", "exactly", "precisely",
-                                        "constraint", "strictly") if t in lowered)
-    score += min(0.08, 0.03 * constraint_count)
-
-    return max(0.0, min(1.0, score))
+    # Thin wrapper over the canonical estimator so every difficulty consumer (the reasoning
+    # governor here and the reasoning budget in byte_reasoning.engine) shares one scorer.
+    # Same return contract (a single float in [0, 1]) — govern_reasoning_payload is unchanged.
+    score, _features = byte_reasoning_difficulty([{"role": "user", "content": prompt}], intent_class)
+    return score
 
 
 def conciseness_system_prompt(messages: list[dict[str, Any]], intent_class: str, preset: str) -> str | None:

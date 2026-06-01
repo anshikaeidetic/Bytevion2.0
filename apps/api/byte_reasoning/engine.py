@@ -100,31 +100,84 @@ _DIFFICULTY_BUDGET_MAP: list[tuple[float, float, float]] = [
 ]
 
 
-def _score_difficulty(messages: list[dict[str, Any]], intent_class: str) -> float:
+_CONSTRAINT_TERMS: tuple[str, ...] = ("must", "required", "constraint", "exactly", "precisely", "strictly")
+_NEGATION_TERMS: tuple[str, ...] = ("but not", "except", "unless", "however", "although", "despite")
+
+
+def byte_reasoning_difficulty(
+    messages: list[dict[str, Any]],
+    intent_class: str,
+) -> tuple[float, dict[str, Any]]:
+    """Canonical Byte difficulty estimator.
+
+    Single source of truth for prompt difficulty across the reasoning budget and the
+    single-model reasoning governor. Returns the difficulty score in ``[0, 1]`` together
+    with a clean, extensible feature vector. The feature dict is a superset suitable for a
+    future learned effort policy (it carries the raw signal counts, not just the rolled-up
+    score) and is intentionally JSON-friendly (plain ints/floats/strings).
+
+    The numeric scoring is preserved from the prior heuristic so the default (cold-start)
+    effort tiers and budgets remain unchanged — this only single-sources the computation.
+    """
     base = _INTENT_BASE_SCORES.get(intent_class, 0.4)
+    intent_base = base
     combined_text = " ".join(m.get("content", "") for m in messages if isinstance(m.get("content"), str))
     lowered = combined_text.lower()
 
     user_texts = [m.get("content", "") for m in messages if isinstance(m.get("content"), str) and str(m.get("role") or "") == "user"]
     last_user = user_texts[-1].strip() if user_texts else ""
 
-    if _TRIVIAL_PATTERNS.match(last_user) or _GREETING_PATTERNS.match(last_user):
-        return max(0.0, min(0.10, base * 0.15))
+    total_tokens = sum(approx_tokens(m.get("content", "")) for m in messages if isinstance(m.get("content"), str))
+    last_user_tokens = approx_tokens(last_user)
+    code_fence_count = combined_text.count("```") // 2
+    question_count = combined_text.count("?")
+    imperative_matches = _IMPERATIVE_VERBS.findall(combined_text)
+    unique_imperatives = set(v.lower() for v in imperative_matches)
+    hard_matches = _HARD_REASONING_PATTERNS.findall(combined_text)
+    unique_hard_terms = set(m.lower() for m in hard_matches)
+    simple_match = bool(_SIMPLE_PATTERNS.search(combined_text))
+    lookup_match = bool(_LOOKUP_PATTERNS.search(last_user))
+    format_conversion = bool(_FORMAT_CONVERSION_PATTERNS.search(combined_text))
+    multi_step = bool(_MULTI_STEP_INDICATORS.search(combined_text))
+    is_trivial = bool(_TRIVIAL_PATTERNS.match(last_user) or _GREETING_PATTERNS.match(last_user))
+    constraint_count = sum(1 for term in _CONSTRAINT_TERMS if term in lowered)
+    negation_count = sum(1 for term in _NEGATION_TERMS if term in lowered)
 
-    if _SIMPLE_PATTERNS.search(combined_text):
+    features: dict[str, Any] = {
+        "intent_class": intent_class,
+        "intent_base": round(intent_base, 4),
+        "total_tokens": total_tokens,
+        "last_user_tokens": last_user_tokens,
+        "code_fence_count": code_fence_count,
+        "question_count": question_count,
+        "imperative_verb_count": len(unique_imperatives),
+        "hard_term_count": len(unique_hard_terms),
+        "simple_term": int(simple_match),
+        "lookup_term": int(lookup_match),
+        "format_conversion": int(format_conversion),
+        "multi_step": int(multi_step),
+        "constraint_count": constraint_count,
+        "negation_count": negation_count,
+        "is_trivial": int(is_trivial),
+    }
+
+    if is_trivial:
+        score = max(0.0, min(0.10, intent_base * 0.15))
+        features["score"] = round(score, 6)
+        return score, features
+
+    if simple_match:
         base -= 0.15
 
-    if _LOOKUP_PATTERNS.search(last_user) and len(last_user) < 120:
+    if lookup_match and len(last_user) < 120:
         base -= 0.10
 
-    if _FORMAT_CONVERSION_PATTERNS.search(combined_text) and not _HARD_REASONING_PATTERNS.search(combined_text):
+    if format_conversion and not hard_matches:
         base -= 0.05
 
-    if _CODE_BLOCK_RE.search(combined_text):
-        code_blocks = combined_text.count("```") // 2
-        base += min(0.15, 0.05 * code_blocks)
+    if code_fence_count:
+        base += min(0.15, 0.05 * code_fence_count)
 
-    total_tokens = sum(approx_tokens(m.get("content", "")) for m in messages if isinstance(m.get("content"), str))
     if total_tokens > 4000:
         base += 0.15
     elif total_tokens > 2000:
@@ -132,30 +185,28 @@ def _score_difficulty(messages: list[dict[str, Any]], intent_class: str) -> floa
     elif total_tokens < 100:
         base -= 0.10
 
-    imperative_matches = _IMPERATIVE_VERBS.findall(combined_text)
-    unique_verbs = set(v.lower() for v in imperative_matches)
-    base += min(0.20, 0.04 * len(unique_verbs))
+    base += min(0.20, 0.04 * len(unique_imperatives))
 
-    hard_matches = _HARD_REASONING_PATTERNS.findall(combined_text)
     if hard_matches:
-        base += min(0.30, 0.06 * len(set(m.lower() for m in hard_matches)))
+        base += min(0.30, 0.06 * len(unique_hard_terms))
 
-    if _MULTI_STEP_INDICATORS.search(combined_text):
+    if multi_step:
         base += 0.12
 
-    question_count = combined_text.count("?")
     if question_count >= 3:
         base += min(0.10, 0.03 * question_count)
 
-    constraint_terms = sum(1 for term in ("must", "required", "constraint", "exactly", "precisely", "strictly")
-                          if term in lowered)
-    base += min(0.10, 0.03 * constraint_terms)
+    base += min(0.10, 0.03 * constraint_count)
+    base += min(0.08, 0.03 * negation_count)
 
-    negation_complexity = sum(1 for term in ("but not", "except", "unless", "however", "although", "despite")
-                             if term in lowered)
-    base += min(0.08, 0.03 * negation_complexity)
+    score = max(0.0, min(1.0, base))
+    features["score"] = round(score, 6)
+    return score, features
 
-    return max(0.0, min(1.0, base))
+
+def _score_difficulty(messages: list[dict[str, Any]], intent_class: str) -> float:
+    score, _features = byte_reasoning_difficulty(messages, intent_class)
+    return score
 
 
 @dataclass(frozen=True)
@@ -165,6 +216,7 @@ class ByteReasoningBudget:
     max_reasoning_tokens: int
     convergence_threshold: float
     claim_budgets: list[dict[str, Any]] = field(default_factory=list)
+    difficulty_features: dict[str, Any] = field(default_factory=dict)
 
 
 def _budget_for_difficulty(difficulty: float) -> tuple[float, float]:
@@ -186,7 +238,7 @@ def compute_reasoning_budget(
     change_report: ByteChangeReport | None = None,
     model_max_tokens: int = 8192,
 ) -> ByteReasoningBudget:
-    difficulty = _score_difficulty(messages, intent_class)
+    difficulty, difficulty_features = byte_reasoning_difficulty(messages, intent_class)
 
     multiplier, convergence_threshold = _budget_for_difficulty(difficulty)
 
@@ -227,4 +279,5 @@ def compute_reasoning_budget(
         max_reasoning_tokens=max_reasoning_tokens,
         convergence_threshold=convergence_threshold,
         claim_budgets=claim_budgets,
+        difficulty_features=difficulty_features,
     )
