@@ -4451,6 +4451,88 @@ async def _load_reranker_model(session: AsyncSession, org_id: int, kind: str = "
     return payload
 
 
+def _examples_from_trace(payload_json: str) -> list[dict[str, Any]]:
+    """Flatten a recorded telemetry blob (list of, or {'examples': [...]}) into training examples
+    {features, label, weight}. Tolerant of malformed rows so one bad blob can't poison training."""
+    try:
+        payload = json.loads(payload_json or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return []
+    items = payload if isinstance(payload, list) else (payload.get("examples") if isinstance(payload, dict) else None)
+    out: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for ex in items:
+            if isinstance(ex, dict) and isinstance(ex.get("features"), dict) and "label" in ex:
+                out.append({"features": ex["features"], "label": 1 if int(ex.get("label", 0)) == 1 else 0, "weight": max(0.1, float(ex.get("weight", 1.0) or 1.0))})
+    return out
+
+
+async def train_compressor_model(session: AsyncSession, org_id: int, kind: str = "byte_compress", *, min_train: int | None = None) -> ByteCompressorModel:
+    """Train a per-org learned compression keep/drop model from recorded span outcomes
+    (compressor_decision_json) and promote shadow->active when it beats the cold-start heuristic on
+    a held-out split. Raises BYTE_COMPRESSOR_INSUFFICIENT_TRAINING_DATA until enough telemetry."""
+    from byte_compressor.learned import _auc, cold_start_model, drop_probability, serialize, train_drop_model
+    rows = (await session.execute(
+        select(ByteRequest).where(ByteRequest.org_id == org_id).where(ByteRequest.compressor_decision_json.notin_(("{}", "[]", ""))).order_by(ByteRequest.id.desc()).limit(5000)
+    )).scalars().all()
+    examples: list[dict[str, Any]] = []
+    for row in rows:
+        examples.extend(_examples_from_trace(row.compressor_decision_json))
+    floor = get_settings().compressor_learned_min_train if min_train is None else int(min_train)
+    if len(examples) < floor:
+        raise ValueError("BYTE_COMPRESSOR_INSUFFICIENT_TRAINING_DATA")
+    last = (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == org_id, ByteCompressorModel.kind == kind).order_by(ByteCompressorModel.version.desc()).limit(1))).scalar_one_or_none()
+    version = int(getattr(last, "version", 0) or 0) + 1
+    n_test = max(1, len(examples) // 5)
+    holdout, train_ex = (examples[:n_test], examples[n_test:]) if len(examples) - n_test >= 2 else (examples, examples)
+    model = train_drop_model(train_ex, org_id=int(org_id), version=version)
+    h_labels = [int(ex["label"]) for ex in holdout]
+    model_auc = round(_auc(h_labels, [drop_probability(model, ex["features"]) for ex in holdout]), 5)
+    base_auc = round(_auc(h_labels, [drop_probability(cold_start_model(org_id=int(org_id)), ex["features"]) for ex in holdout]), 5)
+    promote = model_auc >= get_settings().compressor_learned_min_auc and model_auc > base_auc
+    if promote:
+        for prior in (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == org_id, ByteCompressorModel.kind == kind, ByteCompressorModel.status == "active"))).scalars().all():
+            prior.status = "retired"
+    item = ByteCompressorModel(org_id=org_id, kind=kind, version=version, status=("active" if promote else "shadow"), model_json=serialize(model), n_train=model.n_train, auc=model_auc, holdout_pgr=round(model_auc - base_auc, 5))
+    session.add(item)
+    await session.commit()
+    _COMPRESSOR_MODEL_CACHE.pop((int(org_id), kind), None)
+    return item
+
+
+async def train_reranker_model(session: AsyncSession, org_id: int, kind: str = "byte_rag_rerank", *, min_train: int | None = None) -> ByteRerankerModel:
+    """Train a per-org learned reranker relevance model from recorded rerank-trace outcomes
+    (reranker_trace_json) and promote shadow->active when it beats the cold-start lexical-fusion
+    priors on a held-out split. Raises BYTE_RERANKER_INSUFFICIENT_TRAINING_DATA until enough data."""
+    from byte_rag.learned import _auc, cold_start_model, relevance_probability, serialize, train_relevance_model
+    rows = (await session.execute(
+        select(ByteRequest).where(ByteRequest.org_id == org_id).where(ByteRequest.reranker_trace_json.notin_(("{}", "[]", ""))).order_by(ByteRequest.id.desc()).limit(5000)
+    )).scalars().all()
+    examples: list[dict[str, Any]] = []
+    for row in rows:
+        examples.extend(_examples_from_trace(row.reranker_trace_json))
+    floor = get_settings().rag_reranker_learned_min_train if min_train is None else int(min_train)
+    if len(examples) < floor:
+        raise ValueError("BYTE_RERANKER_INSUFFICIENT_TRAINING_DATA")
+    last = (await session.execute(select(ByteRerankerModel).where(ByteRerankerModel.org_id == org_id, ByteRerankerModel.kind == kind).order_by(ByteRerankerModel.version.desc()).limit(1))).scalar_one_or_none()
+    version = int(getattr(last, "version", 0) or 0) + 1
+    n_test = max(1, len(examples) // 5)
+    holdout, train_ex = (examples[:n_test], examples[n_test:]) if len(examples) - n_test >= 2 else (examples, examples)
+    model = train_relevance_model(train_ex, org_id=int(org_id), version=version)
+    h_labels = [int(ex["label"]) for ex in holdout]
+    model_auc = round(_auc(h_labels, [relevance_probability(model, ex["features"]) for ex in holdout]), 5)
+    base_auc = round(_auc(h_labels, [relevance_probability(cold_start_model(org_id=int(org_id)), ex["features"]) for ex in holdout]), 5)
+    promote = model_auc >= get_settings().rag_reranker_learned_min_auc and model_auc > base_auc
+    if promote:
+        for prior in (await session.execute(select(ByteRerankerModel).where(ByteRerankerModel.org_id == org_id, ByteRerankerModel.kind == kind, ByteRerankerModel.status == "active"))).scalars().all():
+            prior.status = "retired"
+    item = ByteRerankerModel(org_id=org_id, kind=kind, version=version, status=("active" if promote else "shadow"), model_json=serialize(model), n_train=model.n_train, auc=model_auc, holdout_pgr=round(model_auc - base_auc, 5))
+    session.add(item)
+    await session.commit()
+    _RERANKER_MODEL_CACHE.pop((int(org_id), kind), None)
+    return item
+
+
 async def train_router_model(session: AsyncSession, org_id: int, kind: str = "byte_matrix", *, min_train: int | None = None) -> ByteRouterModel:
     """Train a per-org learned win-probability router from compare-pair outcomes and store it
     as a shadow model, then promote it to active when it beats the heuristic on a held-out
