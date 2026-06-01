@@ -102,18 +102,27 @@ def compress_text(
     return _result(config.profile_slug, status, text, compressed, original_tokens, started, config)
 
 
+# Roles whose content is free-form context safe to compress (the structure-aware segmenter +
+# faithfulness guard still protect code/JSON and revert any lossy result). The system prompt and
+# tool results are left intact in this phase — instructions and structured tool output are the
+# riskiest to touch and carry the least redundancy.
+_COMPRESSIBLE_ROLES = frozenset({"user", "assistant"})
+
+
 def compress_message_list(
     messages: list[dict[str, str]],
     config: ByteCompressionConfig,
     adapter: ByteCompressionAdapter | None = None,
+    *,
+    query_terms: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     results: list[ByteCompressionResult] = []
     compressed_messages: list[dict[str, str]] = []
     for message in messages:
         content = str(message.get("content", ""))
         role = str(message.get("role", "user"))
-        if role == "user":
-            result = compress_text(content, config, adapter)
+        if role in _COMPRESSIBLE_ROLES and content.strip():
+            result = compress_text(content, config, adapter, query_terms=query_terms)
             results.append(result)
             compressed_messages.append({**message, "content": result.compressed_text})
         else:

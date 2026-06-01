@@ -3835,7 +3835,7 @@ async def list_compressor_profiles(session: AsyncSession) -> list[ByteCompressor
     result = await session.execute(select(ByteCompressorProfile).order_by(ByteCompressorProfile.id.desc()))
     return list(result.scalars())
 
-def compressor_config(profile: ByteCompressorProfile) -> ByteCompressionConfig:
+def compressor_config(profile: ByteCompressorProfile, *, model_ref: str = "") -> ByteCompressionConfig:
     settings = get_settings()
     return ByteCompressionConfig(
         profile_slug=profile.slug,
@@ -3843,7 +3843,9 @@ def compressor_config(profile: ByteCompressorProfile) -> ByteCompressionConfig:
         target_rate=profile.target_rate,
         force_tokens=tuple(_force_tokens(profile.force_tokens_json)),
         backend_mode=settings.compressor_backend,
-        model_ref=settings.compressor_model_ref,
+        # The request's model_ref drives the real tokenizer (count_text_tokens) for accurate
+        # token budgeting; falls back to the configured default when the caller supplies none.
+        model_ref=model_ref or settings.compressor_model_ref,
     )
 
 async def record_compression_run(session: AsyncSession, metrics: dict[str, Any], surface: str) -> ByteCompressionRun:
@@ -3870,9 +3872,14 @@ async def compress_messages(
     messages: list[dict[str, str]],
     surface: str,
     profile_slug: str = "default",
+    *,
+    query_terms: tuple[str, ...] = (),
+    model_ref: str = "",
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     profile = await get_compressor_profile(session, profile_slug)
-    compressed, metrics = compress_message_list(messages, compressor_config(profile))
+    compressed, metrics = compress_message_list(
+        messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms
+    )
     await record_compression_run(session, metrics, surface)
     return compressed, metrics
 
@@ -7642,7 +7649,11 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     }
     should_compress, compression_reason = _compression_should_run(original_messages, request, optimizations)
     if should_compress:
-        compressed_messages, compression = await compress_messages(session, original_messages, surface)
+        compressed_messages, compression = await compress_messages(
+            session, original_messages, surface,
+            query_terms=tuple(semantic_terms(request_prompt(request), limit=96)),
+            model_ref=model_ref,
+        )
     else:
         compressed_messages = original_messages
         compression = _passthrough_compression(original_messages, compression_reason)

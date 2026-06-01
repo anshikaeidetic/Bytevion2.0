@@ -62,3 +62,33 @@ def test_non_ascii_does_not_crash_and_compresses() -> None:
     )
     out = compress_prose(text, target_keep=0.5, count_tokens=_tok)
     assert _tok(out) <= _tok(text) and out.strip() != ""
+
+
+def test_empty_text_returns_unchanged() -> None:
+    assert compress_prose("   ", target_keep=0.5, count_tokens=_tok) == "   "
+
+
+def test_keep_all_when_target_is_high() -> None:
+    text = "alpha one here. beta two there. gamma three everywhere. delta four somewhere."
+    # A near-1.0 keep target retains every sentence -> the original text is returned unchanged.
+    assert compress_prose(text, target_keep=0.99, count_tokens=_tok) == text
+
+
+def test_punctuation_only_sentence_scores_zero_without_crashing() -> None:
+    # A sentence with no scorable words (only symbols) must score 0 and not break selection.
+    text = "the metric improved significantly this quarter overall. ... ??? . the revenue also grew a lot here."
+    out = compress_prose(text, target_keep=0.5, count_tokens=_tok)
+    assert "metric" in out or "revenue" in out
+
+
+def test_forced_sentence_already_kept_is_skipped_in_ranking() -> None:
+    # A forced sentence starts in the kept set; when the ranking loop reaches it the already-kept
+    # branch is exercised (a high keep target makes the loop run long enough to hit it).
+    text = (
+        "The API_KEY rotates every ninety days here without fail at all. "
+        "First filler sentence with several fairly common words here now. "
+        "Second filler sentence with several fairly common words here too. "
+        "Third filler sentence with several fairly common words here also."
+    )
+    out = compress_prose(text, force_terms=["api_key"], target_keep=0.8, count_tokens=_tok)
+    assert "API_KEY" in out
