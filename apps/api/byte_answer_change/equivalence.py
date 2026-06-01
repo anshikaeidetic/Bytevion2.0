@@ -237,14 +237,14 @@ def _entities(text: str) -> set[str]:
         if span:
             found.add(span.lower())
     for match in _CAP_ENTITY_RE.finditer(text):
-        token = match.group(0).strip()
+        entity = match.group(0).strip()
         # Skip a leading sentence-capitalized common word with no internal signal: keep multiword
-        # runs and tokens with digits/dots/slashes (identifiers), drop a lone short Title word.
-        if len(token) <= 2:
+        # runs and entities with digits/dots/slashes (identifiers), drop a lone short Title word.
+        if len(entity) <= 2:
             continue
-        if " " not in token and token.isalpha() and len(token) < 4:
+        if " " not in entity and entity.isalpha() and len(entity) < 4:
             continue
-        found.add(token.lower())
+        found.add(entity.lower())
     return found
 
 
