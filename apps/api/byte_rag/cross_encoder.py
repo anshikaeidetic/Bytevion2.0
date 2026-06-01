@@ -74,12 +74,15 @@ class _Session:
     model expects, and the output name to read the relevance logit from.
     """
 
-    __slots__ = ("input_names", "output_name", "session")
+    __slots__ = ("input_names", "output_name", "session", "tokenizer")
 
-    def __init__(self, session: Any, input_names: list[str], output_name: str) -> None:
+    def __init__(self, session: Any, input_names: list[str], output_name: str, tokenizer: Any = None) -> None:
         self.session = session
         self.input_names = input_names
         self.output_name = output_name
+        # Optional real WordPiece tokenizer (vocab.txt baked next to the model). When present the
+        # model sees real in-vocab ids => meaningful scores; when None we fall back to hash ids.
+        self.tokenizer = tokenizer
 
 
 def _resolve_model_path() -> str | None:
@@ -140,7 +143,9 @@ def _build_session(path: str) -> _Session | None:
         if not input_names or not outputs:
             _LOG.warning("BYTE_RAG_CROSS_ENCODER_GRAPH_HAS_NO_IO path=%s", path)
             return None
-        return _Session(session=session, input_names=input_names, output_name=outputs[0].name)
+        from byte_api.byte_wordpiece import from_model_path
+        tokenizer = from_model_path(path)  # real ids when a vocab.txt is baked next to the model; else None
+        return _Session(session=session, input_names=input_names, output_name=outputs[0].name, tokenizer=tokenizer)
     except Exception:
         _LOG.warning("BYTE_RAG_CROSS_ENCODER_SESSION_LOAD_FAILED path=%s", path, exc_info=True)
         return None
@@ -190,32 +195,37 @@ def _token_ids(text: str) -> list[int]:
     return ids
 
 
-def _encode_pair(query_ids: list[int], text: str) -> tuple[list[int], list[int]]:
-    """Pack a precomputed query into one sequence with a chunk: ``[CLS] query [SEP] text``.
+def _encode_pair(query_ids: list[int], text: str, *, tokenizer: Any = None) -> tuple[list[int], list[int]]:
+    """Pack a precomputed query into one sequence with a chunk: ``[CLS] query [SEP] text [SEP]``.
 
-    Returns ``(input_ids, token_type_ids)`` truncated/padded to ``_MAX_TOKENS``. The
-    token-type ids mark segment 0 (cls + query + its sep) vs segment 1 (text + trailing
-    pad) the way a pair encoder expects. The query is tokenized once by the caller and
-    shared across every chunk, so only the per-chunk side is tokenized here.
+    Returns ``(input_ids, token_type_ids)`` truncated/padded to ``_MAX_TOKENS``. The token-type ids
+    mark segment 0 (cls + query + its sep) vs segment 1 (text + trailing pad). With a real WordPiece
+    ``tokenizer`` the structural and content ids are the model's actual vocab ids (meaningful);
+    without one they fall back to the structural constants and the hash tokenizer.
     """
-    text_ids = _token_ids(text)
+    if tokenizer is not None:
+        cls_id, sep_id, pad_id = tokenizer.cls_id, tokenizer.sep_id, tokenizer.pad_id
+        text_ids = tokenizer.encode(text)
+    else:
+        cls_id, sep_id, pad_id = _CLS_ID, _SEP_ID, _PAD_ID
+        text_ids = _token_ids(text)
     # Reserve room for the leading [CLS] and the [SEP] after the query.
-    seq: list[int] = [_CLS_ID, *query_ids, _SEP_ID]
+    seq: list[int] = [cls_id, *query_ids, sep_id]
     types: list[int] = [0] * len(seq)
     if len(seq) >= _MAX_TOKENS:
         # Query alone fills the budget: keep the head and force a trailing [SEP].
-        seq = seq[: _MAX_TOKENS - 1] + [_SEP_ID]
+        seq = seq[: _MAX_TOKENS - 1] + [sep_id]
         types = [0] * _MAX_TOKENS
         return seq, types
     remaining = _MAX_TOKENS - len(seq)
     # Leave one slot for the trailing [SEP] that closes the text segment.
     take = max(0, remaining - 1)
     chunk = text_ids[:take]
-    seq = seq + chunk + [_SEP_ID]
+    seq = seq + chunk + [sep_id]
     types = types + [1] * (len(chunk) + 1)
     if len(seq) < _MAX_TOKENS:
         pad = _MAX_TOKENS - len(seq)
-        seq = seq + [_PAD_ID] * pad
+        seq = seq + [pad_id] * pad
         types = types + [1] * pad
     return seq, types
 
@@ -230,11 +240,13 @@ def _run_session(sess: _Session, query: str, texts: list[str]) -> list[float] | 
         _LOG.warning("BYTE_RAG_CROSS_ENCODER_NUMPY_IMPORT_FAILED", exc_info=True)
         return None
     try:
-        query_ids = _token_ids(query)
-        encoded = [_encode_pair(query_ids, t) for t in texts]
+        tok = sess.tokenizer
+        query_ids = tok.encode(query) if tok is not None else _token_ids(query)
+        pad_id = tok.pad_id if tok is not None else _PAD_ID
+        encoded = [_encode_pair(query_ids, t, tokenizer=tok) for t in texts]
         input_ids = np.asarray([row for row, _ in encoded], dtype=np.int64)
         token_type_ids = np.asarray([types for _, types in encoded], dtype=np.int64)
-        attention_mask = (input_ids != _PAD_ID).astype(np.int64)
+        attention_mask = (input_ids != pad_id).astype(np.int64)
         feed: dict[str, Any] = {}
         for name in sess.input_names:
             if name == "input_ids":

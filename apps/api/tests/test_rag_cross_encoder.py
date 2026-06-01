@@ -569,3 +569,24 @@ def test_get_session_reuses_existing_after_concurrent_build(monkeypatch: pytest.
     monkeypatch.setattr(cross_encoder, "_build_session", build_then_inject)
     got = cross_encoder._get_session(str(model))
     assert got is sentinel
+
+
+# --- real WordPiece tokenizer path: vocab baked next to the model --------------------
+
+
+def test_cross_encoder_builds_real_tokenizer_and_scores(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    # A <model>.vocab.txt beside the ONNX makes _build_session load a real tokenizer, so the pair is
+    # encoded with the model's actual [CLS]/[SEP]/[PAD] + content ids (meaningful) rather than hashes.
+    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "alpha", "beta", "gamma", "query"]
+    model = tmp_path / "cross-encoder.onnx"
+    model.write_bytes(b"\x00fake-onnx\x00")
+    (tmp_path / "cross-encoder.vocab.txt").write_text("\n".join(vocab), encoding="utf-8")
+    monkeypatch.setenv("BYTE_RAG_CROSS_ENCODER_PATH", str(model))
+    cross_encoder.reset_cross_encoder_cache()
+    _install_fake_ort(monkeypatch, mode="logit1d", scores=[2.0, -1.0])
+
+    sess = cross_encoder._get_session(str(model))
+    assert sess is not None and sess.tokenizer is not None
+    assert (sess.tokenizer.cls_id, sess.tokenizer.sep_id, sess.tokenizer.pad_id) == (2, 3, 0)
+    out = cross_encoder.score_pairs("query alpha", ["alpha beta", "gamma"])
+    assert out == [2.0, -1.0]  # one score per text; the real-tokenizer encode path executed

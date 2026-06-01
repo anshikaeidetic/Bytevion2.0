@@ -76,12 +76,16 @@ class _Session:
     model expects, plus the output name to read the per-token keep/drop logits from.
     """
 
-    __slots__ = ("input_names", "output_name", "session")
+    __slots__ = ("input_names", "output_name", "session", "tokenizer")
 
-    def __init__(self, session: Any, input_names: list[str], output_name: str) -> None:
+    def __init__(self, session: Any, input_names: list[str], output_name: str, tokenizer: Any = None) -> None:
         self.session = session
         self.input_names = input_names
         self.output_name = output_name
+        # Optional real WordPiece tokenizer (vocab.txt baked next to the model). When present each
+        # word is split into the model's real subword ids and the per-subword keep scores are
+        # aggregated back to a per-word decision; when None we fall back to one hash id per word.
+        self.tokenizer = tokenizer
 
 
 def _resolve_model_path() -> str | None:
@@ -142,7 +146,9 @@ def _build_session(path: str) -> _Session | None:
         if not input_names or not outputs:
             _LOG.warning("BYTE_COMPRESSOR_PRUNER_GRAPH_HAS_NO_IO path=%s", path)
             return None
-        return _Session(session=session, input_names=input_names, output_name=outputs[0].name)
+        from byte_api.byte_wordpiece import from_model_path
+        tokenizer = from_model_path(path)  # real ids when a vocab.txt is baked next to the model; else None
+        return _Session(session=session, input_names=input_names, output_name=outputs[0].name, tokenizer=tokenizer)
     except Exception:
         _LOG.warning("BYTE_COMPRESSOR_PRUNER_SESSION_LOAD_FAILED path=%s", path, exc_info=True)
         return None
@@ -234,7 +240,25 @@ def _keep_scores(sess: _Session, tokens: list[str]) -> list[float] | None:
         _LOG.warning("BYTE_COMPRESSOR_PRUNER_NUMPY_IMPORT_FAILED", exc_info=True)
         return None
     try:
-        ids = [_token_to_id(t) for t in tokens]
+        tok = getattr(sess, "tokenizer", None)
+        spans: list[tuple[int, int] | None] | None = None
+        if tok is not None:
+            # Real tokenizer: split each WORD into its model subword ids, score the subwords, then
+            # aggregate back per word. Cap total subwords at the model window; any word past the cap
+            # is kept (score 1.0) so we never drop a word we did not actually score.
+            groups = tok.encode_words(tokens)
+            ids = []
+            spans = []
+            for group in groups:
+                if len(ids) + len(group) <= _MAX_TOKENS and group:
+                    spans.append((len(ids), len(ids) + len(group)))
+                    ids.extend(group)
+                else:
+                    spans.append(None)
+            if not ids:
+                return [1.0] * len(tokens)
+        else:
+            ids = [_token_to_id(t) for t in tokens]
         input_ids = np.asarray([ids], dtype=np.int64)
         attention_mask = np.ones_like(input_ids)
         feed: dict[str, Any] = {}
@@ -252,9 +276,22 @@ def _keep_scores(sess: _Session, tokens: list[str]) -> list[float] | None:
         outputs = sess.session.run([sess.output_name], feed)
         raw = np.asarray(outputs[0], dtype=np.float32)
         scores = _keep_from_logits(raw, np)
-        if scores is None or len(scores) != len(tokens):
+        if scores is None:
             return None
-        return [float(s) for s in scores]
+        if spans is None:
+            # Hash path: one score per word already, index-aligned with tokens.
+            return [float(s) for s in scores] if len(scores) == len(tokens) else None
+        # Tokenizer path: mean-aggregate each word's subword keep-scores; unscored words -> keep.
+        if len(scores) != len(ids):
+            return None
+        out: list[float] = []
+        for span in spans:
+            if span is None:
+                out.append(1.0)
+            else:
+                a, b = span
+                out.append(float(sum(scores[a:b]) / (b - a)) if b > a else 1.0)
+        return out
     except Exception:
         _LOG.warning("BYTE_COMPRESSOR_PRUNER_INFERENCE_FAILED", exc_info=True)
         return None

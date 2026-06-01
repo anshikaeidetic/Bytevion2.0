@@ -568,3 +568,46 @@ def test_get_session_reuses_existing_after_concurrent_build(monkeypatch: pytest.
     monkeypatch.setattr(local, "_build_session", build_then_inject)
     got = local._get_session(str(model))
     assert got is sentinel
+
+
+# --- real WordPiece tokenizer path: vocab baked next to the model --------------------
+# When a <model>.vocab.txt sits beside the ONNX, _build_session loads a real tokenizer so the
+# fed input_ids are the model's actual vocab ids (meaningful), and per-subword keep scores are
+# aggregated back to a per-WORD keep/drop decision.
+
+
+def _configure_model_with_vocab(monkeypatch, tmp_path, vocab_tokens, name="pruner.onnx"):
+    model = tmp_path / name
+    model.write_bytes(b"\x00fake-onnx\x00")
+    (tmp_path / "pruner.vocab.txt").write_text("\n".join(vocab_tokens), encoding="utf-8")
+    monkeypatch.setenv("BYTE_COMPRESSOR_PRUNER_PATH", str(model))
+    local.reset_pruner_cache()
+    return model
+
+
+def test_session_builds_real_tokenizer_from_sibling_vocab(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "alpha", "beta", "gamma"]
+    model = _configure_model_with_vocab(monkeypatch, tmp_path, vocab)
+    _install_fake_ort(monkeypatch, mode="binary")
+    sess = local._get_session(str(model))
+    assert sess is not None and sess.tokenizer is not None  # real tokenizer loaded, not hash fallback
+    assert sess.tokenizer.encode("alpha gamma") == [4, 6]   # real in-vocab ids
+
+
+def test_prune_with_real_tokenizer_single_subword_words(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "alpha", "beta", "gamma"]
+    _configure_model_with_vocab(monkeypatch, tmp_path, vocab)
+    # Each word is one in-vocab subword; keep words 0 and 2 via the binary keep class.
+    _install_fake_ort(monkeypatch, mode="binary", per_token_keep=[1.0, 0.0, 1.0])
+    out = local.prune("alpha beta gamma", target_keep=0.7)
+    assert out == "alpha gamma"
+
+
+def test_prune_with_real_tokenizer_aggregates_multi_subword_word(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "run", "##ning", "slow"]
+    _configure_model_with_vocab(monkeypatch, tmp_path, vocab)
+    # "running" -> [run, ##ning] (both keep), "slow" -> [slow] (drop). The word "running" mean-keep
+    # (1.0) beats "slow" (0.0), so the single survivor at keep=0.5 is "running".
+    _install_fake_ort(monkeypatch, mode="binary", per_token_keep=[1.0, 1.0, 0.0])
+    out = local.prune("running slow", target_keep=0.5)
+    assert out == "running"

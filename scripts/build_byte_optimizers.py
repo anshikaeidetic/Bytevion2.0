@@ -132,6 +132,19 @@ def _quantize_int8(fp32_path: Path, out_path: Path) -> None:
     print(f"  int8-quantized -> {out_path.name} ({out_path.stat().st_size // 1024} KiB)")
 
 
+def _export_vocab(source: str, vocab_path: Path) -> None:
+    """Write the source model's WordPiece vocab (one token per line, id == line index) next to the
+    ONNX so the runtime loader tokenizes with the model's REAL vocabulary — meaningful ids, not hash
+    noise. This is what makes the baked model actually useful (see byte_api.byte_wordpiece)."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(source)
+    vocab = tok.get_vocab()  # token -> id
+    ordered = [token for token, _ in sorted(vocab.items(), key=lambda kv: kv[1])]
+    vocab_path.write_text("\n".join(ordered), encoding="utf-8")
+    print(f"  exported vocab ({len(ordered)} tokens) -> {vocab_path.name}")
+
+
 def _build_one(source: str, task: str, final_name: str, out_dir: Path) -> Path:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -141,6 +154,7 @@ def _build_one(source: str, task: str, final_name: str, out_dir: Path) -> Path:
         _inject_mod_guard(exported, vocab, guarded)
         final = out_dir / final_name
         _quantize_int8(guarded, final)
+        _export_vocab(source, final.with_suffix(".vocab.txt"))  # real tokenizer -> meaningful ids
         return final
 
 
@@ -178,6 +192,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.upload:
         for path in built:
             _upload(path, args.bucket, args.region)
+            vocab_path = path.with_suffix(".vocab.txt")
+            if vocab_path.is_file():
+                _upload(vocab_path, args.bucket, args.region)  # ship the real vocab alongside the model
 
     print("Done. Assets:")
     for path in built:
