@@ -80,6 +80,7 @@ def compress_text(
     query_terms: tuple[str, ...] = (),
     model: Any | None = None,
     decision_sink: list[dict[str, Any]] | None = None,
+    use_pruner: bool = True,
 ) -> ByteCompressionResult:
     config = normalize_config(config)
     started = time.perf_counter()
@@ -99,7 +100,7 @@ def compress_text(
         except Exception:
             pass
 
-    compressed = _structured_compress(text, config, query_terms, model=model, decision_sink=decision_sink)
+    compressed = _structured_compress(text, config, query_terms, model=model, decision_sink=decision_sink, use_pruner=use_pruner)
     status = "byte_fallback" if _count(compressed, config) < original_tokens else "passthrough"
     return _result(config.profile_slug, status, text, compressed, original_tokens, started, config)
 
@@ -119,6 +120,7 @@ def compress_message_list(
     query_terms: tuple[str, ...] = (),
     model: Any | None = None,
     decisions: list[dict[str, Any]] | None = None,
+    use_pruner: bool = True,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     results: list[ByteCompressionResult] = []
     compressed_messages: list[dict[str, str]] = []
@@ -126,7 +128,7 @@ def compress_message_list(
         content = str(message.get("content", ""))
         role = str(message.get("role", "user"))
         if role in _COMPRESSIBLE_ROLES and content.strip():
-            result = compress_text(content, config, adapter, query_terms=query_terms, model=model, decision_sink=decisions)
+            result = compress_text(content, config, adapter, query_terms=query_terms, model=model, decision_sink=decisions, use_pruner=use_pruner)
             results.append(result)
             compressed_messages.append({**message, "content": result.compressed_text})
         else:
@@ -170,6 +172,7 @@ def _structured_compress(
     *,
     model: Any | None = None,
     decision_sink: list[dict[str, Any]] | None = None,
+    use_pruner: bool = True,
 ) -> str:
     """Compress only the natural-language spans (code/JSON/tables/URLs are protected by the
     segmenter and re-emitted verbatim in place), validating each attempt with the faithfulness
@@ -203,7 +206,7 @@ def _structured_compress(
 
         def _compress_span(prose: str, _keep: float = keep, _dec: list[dict[str, Any]] | None = iter_decisions) -> str:
             normalized = re.sub(r"\n{3,}", "\n\n", prose)  # collapse runaway blank lines (prose only)
-            pruned = _local_prune(normalized, target_keep=_keep, model_ref=config.model_ref)
+            pruned = _local_prune(normalized, target_keep=_keep, model_ref=config.model_ref) if use_pruner else None
             if pruned is not None:
                 return pruned
             return compress_prose(normalized, query_terms=query_terms, force_terms=force, target_keep=_keep, count_tokens=counter, score_fn=score_fn, decisions=_dec)

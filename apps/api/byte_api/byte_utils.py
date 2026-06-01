@@ -51,6 +51,13 @@ OPTIMIZATION_FIELDS = {
     "router_bandit": "router_bandit_enabled",
     "router_nway": "router_nway_enabled",
     "router_knn": "router_knn_enabled",
+    # Byte Compressor / Reranker learned (C3/R3) + local-ONNX (C4/R4) layers — per-org opt-out
+    # toggles (default on); customer-controlled. The env mode is the operator ceiling; a layer is
+    # active only when BOTH the env permits it AND the org keeps the toggle enabled.
+    "compressor_learned": "compressor_learned_enabled",
+    "rag_reranker_learned": "rag_reranker_learned_enabled",
+    "compressor_pruner": "compressor_pruner_enabled",
+    "rag_cross_encoder": "rag_cross_encoder_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {

@@ -157,6 +157,10 @@ async def init_db() -> None:
                 "adaptive_calibration_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "capability_route_planner_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "output_contract_compiler_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "compressor_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "rag_reranker_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "compressor_pruner_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "rag_cross_encoder_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "updated_at": "DATETIME",
             })
             await add_missing_columns("byte_client_keys", {

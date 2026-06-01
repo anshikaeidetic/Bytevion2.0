@@ -790,6 +790,11 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "router_nway": bool(getattr(settings, "router_nway_enabled", True)),
         "router_knn": bool(getattr(settings, "router_knn_enabled", True)),
         "compression": bool(getattr(settings, "compression_enabled", True)),
+        # Byte Compressor / Reranker learned (C3/R3) + local-ONNX (C4/R4) layers — per-org opt-out.
+        "compressor_learned": bool(getattr(settings, "compressor_learned_enabled", True)),
+        "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
+        "compressor_pruner": bool(getattr(settings, "compressor_pruner_enabled", True)),
+        "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
         "context_reuse": bool(settings.context_reuse_enabled),
         "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
         "native_outcomes": bool(settings.native_outcomes_enabled),
@@ -3885,10 +3890,11 @@ async def compress_messages(
     model_ref: str = "",
     model: Any | None = None,
     decisions: list[dict[str, Any]] | None = None,
+    use_pruner: bool = True,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     profile = await get_compressor_profile(session, profile_slug)
     compressed, metrics = compress_message_list(
-        messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms, model=model, decisions=decisions
+        messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms, model=model, decisions=decisions, use_pruner=use_pruner
     )
     await record_compression_run(session, metrics, surface)
     return compressed, metrics
@@ -5503,6 +5509,8 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
         # A promoted per-org learned model (R3) joins the fusion as the "learned" mode; otherwise the
         # configured lexical/hybrid mode runs. rerank_chunks ignores the model unless mode=="learned".
         eff_mode = "learned" if reranker_model is not None else reranker_mode
+        if eff_mode == "cross_encoder" and not optimizations.get("rag_cross_encoder", True):
+            eff_mode = "hybrid"  # org opted out of the R4 local cross-encoder; fall back to fused lexical+dense
         ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2, mode=eff_mode, model=reranker_model)
         chunks = [r.chunk for r in ranked]
         optimizations["rag_reranker_metrics"] = rerank_metrics
@@ -7696,7 +7704,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     # ranking; a cold-start model is left as None so behaviour stays byte-identical to lexical/hybrid
     # fusion until a model has beaten the heuristic on held-out AUC. Loader is TTL-cached per org.
     _reranker_model = None
-    if get_settings().rag_reranker_learned_mode != "off":
+    if get_settings().rag_reranker_learned_mode != "off" and optimizations.get("rag_reranker_learned", True):
         from byte_rag.learned import deserialize as _deserialize_reranker
         _candidate = _deserialize_reranker(await _load_reranker_model(session, selected_org_id))
         if _candidate is not None and getattr(_candidate, "source", "") == "trained":
@@ -7867,7 +7875,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         # left None so the heuristic scorer runs unchanged until a model is promotion-gated in). The
         # decision sink collects per-sentence features + keep/drop outcomes for training telemetry.
         _compressor_model = None
-        if get_settings().compressor_learned_mode != "off":
+        if get_settings().compressor_learned_mode != "off" and optimizations.get("compressor_learned", True):
             from byte_compressor.learned import deserialize as _deserialize_compressor
             _candidate = _deserialize_compressor(await _load_compressor_model(session, selected_org_id))
             if _candidate is not None and getattr(_candidate, "source", "") == "trained":
@@ -7879,6 +7887,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             model_ref=model_ref,
             model=_compressor_model,
             decisions=compressor_decisions,
+            use_pruner=bool(optimizations.get("compressor_pruner", True)),
         )
         if compressor_decisions:
             optimizations["compressor_decision_trace"] = compressor_decisions

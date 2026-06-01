@@ -127,6 +127,12 @@ class ByteOptimizationSettings(Base):
     router_knn_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     rag_budget_controller_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     rag_reranker_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Byte Compressor / Reranker learned (C3/R3) + local-ONNX (C4/R4) layers — per-org opt-OUT,
+    # default ON. Each rides its parent phase but can be turned off independently in settings.
+    compressor_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rag_reranker_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    compressor_pruner_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rag_cross_encoder_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
