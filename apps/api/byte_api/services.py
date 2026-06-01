@@ -3883,10 +3883,12 @@ async def compress_messages(
     *,
     query_terms: tuple[str, ...] = (),
     model_ref: str = "",
+    model: Any | None = None,
+    decisions: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     profile = await get_compressor_profile(session, profile_slug)
     compressed, metrics = compress_message_list(
-        messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms
+        messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms, model=model, decisions=decisions
     )
     await record_compression_run(session, metrics, surface)
     return compressed, metrics
@@ -4465,6 +4467,42 @@ def _examples_from_trace(payload_json: str) -> list[dict[str, Any]]:
             if isinstance(ex, dict) and isinstance(ex.get("features"), dict) and "label" in ex:
                 out.append({"features": ex["features"], "label": 1 if int(ex.get("label", 0)) == 1 else 0, "weight": max(0.1, float(ex.get("weight", 1.0) or 1.0))})
     return out
+
+
+_TELEMETRY_MAX_SPANS = 200  # per-request cap so a very large prompt can't bloat a telemetry column
+
+
+def _reranker_trace_telemetry(optimizations: dict[str, Any], answer_passed: bool, quality_score: float) -> str:
+    """Build the R3 training trace for this request from the reranker's per-chunk features: label 1
+    == the chunk was retained into the evidence sketch of an answer that PASSED the quality gate
+    (retained-and-verified == relevant), 0 == reranked but dropped. Only verified answers are
+    labelled (clean contrast); otherwise '[]' so train_reranker_model skips the request."""
+    trace = optimizations.get("rag_reranker_trace")
+    if not isinstance(trace, list) or not trace or not answer_passed:
+        return "[]"
+    weight = round(max(0.1, min(1.0, float(quality_score or 0.5))), 4)
+    examples = [
+        {"features": item["features"], "label": 1 if item.get("retained") else 0, "weight": weight}
+        for item in trace
+        if isinstance(item, dict) and isinstance(item.get("features"), dict) and item["features"]
+    ]
+    return json.dumps(examples[:_TELEMETRY_MAX_SPANS], separators=(",", ":")) if examples else "[]"
+
+
+def _compressor_decision_telemetry(optimizations: dict[str, Any], answer_passed: bool, quality_score: float) -> str:
+    """Build the C3 training trace from the compressor's per-sentence decisions: label 1 == the span
+    was dropped from an answer that PASSED the quality gate (dropping it did not break the answer ->
+    safe to drop), 0 == kept. Only verified answers are labelled; otherwise '[]'."""
+    trace = optimizations.get("compressor_decision_trace")
+    if not isinstance(trace, list) or not trace or not answer_passed:
+        return "[]"
+    weight = round(max(0.1, min(1.0, float(quality_score or 0.5))), 4)
+    examples = [
+        {"features": item["features"], "label": 1 if item.get("dropped") else 0, "weight": weight}
+        for item in trace
+        if isinstance(item, dict) and isinstance(item.get("features"), dict) and item["features"]
+    ]
+    return json.dumps(examples[:_TELEMETRY_MAX_SPANS], separators=(",", ":")) if examples else "[]"
 
 
 async def train_compressor_model(session: AsyncSession, org_id: int, kind: str = "byte_compress", *, min_train: int | None = None) -> ByteCompressorModel:
@@ -5423,7 +5461,7 @@ def _metadata_rag_chunks(metadata: dict[str, Any]) -> list[dict[str, str]]:
             chunks.append({"id": chunk_id[:80], "source": source[:160], "text": text})
     return chunks
 
-def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> list[dict[str, Any]]:
+def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any], *, reranker_model: Any | None = None) -> list[dict[str, Any]]:
     metadata = request.metadata or {}
     chunks = _metadata_rag_chunks(metadata)
     before_chunks = len(chunks)
@@ -5459,9 +5497,13 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
     # Gated by the env ceiling AND the per-org rag_reranker toggle; off => input order is kept and
     # the sketch falls back to query-term overlap. Runs from 2 chunks up (no 1-chunk no-op).
     reranker_mode = get_settings().rag_reranker_mode
+    ranked = None
     if reranker_mode != "off" and bool(optimizations.get("rag_reranker", True)) and len(chunks) >= 2:
         from byte_rag import rerank_chunks
-        ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2, mode=reranker_mode)
+        # A promoted per-org learned model (R3) joins the fusion as the "learned" mode; otherwise the
+        # configured lexical/hybrid mode runs. rerank_chunks ignores the model unless mode=="learned".
+        eff_mode = "learned" if reranker_model is not None else reranker_mode
+        ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2, mode=eff_mode, model=reranker_model)
         chunks = [r.chunk for r in ranked]
         optimizations["rag_reranker_metrics"] = rerank_metrics
     selected, sketch_metrics, sketch_text = build_evidence_sketch(
@@ -5470,6 +5512,15 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
         max_chunks=max_chunks,
         max_tokens=max_tokens,
     )
+    # R3 training telemetry: each reranked chunk's feature vector + whether it survived into the
+    # evidence sketch. The finalize path turns "retained" into a label only when the answer passes
+    # the quality gate (a retained-and-verified chunk == relevant). Plain JSON-safe dicts only.
+    if ranked is not None:
+        _selected_ids = {str(c.get("id")) for c in selected}
+        optimizations["rag_reranker_trace"] = [
+            {"features": r.signals.get("features") or {}, "retained": 1 if str(r.chunk.get("id")) in _selected_ids else 0}
+            for r in ranked if r.signals.get("features")
+        ]
     weak_coverage = float(sketch_metrics.get("coverage") or 0.0) < 0.18 and before_chunks > max_chunks
     after_tokens = int(sketch_metrics.get("tokens_after") or sum(approx_tokens(item["text"]) for item in selected))
     if len(selected) == before_chunks and after_tokens >= before_tokens:
@@ -7641,7 +7692,16 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if bool(optimizations.get("output_bound", True)):
         optimizations["output_contract_state"] = "prepared"
     original_messages = _apply_context_distill(original_messages, request, optimizations, intent_class)
-    original_messages = _apply_rag_budget_controller(original_messages, request, optimizations)
+    # R3: load this org's promoted learned reranker. Only a TRAINED (promotion-gated) model alters
+    # ranking; a cold-start model is left as None so behaviour stays byte-identical to lexical/hybrid
+    # fusion until a model has beaten the heuristic on held-out AUC. Loader is TTL-cached per org.
+    _reranker_model = None
+    if get_settings().rag_reranker_learned_mode != "off":
+        from byte_rag.learned import deserialize as _deserialize_reranker
+        _candidate = _deserialize_reranker(await _load_reranker_model(session, selected_org_id))
+        if _candidate is not None and getattr(_candidate, "source", "") == "trained":
+            _reranker_model = _candidate
+    original_messages = _apply_rag_budget_controller(original_messages, request, optimizations, reranker_model=_reranker_model)
     original_messages = _apply_dictionary_compression(original_messages, request, optimizations, context_kind)
     original_messages = _apply_deep_context(original_messages, request, optimizations, context_kind)
     if optimizations.get("work_graph"):
@@ -7803,11 +7863,25 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     }
     should_compress, compression_reason = _compression_should_run(original_messages, request, optimizations)
     if should_compress:
+        # C3: load this org's promoted learned keep/drop model (TRAINED only — a cold-start model is
+        # left None so the heuristic scorer runs unchanged until a model is promotion-gated in). The
+        # decision sink collects per-sentence features + keep/drop outcomes for training telemetry.
+        _compressor_model = None
+        if get_settings().compressor_learned_mode != "off":
+            from byte_compressor.learned import deserialize as _deserialize_compressor
+            _candidate = _deserialize_compressor(await _load_compressor_model(session, selected_org_id))
+            if _candidate is not None and getattr(_candidate, "source", "") == "trained":
+                _compressor_model = _candidate
+        compressor_decisions: list[dict[str, Any]] = []
         compressed_messages, compression = await compress_messages(
             session, original_messages, surface,
             query_terms=tuple(semantic_terms(request_prompt(request), limit=96)),
             model_ref=model_ref,
+            model=_compressor_model,
+            decisions=compressor_decisions,
         )
+        if compressor_decisions:
+            optimizations["compressor_decision_trace"] = compressor_decisions
     else:
         compressed_messages = original_messages
         compression = _passthrough_compression(original_messages, compression_reason)
@@ -9572,6 +9646,8 @@ async def _record_chat_metrics(
         compressed_tokens=int(compression.get("compressed_tokens") or 0),
         compression_ratio=float(compression.get("compression_ratio") or 1.0),
         compressor_latency_ms=int(compression.get("latency_ms") or 0),
+        compressor_decision_json=_compressor_decision_telemetry(optimizations, savings_eligible, quality_guard_score),
+        reranker_trace_json=_reranker_trace_telemetry(optimizations, savings_eligible, quality_guard_score),
         fallback_attempts=int(fallback.get("attempts") or 0),
         fallback_alias=str(fallback.get("alias") or ""),
         fallback_reason=str(fallback.get("reason") or ""),

@@ -109,3 +109,25 @@ def test_empty_text_passthrough_has_unit_ratio() -> None:
     result = compress_text("", ByteCompressionConfig())
     assert result.status in {"passthrough", "disabled"}
     assert result.compression_ratio == 1.0  # _ratio with zero compressed tokens -> 1.0
+
+
+def test_learned_model_and_decision_sink_thread_through_message_list() -> None:
+    # A trained keep/drop model drives the scorer (score_fn path) and the decision sink collects the
+    # per-sentence features + outcome of the guard-passing attempt for C3 training telemetry.
+    from byte_compressor.learned import train_drop_model
+    ex = []
+    for _ in range(8):
+        ex.append({"features": {"position_index": 0.9, "query_overlap": 0.0}, "label": 1, "weight": 1.0})
+        ex.append({"features": {"position_index": 0.1, "query_overlap": 1.0}, "label": 0, "weight": 1.0})
+    model = train_drop_model(ex, org_id=1, version=1)
+    msgs = [{"role": "user", "content": (
+        "The deployment pipeline builds the image and pushes it to the registry here. "
+        "Anyway that is roughly how things go around here on most ordinary days I think. "
+        "Honestly it was a lovely sunny day outside the office this afternoon for once. "
+        "The registry then triggers a rolling update of the running production service now."
+    )}]
+    decisions: list[dict] = []
+    out, metrics = compress_message_list(msgs, ByteCompressionConfig(target_rate=0.5), model=model, decisions=decisions)
+    assert decisions and all(set(d) == {"features", "dropped"} for d in decisions)
+    assert metrics["status"] in {"byte_fallback", "passthrough", "byte_model"}
+    assert len(out) == 1

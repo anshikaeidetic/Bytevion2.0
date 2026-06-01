@@ -92,3 +92,26 @@ def test_forced_sentence_already_kept_is_skipped_in_ranking() -> None:
     )
     out = compress_prose(text, force_terms=["api_key"], target_keep=0.8, count_tokens=_tok)
     assert "API_KEY" in out
+
+
+def test_decisions_records_one_featured_record_per_sentence() -> None:
+    from byte_compressor.learned import FEATURE_ORDER
+    text = (
+        "The deployment pipeline builds the image and pushes it to the registry now. "
+        "Anyway that is roughly how things go around here on most ordinary days I think. "
+        "Honestly it was a lovely sunny day outside the office this afternoon for once. "
+        "The registry then triggers a rolling update of the running production service now."
+    )
+    decisions: list[dict] = []
+    compress_prose(text, target_keep=0.5, count_tokens=_tok, decisions=decisions)
+    assert len(decisions) == 4  # one record per sentence
+    assert all(set(d) == {"features", "dropped"} and d["dropped"] in (0, 1) for d in decisions)
+    assert {d["dropped"] for d in decisions} == {0, 1}      # some kept, some dropped at 0.5
+    assert set(decisions[0]["features"]) == set(FEATURE_ORDER)
+
+
+def test_score_fn_overrides_heuristic_ranking() -> None:
+    # A learned-style score_fn keyed on position keeps the tail sentences over the lead ones.
+    text = "alpha one here now. beta two here now. gamma three here now. delta four here now."
+    out = compress_prose(text, target_keep=0.5, count_tokens=_tok, score_fn=lambda f: f["position_index"])
+    assert "delta" in out  # highest position_index => highest keep-value => retained

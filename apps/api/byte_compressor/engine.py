@@ -78,6 +78,8 @@ def compress_text(
     adapter: ByteCompressionAdapter | None = None,
     *,
     query_terms: tuple[str, ...] = (),
+    model: Any | None = None,
+    decision_sink: list[dict[str, Any]] | None = None,
 ) -> ByteCompressionResult:
     config = normalize_config(config)
     started = time.perf_counter()
@@ -97,7 +99,7 @@ def compress_text(
         except Exception:
             pass
 
-    compressed = _structured_compress(text, config, query_terms)
+    compressed = _structured_compress(text, config, query_terms, model=model, decision_sink=decision_sink)
     status = "byte_fallback" if _count(compressed, config) < original_tokens else "passthrough"
     return _result(config.profile_slug, status, text, compressed, original_tokens, started, config)
 
@@ -115,6 +117,8 @@ def compress_message_list(
     adapter: ByteCompressionAdapter | None = None,
     *,
     query_terms: tuple[str, ...] = (),
+    model: Any | None = None,
+    decisions: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     results: list[ByteCompressionResult] = []
     compressed_messages: list[dict[str, str]] = []
@@ -122,7 +126,7 @@ def compress_message_list(
         content = str(message.get("content", ""))
         role = str(message.get("role", "user"))
         if role in _COMPRESSIBLE_ROLES and content.strip():
-            result = compress_text(content, config, adapter, query_terms=query_terms)
+            result = compress_text(content, config, adapter, query_terms=query_terms, model=model, decision_sink=decisions)
             results.append(result)
             compressed_messages.append({**message, "content": result.compressed_text})
         else:
@@ -159,10 +163,21 @@ def _keep_schedule(target_rate: float) -> list[float]:
     return steps
 
 
-def _structured_compress(text: str, config: ByteCompressionConfig, query_terms: tuple[str, ...]) -> str:
+def _structured_compress(
+    text: str,
+    config: ByteCompressionConfig,
+    query_terms: tuple[str, ...],
+    *,
+    model: Any | None = None,
+    decision_sink: list[dict[str, Any]] | None = None,
+) -> str:
     """Compress only the natural-language spans (code/JSON/tables/URLs are protected by the
     segmenter and re-emitted verbatim in place), validating each attempt with the faithfulness
-    guard and backing off until it holds. Falls back to the original if nothing clears."""
+    guard and backing off until it holds. Falls back to the original if nothing clears.
+
+    A learned keep/drop model (C3), when supplied, ranks sentences by ``1 - P(drop)``; otherwise the
+    pure-Python heuristic ranks them. When ``decision_sink`` is given, the per-sentence features and
+    keep/drop outcome of the WINNING (guard-passing) attempt are appended for training telemetry."""
     spans = segment(text)
     force = tuple(config.force_tokens)
 
@@ -174,16 +189,29 @@ def _structured_compress(text: str, config: ByteCompressionConfig, query_terms: 
     # faithfulness guard below validates either result, so on-by-default stays safe with no model.
     from .local import prune as _local_prune
 
+    score_fn = None
+    if model is not None:
+        from .learned import drop_probability
+
+        def score_fn(feats: dict[str, float]) -> float:  # learned keep-value: lower drop => keep
+            return 1.0 - drop_probability(model, feats)
+
     for keep in _keep_schedule(config.target_rate):
-        def _compress_span(prose: str, _keep: float = keep) -> str:
+        # Decisions are collected per attempt and only committed to the sink once an attempt clears
+        # the faithfulness guard, so telemetry reflects what was actually served, not a backed-off try.
+        iter_decisions: list[dict[str, Any]] | None = [] if decision_sink is not None else None
+
+        def _compress_span(prose: str, _keep: float = keep, _dec: list[dict[str, Any]] | None = iter_decisions) -> str:
             normalized = re.sub(r"\n{3,}", "\n\n", prose)  # collapse runaway blank lines (prose only)
             pruned = _local_prune(normalized, target_keep=_keep, model_ref=config.model_ref)
             if pruned is not None:
                 return pruned
-            return compress_prose(normalized, query_terms=query_terms, force_terms=force, target_keep=_keep, count_tokens=counter)
+            return compress_prose(normalized, query_terms=query_terms, force_terms=force, target_keep=_keep, count_tokens=counter, score_fn=score_fn, decisions=_dec)
 
         candidate = recompose(spans, _compress_span)
         if faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=counter).ok:
+            if decision_sink is not None and iter_decisions:
+                decision_sink.extend(iter_decisions)
             return candidate
     return text  # no faithful compression found — keep the original rather than risk meaning loss
 

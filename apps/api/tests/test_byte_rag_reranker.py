@@ -109,3 +109,30 @@ def test_top_n_truncates() -> None:
     ]
     ranked, _ = rerank_chunks("how does tcp establish a connection", chunks, top_n=3)
     assert len(ranked) == 3
+
+
+def test_each_chunk_carries_the_learned_feature_vector() -> None:
+    from byte_rag.learned import FEATURE_ORDER
+    chunks = [_chunk("c0", "gradient descent minimizes the loss function over many steps"), _chunk("c1", "banana bread recipe with walnuts")]
+    ranked, _ = rerank_chunks("how does gradient descent minimize the loss", chunks)
+    assert all("features" in r.signals for r in ranked)
+    assert set(ranked[0].signals["features"]) == set(FEATURE_ORDER)  # ready for R3 training/inference
+
+
+def test_learned_model_joins_fusion_in_learned_mode() -> None:
+    from byte_rag.learned import train_relevance_model
+    examples = []
+    for _ in range(8):  # a model that keys on bm25_score: high bm25 => relevant
+        examples.append({"features": {"bm25_score": 5.0, "bm25_rank_norm": 1.0}, "label": 1, "weight": 1.0})
+        examples.append({"features": {"bm25_score": 0.0, "bm25_rank_norm": 0.0}, "label": 0, "weight": 1.0})
+    model = train_relevance_model(examples, org_id=1, version=1)
+    chunks = [_chunk("c0", "banana bread recipe with walnuts"), _chunk("c1", "gradient descent loss function optimizer steps")]
+    ranked, metrics = rerank_chunks("gradient descent loss", chunks, mode="learned", model=model)
+    assert metrics["backend"] == "rrf_learned"     # the learned signal joined the fusion
+    assert ranked[0].chunk["id"] == "c1"
+
+
+def test_learned_mode_without_model_degrades_to_lexical() -> None:
+    chunks = [_chunk("c0", "gradient descent loss"), _chunk("c1", "banana bread recipe")]
+    _, metrics = rerank_chunks("gradient descent", chunks, mode="learned")
+    assert metrics["backend"] in {"rrf_lexical", "rrf_hybrid"}  # no model supplied => no learned signal

@@ -175,6 +175,7 @@ def rerank_chunks(
     top_n: int | None = None,
     mode: str = "lexical",
     settings: Any | None = None,
+    model: Any | None = None,
 ) -> tuple[list[RerankedChunk], dict[str, Any]]:
     """Rank chunks by fused relevance (RRF over BM25-lite + semantic-term overlap), diversify with
     MMR, and write the final order onto each returned chunk (``RERANK_SCORE_KEY``, descending). The
@@ -190,17 +191,52 @@ def rerank_chunks(
     chunk_terms = [semantic_terms(f"{c.get('source', '')} {c.get('text', '')}", limit=128) for c in chunks]
 
     bm25 = _bm25_lite_ranks(query, doc_token_lists)
-    semantic = [float(len(query_terms & set(terms))) for terms in chunk_terms]
-    # Lexical signals always; the dense (embedding) signal joins the same RRF fusion when the
-    # hybrid mode is on AND a local embedder is available — otherwise it is simply absent, so
-    # hybrid degrades to pure lexical with no behaviour change (on-by-default stays safe).
-    score_lists = [bm25, semantic]
-    backend = "rrf_lexical"
+    chunk_term_sets = [set(terms) for terms in chunk_terms]
+    semantic = [float(len(query_terms & terms)) for terms in chunk_term_sets]
+
+    # Optional dense (embedding) signal — computed once here so it can feed BOTH the RRF fusion and
+    # the per-chunk feature vectors below. None on the pure-lexical path (no embedder available).
+    dense: list[float] | None = None
     if mode in {"hybrid", "learned", "cross_encoder"}:
         dense = _dense_ranks(query, chunks)
-        if dense is not None:
-            score_lists.append(dense)
-            backend = "rrf_hybrid"
+
+    # Per-chunk feature vector (FEATURE_ORDER in byte_rag.learned) — always computed so the finalize
+    # path can record learned-model training telemetry regardless of mode, and so a learned model
+    # (when supplied) scores from exactly these features. Cheap arithmetic over already-computed
+    # signals; the one extra cost is a small semantic_terms() over each chunk's source field.
+    n_chunks = len(chunks)
+    bm25_rank_of = {idx: rank for rank, idx in enumerate(sorted(range(n_chunks), key=lambda i: (-bm25[i], i)))}
+    q_len = max(1, len(query_terms))
+    features_by_idx: list[dict[str, float]] = []
+    for idx in range(n_chunks):
+        terms = chunk_term_sets[idx]
+        union = len(query_terms | terms) or 1
+        source_terms = set(semantic_terms(str(chunks[idx].get("source") or ""), limit=48))
+        features_by_idx.append({
+            "bm25_rank_norm": round(1.0 - bm25_rank_of[idx] / n_chunks, 6),
+            "bm25_score": round(bm25[idx], 6),
+            "semantic_overlap": semantic[idx],
+            "jaccard": round(len(query_terms & terms) / union, 6),
+            "dense_cosine": round(dense[idx], 6) if dense is not None else 0.0,
+            "chunk_len_norm": round(min(1.0, len(doc_token_lists[idx]) / 256.0), 6),
+            "source_match": round(len(query_terms & source_terms) / q_len, 6),
+            "salience_density": round(len(query_terms & terms) / (len(terms) or 1), 6),
+            "query_len_norm": round(min(1.0, len(query_terms) / 32.0), 6),
+            "position_norm": round(1.0 - idx / n_chunks, 6),
+        })
+
+    # Lexical signals always; dense joins when available; a per-org learned relevance model (R3)
+    # joins as one more RRF input when mode=="learned" and a model was supplied. RRF means no single
+    # signal dominates, so each added signal can only refine the order — on-by-default stays safe.
+    score_lists = [bm25, semantic]
+    backend = "rrf_lexical"
+    if dense is not None:
+        score_lists.append(dense)
+        backend = "rrf_hybrid"
+    if mode == "learned" and model is not None:
+        from .learned import relevance_probability
+        score_lists.append([relevance_probability(model, features_by_idx[i]) for i in range(n_chunks)])
+        backend = "rrf_learned"
     if mode == "cross_encoder":
         ce = _cross_encoder_ranks(query, chunks)
         if ce is not None:
@@ -227,6 +263,7 @@ def rerank_chunks(
                 "semantic": round(semantic[idx], 4),
                 "rrf": round(fused[idx], 6),
                 "relevance": round(fused[idx] / f_max, 6) if f_max > 0 else 0.0,
+                "features": features_by_idx[idx],
             },
         ))
 

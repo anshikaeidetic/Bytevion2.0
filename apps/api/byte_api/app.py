@@ -141,6 +141,8 @@ from .services import (
     stop_engine_runtime,
     stop_sidecar,
     submit_chat_as_batch,
+    train_compressor_model,
+    train_reranker_model,
     train_router_model,
 )
 
@@ -1111,6 +1113,55 @@ def create_app() -> FastAPI:
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         try:
             item = await train_router_model(session, int(org_id), kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "kind": item.kind,
+            "version": item.version,
+            "status": item.status,
+            "auc": item.auc,
+            "holdout_pgr": item.holdout_pgr,
+            "n_train": item.n_train,
+            "promoted": item.status == "active",
+        }
+
+    @app.post("/api/v1/compressor/train", response_model=None)
+    async def train_compressor(
+        payload: dict[str, Any] | None = None,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """Train this org's learned compressor (C3) from recorded span-drop telemetry and promote
+        shadow->active when it beats the cold-start heuristic on a held-out split. Idempotent: each
+        call writes one new versioned model row and only flips it live if it clears the gate."""
+        kind = str((payload or {}).get("kind") or "byte_compress")
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            item = await train_compressor_model(session, int(org_id), kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "kind": item.kind,
+            "version": item.version,
+            "status": item.status,
+            "auc": item.auc,
+            "holdout_pgr": item.holdout_pgr,
+            "n_train": item.n_train,
+            "promoted": item.status == "active",
+        }
+
+    @app.post("/api/v1/rag/reranker/train", response_model=None)
+    async def train_reranker(
+        payload: dict[str, Any] | None = None,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """Train this org's learned reranker (R3) from recorded rerank-trace telemetry and promote
+        shadow->active when it beats the lexical-fusion cold-start on a held-out split. Idempotent."""
+        kind = str((payload or {}).get("kind") or "byte_rag_rerank")
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            item = await train_reranker_model(session, int(org_id), kind)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
