@@ -7,7 +7,7 @@ import asyncio
 import json
 
 from byte_api.db import SessionLocal, init_db
-from byte_api.models import ByteCompressorModel, ByteRequest, ByteRerankerModel, Organization
+from byte_api.models import ByteCompressorModel, ByteRequest, Organization
 from byte_api.services import (
     _compressor_decision_telemetry,
     _load_compressor_model,
@@ -65,7 +65,7 @@ def test_compressor_train_promotes_and_loads() -> None:
         await init_db()
         async with SessionLocal() as session:
             org = await _fresh_org(session, "c3-promote")
-            for i in range(6):
+            for _ in range(6):
                 session.add(ByteRequest(
                     org_id=org.id, surface="byte_compare", alias="auto", status="ok",
                     compressor_decision_json=_compressor_row_json(), reranker_trace_json="[]",
@@ -101,7 +101,7 @@ def test_reranker_train_promotes_and_loads() -> None:
         await init_db()
         async with SessionLocal() as session:
             org = await _fresh_org(session, "r3-promote")
-            for i in range(6):
+            for _ in range(6):
                 session.add(ByteRequest(
                     org_id=org.id, surface="byte_compare", alias="auto", status="ok",
                     reranker_trace_json=_reranker_row_json(), compressor_decision_json="{}",
