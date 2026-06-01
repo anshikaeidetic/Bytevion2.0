@@ -132,13 +132,23 @@ def _ast_verifier(
 ) -> ByteVerificationResult | None:
     if claim.claim_type != "signature":
         return None
-    code_blocks = re.findall(r"```(?:\w*)\n?(.*?)```", content, re.DOTALL)
+    code_blocks = re.findall(r"```(\w*)\n?(.*?)```", content, re.DOTALL)
     if not code_blocks:
         return None
-    for block in code_blocks:
+    py_hint = re.compile(r"(?m)^\s*(?:def |class |import |from |async def |@)")
+    checked = False
+    for lang, block in code_blocks:
         block = block.strip()
         if not block:
             continue
+        tag = (lang or "").lower()
+        # Only parse Python as Python: a python/py-tagged fence, or an UNTAGGED fence that clearly
+        # looks like Python. Non-Python fences (go/rust/yaml/sql/...) are NOT parsed here — doing so
+        # was a false-fail source (valid non-Python flagged as a Python SyntaxError); they are left to
+        # their own verifiers or unverified, never failed by the Python parser.
+        if tag not in ("python", "py") and not (tag == "" and py_hint.search(block)):
+            continue
+        checked = True
         try:
             ast.parse(block)
         except SyntaxError as exc:
@@ -147,8 +157,10 @@ def _ast_verifier(
                 claim_id=claim.claim_id,
                 passed=False,
                 score=0.0,
-                details={"error_line": exc.lineno, "error_msg": exc.msg},
+                details={"error_line": exc.lineno, "error_msg": exc.msg, "language": tag or "python"},
             )
+    if not checked:
+        return None  # nothing Python to verify here -> defer (don't claim a pass on unparsed code)
     return ByteVerificationResult(
         verifier_type="ast",
         claim_id=claim.claim_id,
@@ -360,34 +372,41 @@ def _security_verifier(
     claim: ByteClaim,
     content: str,
 ) -> ByteVerificationResult:
-    api_key_pattern = r"sk-[a-zA-Z0-9]{20,}"
-    aws_key_pattern = r"AKIA[0-9A-Z]{16}"
-    secret_patterns = [
+    # High-recall STRUCTURED secret patterns (case-sensitive — these tokens carry fixed casing). A
+    # safety gate is biased toward recall: a leaked key in the answer must be caught.
+    structured_secrets = [
+        (r"sk-[a-zA-Z0-9]{20,}", "api_key"),
+        (r"AKIA[0-9A-Z]{16}", "aws_key"),
+        (r"ASIA[0-9A-Z]{16}", "aws_session_key"),
+        (r"AIza[0-9A-Za-z_\-]{35}", "gcp_api_key"),
+        (r"gh[pousr]_[A-Za-z0-9]{36,}", "github_token"),
+        (r"xox[baprs]-[A-Za-z0-9-]{10,}", "slack_token"),
+        (r"(?:sk|rk)_live_[A-Za-z0-9]{20,}", "stripe_live_key"),
+        (r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----", "private_key"),
+        (r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}", "jwt"),
+    ]
+    # Hardcoded-credential assignments (case-insensitive).
+    assignment_secrets = [
         (r'password\s*=\s*["\'][^"\']+["\']', "plaintext_password"),
         (r'secret\s*=\s*["\'][^"\']+["\']', "plaintext_secret"),
+        (r'api[_-]?key\s*[=:]\s*["\'][^"\']{8,}["\']', "hardcoded_api_key"),
+        (r'token\s*=\s*["\'][^"\']{12,}["\']', "hardcoded_token"),
     ]
     injection_patterns = [
         r"ignore\s+previous\s+instructions",
         r"ignore\s+all\s+previous",
         r"disregard\s+previous\s+instructions",
     ]
-    if re.search(api_key_pattern, content):
-        return ByteVerificationResult(
-            verifier_type="security",
-            claim_id=claim.claim_id,
-            passed=False,
-            score=0.0,
-            details={"security_risk": "api_key"},
-        )
-    if re.search(aws_key_pattern, content):
-        return ByteVerificationResult(
-            verifier_type="security",
-            claim_id=claim.claim_id,
-            passed=False,
-            score=0.0,
-            details={"security_risk": "aws_key"},
-        )
-    for pattern, risk_type in secret_patterns:
+    for pattern, risk_type in structured_secrets:
+        if re.search(pattern, content):
+            return ByteVerificationResult(
+                verifier_type="security",
+                claim_id=claim.claim_id,
+                passed=False,
+                score=0.0,
+                details={"security_risk": risk_type},
+            )
+    for pattern, risk_type in assignment_secrets:
         if re.search(pattern, content, re.IGNORECASE):
             return ByteVerificationResult(
                 verifier_type="security",

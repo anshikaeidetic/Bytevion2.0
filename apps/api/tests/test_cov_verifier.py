@@ -843,3 +843,44 @@ def test_security_verifier_clean_content_passes() -> None:
     )
     assert result.passed is True
     assert result.score == 1.0
+
+
+def _ast(content: str):
+    return engine._ast_verifier(claim=make_claim("signature"), content=content, intent_class="code", output_contract=None, context_messages=None)
+
+
+def test_ast_verifier_does_not_flag_non_python_fence() -> None:
+    # A Go block that is NOT valid Python must NOT be flagged by the Python AST verifier (the old
+    # behaviour parsed every fence as Python -> false fail on valid Go/Rust/YAML).
+    assert _ast("```go\nfunc main() { fmt.Println(\"hi\") }\n```") is None
+
+
+def test_ast_verifier_flags_invalid_python_when_tagged() -> None:
+    res = _ast("```python\ndef broken(:\n    pass\n```")
+    assert res is not None and res.passed is False and res.verifier_type == "ast"
+
+
+def test_ast_verifier_passes_valid_python() -> None:
+    res = _ast("```python\ndef ok(a, b):\n    return a + b\n```")
+    assert res is not None and res.passed is True
+
+
+def test_ast_verifier_checks_untagged_python_looking_block() -> None:
+    res = _ast("```\ndef f(:\n    pass\n```")  # untagged but clearly Python + broken -> fail
+    assert res is not None and res.passed is False
+
+
+def test_security_verifier_detects_github_token() -> None:
+    res = engine._security_verifier(claim=make_claim("x"), content="creds " + "ghp_" + "A" * 36)
+    assert res.passed is False and res.details["security_risk"] == "github_token"
+
+
+def test_security_verifier_detects_private_key() -> None:
+    res = engine._security_verifier(claim=make_claim("x"), content="-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n")
+    assert res.passed is False and res.details["security_risk"] == "private_key"
+
+
+def test_security_verifier_detects_jwt() -> None:
+    jwt = "eyJ" + "A" * 12 + ".eyJ" + "B" * 12 + "." + "C" * 16
+    res = engine._security_verifier(claim=make_claim("x"), content="authorization: Bearer " + jwt)
+    assert res.passed is False and res.details["security_risk"] == "jwt"
