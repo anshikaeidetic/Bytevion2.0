@@ -152,7 +152,7 @@ _TOPICS: list[dict[str, Any]] = [
      "rel_chunks": ["Int8 quantization reduces model size and speeds CPU inference via integer matmul kernels.",
                     "Dynamic int8 needs no calibration set and preserves most of the fp32 accuracy."],
      "distractors": ["Quantum computing is a different field from integer quantization.",
-                     "The hardware team reorganised the lab seating last month."]},
+                     "The facilities team reorganised the lab seating last month."]},
     {"query": "how does reciprocal rank fusion combine two rankers",
      "relevant": ["Each ranker contributes 1 over a constant plus its rank, and the contributions are summed.",
                   "Because it uses ranks not scores, the two rankers never need their scales reconciled."],

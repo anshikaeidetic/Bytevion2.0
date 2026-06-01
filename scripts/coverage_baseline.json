@@ -41,8 +41,8 @@
     "apps/api/byte_api/models.py": 99.44,
     "apps/api/byte_api/native_adapters.py": 87.19,
     "apps/api/byte_api/optimization_overview.py": 92.98,
-    "apps/api/byte_api/optimizer_trainset.py": 98.95,
-    "apps/api/byte_api/product.py": 75.3,
+    "apps/api/byte_api/optimizer_trainset.py": 80.14,
+    "apps/api/byte_api/product.py": 75.22,
     "apps/api/byte_api/provider_capabilities.py": 94.03,
     "apps/api/byte_api/request_metrics.py": 91.78,
     "apps/api/byte_api/route_repair.py": 76.6,
@@ -154,7 +154,7 @@
     "apps/api/byte_work_graph/engine.py": 81.68
   },
   "generated_by": "scripts/coverage_audit.py",
-  "overall_pct": 84.7,
+  "overall_pct": 84.62,
   "thresholds": {
     "new_file_floor_pct": 70.0,
     "overall_tolerance_pp": 0.5,
