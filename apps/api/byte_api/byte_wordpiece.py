@@ -41,7 +41,7 @@ class WordPiece:
     cross-encoder's query/chunk sides); ``encode_words`` returns per-word id groups so the pruner can
     aggregate subword scores back to a whole-word keep/drop decision."""
 
-    __slots__ = ("vocab", "lower", "max_chars", "unk_id", "cls_id", "sep_id", "pad_id")
+    __slots__ = ("cls_id", "lower", "max_chars", "pad_id", "sep_id", "unk_id", "vocab")
 
     def __init__(self, vocab: dict[str, int], *, lower: bool = True, max_chars: int = 100) -> None:
         self.vocab = vocab

@@ -482,6 +482,93 @@ Resources:
           ContainerPort: 8010
           TargetGroupArn: !Ref ApiTargetGroup
 
+  # --- Scheduled optimizer retrain (EventBridge Scheduler -> ECS RunTask) -------------
+  # A daily, auth-free batch job that retrains the learned optimizers (global defaults + every org
+  # with telemetry). Reuses the API image + DB secrets in a single-container task that exits when
+  # done, so RunTask completes cleanly. Idempotent + holdout-gated; see byte_api/retrain_job.py.
+  RetrainTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-retrain
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: retrain
+          Image: !Ref ApiImageUri
+          Essential: true
+          Command:
+            - python
+            - /app/apps/api/byte_api/retrain_job.py
+          Environment:
+            - Name: BYTE_ENV
+              Value: production
+          Secrets:
+            - Name: BYTE_SECRET
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_SECRET::"
+            - Name: BYTE_DATABASE_URL
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_DATABASE_URL::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: retrain
+
+  RetrainSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-retrain-scheduler
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub ${ProjectName}-retrain-runtask
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref RetrainTaskDefinition
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt TaskExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+
+  RetrainSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub ${ProjectName}-optimizer-retrain
+      Description: Daily retrain of the Byte learned optimizers (global defaults + per-org).
+      ScheduleExpression: rate(1 day)
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt RetrainSchedulerRole.Arn
+        EcsParameters:
+          TaskDefinitionArn: !Ref RetrainTaskDefinition
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: ENABLED
+              SecurityGroups:
+                - !Ref ServiceSecurityGroup
+              Subnets: !Ref SubnetIds
+
 Outputs:
   ServiceUrl:
     Value: !If

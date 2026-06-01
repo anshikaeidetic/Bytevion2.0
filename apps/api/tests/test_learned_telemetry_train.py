@@ -261,6 +261,23 @@ def test_train_global_models_from_synthetic_promotes_and_is_inherited() -> None:
     asyncio.run(run())
 
 
+def test_retrain_job_main_runs_offline_and_exits_zero() -> None:
+    # The scheduled ECS entrypoint: runs the full offline retrain (global synthetic + per-org),
+    # prints a summary, and exits 0 — no HTTP, no provider/API calls.
+    from byte_api.retrain_job import main, run_retrain
+
+    asyncio.run(init_db())
+    summary = asyncio.run(run_retrain())
+    assert "global" in summary and isinstance(summary.get("orgs"), list)
+    assert main() == 0
+
+    async def _cleanup() -> None:
+        async with SessionLocal() as session:
+            await _retire_global_models(session)
+
+    asyncio.run(_cleanup())
+
+
 def test_autotrain_is_noop_when_disabled() -> None:
     async def run() -> None:
         await init_db()
