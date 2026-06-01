@@ -19,7 +19,7 @@ phases:
       # Optional, best-effort: an empty/absent models/ prefix or a missing s3:ListBucket grant must
       # NOT fail the build — the loaders degrade to pure-Python when no .onnx is baked (by design),
       # so this whole step is non-fatal.
-      - aws s3 sync "s3://$DEPLOY_BUCKET/models/" deploy/aws/byte_optimizers/ --exclude "*" --include "*.onnx" || echo "byte_optimizers: no ONNX models staged (loaders degrade to pure-Python)"
+      - aws s3 sync "s3://$DEPLOY_BUCKET/models/" deploy/aws/byte_optimizers/ --exclude "*" --include "*.onnx" || echo "byte_optimizers staging skipped - loaders degrade to pure-Python"
       - ls -lh deploy/aws/byte_optimizers/ || true
   build:
     commands:
