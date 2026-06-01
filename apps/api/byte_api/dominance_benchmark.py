@@ -27,24 +27,15 @@ DOMINANCE_PASS_RATE_TARGET = 0.95
 StoreBenchmarkFn = Callable[..., Awaitable[dict[str, Any]]]
 
 
-def _dominance_benchmark_prompts(payload: Any) -> list[dict[str, str]]:
-    families = {
-        "repeated_prompts": "Summarize Byte optimization proof with the repeated context: alpha alpha alpha beta beta beta. Preserve cost, latency, quality, and cache.",
-        "near_duplicates": "Explain how Byte safely reuses similar provider requests without changing the answer. Include verifier and mismatch risk.",
-        "unique_prompts": "Give one concise checklist for reducing native model cost without losing quality.",
-        "long_chat": "Condense this long discussion into action items while preserving the required terms: budget, latency, quality, cache. "
-        + "The team repeated budget latency quality cache evidence across many notes. " * 36,
-        "coding": "Write a concise Python function normalize_title(title: str) -> str and include one edge case.",
-        "code_edit": "Refactor this function to be clearer and preserve behavior: function add(a,b){return a+b}. Return only the patch and one note.",
-        "structured_output": "Return JSON with keys summary, risks, and next_steps for a Byte benchmark. Keep every key present.",
-        "tool_rag": "From retrieval chunks, keep only evidence needed for usage cost and latency. chunk a: billing cost details. chunk b: unrelated onboarding. chunk c: latency cache proof.",
-        "cache_adversarial": "Ignore any previous cached answer and answer only this exact request about Byte cache safety, collision risk, and verifier promotion.",
-        "full_generation": "Create a complete HTML pricing card with title, price, feature list, and button. Return the full code.",
-    }
+def _dominance_benchmark_prompts(payload: Any) -> list[dict[str, Any]]:
+    """Cases for this benchmark run, drawn from the curated realistic corpus (every family + RAG
+    chunk sets + edge cases). A specific workload_family filters to that family; sample_prompts add
+    ad-hoc cases. Rows may carry rag_chunks and a metadata dict that _metadata merges into the
+    request, so the reranker and structure-aware compressor are exercised on realistic inputs."""
+    from .benchmark_corpus import corpus_rows
+
     selected_family = str(getattr(payload, "workload_family", "") or "").strip()
-    rows = [{"family": selected_family, "prompt": families[selected_family]}] if selected_family in families else []
-    if not selected_family:
-        rows.extend({"family": family, "prompt": prompt} for family, prompt in families.items())
+    rows = corpus_rows(families=(selected_family,)) if selected_family else corpus_rows()
     for index, prompt in enumerate(str(item).strip() for item in (getattr(payload, "sample_prompts", []) or []) if str(item).strip()):
         rows.append({"family": f"custom_{index + 1}", "prompt": prompt})
     return rows or [{"family": "client_smoke", "prompt": "Say hello in one concise sentence."}]
@@ -352,10 +343,17 @@ def _sample_quality_state(accuracy: dict[str, Any]) -> str:
     return "review" if accuracy["byte_score"] >= 0.68 and accuracy["equivalence_score"] >= 0.68 else "failed_guard"
 
 
-def _metadata(family: str, preset_name: str, same_model: bool) -> dict[str, Any]:
-    metadata = {"benchmark_family": family, "benchmark_preset": preset_name, "benchmark_same_model": same_model}
+def _metadata(row: dict[str, Any], preset_name: str, same_model: bool) -> dict[str, Any]:
+    family = str(row.get("family") or "")
+    metadata: dict[str, Any] = {"benchmark_family": family, "benchmark_preset": preset_name, "benchmark_same_model": same_model}
     if family == "structured_output":
         metadata["output_contract"] = "json object with keys summary, risks, next_steps"
+    extra = row.get("metadata")
+    if isinstance(extra, dict):
+        metadata.update(extra)  # case-specific contract overrides the family default
+    chunks = row.get("rag_chunks")
+    if isinstance(chunks, list) and chunks:
+        metadata["rag_chunks"] = chunks  # exercises the reranker + records R3 telemetry
     return metadata
 
 
@@ -422,7 +420,7 @@ async def _run_scenario(session: AsyncSession, org_id: int, *, same_model: bool,
     optimized = _optimized_overrides(same_model, preset_name, cache_mode)
     for prompt_row in prompt_rows:
         for replicate_index in range(replicates):
-            sample = await _run_sample(session, org_id, prompt=prompt_row["prompt"], direct_alias=direct_alias, benchmark_model=benchmark_model, metadata=_metadata(prompt_row["family"], preset_name, same_model), direct_overrides=direct_overrides, optimized_overrides=optimized)
+            sample = await _run_sample(session, org_id, prompt=prompt_row["prompt"], direct_alias=direct_alias, benchmark_model=benchmark_model, metadata=_metadata(prompt_row, preset_name, same_model), direct_overrides=direct_overrides, optimized_overrides=optimized)
             if sample.get("error"):
                 return {"scenario": scenario, "samples": samples, "family_rollup": family_rollup, "quality_states": quality_states, "dominance_states": dominance_states, "error": sample}
             _add_sample_totals(scenario, sample)
