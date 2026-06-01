@@ -24,7 +24,37 @@ BYTE_PRIVATE = "byte_private"
 
 _CHAT_PROFILES = {BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}
 _RETRY_STATUS = {429, 500, 502, 503, 504}
+# Transient upstream statuses (rate-limits, gateway hiccups) get more attempts than
+# permanent 4xx so a brief throttle clears instead of surfacing a hard failure. The
+# backoff is capped and honors any ``Retry-After`` the provider sends.
+_REQUEST_MAX_ATTEMPTS = 4
+_RETRY_BACKOFF_BASE = 0.25
+_RETRY_BACKOFF_CAP = 4.0
 _LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16, keepalive_expiry=20.0)
+
+
+def _retry_after_seconds(response: httpx.Response, *, cap: float = _RETRY_BACKOFF_CAP) -> float | None:
+    """Parse a ``Retry-After`` header (delta-seconds form) and clamp it to ``cap`` so a
+    misbehaving provider cannot stall a request for minutes. Returns None when absent or
+    unparseable (caller then uses exponential backoff)."""
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, cap)
+
+
+def _backoff_delay(attempt: int) -> float:
+    """Exponential backoff with full jitter, capped, for transient-retry sleeps."""
+    return min(_RETRY_BACKOFF_CAP, _RETRY_BACKOFF_BASE * (2**attempt)) + random.uniform(0, 0.05)
 
 _CLIENT_CACHE: dict[str, httpx.AsyncClient] = {}
 _CLIENT_CACHE_LOCK = asyncio.Lock()
@@ -182,10 +212,44 @@ def breaker_reset(url: str | None = None) -> None:
 
 
 class ByteNativeError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, status: int = 0, provider_message: str = "") -> None:
         super().__init__(code)
         self.code = code
+        # ``detail`` is the raw upstream body (truncated). ``status`` is the upstream
+        # HTTP status when the failure originated from a provider response, and
+        # ``provider_message`` is the human-readable reason parsed out of the body.
+        # All three are carried end-to-end so the gateway and CLI can show the real
+        # reason instead of an opaque ``BYTE_NATIVE_REQUEST_FAILED``.
         self.detail = detail
+        self.status = status
+        self.provider_message = provider_message or _provider_reason(detail)
+
+
+def _provider_reason(body: str) -> str:
+    """Best-effort extraction of a provider's human-readable error message from a
+    response body. Handles the OpenAI/Anthropic/Gemini ``{"error": {"message": ...}}``
+    shape, top-level ``message``/``detail`` keys, and falls back to trimmed text so a
+    plain-text upstream body is never lost."""
+    if not body:
+        return ""
+    text = body.strip()
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return text[:300]
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("detail") or err.get("code") or err.get("type")
+            if msg:
+                return str(msg)[:300]
+        if isinstance(err, str) and err.strip():
+            return err.strip()[:300]
+        for key in ("message", "detail", "error_description"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:300]
+    return text[:300]
 
 
 @dataclass(slots=True)
@@ -313,36 +377,47 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
     client = await _get_client(url)
     sem, host = await _provider_semaphore(url)
+    last_status = 0
     async with sem:
-        for attempt in range(3):
+        for attempt in range(_REQUEST_MAX_ATTEMPTS):
+            is_final = attempt == _REQUEST_MAX_ATTEMPTS - 1
             try:
                 response = await client.request(method, url, headers=headers, json=payload, timeout=timeout)
             except UnicodeEncodeError as exc:
                 raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
             except httpx.RequestError as exc:
                 last_error = "BYTE_NATIVE_UNAVAILABLE"
-                if attempt == 2:
+                if is_final:
                     breaker_record_failure(url)
-                    raise ByteNativeError(last_error) from exc
+                    raise ByteNativeError(last_error, str(exc)[:300]) from exc
+                await asyncio.sleep(_backoff_delay(attempt))
             else:
+                last_status = response.status_code
                 if response.status_code == 429:
                     _on_provider_429(host)
-                if response.status_code in _RETRY_STATUS and attempt < 2:
-                    await asyncio.sleep((0.12 * (2**attempt)) + random.uniform(0, 0.04))
+                if response.status_code in _RETRY_STATUS and not is_final:
+                    delay = _retry_after_seconds(response) if response.status_code == 429 else None
+                    await asyncio.sleep(delay if delay is not None else _backoff_delay(attempt))
                     continue
                 if response.status_code in {401, 403}:
                     logger.debug("provider auth rejected: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
-                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
                 if response.status_code == 404:
                     logger.debug("provider route missing: status=%s host=%s url=%s", response.status_code, host, url)
-                    raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE")
+                    raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE", response.text[:500], status=404)
+                if response.status_code == 429:
+                    # Survived every retry -- report as throttling, not a generic failure,
+                    # and feed the breaker so a sustained rate-limit short-circuits fast.
+                    logger.warning("provider 429 after retries: host=%s body=%r", host, response.text[:300])
+                    breaker_record_failure(url)
+                    raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text[:500], status=429)
                 if response.status_code >= 500:
                     logger.warning("provider 5xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
                     breaker_record_failure(url)
-                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500])
+                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
                 if response.status_code >= 400:
                     logger.warning("provider 4xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
-                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500])
+                    raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text[:500], status=response.status_code)
                 try:
                     payload_out = response.json()
                 except Exception as exc:
@@ -350,7 +425,7 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
                 breaker_record_success(url)
                 return payload_out
     breaker_record_failure(url)
-    raise ByteNativeError(last_error)
+    raise ByteNativeError(last_error, status=last_status)
 
 
 async def list_models(base_url: str, secret_key: str, adapter_profile: str, timeout_seconds: float = 60.0) -> ByteNativeListResult:
@@ -922,6 +997,17 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
     return result
 
 
+async def _stream_error_body(response: httpx.Response) -> str:
+    """Read and truncate the body of a failed streaming response. ``httpx`` does not
+    buffer a streamed body, so it must be explicitly read before ``.text`` is valid;
+    any read error degrades to an empty string so error handling never raises."""
+    try:
+        await response.aread()
+        return response.text[:500]
+    except Exception:
+        return ""
+
+
 def _sse_payloads(buffer: str) -> tuple[list[str], str]:
     frames = buffer.split("\n\n")
     remainder = frames.pop() if frames else ""
@@ -1140,16 +1226,22 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     try:
         async with client.stream("POST", url, headers=_headers(profile, secret_key), json=body, timeout=timeout_seconds) as response:
             if response.status_code in {401, 403}:
-                raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
+                raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", await _stream_error_body(response), status=response.status_code)
             if response.status_code in {400, 404, 405, 406, 415, 422, 501}:
                 async for event in _single_completion_delta(payload, timeout_seconds):
                     yield event
                 return
-            if response.status_code >= 500:
+            if response.status_code == 429:
+                logger.warning("provider stream 429: host=%s url=%s", _breaker_host(url), url)
                 breaker_record_failure(url)
-                raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
+                raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", await _stream_error_body(response), status=429)
+            if response.status_code >= 500:
+                logger.warning("provider stream 5xx: status=%s host=%s", response.status_code, _breaker_host(url))
+                breaker_record_failure(url)
+                raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", await _stream_error_body(response), status=response.status_code)
             if response.status_code >= 400:
-                raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
+                logger.warning("provider stream 4xx: status=%s host=%s", response.status_code, _breaker_host(url))
+                raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", await _stream_error_body(response), status=response.status_code)
             async for text_chunk in response.aiter_text():
                 buffer += text_chunk
                 payloads, buffer = _sse_payloads(buffer)

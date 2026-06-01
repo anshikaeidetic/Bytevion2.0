@@ -54,7 +54,7 @@ export abstract class BaseCommand extends Command {
       if (this.jsonEnabled()) {
         return this.error(err.message, { code: err.code, exit: err.exit })
       }
-      this.logToStderr(renderErrorPanel(friendlyError(err)))
+      this.logToStderr(renderErrorPanel(friendlyError(err), err.code))
       return this.exit(err.exit)
     }
     return super.catch(err)

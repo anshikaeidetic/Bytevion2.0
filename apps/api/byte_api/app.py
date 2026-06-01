@@ -206,19 +206,69 @@ def key_out(item: ByteClientKey) -> KeyOut:
     )
 
 
-def _openai_error(code: str, status_code: int) -> JSONResponse:
+# Byte error code -> HTTP status for the gateway (/v1/*) surface. Anything not listed
+# is treated as a provider/upstream failure (502 Bad Gateway). This lets the
+# OpenAI/Anthropic-compatible non-streaming endpoints return a correct non-200 instead
+# of a 200 carrying a placeholder body, so clients (and the Byte CLI) reliably detect
+# failure and the right remediation fires.
+_BYTE_ERROR_STATUS: dict[str, int] = {
+    "BYTE_ALIAS_NOT_CONFIGURED": 503,
+    "BYTE_NATIVE_UNAVAILABLE": 503,
+    "BYTE_NATIVE_RATE_LIMITED": 429,
+    "BYTE_MODEL_KEY_REJECTED": 401,
+    "BYTE_MODEL_KEY_INVALID": 401,
+    "BYTE_NATIVE_ROUTE_UNAVAILABLE": 404,
+    "BYTE_NATIVE_BAD_REQUEST": 400,
+    "BYTE_NATIVE_EMPTY_RESPONSE": 502,
+    "BYTE_NATIVE_RESPONSE_INVALID": 502,
+    "BYTE_NATIVE_REQUEST_FAILED": 502,
+}
+
+
+def _status_for_byte_error(code: str, upstream_status: int = 0) -> int:
+    """Resolve the HTTP status to return for a Byte error code. A meaningful upstream
+    status (the provider's own 4xx/5xx) is preferred so the contract mirrors what the
+    provider returned; otherwise fall back to the code map, defaulting to 502."""
+    if upstream_status and (400 <= upstream_status < 600):
+        return upstream_status
+    return _BYTE_ERROR_STATUS.get(code, 502)
+
+
+def _openai_error(code: str, status_code: int, *, message: str = "", upstream_status: int = 0) -> JSONResponse:
     """OpenAI-shaped gateway error. OpenAI-compatible clients parse a union of a normal
     completion and {error:{message,type,code}}; FastAPI's default {detail:...} body fails
     that union, which is what leaves Cline/Cursor/opencode showing an unparseable error.
-    The legacy ``detail`` key is kept alongside so first-party callers that read it (the
-    Byte CLI, existing tooling) keep working unchanged."""
-    return JSONResponse(status_code=status_code, content={"error": {"message": code, "type": "byte_gateway_error", "code": code}, "detail": code})
+    ``message`` carries the real upstream reason when available (so users see *why* it
+    failed, not just the code); ``code`` stays machine-readable. The legacy ``detail`` key
+    is kept alongside so first-party callers that read it (the Byte CLI, existing tooling)
+    keep working unchanged."""
+    error_obj: dict[str, Any] = {"message": message or code, "type": "byte_gateway_error", "code": code}
+    if upstream_status:
+        error_obj["param"] = f"upstream_status={upstream_status}"
+    return JSONResponse(status_code=status_code, content={"error": error_obj, "detail": code})
 
 
-def _anthropic_error(code: str, status_code: int) -> JSONResponse:
+def _anthropic_error(code: str, status_code: int, *, message: str = "", upstream_status: int = 0) -> JSONResponse:
     """Anthropic Messages-shaped gateway error for the /v1/messages surface, with the
     legacy ``detail`` key retained for first-party callers."""
-    return JSONResponse(status_code=status_code, content={"type": "error", "error": {"type": "byte_gateway_error", "message": code}, "detail": code})
+    error_obj: dict[str, Any] = {"type": "byte_gateway_error", "message": message or code, "code": code}
+    if upstream_status:
+        error_obj["param"] = f"upstream_status={upstream_status}"
+    return JSONResponse(status_code=status_code, content={"type": "error", "error": error_obj, "detail": code})
+
+
+def _chat_error_response(metrics: dict[str, Any], *, anthropic: bool = False) -> JSONResponse:
+    """Build the gateway error envelope for a non-streaming chat result whose
+    ``metrics["status"] == "error"``. Maps the Byte/upstream code to an HTTP status and
+    surfaces the provider's reason so the failure is both detectable and explainable."""
+    code = str(metrics.get("error_code") or "BYTE_NATIVE_REQUEST_FAILED")
+    detail = str(metrics.get("error_detail") or "").strip()
+    upstream_status = int(metrics.get("error_status") or 0)
+    status_code = _status_for_byte_error(code, upstream_status)
+    message = f"{code}: {detail}" if detail else code
+    if anthropic:
+        return _anthropic_error(code, status_code, message=message, upstream_status=upstream_status)
+    return _openai_error(code, status_code, message=message, upstream_status=upstream_status)
 
 
 async def _gateway_http_error(request: Request, exc: StarletteHTTPException) -> Response:
@@ -1150,6 +1200,8 @@ def create_app() -> FastAPI:
             return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
         except ValueError as exc:
             return _openai_error(str(exc), 400)
+        if metrics.get("status") == "error":
+            return _chat_error_response(metrics)
         tool_calls = metrics.get("tool_calls") or []
         message: dict[str, Any] = {"role": "assistant", "content": content}
         if tool_calls:
@@ -1181,6 +1233,8 @@ def create_app() -> FastAPI:
             return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
         except ValueError as exc:
             return _openai_error(str(exc), 400)
+        if metrics.get("status") == "error":
+            return _chat_error_response(metrics)
         return {
             "id": f"byte-{metrics['request_id']}",
             "object": "text_completion",
@@ -1204,6 +1258,8 @@ def create_app() -> FastAPI:
             return _anthropic_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
         except ValueError as exc:
             return _anthropic_error(str(exc), 400)
+        if metrics.get("status") == "error":
+            return _chat_error_response(metrics, anthropic=True)
         tool_calls = metrics.get("tool_calls") or []
         blocks: list[dict[str, Any]] = []
         if content:

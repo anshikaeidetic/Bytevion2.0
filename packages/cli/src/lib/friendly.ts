@@ -14,6 +14,10 @@ export interface Friendly {
 export function friendlyError(err: ByteError): Friendly {
   const code = (err.code || '').toUpperCase()
   const status = err.status
+  // The gateway puts the real upstream reason in the message as "CODE: reason".
+  // Strip the leading code so we can fold the reason into the explanation.
+  const reason = (err.message || '').replace(new RegExp(`^${code}:\\s*`, 'i'), '').trim()
+  const withReason = (base: string): string => (reason && reason !== code ? `${base} (${reason})` : base)
 
   const byCode: Record<string, Friendly> = {
     BYTE_AUTH_REQUIRED: {
@@ -56,6 +60,51 @@ export function friendlyError(err: ByteError): Friendly {
       why: 'It was not approved in time.',
       next: 'byte login',
     },
+    BYTE_ALIAS_NOT_CONFIGURED: {
+      issue: 'No model is wired to your Byte key yet.',
+      why: 'A provider model has to be imported and enabled before the gateway can route to it.',
+      next: 'byte setup   (or: byte providers add)',
+    },
+    BYTE_MODEL_KEY_REJECTED: {
+      issue: withReason('Your provider rejected the request key.'),
+      why: 'The upstream provider returned 401/403 — the saved provider API key is wrong, revoked, or out of scope.',
+      next: 'byte providers rotate',
+    },
+    BYTE_MODEL_KEY_INVALID: {
+      issue: 'The saved provider key could not be used.',
+      why: 'It contains characters the provider will not accept, so the request never left Byte.',
+      next: 'byte providers rotate',
+    },
+    BYTE_NATIVE_ROUTE_UNAVAILABLE: {
+      issue: withReason('The provider does not recognize that model or route.'),
+      why: 'The upstream returned 404 — the model name may be wrong for this provider, or the surface is not enabled.',
+      next: 'byte providers test   (then check the model name)',
+    },
+    BYTE_NATIVE_RATE_LIMITED: {
+      issue: withReason('The provider is rate-limiting your requests.'),
+      why: 'The upstream returned 429 after Byte retried — too many requests, or the account quota is exhausted.',
+      next: 'wait a few seconds and retry, or add a fallback provider (byte providers add)',
+    },
+    BYTE_NATIVE_BAD_REQUEST: {
+      issue: withReason('The provider rejected the request as invalid.'),
+      why: 'The upstream returned a 4xx — often the prompt exceeds the context window, or a parameter is unsupported for this model.',
+      next: 'shorten the input or adjust --max-tokens, then retry',
+    },
+    BYTE_NATIVE_EMPTY_RESPONSE: {
+      issue: 'The provider returned an empty answer.',
+      why: 'The upstream completed but produced no content — sometimes a transient model hiccup.',
+      next: 'retry; if it persists, try a different model',
+    },
+    BYTE_NATIVE_REQUEST_FAILED: {
+      issue: withReason('The model provider hit an error finishing your request.'),
+      why: 'The upstream returned a 5xx or an unreadable body. This is on the provider side, not your key.',
+      next: 'retry shortly; if it persists, run `byte doctor` or add a fallback provider',
+    },
+    BYTE_NATIVE_UNAVAILABLE: {
+      issue: 'The model provider is temporarily unreachable.',
+      why: 'Byte could not connect, or paused calls after repeated failures (circuit breaker). It recovers on its own.',
+      next: 'retry shortly; run `byte doctor` if it continues',
+    },
   }
   if (byCode[code]) return byCode[code]
 
@@ -87,8 +136,9 @@ export function friendlyError(err: ByteError): Friendly {
 }
 
 // A compact, left-accent error panel. picocolors auto-disables under NO_COLOR, so this
-// degrades to clean monochrome text in plain terminals.
-export function renderErrorPanel(f: Friendly): string {
+// degrades to clean monochrome text in plain terminals. The raw BYTE_* code is shown so
+// it can be quoted in a bug report or matched against docs, without cluttering the lead.
+export function renderErrorPanel(f: Friendly, code?: string): string {
   const bar = pc.red('▌')
   const lines = [
     `${bar} ${pc.bold(pc.red('Byte hit a problem'))}`,
@@ -97,5 +147,6 @@ export function renderErrorPanel(f: Friendly): string {
     `${bar} ${pc.dim('Why ')}  ${f.why}`,
     `${bar} ${pc.dim('Next')}  ${pc.cyan(f.next)}`,
   ]
+  if (code) lines.push(`${bar} ${pc.dim('Code')}  ${pc.dim(code)}`)
   return `\n${lines.join('\n')}\n`
 }

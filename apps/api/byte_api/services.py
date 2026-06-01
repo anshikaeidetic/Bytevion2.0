@@ -1121,11 +1121,17 @@ async def ensure_engine_alias(session: AsyncSession) -> ByteAlias | None:
     return alias
 
 PROVIDER_FALLBACK_BACKEND = "byte_provider"
-PROVIDER_FALLBACK_RETRYABLE_ERRORS = {"BYTE_NATIVE_UNAVAILABLE", "BYTE_NATIVE_REQUEST_FAILED", "BYTE_NATIVE_EMPTY_RESPONSE"}
+# Codes that warrant a seamless retry on a different provider/alias. A throttle
+# (BYTE_NATIVE_RATE_LIMITED) or an upstream 5xx/empty body can succeed elsewhere;
+# a deterministic 4xx (BYTE_NATIVE_BAD_REQUEST) and a rejected key are deliberately
+# excluded because they would fail identically on the fallback.
+PROVIDER_FALLBACK_RETRYABLE_ERRORS = {"BYTE_NATIVE_UNAVAILABLE", "BYTE_NATIVE_REQUEST_FAILED", "BYTE_NATIVE_RATE_LIMITED", "BYTE_NATIVE_EMPTY_RESPONSE"}
 
 class ByteProviderFallbackError(ByteNativeError):
     def __init__(self, error: ByteNativeError, fallback: dict[str, Any]) -> None:
-        super().__init__(error.code, error.detail)
+        # Preserve the enriched diagnostics (upstream status + parsed provider message)
+        # so the real reason survives the wrap and reaches the gateway envelope / CLI.
+        super().__init__(error.code, error.detail, status=getattr(error, "status", 0), provider_message=getattr(error, "provider_message", ""))
         self.fallback = fallback
 
 def _provider_base_url(value: str, adapter_profile: str) -> str:
@@ -8797,6 +8803,8 @@ async def _record_chat_metrics(
     fallback: dict[str, Any] | None = None,
     optimizations: dict[str, Any] | None = None,
     output_content: str = "",
+    error_detail: str = "",
+    error_status: int = 0,
 ) -> dict[str, Any]:
     fallback = fallback or {}
     optimizations = optimizations or {}
@@ -9891,6 +9899,8 @@ async def _record_chat_metrics(
         "kv_chunk_count": int(kv_cache.get("chunk_count") or 0),
         "status": status,
         "error_code": error_code,
+        "error_detail": str(error_detail or "")[:500],
+        "error_status": int(error_status or 0),
     }
 
 async def _cascade_escalation_within_budget(session: AsyncSession, org_id: int) -> bool:
@@ -10268,6 +10278,8 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     started = time.perf_counter()
     status = "ok"
     error_code = ""
+    error_detail = ""
+    error_status = 0
     content = ""
     telemetry: dict[str, Any] | None = None
     fallback: dict[str, Any] = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
@@ -10415,12 +10427,16 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     except ByteProviderFallbackError as exc:
         status = "error"
         error_code = exc.code
+        error_detail = getattr(exc, "provider_message", "") or exc.detail
+        error_status = int(getattr(exc, "status", 0) or 0)
         fallback = exc.fallback
         content = "Byte request failed."
         telemetry = {}
     except ByteNativeError as exc:
         status = "error"
         error_code = exc.code
+        error_detail = getattr(exc, "provider_message", "") or exc.detail
+        error_status = int(getattr(exc, "status", 0) or 0)
         content = "Byte request failed."
         telemetry = {}
     except Exception:
@@ -10455,6 +10471,8 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         fallback=fallback,
         optimizations=optimizations,
         output_content=content,
+        error_detail=error_detail,
+        error_status=error_status,
     )
     if isinstance(telemetry, dict) and telemetry.get("tool_calls"):
         metrics["tool_calls"] = list(telemetry.get("tool_calls") or [])
@@ -10586,6 +10604,8 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     first_delta_at: float | None = None
     status = "ok"
     error_code = ""
+    error_detail = ""
+    error_status = 0
     try:
         prepare_started = time.perf_counter()
         decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
@@ -10850,12 +10870,16 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     except ByteProviderFallbackError as exc:
         status = "error"
         error_code = exc.code
+        error_detail = getattr(exc, "provider_message", "") or exc.detail
+        error_status = int(getattr(exc, "status", 0) or 0)
         fallback = exc.fallback
-        yield {"done": False, "error": error_code}
+        yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
     except ByteNativeError as exc:
         status = "error"
         error_code = exc.code
-        yield {"done": False, "error": error_code}
+        error_detail = getattr(exc, "provider_message", "") or exc.detail
+        error_status = int(getattr(exc, "status", 0) or 0)
+        yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
     except Exception:
         status = "error"
         error_code = "BYTE_NATIVE_UNAVAILABLE"
@@ -10871,6 +10895,8 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             "savings_usd": 0.0,
             "status": status,
             "error_code": error_code,
+            "error_detail": str(error_detail or "")[:500],
+            "error_status": int(error_status or 0),
             "ttft_ms": int((first_delta_at - started) * 1000) if first_delta_at is not None else 0,
         }
         if selected_alias is not None:
@@ -10910,6 +10936,8 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     fallback=fallback,
                     optimizations=optimizations,
                     output_content=content,
+                    error_detail=error_detail,
+                    error_status=error_status,
                 ))
         yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
 
@@ -10937,9 +10965,17 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
             # OpenAI-compatible error frame: clients (Cline, Cursor, opencode, litellm)
             # parse a union of {choices:[...]} | {error:{message,type,code}}. A bare string
             # error breaks that union, so always emit the object shape and a terminal [DONE].
+            # ``message`` carries the real upstream reason (e.g. the provider's "model not
+            # found" / "context_length_exceeded") so users see why it failed, not just the
+            # opaque code; ``code`` keeps the machine-readable Byte code for tooling.
             code = str(event["error"] or "BYTE_GATEWAY_ERROR")
-            err_body = {"error": {"message": code, "type": "byte_gateway_error", "code": code}}
-            yield f"data: {json.dumps(err_body)}\n\n".encode()
+            detail = str(event.get("error_detail") or "").strip()
+            upstream_status = int(event.get("error_status") or 0)
+            message = f"{code}: {detail}" if detail else code
+            error_obj: dict[str, Any] = {"message": message, "type": "byte_gateway_error", "code": code}
+            if upstream_status:
+                error_obj["param"] = f"upstream_status={upstream_status}"
+            yield f"data: {json.dumps({'error': error_obj})}\n\n".encode()
             yield b"data: [DONE]\n\n"
         elif event.get("done"):
             metrics = dict(event.get("metrics") or {})

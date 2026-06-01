@@ -51,10 +51,15 @@ class FakeStreamCtx:
 
 
 class FakeStreamResponse:
-    def __init__(self, status_code: int = 200, chunks: list[str] | None = None, raise_request_error: bool = False) -> None:
+    def __init__(self, status_code: int = 200, chunks: list[str] | None = None, raise_request_error: bool = False, text: str = "") -> None:
         self.status_code = status_code
         self._chunks = chunks or []
         self._raise = raise_request_error
+        self.text = text
+
+    async def aread(self) -> bytes:
+        # Mirror httpx: a streamed body must be explicitly read before ``.text`` is valid.
+        return self.text.encode()
 
     async def aiter_text(self):  # type: ignore[no-untyped-def]
         if self._raise:
@@ -955,11 +960,15 @@ def test_request_json_404_route(monkeypatch: Any) -> None:
 def test_request_json_4xx(monkeypatch: Any) -> None:
     _reset_state()
     client = FakeClient()
-    client.request_result = FakeResponse(400, text="bad request")
+    # A 4xx (other than auth/404) is a deterministic bad request: distinct code, the
+    # upstream body is carried as detail, and the status is preserved for the contract.
+    client.request_result = FakeResponse(400, text='{"error": {"message": "context_length_exceeded"}}')
     _install_client(monkeypatch, client)
     with pytest.raises(ByteNativeError) as exc:
         asyncio.run(na._request_json("POST", "https://reqjson-400.example/v1/chat"))
-    assert exc.value.code == "BYTE_NATIVE_REQUEST_FAILED"
+    assert exc.value.code == "BYTE_NATIVE_BAD_REQUEST"
+    assert exc.value.status == 400
+    assert exc.value.provider_message == "context_length_exceeded"
     na.reset_provider_concurrency()
 
 
@@ -967,13 +976,32 @@ def test_request_json_5xx_trips_breaker(monkeypatch: Any) -> None:
     _reset_state()
     url = "https://reqjson-500.example/v1/chat"
     client = FakeClient()
-    # All 3 attempts return 500 -> retried twice then raised.
-    client.request_results = [FakeResponse(500, text="err") for _ in range(3)]
+    # Every attempt returns 500 -> retried up to the attempt cap, then raised as a
+    # provider failure carrying the upstream status.
+    client.request_results = [FakeResponse(500, text="err") for _ in range(na._REQUEST_MAX_ATTEMPTS)]
     _install_client(monkeypatch, client)
     monkeypatch.setattr(na.asyncio, "sleep", _no_sleep)
     with pytest.raises(ByteNativeError) as exc:
         asyncio.run(na._request_json("POST", url))
     assert exc.value.code == "BYTE_NATIVE_REQUEST_FAILED"
+    assert exc.value.status == 500
+    na.breaker_reset()
+    na.reset_provider_concurrency()
+
+
+def test_request_json_429_after_retries_is_rate_limited(monkeypatch: Any) -> None:
+    _reset_state()
+    url = "https://reqjson-429.example/v1/chat"
+    client = FakeClient()
+    # A throttle that survives every retry surfaces as a distinct, retryable rate-limit
+    # code (not a generic failure) so the right remediation and fallback can fire.
+    client.request_results = [FakeResponse(429, text="slow down") for _ in range(na._REQUEST_MAX_ATTEMPTS)]
+    _install_client(monkeypatch, client)
+    monkeypatch.setattr(na.asyncio, "sleep", _no_sleep)
+    with pytest.raises(ByteNativeError) as exc:
+        asyncio.run(na._request_json("POST", url))
+    assert exc.value.code == "BYTE_NATIVE_RATE_LIMITED"
+    assert exc.value.status == 429
     na.breaker_reset()
     na.reset_provider_concurrency()
 
@@ -1015,8 +1043,9 @@ def test_request_json_request_error_retries_then_raises(monkeypatch: Any) -> Non
     _reset_state()
     url = "https://reqjson-neterr.example/v1/models"
     client = FakeClient()
-    client.request_results = [httpx.ConnectError("x") for _ in range(3)]
+    client.request_results = [httpx.ConnectError("x") for _ in range(na._REQUEST_MAX_ATTEMPTS)]
     _install_client(monkeypatch, client)
+    monkeypatch.setattr(na.asyncio, "sleep", _no_sleep)
     with pytest.raises(ByteNativeError) as exc:
         asyncio.run(na._request_json("GET", url))
     assert exc.value.code == "BYTE_NATIVE_UNAVAILABLE"

@@ -836,7 +836,16 @@ def test_production_routes_require_signed_access(monkeypatch: Any) -> None:
         get_settings.cache_clear()
 
 
-def test_v1_client_payloads_require_key_and_hide_internal_fields() -> None:
+def test_v1_client_payloads_require_key_and_hide_internal_fields(monkeypatch: Any) -> None:
+    from byte_api.native_adapters import ByteNativeResult
+
+    async def _ok_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        return ByteNativeResult(content="Byte stub answer", usage={"prompt_tokens": 4, "completion_tokens": 3}, finish_reason="stop")
+
+    # A genuine upstream failure now returns a non-2xx envelope, so stub the egress to
+    # exercise the success path this test checks (response shape, hidden internals, rows).
+    monkeypatch.setattr(services, "native_complete", _ok_complete)
+
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
         key_response = client.post("/api/v1/keys", headers=headers, json={"name": "client"})
