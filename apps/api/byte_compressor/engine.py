@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -58,29 +57,6 @@ class ByteCompressionAdapter(Protocol):
         ...
 
 
-class ByteModelAdapter:
-    def __init__(self) -> None:
-        self._engine: Any | None = None
-        self._model_ref = ""
-
-    def compress(self, text: str, config: ByteCompressionConfig) -> str:
-        if not config.model_ref:
-            raise RuntimeError("BYTE_COMPRESSOR_ASSET_REQUIRED")
-        if self._engine is None or self._model_ref != config.model_ref:
-            package = "".join(("llm", "lingua"))
-            module = importlib.import_module(package)
-            compressor = module.PromptCompressor
-            flag = "use_" + "llm" + "lingua2"
-            self._engine = compressor(model_name=config.model_ref, **{flag: True})
-            self._model_ref = config.model_ref
-        result = self._engine.compress_prompt(text, rate=_clamp_rate(config.target_rate), force_tokens=list(config.force_tokens))
-        if isinstance(result, dict):
-            compressed = result.get("compressed_prompt")
-            if compressed is not None:
-                return str(compressed)
-        return str(result)
-
-
 def normalize_config(config: ByteCompressionConfig) -> ByteCompressionConfig:
     return ByteCompressionConfig(
         profile_slug=config.profile_slug or DEFAULT_PROFILE_SLUG,
@@ -111,10 +87,11 @@ def compress_text(
     if not text.strip() or original_tokens <= 8:
         return _result(config.profile_slug, "passthrough", text, text, original_tokens, started, config)
 
-    if config.backend_mode in {"auto", "byte_model"}:
+    # A caller may pass an explicit adapter (e.g. a vendored local model in a later phase); trust
+    # its output only when it still carries the prompt's meaning. Default path uses no adapter.
+    if adapter is not None and config.backend_mode in {"auto", "byte_model"}:
         try:
-            candidate = (adapter or ByteModelAdapter()).compress(text, config).strip()
-            # Only trust a backend whose output still carries the prompt's meaning.
+            candidate = adapter.compress(text, config).strip()
             if candidate and faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=lambda s: _count(s, config)).ok:
                 return _result(config.profile_slug, "byte_model", text, candidate, original_tokens, started, config)
         except Exception:

@@ -24,7 +24,6 @@ import httpx
 from byte_answer_change.engine import detect_answer_changes
 from byte_compressor import (
     ByteCompressionConfig,
-    ByteModelAdapter,
     compress_message_list,
 )
 from byte_kv_cache import ByteKVCacheConfig, build_cache_plan
@@ -254,7 +253,6 @@ from .single_model_governor import (
 )
 
 _sidecar_process: subprocess.Popen[bytes] | None = None
-_compressor_adapter = ByteModelAdapter()
 AUTO_ROUTER_SELECTOR = "byte-router/auto"
 AUTO_ROUTER_PROFILE = "auto"
 AUTO_ROUTER_THRESHOLD = 0.56
@@ -3874,7 +3872,7 @@ async def compress_messages(
     profile_slug: str = "default",
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     profile = await get_compressor_profile(session, profile_slug)
-    compressed, metrics = compress_message_list(messages, compressor_config(profile), _compressor_adapter)
+    compressed, metrics = compress_message_list(messages, compressor_config(profile))
     await record_compression_run(session, metrics, surface)
     return compressed, metrics
 
