@@ -42,11 +42,11 @@ def _rag_passage(n: int) -> str:
     # A long, mixed prose+code+table passage to exercise the structure-aware compressor.
     return (
         "The deployment pipeline builds the image, pushes it to the registry, and triggers a rolling update. "
-        "Filler sentence number {n} that adds little of value and is safe to drop without changing the answer. "
+        f"Filler sentence number {n} that adds little of value and is safe to drop without changing the answer. "
         "Rollbacks reuse the previous task definition so recovery is fast.\n\n"
         "```python\ndef healthy(status: int) -> bool:\n    return 200 <= status < 300\n```\n\n"
         "| stage | timeout | retries |\n| --- | --- | --- |\n| build | 20m | 1 |\n| deploy | 10m | 2 |\n"
-    ).format(n=n)
+    )
 
 
 CORPUS: list[dict[str, Any]] = [
@@ -125,4 +125,4 @@ def corpus_families() -> tuple[str, ...]:
     return tuple(sorted({str(case["family"]) for case in CORPUS}))
 
 
-__all__ = ["CORPUS", "corpus_rows", "corpus_families"]
+__all__ = ["CORPUS", "corpus_families", "corpus_rows"]
