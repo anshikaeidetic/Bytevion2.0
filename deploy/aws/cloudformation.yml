@@ -257,6 +257,10 @@ Resources:
               Value: /app/.byte_models/byte_optimizers/byte_compressor_pruner.int8.onnx
             - Name: BYTE_RAG_CROSS_ENCODER_PATH
               Value: /app/.byte_models/byte_optimizers/byte_rag_cross_encoder.int8.onnx
+            # Train the global default learned compressor/reranker from the offline synthetic dataset
+            # at startup (once, if none active) so a proven model is on-by-default for every org.
+            - Name: BYTE_GLOBAL_OPTIMIZERS_AUTOTRAIN
+              Value: "1"
             - Name: BYTE_BATCH_ROUTING_ENABLED
               Value: "1"
             - Name: BYTE_KV_CACHE_ENABLED

@@ -150,6 +150,10 @@ class Settings:
         self.rag_reranker_learned_mode = os.getenv("BYTE_RAG_RERANKER_LEARNED_MODE", "active").strip().lower() or "active"
         self.rag_reranker_learned_min_train = int(os.getenv("BYTE_RAG_RERANKER_LEARNED_MIN_TRAIN", "50"))
         self.rag_reranker_learned_min_auc = float(os.getenv("BYTE_RAG_RERANKER_LEARNED_MIN_AUC", "0.55"))
+        # Train the GLOBAL default compressor/reranker from the offline synthetic dataset at startup
+        # (once, if none is active) so a proven model is on-by-default for every org with no model of
+        # its own. Default OFF so tests/local stay deterministic; prod enables it via the CFN env.
+        self.global_optimizers_autotrain = os.getenv("BYTE_GLOBAL_OPTIMIZERS_AUTOTRAIN", "0") == "1"
         self.compressor_enabled = os.getenv("BYTE_COMPRESSOR_ENABLED", "1") == "1"
         self.compressor_backend = os.getenv("BYTE_COMPRESSOR_BACKEND", "auto").strip().lower() or "auto"
         self.compressor_model_ref = os.getenv("BYTE_COMPRESSOR_MODEL_REF", "").strip()

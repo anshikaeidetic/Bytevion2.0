@@ -7,7 +7,7 @@ import asyncio
 import json
 
 from byte_api.db import SessionLocal, init_db
-from byte_api.models import ByteCompressorModel, ByteRequest, Organization
+from byte_api.models import ByteCompressorModel, ByteRequest, ByteRerankerModel, Organization
 from byte_api.services import (
     _COMPRESSOR_MODEL_CACHE,
     _GLOBAL_MODELS_ORG_CACHE,
@@ -16,6 +16,7 @@ from byte_api.services import (
     _load_compressor_model,
     _load_reranker_model,
     _reranker_trace_telemetry,
+    autotrain_global_optimizers_if_enabled,
     ensure_global_models_org,
     retrain_learned_models,
     train_compressor_model,
@@ -185,8 +186,9 @@ async def _retire_global_models(session) -> None:
     leak into other tests through the shared sqlite DB (the loaders fall back to the global org)."""
     gid = (await session.execute(select(Organization.id).where(Organization.slug == "byte-global-defaults"))).scalar_one_or_none()
     if gid is not None:
-        for m in (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == gid))).scalars().all():
-            m.status = "retired"
+        for cls in (ByteCompressorModel, ByteRerankerModel):
+            for m in (await session.execute(select(cls).where(cls.org_id == gid))).scalars().all():
+                m.status = "retired"
         await session.commit()
     _COMPRESSOR_MODEL_CACHE.clear()
     _RERANKER_MODEL_CACHE.clear()
@@ -235,6 +237,42 @@ def test_retrain_learned_models_covers_global_and_per_org() -> None:
             assert "global" in summary and isinstance(summary["orgs"], list)
             assert any(entry["org_id"] == org.id for entry in summary["orgs"])
             await _retire_global_models(session)
+
+    asyncio.run(run())
+
+
+def test_train_global_models_from_synthetic_promotes_and_is_inherited() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            # Trains both globals from the OFFLINE synthetic dataset — zero provider/API calls.
+            result = await train_global_models(session)
+            assert result["compressor"]["promoted"] is True
+            assert result["reranker"]["promoted"] is True
+
+            # Any org with no model of its own inherits BOTH promoted globals (source == trained).
+            fresh = await _fresh_org(session, "inherits-synthetic")
+            assert deserialize_compressor(await _load_compressor_model(session, fresh.id)).source == "trained"
+            assert deserialize_reranker(await _load_reranker_model(session, fresh.id)).source == "trained"
+
+            await _retire_global_models(session)
+            assert deserialize_compressor(await _load_compressor_model(session, fresh.id)).source == "cold_start"
+
+    asyncio.run(run())
+
+
+def test_autotrain_is_noop_when_disabled() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            await _retire_global_models(session)
+        # Default flag is off (tests/local): the startup hook must neither train nor raise.
+        await autotrain_global_optimizers_if_enabled()
+        async with SessionLocal() as session:
+            gid = (await session.execute(select(Organization.id).where(Organization.slug == "byte-global-defaults"))).scalar_one_or_none()
+            if gid is not None:
+                active = (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == gid, ByteCompressorModel.status == "active"))).scalars().all()
+                assert not active
 
     asyncio.run(run())
 

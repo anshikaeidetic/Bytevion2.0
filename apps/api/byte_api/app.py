@@ -126,6 +126,7 @@ from .services import (
     metrics_summary,
     poll_chat_batch,
     resolve_client_key,
+    retrain_learned_models,
     rotate_client_key,
     run_calibration,
     run_evaluation,
@@ -145,7 +146,6 @@ from .services import (
     train_global_models,
     train_reranker_model,
     train_router_model,
-    retrain_learned_models,
 )
 
 
@@ -162,6 +162,12 @@ async def lifespan(app: FastAPI):
         from .media_bootstrap import apply_overrides_from_env
         await apply_overrides_from_env(session)
     await start_sidecar_if_needed()
+    # Train the global default learned optimizers from the offline synthetic dataset (prod, env-gated,
+    # once-if-absent). Backgrounded so it never delays readiness; no-op unless enabled.
+    import asyncio as _asyncio
+
+    from .services import autotrain_global_optimizers_if_enabled
+    app.state.autotrain_task = _asyncio.create_task(autotrain_global_optimizers_if_enabled())
     yield
     await stop_sidecar()
     async with SessionLocal() as session:
