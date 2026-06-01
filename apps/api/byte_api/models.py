@@ -936,6 +936,50 @@ class ByteRouterModel(Base):
     __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_router_models_org_kind_version"),)
 
 
+class ByteCompressorModel(Base):
+    """Per-org learned compression keep/drop model (C3). Same shadow→active promotion contract as
+    ByteRouterModel; inert until BYTE_COMPRESSOR_LEARNED_MODE promotes a row to active and a model
+    beats the C1 heuristic on a held-out split."""
+
+    __tablename__ = "byte_compressor_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_compress")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_compressor_models_org_kind_version"),)
+
+
+class ByteRerankerModel(Base):
+    """Per-org learned reranker relevance model (R3). Same shadow→active promotion contract as
+    ByteRouterModel; inert until BYTE_RAG_RERANKER_LEARNED_MODE promotes a row to active and a
+    model beats lexical fusion on a held-out split."""
+
+    __tablename__ = "byte_reranker_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_rag_rerank")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_reranker_models_org_kind_version"),)
+
+
 class ByteRouterPolicy(Base):
     """Per-(intent_class, risk_state, preset) online router policy (Phase 3). Stores the
     Beta-Bernoulli posteriors for the two arms (route-strong vs route-efficiency) and a small

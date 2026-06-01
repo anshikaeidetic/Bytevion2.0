@@ -154,6 +154,20 @@ def _dense_ranks(query: str, chunks: list[dict[str, Any]]) -> list[float] | None
     return [cosine(query_vec, vec) for vec in vectors[1:]]
 
 
+def _cross_encoder_ranks(query: str, chunks: list[dict[str, Any]]) -> list[float] | None:
+    """Per-chunk relevance from a local cross-encoder, or None when none is available (the caller
+    then fuses lexical/dense only). Lazy import so the optional onnxruntime dependency is never
+    touched on the default path."""
+    from .cross_encoder import available, score_pairs
+    if not available():
+        return None
+    texts = [str(c.get("text") or "") for c in chunks]
+    scores = score_pairs(query, texts)
+    if scores is None or len(scores) != len(texts):
+        return None
+    return scores
+
+
 def rerank_chunks(
     query: str,
     chunks: list[dict[str, Any]],
@@ -187,6 +201,11 @@ def rerank_chunks(
         if dense is not None:
             score_lists.append(dense)
             backend = "rrf_hybrid"
+    if mode == "cross_encoder":
+        ce = _cross_encoder_ranks(query, chunks)
+        if ce is not None:
+            score_lists.append(ce)
+            backend = "rrf_cross_encoder"
     fused = _rrf_fuse(score_lists)
 
     order, mmr_dropped = _mmr_order(fused, chunk_terms)

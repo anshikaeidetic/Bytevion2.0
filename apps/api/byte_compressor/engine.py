@@ -169,9 +169,17 @@ def _structured_compress(text: str, config: ByteCompressionConfig, query_terms: 
     def counter(value: str) -> int:
         return _count(value, config)
 
+    # C4: optional local ONNX pruner (vendored Byte asset, lazy import). When present it prunes the
+    # prose span; otherwise it returns None and we use the pure-Python extractive scorer. The
+    # faithfulness guard below validates either result, so on-by-default stays safe with no model.
+    from .local import prune as _local_prune
+
     for keep in _keep_schedule(config.target_rate):
         def _compress_span(prose: str, _keep: float = keep) -> str:
             normalized = re.sub(r"\n{3,}", "\n\n", prose)  # collapse runaway blank lines (prose only)
+            pruned = _local_prune(normalized, target_keep=_keep, model_ref=config.model_ref)
+            if pruned is not None:
+                return pruned
             return compress_prose(normalized, query_terms=query_terms, force_terms=force, target_keep=_keep, count_tokens=counter)
 
         candidate = recompose(spans, _compress_span)
