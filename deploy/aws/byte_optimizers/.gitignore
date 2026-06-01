@@ -1,0 +1,5 @@
+# The optimizer ONNX assets are large and pulled from the deploy bucket at build time
+# (see ../buildspec.yml). Never commit them; keep only the README + this ignore file.
+*.onnx
+!README.md
+!.gitignore
