@@ -20,4 +20,31 @@ optional by design.
 
 These graphs carry a leading `Mod(input_ids, vocab)` guard so the loaders' built-in
 hash tokenizer (whose id space is larger than the model vocabulary) never indexes the
-embedding table out of range. See the model runbook for how the assets are produced.
+embedding table out of range.
+
+## Producing the assets
+
+Run the offline build tool on a box with the ML libraries installed (never in CI, never the
+prod venv — it pulls heavy deps):
+
+```
+pip install 'optimum[onnxruntime]' onnx
+python scripts/build_byte_optimizers.py \
+  --pruner-source <permissive token-classification model id/path> \
+  --cross-encoder-source <permissive sequence-classification model id/path> \
+  --upload --bucket <deploy-bucket> --region us-east-1
+```
+
+It exports → injects the `Mod(input_ids, vocab)` guard → int8-quantizes → writes the two
+filenames above → optionally uploads to `s3://<deploy-bucket>/models/`. Then redeploy
+(`scripts/deploy_aws.ps1`) so the build stages and bakes them in.
+
+## Correctness caveat (read before expecting gains)
+
+The loaders tokenize with a **dependency-free hash tokenizer**, not the source model's real
+tokenizer. With the Mod guard a dropped-in off-the-shelf model **runs and degrades safely** (the
+compressor's faithfulness guard reverts lossy pruning; the cross-encoder is one diluted RRF
+signal), but its scores are **not semantically meaningful** because the input ids do not map to
+the model's tokens. To get real accuracy gains, EITHER train a Byte-owned model over this hash
+id-space, OR teach the loaders a matching real tokenizer. Until then, treat ONNX as
+**wired-and-safe, not proven** — and gate any activation on `dominance_benchmark`.
