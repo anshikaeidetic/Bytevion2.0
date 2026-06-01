@@ -455,6 +455,11 @@ class ByteRequest(Base):
     compressed_tokens: Mapped[int] = mapped_column(Integer, default=0)
     compression_ratio: Mapped[float] = mapped_column(Float, default=1.0)
     compressor_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # C3/R3 learned-model training telemetry (additive): per-request compressor decision features
+    # + the rerank trace (per-chunk features + which chunk fed a verified answer), so the learned
+    # train functions can build examples from real outcomes. Empty until the finalize path records.
+    compressor_decision_json: Mapped[str] = mapped_column(Text, default="{}")
+    reranker_trace_json: Mapped[str] = mapped_column(Text, default="[]")
     fallback_attempts: Mapped[int] = mapped_column(Integer, default=0)
     fallback_alias: Mapped[str] = mapped_column(String(120), default="")
     fallback_reason: Mapped[str] = mapped_column(String(80), default="")

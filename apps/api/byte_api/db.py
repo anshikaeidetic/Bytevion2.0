@@ -224,6 +224,8 @@ async def init_db() -> None:
                 "compressed_tokens": "INTEGER NOT NULL DEFAULT 0",
                 "compression_ratio": "FLOAT NOT NULL DEFAULT 1",
                 "compressor_latency_ms": "INTEGER NOT NULL DEFAULT 0",
+                "compressor_decision_json": "TEXT NOT NULL DEFAULT '{}'",
+                "reranker_trace_json": "TEXT NOT NULL DEFAULT '[]'",
                 "kv_policy": "VARCHAR(80) NOT NULL DEFAULT ''",
                 "cache_mode": "VARCHAR(40) NOT NULL DEFAULT 'hybrid'",
                 "kv_hit_tokens": "INTEGER NOT NULL DEFAULT 0",
