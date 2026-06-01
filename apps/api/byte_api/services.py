@@ -171,6 +171,7 @@ from .models import (
     ByteCalibrationRun,
     ByteClientKey,
     ByteCompressionRun,
+    ByteCompressorModel,
     ByteCompressorProfile,
     ByteEndpoint,
     ByteEngineProfile,
@@ -187,6 +188,7 @@ from .models import (
     BytePricingSnapshot,
     ByteProviderModel,
     ByteRequest,
+    ByteRerankerModel,
     ByteRouterDecision,
     ByteRouterModel,
     ByteRouterPolicy,
@@ -4272,6 +4274,11 @@ async def record_router_decision(session: AsyncSession, decision: Any, surface: 
 # hot path injects it into make_decision without a DB hit each request.
 _LEARNED_ROUTER_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _LEARNED_ROUTER_TTL = 60.0
+# C3/R3 learned-model caches (same TTL/contract as the router's): short-lived per-(org,kind) JSON
+# so the load stays off the hot path. Pop on retrain/promote.
+_COMPRESSOR_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_RERANKER_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_LEARNED_AUX_TTL = 60.0
 
 
 def _artifact_with_learned(base: Any, model_json: str, capability_json: str = "") -> dict[str, Any]:
@@ -4382,6 +4389,65 @@ async def _load_learned_router_model(session: AsyncSession, org_id: int, kind: s
     else:
         payload = ""
     _LEARNED_ROUTER_CACHE[key] = (now + _LEARNED_ROUTER_TTL, payload)
+    return payload
+
+
+async def _load_compressor_model(session: AsyncSession, org_id: int, kind: str = "byte_compress") -> str:
+    """Serialized learned-compressor model JSON for (org, kind), or '' to keep the C1 heuristic.
+    active: the promoted model (cold-start if none yet, so a new org is never worse than the
+    heuristic); shadow: the latest model for logging; '' if none."""
+    mode = get_settings().compressor_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _COMPRESSOR_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteCompressorModel)
+        .where(ByteCompressorModel.org_id == org_id, ByteCompressorModel.kind == kind, ByteCompressorModel.status.in_(statuses))
+        .order_by(ByteCompressorModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        from byte_compressor.learned import cold_start_model, serialize
+        payload = serialize(cold_start_model(org_id=int(org_id)))
+    else:
+        payload = ""
+    _COMPRESSOR_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_reranker_model(session: AsyncSession, org_id: int, kind: str = "byte_rag_rerank") -> str:
+    """Serialized learned-reranker model JSON for (org, kind), or '' to keep lexical fusion.
+    active: the promoted model (cold-start if none yet); shadow: the latest model for logging."""
+    mode = get_settings().rag_reranker_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _RERANKER_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteRerankerModel)
+        .where(ByteRerankerModel.org_id == org_id, ByteRerankerModel.kind == kind, ByteRerankerModel.status.in_(statuses))
+        .order_by(ByteRerankerModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        from byte_rag.learned import cold_start_model, serialize
+        payload = serialize(cold_start_model(org_id=int(org_id)))
+    else:
+        payload = ""
+    _RERANKER_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
     return payload
 
 
