@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import random
 import time
 import urllib.parse
@@ -543,6 +544,13 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         body["stream"] = True
     if generation.get("adaptive_effort"):
         body["output_config"] = {"effort": generation["adaptive_effort"]}
+        # The effort hint only binds when adaptive extended thinking is explicitly enabled on current
+        # Anthropic models; without it the request runs at the provider default (today's silent no-op).
+        # Env-gated (default off) until the exact field shape is verified against the deployed model's
+        # live API — a wrong shape 400s the request, so the default stays today's behaviour
+        # (never-worse). Flip BYTE_ANTHROPIC_ADAPTIVE_THINKING=1 after verification to activate.
+        if os.getenv("BYTE_ANTHROPIC_ADAPTIVE_THINKING", "0") == "1":
+            body["thinking"] = {"type": "adaptive"}
     converted_tools: list[dict[str, Any]] = []
     for tool in _openai_tool_defs(generation):
         if isinstance(tool.get("input_schema"), dict):
@@ -842,6 +850,10 @@ def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
     input_tokens = usage.get("input_tokens")
     output_tokens = usage.get("output_tokens")
     cached_tokens = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
+    # Extended/adaptive-thinking tokens, when the provider surfaces them. Defensive across field
+    # shapes; absent => None (harmless). Lets Byte MEASURE reasoning spend instead of proxying it.
+    output_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+    reasoning_tokens = output_details.get("thinking_tokens") or usage.get("thinking_tokens")
     return _merge_usage(
         dict(usage),
         {
@@ -851,6 +863,7 @@ def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
             "tokens_in": input_tokens,
             "tokens_out": output_tokens,
             "cached_tokens": cached_tokens,
+            "reasoning_tokens": reasoning_tokens,
         },
     )
 
@@ -871,6 +884,7 @@ def _generate_usage(payload: dict[str, Any]) -> dict[str, Any]:
             "tokens_out": output_tokens,
             "total_tokens": total,
             "cached_tokens": usage.get("cachedContentTokenCount"),
+            "reasoning_tokens": usage.get("thoughtsTokenCount"),
         },
     )
 
