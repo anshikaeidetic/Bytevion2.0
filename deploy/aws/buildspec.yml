@@ -9,6 +9,15 @@ phases:
     commands:
       - echo "Image tag $IMAGE_TAG"
       - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com"
+      # Stage the optional CPU int8 ONNX optimizers (C4 token pruner + R4 cross-encoder)
+      # from the deploy bucket into the build context so the API image can bake them in
+      # (they are large and intentionally not in git). The deploy bucket is the same one
+      # the source archive came from: ${ProjectName}-deploy-${account}-${region}. If the
+      # prefix is empty the sync is a no-op and the loaders degrade to off — by design.
+      - DEPLOY_BUCKET="${DEPLOY_BUCKET:-bytevion2-deploy-$AWS_ACCOUNT_ID-$AWS_DEFAULT_REGION}"
+      - echo "Staging optimizers from s3://$DEPLOY_BUCKET/models/"
+      - aws s3 sync "s3://$DEPLOY_BUCKET/models/" deploy/aws/byte_optimizers/ --exclude "*" --include "*.onnx"
+      - ls -lh deploy/aws/byte_optimizers/ || true
   build:
     commands:
       - docker build -f deploy/aws/Dockerfile.api -t "$API_REPOSITORY_URI:$IMAGE_TAG" -t "$API_REPOSITORY_URI:latest" .

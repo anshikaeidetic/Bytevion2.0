@@ -249,6 +249,14 @@ Resources:
               Value: !If [UseHttps, "1", "0"]
             - Name: BYTE_COMPRESSOR_ENABLED
               Value: "1"
+            # Optional CPU int8 ONNX optimizers baked into the API image at build time
+            # (see deploy/aws/Dockerfile.api + buildspec.yml). These point the already-wired
+            # C4 token pruner and R4 cross-encoder loaders at the vendored Byte assets; if a
+            # file is absent the loaders degrade to off, so this is safe to keep set.
+            - Name: BYTE_COMPRESSOR_PRUNER_PATH
+              Value: /app/.byte_models/byte_optimizers/byte_compressor_pruner.int8.onnx
+            - Name: BYTE_RAG_CROSS_ENCODER_PATH
+              Value: /app/.byte_models/byte_optimizers/byte_rag_cross_encoder.int8.onnx
             - Name: BYTE_BATCH_ROUTING_ENABLED
               Value: "1"
             - Name: BYTE_KV_CACHE_ENABLED

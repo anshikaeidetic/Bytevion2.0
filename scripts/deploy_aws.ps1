@@ -164,7 +164,8 @@ function Ensure-CodeBuildProject {
     @{ name = "AWS_DEFAULT_REGION"; value = $Region; type = "PLAINTEXT" },
     @{ name = "API_REPOSITORY_URI"; value = $ApiRepositoryUri; type = "PLAINTEXT" },
     @{ name = "WEB_REPOSITORY_URI"; value = $WebRepositoryUri; type = "PLAINTEXT" },
-    @{ name = "IMAGE_TAG"; value = $ImageTag; type = "PLAINTEXT" }
+    @{ name = "IMAGE_TAG"; value = $ImageTag; type = "PLAINTEXT" },
+    @{ name = "DEPLOY_BUCKET"; value = $Bucket; type = "PLAINTEXT" }
   )
   $payload = @{
     name = $Project
