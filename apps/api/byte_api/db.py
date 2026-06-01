@@ -142,6 +142,7 @@ async def init_db() -> None:
                 "router_nway_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "router_knn_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "rag_budget_controller_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "rag_reranker_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "tool_contract_gate_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "repair_not_retry_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "gateway_slo_scheduler_enabled": "BOOLEAN NOT NULL DEFAULT 1",

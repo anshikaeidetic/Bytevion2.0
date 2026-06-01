@@ -1,3 +1,3 @@
-from .reranker import RerankedChunk, rerank_chunks
+from .reranker import RERANK_SCORE_KEY, RerankedChunk, rerank_chunks
 
-__all__ = ["RerankedChunk", "rerank_chunks"]
+__all__ = ["RERANK_SCORE_KEY", "RerankedChunk", "rerank_chunks"]

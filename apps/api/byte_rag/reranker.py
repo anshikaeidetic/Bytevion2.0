@@ -1,27 +1,30 @@
-"""RAG retrieval reranker.
+"""Byte RAG reranker — fuse lexical signals, diversify, and carry a trusted relevance order.
 
-`build_evidence_sketch` (single_model_governor) ranks chunks by lexical query
-overlap; that's fine for keyword queries but weak for paraphrased ones. A
-cross-encoder reranker (Cohere Rerank, Voyage Rerank, bge-reranker-v2-m3) lifts
-recall@token-budget by 20-40%. This module exposes a pluggable interface:
+Pure-Python, no dependencies. Two lexical signals are computed over the candidate chunks — a
+BM25-lite term score and a query/chunk semantic-term overlap — and combined with Reciprocal Rank
+Fusion (rank-based, so the two scales never need calibrating). Maximal Marginal Relevance then
+reorders the fused list, demoting near-duplicate chunks so the downstream token budget drops them
+first. Each returned chunk carries an order-encoding score (``RERANK_SCORE_KEY``) so the evidence
+assembly step reproduces this final order instead of re-deriving relevance from scratch.
 
-- The default backend is a stronger lexical scorer (BM25-lite + length
-  normalization) that beats raw bag-of-words and ships without dependencies.
-- An external HTTP backend is selected when `BYTE_RAG_RERANKER_PROVIDER` is set
-  to `cohere` or `voyage` and the corresponding API key env var is present.
-
-Callers pass `query` + `chunks` and get a list of `RerankedChunk` sorted by
-descending score. Original order is preserved when the backend can't rank.
+Dense (embedding) and learned signals plug into the same fusion in later phases via ``mode``; an
+empty or query-less input returns the original order untouched so the caller is never worse off.
 """
 
 from __future__ import annotations
 
 import math
-import os
 import re
+import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+
+from byte_api.byte_utils import semantic_terms, term_similarity
+
+# Written onto each ranked chunk so build_evidence_sketch can order by the reranker's final
+# (post-MMR) order without recomputing relevance — reconciles the formerly-redundant second ranker.
+RERANK_SCORE_KEY = "_byte_rerank_score"
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _STOPWORDS = {
@@ -31,12 +34,19 @@ _STOPWORDS = {
     "do", "does", "did", "have", "has", "had", "you", "your", "we", "our",
 }
 
+# RRF damping (Cormack et al.): smooths any single ranker's contribution so no list dominates.
+_RRF_K = 60
+# MMR relevance/novelty trade-off and the similarity above which a chunk counts as a near-duplicate.
+_MMR_LAMBDA = 0.7
+_DEDUP_SIMILARITY = 0.92
+
 
 @dataclass(slots=True)
 class RerankedChunk:
-    index: int
-    score: float
+    index: int                                   # original position in the input list
+    score: float                                 # final order score in (0, 1], descending by rank
     chunk: dict[str, Any]
+    signals: dict[str, float] = field(default_factory=dict)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -44,7 +54,7 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _bm25_lite_score(query_tokens: list[str], doc_tokens: list[str], avg_doc_len: float, idf: dict[str, float]) -> float:
-    """BM25 with k1=1.5, b=0.75. Idf is precomputed across the corpus."""
+    """BM25 with k1=1.5, b=0.75. idf is precomputed across the candidate set."""
     if not doc_tokens:
         return 0.0
     k1 = 1.5
@@ -63,27 +73,70 @@ def _bm25_lite_score(query_tokens: list[str], doc_tokens: list[str], avg_doc_len
     return score
 
 
-def _bm25_lite_rerank(query: str, chunks: list[dict[str, Any]]) -> list[RerankedChunk]:
+def _bm25_lite_ranks(query: str, doc_token_lists: list[list[str]]) -> list[float]:
+    """Per-chunk BM25-lite score, index-aligned with the candidate list."""
     query_tokens = _tokenize(query)
-    if not query_tokens or not chunks:
-        return [RerankedChunk(index=i, score=0.0, chunk=c) for i, c in enumerate(chunks)]
-    docs = [_tokenize(str(c.get("text") or "")) for c in chunks]
-    n_docs = len(docs)
-    avg_len = sum(len(d) for d in docs) / max(1, n_docs)
+    if not query_tokens:
+        return [0.0] * len(doc_token_lists)
+    n_docs = len(doc_token_lists)
+    avg_len = sum(len(d) for d in doc_token_lists) / max(1, n_docs)
     df: Counter[str] = Counter()
-    for doc in docs:
+    for doc in doc_token_lists:
         df.update(set(doc))
     idf = {term: math.log(1 + (n_docs - df_term + 0.5) / (df_term + 0.5)) for term, df_term in df.items()}
-    scored: list[RerankedChunk] = []
-    for i, (chunk, doc) in enumerate(zip(chunks, docs, strict=True)):
-        s = _bm25_lite_score(query_tokens, doc, avg_len, idf)
-        scored.append(RerankedChunk(index=i, score=s, chunk=chunk))
-    scored.sort(key=lambda r: (-r.score, r.index))
-    return scored
+    return [_bm25_lite_score(query_tokens, doc, avg_len, idf) for doc in doc_token_lists]
 
 
-def _provider_from_env() -> str:
-    return (os.getenv("BYTE_RAG_RERANKER_PROVIDER") or "").strip().lower()
+def _rrf_fuse(score_lists: list[list[float]], *, k: int = _RRF_K) -> dict[int, float]:
+    """Reciprocal Rank Fusion of any number of per-chunk score lists. Each list is ranked
+    (descending, index tie-break) and contributes 1/(k + rank) to its chunk's fused score, so the
+    absolute scales of the rankers never have to be reconciled."""
+    fused: dict[int, float] = {}
+    n = len(score_lists[0]) if score_lists else 0
+    for scores in score_lists:
+        ordered = sorted(range(n), key=lambda i: (-scores[i], i))
+        for rank, idx in enumerate(ordered):
+            fused[idx] = fused.get(idx, 0.0) + 1.0 / (k + rank + 1)
+    return fused
+
+
+def _mmr_order(
+    fused: dict[int, float],
+    chunk_terms: list[list[str]],
+    *,
+    lambda_: float = _MMR_LAMBDA,
+    dedup_similarity: float = _DEDUP_SIMILARITY,
+) -> tuple[list[int], int]:
+    """Greedy Maximal Marginal Relevance over the fused scores. Reorders ALL indices (never drops
+    one) so a near-duplicate is demoted rather than lost, and the token budget downstream decides
+    what actually fits. Returns the diversified order plus the count of chunks selected while
+    near-duplicate (term similarity >= dedup_similarity) of an already-selected chunk. O(n^2) in
+    chunk count, which is tiny for RAG candidate sets."""
+    remaining = sorted(fused, key=lambda i: (-fused[i], i))
+    if not remaining:
+        return [], 0
+    values = list(fused.values())
+    lo, hi = min(values), max(values)
+
+    def rel(i: int) -> float:
+        return (fused[i] - lo) / (hi - lo) if hi > lo else 1.0
+
+    selected: list[int] = [remaining.pop(0)]
+    near_duplicates = 0
+    while remaining:
+        best_i: int | None = None
+        best_mmr = -2.0
+        best_sim = 0.0
+        for i in remaining:
+            max_sim = max(term_similarity(chunk_terms[i], chunk_terms[s]) for s in selected)
+            mmr = lambda_ * rel(i) - (1.0 - lambda_) * max_sim
+            if mmr > best_mmr:
+                best_mmr, best_i, best_sim = mmr, i, max_sim
+        selected.append(best_i)  # type: ignore[arg-type]
+        remaining.remove(best_i)
+        if best_sim >= dedup_similarity:
+            near_duplicates += 1
+    return selected, near_duplicates
 
 
 def rerank_chunks(
@@ -91,29 +144,65 @@ def rerank_chunks(
     chunks: list[dict[str, Any]],
     *,
     top_n: int | None = None,
+    mode: str = "lexical",
+    settings: Any | None = None,
 ) -> tuple[list[RerankedChunk], dict[str, Any]]:
-    """Return chunks ranked by descending relevance. The metrics dict reports
-    which backend ran and a coverage signal. Original list is returned untouched
-    on empty input."""
+    """Rank chunks by fused relevance (RRF over BM25-lite + semantic-term overlap), diversify with
+    MMR, and write the final order onto each returned chunk (``RERANK_SCORE_KEY``, descending). The
+    metrics dict reports the backend, top relevance, score gap, MMR near-duplicate count, and
+    latency. Empty input returns an empty list; a query with no usable terms preserves input order."""
+    started = time.perf_counter()
+    empty_metrics = {"status": "skipped", "backend": "none", "reranked": 0, "mmr_dropped": 0, "top_relevance": 0.0, "score_gap": 0.0, "latency_us": 0}
     if not chunks:
-        return [], {"status": "skipped", "backend": "none", "reranked": 0}
-    provider = _provider_from_env()
-    backend = "bm25_lite"
-    # External-provider hook: when the env flag is set and a real client is
-    # added (out of scope here), call it; for now fall through to bm25_lite so
-    # the integration point is reachable and observable.
-    if provider in {"cohere", "voyage"}:
-        backend = f"{provider}_unconfigured"
-    scored = _bm25_lite_rerank(query, chunks)
+        return [], empty_metrics
+
+    doc_token_lists = [_tokenize(str(c.get("text") or "")) for c in chunks]
+    query_terms = set(semantic_terms(query, limit=96))
+    chunk_terms = [semantic_terms(f"{c.get('source', '')} {c.get('text', '')}", limit=128) for c in chunks]
+
+    bm25 = _bm25_lite_ranks(query, doc_token_lists)
+    semantic = [float(len(query_terms & set(terms))) for terms in chunk_terms]
+    # mode reserves room for dense / learned / cross-encoder signal lists in later phases; they
+    # append to the fusion inputs here and ride the same RRF + MMR pipeline.
+    backend = "rrf_lexical" if mode in {"lexical", "hybrid", "off"} else f"rrf_{mode}"
+    fused = _rrf_fuse([bm25, semantic])
+
+    order, mmr_dropped = _mmr_order(fused, chunk_terms)
+    f_values = list(fused.values())
+    f_max = max(f_values) if f_values else 1.0
+    n = len(order)
+
+    ranked: list[RerankedChunk] = []
+    for position, idx in enumerate(order):
+        order_score = round((n - position) / n, 6)
+        carried = dict(chunks[idx])
+        carried[RERANK_SCORE_KEY] = order_score
+        ranked.append(RerankedChunk(
+            index=idx,
+            score=order_score,
+            chunk=carried,
+            signals={
+                "bm25": round(bm25[idx], 4),
+                "semantic": round(semantic[idx], 4),
+                "rrf": round(fused[idx], 6),
+                "relevance": round(fused[idx] / f_max, 6) if f_max > 0 else 0.0,
+            },
+        ))
+
     if top_n is not None and top_n > 0:
-        scored = scored[:top_n]
+        ranked = ranked[:top_n]
+
+    relevance_sorted = sorted((fused[i] / f_max for i in fused), reverse=True) if f_max > 0 else [0.0]
     metrics = {
         "status": "applied",
         "backend": backend,
-        "reranked": len(scored),
-        "top_score": round(scored[0].score, 4) if scored else 0.0,
+        "reranked": len(ranked),
+        "mmr_dropped": mmr_dropped,
+        "top_relevance": round(relevance_sorted[0], 6),
+        "score_gap": round(relevance_sorted[0] - relevance_sorted[1], 6) if len(relevance_sorted) >= 2 else round(relevance_sorted[0], 6),
+        "latency_us": int((time.perf_counter() - started) * 1_000_000),
     }
-    return scored, metrics
+    return ranked, metrics
 
 
-__all__ = ["RerankedChunk", "rerank_chunks"]
+__all__ = ["RERANK_SCORE_KEY", "RerankedChunk", "rerank_chunks"]

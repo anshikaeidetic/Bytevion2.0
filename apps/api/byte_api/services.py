@@ -696,6 +696,7 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
         section_reuse_enabled=True,
         context_distill_enabled=True,
         rag_budget_controller_enabled=True,
+        rag_reranker_enabled=True,
         tool_contract_gate_enabled=True,
         output_bound_enabled=True,
         repair_not_retry_enabled=True,
@@ -816,6 +817,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "section_reuse": _proof_setting_enabled(settings, "section_reuse"),
         "context_distill": _proof_setting_enabled(settings, "context_distill"),
         "rag_budget_controller": _proof_setting_enabled(settings, "rag_budget_controller"),
+        "rag_reranker": _proof_setting_enabled(settings, "rag_reranker"),
         "tool_contract_gate": _proof_setting_enabled(settings, "tool_contract_gate"),
         "output_bound": _proof_setting_enabled(settings, "output_bound"),
         "repair_not_retry": _proof_setting_enabled(settings, "repair_not_retry"),
@@ -5293,12 +5295,14 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
     default_budget = 900 if preset in {"max_savings", "maximum"} else 1000 if preset == "lowest_latency" else 1600 if preset == "balanced" else 2400
     max_chunks = max(1, min(int(metadata.get("rag_max_chunks") or default_chunks), 16))
     max_tokens = max(256, min(int(metadata.get("rag_token_budget") or default_budget), 12000))
-    # Pre-rank chunks with a stronger lexical scorer (BM25-lite) before the
-    # evidence-sketch step so the top-N selection sees the most relevant
-    # candidates first. Skip for tiny chunk lists where reranking is noise.
-    if len(chunks) > 3:
+    # Rerank chunks (RRF-fused BM25 + semantic-term ranking, MMR-diversified) before the
+    # evidence-sketch step so selection sees the most relevant, least-redundant candidates first.
+    # Gated by the env ceiling AND the per-org rag_reranker toggle; off => input order is kept and
+    # the sketch falls back to query-term overlap. Runs from 2 chunks up (no 1-chunk no-op).
+    reranker_mode = get_settings().rag_reranker_mode
+    if reranker_mode != "off" and bool(optimizations.get("rag_reranker", True)) and len(chunks) >= 2:
         from byte_rag import rerank_chunks
-        ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2)
+        ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2, mode=reranker_mode)
         chunks = [r.chunk for r in ranked]
         optimizations["rag_reranker_metrics"] = rerank_metrics
     selected, sketch_metrics, sketch_text = build_evidence_sketch(

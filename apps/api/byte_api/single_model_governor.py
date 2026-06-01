@@ -297,23 +297,33 @@ def govern_output_payload(
     return next_payload, {"status": "bounded", "cap": cap, "tokens_saved": max(0, numeric - cap)}
 
 
+# Written by byte_rag.reranker on each chunk; when present we order by the reranker's final
+# (post-MMR) order instead of re-deriving relevance from query-term overlap here.
+_RERANK_SCORE_KEY = "_byte_rerank_score"
+
+
 def build_evidence_sketch(chunks: list[dict[str, str]], query_text: str, *, max_chunks: int, max_tokens: int) -> tuple[list[dict[str, str]], dict[str, Any], str]:
     before_tokens = sum(approx_tokens(item.get("text", "")) for item in chunks)
     if not chunks:
         return [], {"status": "skipped", "coverage": 0.0, "tokens_saved": 0}, ""
     query_terms = set(semantic_terms(query_text, limit=96))
     per_chunk_budget = max(80, max_tokens // max(1, min(max_chunks, len(chunks))))
-    scored: list[tuple[int, int, dict[str, str]]] = []
+    scored: list[tuple[int, float, int, dict[str, str]]] = []
     for index, chunk in enumerate(chunks):
         text = f"{chunk.get('source', '')} {chunk.get('text', '')}"
         terms = set(semantic_terms(text, limit=128))
-        scored.append((len(query_terms & terms), index, chunk))
-    best_score = max((score for score, _index, _chunk in scored), default=0)
+        overlap = len(query_terms & terms)
+        # Order by the reranker's carried score when it ran; otherwise by query-term overlap.
+        rank = float(chunk[_RERANK_SCORE_KEY]) if _RERANK_SCORE_KEY in chunk else float(overlap)
+        scored.append((overlap, rank, index, chunk))
+    best_score = max((overlap for overlap, _rank, _index, _chunk in scored), default=0)
     coverage = 0.0 if not query_terms else min(1.0, best_score / max(1, min(len(query_terms), 12)))
     selected: list[dict[str, str]] = []
     used = 0
-    for score, _index, chunk in sorted(scored, key=lambda item: (-item[0], item[1])):
-        if score <= 0 and selected:
+    for overlap, _rank, _index, chunk in sorted(scored, key=lambda item: (-item[1], item[2])):
+        # In legacy (non-reranked) mode keep skipping zero-overlap chunks once something is
+        # selected; in reranked mode the reranker already ordered by relevance, so trust it.
+        if overlap <= 0 and selected and _RERANK_SCORE_KEY not in chunk:
             continue
         sketch = _chunk_sketch(chunk, query_terms, max_tokens=per_chunk_budget)
         tokens = approx_tokens(sketch["text"])

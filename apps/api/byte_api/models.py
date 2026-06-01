@@ -126,6 +126,7 @@ class ByteOptimizationSettings(Base):
     router_nway_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     router_knn_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     rag_budget_controller_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rag_reranker_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)

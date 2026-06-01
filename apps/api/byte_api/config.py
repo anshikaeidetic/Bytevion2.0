@@ -131,6 +131,11 @@ class Settings:
         self.router_knn_min_exemplars = max(1, int(os.getenv("BYTE_ROUTER_KNN_MIN_EXEMPLARS", "25")))
         self.router_knn_k = max(1, int(os.getenv("BYTE_ROUTER_KNN_K", "15")))
         self.router_knn_blend = max(0.0, min(1.0, float(os.getenv("BYTE_ROUTER_KNN_BLEND", "0.35"))))
+        # Byte Reranker. off|lexical|hybrid|learned|cross_encoder (default lexical = RRF-fused
+        # BM25 + semantic-term ranking with MMR diversity, pure-Python). hybrid adds the cached
+        # embedding signal; learned / cross_encoder gate the model phases. Effective only when the
+        # env permits it AND the per-org rag_reranker toggle is on; off falls back to input order.
+        self.rag_reranker_mode = os.getenv("BYTE_RAG_RERANKER_MODE", "lexical").strip().lower() or "lexical"
         self.compressor_enabled = os.getenv("BYTE_COMPRESSOR_ENABLED", "1") == "1"
         self.compressor_backend = os.getenv("BYTE_COMPRESSOR_BACKEND", "auto").strip().lower() or "auto"
         self.compressor_model_ref = os.getenv("BYTE_COMPRESSOR_MODEL_REF", "").strip()
