@@ -6089,6 +6089,48 @@ def byte_quality_gate_v2(
         score = min(1.0, score + 0.02)
     return {"state": "quality_held", "score": score, "reasons": reasons}
 
+
+def evaluate_answer_quality(
+    *,
+    request: ChatRequest,
+    content: str,
+    intent_class: str = "",
+    output_contract: str = "",
+) -> dict[str, Any]:
+    """Run Byte's REAL deterministic verifier + quality gate on ``content`` and return the verdict.
+
+    The offline dominance benchmark and the online two-lane compare both call this so a lane's
+    "accuracy" is the verdict of the SAME verifier that gates production — measured, not a proxy
+    term/shape score. Pure + synchronous (no DB, no provider call); safe to run on either lane's
+    text. A verifier crash degrades to ``review`` (never a silent perfect score), mirroring the
+    production no-silent-pass rule.
+    """
+    intent = intent_class or _intent_class(request)
+    contract = output_contract or str((request.metadata or {}).get("output_contract") or "")
+    if not content.strip():
+        return {"state": "failed_guard", "score": 0.0, "passed": False, "verified": False, "verifier_failed": False, "failures": []}
+    try:
+        claims = _work_claims_for_response(request=request, optimizations={}, output_content=content, intent_class=intent)
+        results = _verify_work_claims(request=request, claims=claims, output_content=content, intent_class=intent, output_contract=contract)
+    except Exception:
+        return {"state": "review", "score": 0.5, "passed": False, "verified": False, "verifier_failed": True, "failures": []}
+    required_terms_preserved = _required_terms_preserved(request, content, intent)
+    gate = byte_quality_gate_v2(
+        request=request, content=content, intent_class=intent, status="ok", finish_reason="stop",
+        required_terms_preserved=required_terms_preserved, enabled=True, verification_results=results,
+    )
+    state = str(gate.get("state") or "")
+    failed = [r for r in (results or []) if not bool(getattr(r, "passed", True))]
+    return {
+        "state": state,
+        "score": float(gate.get("score") or 0.0),
+        "passed": state == "quality_held",
+        "verified": bool(results),
+        "verifier_failed": bool(failed),
+        "failures": list(gate.get("verification_failures") or []),
+    }
+
+
 async def _learned_minimal_budget(session: AsyncSession, org_id: int, doc_type: str, interaction_class: str) -> tuple[float, float]:
     row = (await session.execute(
         select(ByteAttachmentBudget).where(
