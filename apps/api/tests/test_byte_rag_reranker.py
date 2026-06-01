@@ -64,6 +64,40 @@ def test_empty_and_queryless_inputs_are_safe() -> None:
     assert metrics["status"] == "applied"
 
 
+def test_hybrid_mode_degrades_to_lexical_without_embedder() -> None:
+    # With no local embedder configured, hybrid mode must behave exactly like lexical (the dense
+    # signal is simply absent) — on-by-default stays safe until a model artifact is deployed.
+    chunks = [
+        _chunk("c0", "gradient descent minimizes the loss function over many steps"),
+        _chunk("c1", "a banana bread recipe with walnuts and cinnamon"),
+        _chunk("c2", "backpropagation computes gradients through the network layers"),
+    ]
+    lexical, m_lex = rerank_chunks("how does gradient descent work", chunks, mode="lexical")
+    hybrid, m_hyb = rerank_chunks("how does gradient descent work", chunks, mode="hybrid")
+    assert m_hyb["backend"] == "rrf_lexical"  # no embedder -> dense signal absent
+    assert [r.chunk["id"] for r in hybrid] == [r.chunk["id"] for r in lexical]
+
+
+def test_hybrid_uses_dense_signal_when_embedder_available(monkeypatch) -> None:
+    # With a (stubbed) embedder available, the dense cosine signal joins the RRF fusion and the
+    # backend reports hybrid; the on-topic chunk the embedder favours ranks first.
+    import byte_rag.embedder as emb
+
+    def fake_embed(texts, *, model_ref=""):
+        # Query + "gradient" chunks point one way; off-topic chunks the other.
+        return [[1.0, 0.0] if ("gradient" in t or "descent" in t) else [0.0, 1.0] for t in texts]
+
+    monkeypatch.setattr(emb, "available", lambda: True)
+    monkeypatch.setattr(emb, "embed_texts", fake_embed)
+    chunks = [
+        _chunk("c0", "banana bread recipe with walnuts"),
+        _chunk("c1", "gradient descent minimizes the loss"),
+    ]
+    ranked, metrics = rerank_chunks("how does gradient descent work", chunks, mode="hybrid")
+    assert metrics["backend"] == "rrf_hybrid"
+    assert ranked[0].chunk["id"] == "c1"
+
+
 def test_top_n_truncates() -> None:
     chunks = [
         _chunk("c0", "kubernetes pods schedule onto worker nodes via the control plane"),

@@ -135,7 +135,7 @@ class Settings:
         # BM25 + semantic-term ranking with MMR diversity, pure-Python). hybrid adds the cached
         # embedding signal; learned / cross_encoder gate the model phases. Effective only when the
         # env permits it AND the per-org rag_reranker toggle is on; off falls back to input order.
-        self.rag_reranker_mode = os.getenv("BYTE_RAG_RERANKER_MODE", "lexical").strip().lower() or "lexical"
+        self.rag_reranker_mode = os.getenv("BYTE_RAG_RERANKER_MODE", "hybrid").strip().lower() or "hybrid"
         self.compressor_enabled = os.getenv("BYTE_COMPRESSOR_ENABLED", "1") == "1"
         self.compressor_backend = os.getenv("BYTE_COMPRESSOR_BACKEND", "auto").strip().lower() or "auto"
         self.compressor_model_ref = os.getenv("BYTE_COMPRESSOR_MODEL_REF", "").strip()

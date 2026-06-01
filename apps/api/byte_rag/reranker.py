@@ -139,6 +139,21 @@ def _mmr_order(
     return selected, near_duplicates
 
 
+def _dense_ranks(query: str, chunks: list[dict[str, Any]]) -> list[float] | None:
+    """Per-chunk cosine similarity to the query from the local embedder, or None when no embedder
+    is available (the caller then fuses lexical signals only). Lazy import so the embedder's
+    optional onnxruntime dependency is never touched on the pure-lexical path."""
+    from .embedder import available, cosine, embed_texts
+    if not available():
+        return None
+    texts = [str(c.get("text") or "") for c in chunks]
+    vectors = embed_texts([query, *texts])
+    if not vectors or len(vectors) != len(texts) + 1:
+        return None
+    query_vec = vectors[0]
+    return [cosine(query_vec, vec) for vec in vectors[1:]]
+
+
 def rerank_chunks(
     query: str,
     chunks: list[dict[str, Any]],
@@ -162,10 +177,17 @@ def rerank_chunks(
 
     bm25 = _bm25_lite_ranks(query, doc_token_lists)
     semantic = [float(len(query_terms & set(terms))) for terms in chunk_terms]
-    # mode reserves room for dense / learned / cross-encoder signal lists in later phases; they
-    # append to the fusion inputs here and ride the same RRF + MMR pipeline.
-    backend = "rrf_lexical" if mode in {"lexical", "hybrid", "off"} else f"rrf_{mode}"
-    fused = _rrf_fuse([bm25, semantic])
+    # Lexical signals always; the dense (embedding) signal joins the same RRF fusion when the
+    # hybrid mode is on AND a local embedder is available — otherwise it is simply absent, so
+    # hybrid degrades to pure lexical with no behaviour change (on-by-default stays safe).
+    score_lists = [bm25, semantic]
+    backend = "rrf_lexical"
+    if mode in {"hybrid", "learned", "cross_encoder"}:
+        dense = _dense_ranks(query, chunks)
+        if dense is not None:
+            score_lists.append(dense)
+            backend = "rrf_hybrid"
+    fused = _rrf_fuse(score_lists)
 
     order, mmr_dropped = _mmr_order(fused, chunk_terms)
     f_values = list(fused.values())
