@@ -1,0 +1,80 @@
+"""Byte faithfulness guard — decide whether a compressed prompt still carries the original's
+meaning, so the savings cap can be lifted past the old flat 62%-keep floor without dropping
+answer-bearing content.
+
+Two tiers, both pure-Python and deterministic:
+  - T0 ratio floor: the compressed text must keep at least ``min_keep_ratio`` of the original
+    tokens (a per-content-type floor the caller picks — prose can go lower than RAG/history).
+  - T-entity retention: salient anchors extracted from the original — numbers, URLs, quoted
+    strings, and code-style identifiers — must survive in the compressed text. This catches
+    *meaning* loss the token-count check cannot (dropping the one sentence with the answer's
+    number/name still passes a ratio check).
+
+The caller backs off one step (keeps more) on a failed verdict rather than reverting wholesale.
+Structural content (code/JSON/tables) is already protected upstream by the segmenter, so the
+guard focuses on prose anchors.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+# Fraction of original anchors that must survive for the compression to be judged faithful.
+_ENTITY_RETENTION_FLOOR = 0.9
+
+_URL_RE = re.compile(r"https?://\S+")
+_QUOTED_RE = re.compile(r"\"[^\"\n]{1,80}\"|'[^'\n]{1,80}'")
+_NUMBER_RE = re.compile(r"\d[\d,.]*\d|\d")
+# snake_case, CamelCase, or ALL-CAPS acronyms — the identifier shapes that carry meaning in prose.
+_IDENT_RE = re.compile(r"\b[a-z]+_[a-z0-9_]+\b|\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b|\b[A-Z]{2,}\b")
+
+
+@dataclass(slots=True)
+class GuardVerdict:
+    ok: bool
+    state: str                              # "held" | "ratio_floor" | "entity_loss"
+    score: float                            # entity retention in [0,1]
+    missing: list[str] = field(default_factory=list)
+
+
+def _anchors(text: str) -> list[str]:
+    found: list[str] = []
+    for rx in (_URL_RE, _QUOTED_RE, _NUMBER_RE, _IDENT_RE):
+        found.extend(m.group(0) for m in rx.finditer(text))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for a in found:
+        if a not in seen:
+            seen.add(a)
+            ordered.append(a)
+    return ordered
+
+
+def faithfulness(
+    original: str,
+    compressed: str,
+    *,
+    min_keep_ratio: float,
+    count_tokens: Callable[[str], int],
+) -> GuardVerdict:
+    """Judge whether ``compressed`` faithfully preserves ``original``. ``count_tokens`` is the real
+    tokenizer (so the ratio is accurate). ``min_keep_ratio`` is the per-content-type floor."""
+    original_tokens = count_tokens(original)
+    if original_tokens <= 0:
+        return GuardVerdict(True, "held", 1.0, [])
+    ratio = count_tokens(compressed) / original_tokens
+
+    anchors = _anchors(original)
+    missing = [a for a in anchors if a not in compressed]
+    retention = 1.0 - (len(missing) / len(anchors)) if anchors else 1.0
+
+    if ratio < min_keep_ratio:
+        return GuardVerdict(False, "ratio_floor", round(min(retention, ratio), 4), missing)
+    if retention < _ENTITY_RETENTION_FLOOR:
+        return GuardVerdict(False, "entity_loss", round(retention, 4), missing)
+    return GuardVerdict(True, "held", round(retention, 4), missing)
+
+
+__all__ = ["GuardVerdict", "faithfulness"]

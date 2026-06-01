@@ -6,15 +6,19 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
-from byte_api.byte_utils import approx_tokens, prompt_hash
+from byte_api.byte_tokenizer import count_text_tokens
+from byte_api.byte_utils import prompt_hash
+
+from .guard import faithfulness
+from .scorer import compress_prose
+from .segmenter import recompose, segment
 
 DEFAULT_PROFILE_SLUG = "default"
 DEFAULT_FORCE_TOKENS = ("\n", "?")
-# A compression that keeps less than this share of the prompt has dropped
-# meaning, not redundancy -- it is rejected in favour of the original text.
-# Kept conservative so an aggressive drop never silently loses answer-bearing
-# content (which would regress accuracy vs a direct call and disqualify the win).
-SAFE_COMPRESSION_FLOOR = 0.62
+# Lowest share of a prose span Byte will keep before the faithfulness guard must clear it. The old
+# engine clamped this at 0.62 (a hard ~36% reduction ceiling regardless of content); the guard now
+# lets compression go to ~35% keep on prose and backs off only when meaning is actually at risk.
+_PROSE_KEEP_FLOOR = 0.35
 
 
 @dataclass(frozen=True)
@@ -88,29 +92,37 @@ def normalize_config(config: ByteCompressionConfig) -> ByteCompressionConfig:
     )
 
 
-def compress_text(text: str, config: ByteCompressionConfig, adapter: ByteCompressionAdapter | None = None) -> ByteCompressionResult:
+def _count(text: str, config: ByteCompressionConfig) -> int:
+    return count_text_tokens(text, model_ref=config.model_ref)
+
+
+def compress_text(
+    text: str,
+    config: ByteCompressionConfig,
+    adapter: ByteCompressionAdapter | None = None,
+    *,
+    query_terms: tuple[str, ...] = (),
+) -> ByteCompressionResult:
     config = normalize_config(config)
     started = time.perf_counter()
-    original_tokens = approx_tokens(text)
+    original_tokens = _count(text, config)
     if not config.enabled:
-        return _result(config.profile_slug, "disabled", text, text, original_tokens, started)
+        return _result(config.profile_slug, "disabled", text, text, original_tokens, started, config)
     if not text.strip() or original_tokens <= 8:
-        return _result(config.profile_slug, "passthrough", text, text, original_tokens, started)
+        return _result(config.profile_slug, "passthrough", text, text, original_tokens, started, config)
 
     if config.backend_mode in {"auto", "byte_model"}:
         try:
             candidate = (adapter or ByteModelAdapter()).compress(text, config).strip()
             # Only trust a backend whose output still carries the prompt's meaning.
-            if candidate and _is_faithful(text, candidate):
-                return _result(config.profile_slug, "byte_model", text, candidate, original_tokens, started)
+            if candidate and faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=lambda s: _count(s, config)).ok:
+                return _result(config.profile_slug, "byte_model", text, candidate, original_tokens, started, config)
         except Exception:
             pass
 
-    compressed = _fallback_compress(text, config)
-    if not _is_faithful(text, compressed):
-        compressed = text
-    status = "byte_fallback" if approx_tokens(compressed) < original_tokens else "passthrough"
-    return _result(config.profile_slug, status, text, compressed, original_tokens, started)
+    compressed = _structured_compress(text, config, query_terms)
+    status = "byte_fallback" if _count(compressed, config) < original_tokens else "passthrough"
+    return _result(config.profile_slug, status, text, compressed, original_tokens, started, config)
 
 
 def compress_message_list(
@@ -128,8 +140,8 @@ def compress_message_list(
             results.append(result)
             compressed_messages.append({**message, "content": result.compressed_text})
         else:
-            tokens = approx_tokens(content)
-            results.append(_result(config.profile_slug, "passthrough", content, content, tokens, time.perf_counter()))
+            tokens = _count(content, config)
+            results.append(_result(config.profile_slug, "passthrough", content, content, tokens, time.perf_counter(), config))
             compressed_messages.append(dict(message))
     original_tokens = sum(item.original_tokens for item in results)
     compressed_tokens = sum(item.compressed_tokens for item in results)
@@ -148,82 +160,38 @@ def compress_message_list(
     return compressed_messages, metrics
 
 
-def _fallback_compress(text: str, config: ByteCompressionConfig) -> str:
-    """Extractive sentence compression via single-document TF-IDF scoring.
-
-    Stages:
-    1. Whitespace normalisation (always applied — zero risk).
-    2. Sentence-level extraction: ranks sentences by TF-IDF importance and
-       drops the lowest-value ones until the result stays within the faithful
-       floor. Positional bias keeps opening / closing sentences.
-
-    The effective keep-rate is clamped to at least SAFE_COMPRESSION_FLOOR+0.02
-    so the caller's _is_faithful check never rejects the output.
-    """
-    trimmed = "\n".join(line.rstrip() for line in text.splitlines())
-    trimmed = re.sub(r"\n{3,}", "\n\n", trimmed).strip() or text
-
-    original_tok = approx_tokens(trimmed)
-    if original_tok <= 48 or config.target_rate >= 0.99:
-        return trimmed
-
-    effective_keep = max(config.target_rate, SAFE_COMPRESSION_FLOOR + 0.02)
-    target_tok = int(original_tok * effective_keep)
-    if target_tok >= original_tok:
-        return trimmed
-
-    _sent_re = re.compile(r"(?<=[.!?])\s+")
-    sentences = _sent_re.split(trimmed)
-    if len(sentences) <= 2:
-        return trimmed
-
-    _tok_re = re.compile(r"\b[a-z][a-z0-9]{2,}\b")
-    sent_words = [_tok_re.findall(s.lower()) for s in sentences]
-
-    from collections import Counter
-
-    doc_freq: Counter[str] = Counter()
-    for wlist in sent_words:
-        doc_freq.update(set(wlist))
-    n = len(sentences)
-
-    def _sent_score(idx: int) -> float:
-        words = sent_words[idx]
-        if not words:
-            return 0.0
-        unique = set(words)
-        tf_idf = sum(
-            (words.count(w) / len(words)) * (n / max(1, doc_freq[w]))
-            for w in unique
-        )
-        if idx <= 1:
-            tf_idf *= 1.5
-        elif idx == n - 1:
-            tf_idf *= 1.25
-        return tf_idf
-
-    ranked = sorted(range(n), key=_sent_score, reverse=True)
-    kept: set[int] = set()
-    running_tok = 0
-    for i in ranked:
-        kept.add(i)
-        running_tok += approx_tokens(sentences[i])
-        if running_tok >= target_tok:
-            break
-
-    if len(kept) >= n:
-        return trimmed
-
-    result = " ".join(sentences[i] for i in sorted(kept))
-    return result if result.strip() else trimmed
+def _keep_schedule(target_rate: float) -> list[float]:
+    """Keep-ratios to try, from the configured (possibly aggressive) target up toward near-1.0.
+    The guard rejects a step that loses meaning, so we back off (keep more) and retry."""
+    start = max(_PROSE_KEEP_FLOOR, min(0.95, target_rate))
+    steps: list[float] = []
+    keep = start
+    while keep < 0.95:
+        steps.append(round(keep, 3))
+        keep += 0.15
+    steps.append(0.95)
+    return steps
 
 
-def _is_faithful(original: str, compressed: str) -> bool:
-    """Reject a compression that dropped meaning rather than redundancy."""
-    original_tokens = approx_tokens(original)
-    if original_tokens <= 0:
-        return True
-    return approx_tokens(compressed) >= original_tokens * SAFE_COMPRESSION_FLOOR
+def _structured_compress(text: str, config: ByteCompressionConfig, query_terms: tuple[str, ...]) -> str:
+    """Compress only the natural-language spans (code/JSON/tables/URLs are protected by the
+    segmenter and re-emitted verbatim in place), validating each attempt with the faithfulness
+    guard and backing off until it holds. Falls back to the original if nothing clears."""
+    spans = segment(text)
+    force = tuple(config.force_tokens)
+
+    def counter(value: str) -> int:
+        return _count(value, config)
+
+    for keep in _keep_schedule(config.target_rate):
+        def _compress_span(prose: str, _keep: float = keep) -> str:
+            normalized = re.sub(r"\n{3,}", "\n\n", prose)  # collapse runaway blank lines (prose only)
+            return compress_prose(normalized, query_terms=query_terms, force_terms=force, target_keep=_keep, count_tokens=counter)
+
+        candidate = recompose(spans, _compress_span)
+        if faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=counter).ok:
+            return candidate
+    return text  # no faithful compression found — keep the original rather than risk meaning loss
 
 
 def _clamp_rate(value: float) -> float:
@@ -236,8 +204,8 @@ def _ratio(original: int, compressed: int) -> float:
     return round(max(1.0, original / compressed), 5)
 
 
-def _result(profile_slug: str, status: str, original: str, compressed: str, original_tokens: int, started: float) -> ByteCompressionResult:
-    compressed_tokens = approx_tokens(compressed)
+def _result(profile_slug: str, status: str, original: str, compressed: str, original_tokens: int, started: float, config: ByteCompressionConfig) -> ByteCompressionResult:
+    compressed_tokens = _count(compressed, config)
     return ByteCompressionResult(
         profile_slug=profile_slug,
         status=status,

@@ -93,6 +93,24 @@ def count_tokens(
     return _approx_tokens(_flat_text(messages_list))
 
 
+def count_text_tokens(text: str, *, model_ref: str = "", adapter_profile: str = "") -> int:
+    """Token count for a raw string (no per-message chat framing) — for compression budgeting.
+    Uses tiktoken for OpenAI-family models when available, else the approx heuristic; mirrors
+    count_tokens' backend selection so the two agree on a given model."""
+    if not text:
+        return 0
+    lowered = model_ref.lower()
+    profile = adapter_profile.lower()
+    if "gpt" in lowered or lowered.startswith(("o1", "o3", "o4")) or profile in {"byte_compatible", "byte_reasoning"}:
+        encoder = _tiktoken_for(model_ref or "gpt-4")
+        if encoder is not None:
+            try:
+                return len(encoder.encode(text))
+            except Exception:
+                pass
+    return _approx_tokens(text)
+
+
 # Conservative published context-window sizes for common models. Update as new
 # models ship. Used for pre-call overflow detection; trimming kicks in well
 # before the hard ceiling (see `effective_window`).
