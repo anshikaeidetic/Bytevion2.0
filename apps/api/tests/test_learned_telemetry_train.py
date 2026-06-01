@@ -9,11 +9,17 @@ import json
 from byte_api.db import SessionLocal, init_db
 from byte_api.models import ByteCompressorModel, ByteRequest, Organization
 from byte_api.services import (
+    _COMPRESSOR_MODEL_CACHE,
+    _GLOBAL_MODELS_ORG_CACHE,
+    _RERANKER_MODEL_CACHE,
     _compressor_decision_telemetry,
     _load_compressor_model,
     _load_reranker_model,
     _reranker_trace_telemetry,
+    ensure_global_models_org,
+    retrain_learned_models,
     train_compressor_model,
+    train_global_models,
     train_reranker_model,
 )
 from byte_compressor.learned import deserialize as deserialize_compressor
@@ -172,6 +178,65 @@ def test_telemetry_builders_label_only_verified_answers() -> None:
     cpassed = json.loads(_compressor_decision_telemetry(copt, True, 0.5))
     assert [e["label"] for e in cpassed] == [1, 0]
     assert _compressor_decision_telemetry(copt, False, 0.5) == "[]"
+
+
+async def _retire_global_models(session) -> None:
+    """Retire any global-default models + clear the loader caches so a test's global model can't
+    leak into other tests through the shared sqlite DB (the loaders fall back to the global org)."""
+    gid = (await session.execute(select(Organization.id).where(Organization.slug == "byte-global-defaults"))).scalar_one_or_none()
+    if gid is not None:
+        for m in (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == gid))).scalars().all():
+            m.status = "retired"
+        await session.commit()
+    _COMPRESSOR_MODEL_CACHE.clear()
+    _RERANKER_MODEL_CACHE.clear()
+    _GLOBAL_MODELS_ORG_CACHE.clear()
+
+
+def test_global_default_is_inherited_by_a_new_org() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            gorg = await ensure_global_models_org(session)
+            for _ in range(6):  # separable compressor telemetry under the GLOBAL org
+                session.add(ByteRequest(
+                    org_id=gorg.id, surface="byte_compare", alias="auto", status="ok",
+                    compressor_decision_json=_compressor_row_json(), reranker_trace_json="[]",
+                ))
+            await session.commit()
+            result = await train_global_models(session)
+            assert result["compressor"]["promoted"] is True
+
+            # A brand-new org with no model of its own inherits the promoted global default
+            # (source == trained), NOT the bare cold-start heuristic.
+            fresh = await _fresh_org(session, "inherits-global")
+            model = deserialize_compressor(await _load_compressor_model(session, fresh.id))
+            assert model is not None and model.source == "trained"
+
+            await _retire_global_models(session)
+            # After retirement the same new org falls back to cold-start again.
+            assert deserialize_compressor(await _load_compressor_model(session, fresh.id)).source == "cold_start"
+
+    asyncio.run(run())
+
+
+def test_retrain_learned_models_covers_global_and_per_org() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = await _fresh_org(session, "retrain-org")
+            for _ in range(6):
+                session.add(ByteRequest(
+                    org_id=org.id, surface="byte_compare", alias="auto", status="ok",
+                    compressor_decision_json=_compressor_row_json(), reranker_trace_json="[]",
+                ))
+            await session.commit()
+            summary = await retrain_learned_models(session)
+            assert "global" in summary and isinstance(summary["orgs"], list)
+            assert any(entry["org_id"] == org.id for entry in summary["orgs"])
+            await _retire_global_models(session)
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":

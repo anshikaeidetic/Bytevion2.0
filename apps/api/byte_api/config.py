@@ -139,13 +139,17 @@ class Settings:
         # Learned compressor (C3): off|shadow|active (default active — cold-start model = the C1
         # heuristic, so active-with-no-trained-model is heuristic-equivalent; a trained model is
         # promoted per-org only when it beats the heuristic on a held-out split).
+        # Aggressive-promotion defaults: a low train floor (50) so a model promotes from less data,
+        # and a 0.55 AUC floor. Safety is unchanged — promotion still requires the model to BEAT the
+        # cold-start heuristic on the held-out split (model_auc > base_auc), so faster promotion can
+        # never ship a model worse than the heuristic it replaces.
         self.compressor_learned_mode = os.getenv("BYTE_COMPRESSOR_LEARNED_MODE", "active").strip().lower() or "active"
-        self.compressor_learned_min_train = int(os.getenv("BYTE_COMPRESSOR_LEARNED_MIN_TRAIN", "200"))
-        self.compressor_learned_min_auc = float(os.getenv("BYTE_COMPRESSOR_LEARNED_MIN_AUC", "0.60"))
+        self.compressor_learned_min_train = int(os.getenv("BYTE_COMPRESSOR_LEARNED_MIN_TRAIN", "50"))
+        self.compressor_learned_min_auc = float(os.getenv("BYTE_COMPRESSOR_LEARNED_MIN_AUC", "0.55"))
         # Learned reranker (R3): off|shadow|active (default active — cold-start = lexical fusion).
         self.rag_reranker_learned_mode = os.getenv("BYTE_RAG_RERANKER_LEARNED_MODE", "active").strip().lower() or "active"
-        self.rag_reranker_learned_min_train = int(os.getenv("BYTE_RAG_RERANKER_LEARNED_MIN_TRAIN", "200"))
-        self.rag_reranker_learned_min_auc = float(os.getenv("BYTE_RAG_RERANKER_LEARNED_MIN_AUC", "0.60"))
+        self.rag_reranker_learned_min_train = int(os.getenv("BYTE_RAG_RERANKER_LEARNED_MIN_TRAIN", "50"))
+        self.rag_reranker_learned_min_auc = float(os.getenv("BYTE_RAG_RERANKER_LEARNED_MIN_AUC", "0.55"))
         self.compressor_enabled = os.getenv("BYTE_COMPRESSOR_ENABLED", "1") == "1"
         self.compressor_backend = os.getenv("BYTE_COMPRESSOR_BACKEND", "auto").strip().lower() or "auto"
         self.compressor_model_ref = os.getenv("BYTE_COMPRESSOR_MODEL_REF", "").strip()

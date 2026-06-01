@@ -142,8 +142,10 @@ from .services import (
     stop_sidecar,
     submit_chat_as_batch,
     train_compressor_model,
+    train_global_models,
     train_reranker_model,
     train_router_model,
+    retrain_learned_models,
 )
 
 
@@ -1173,6 +1175,26 @@ def create_app() -> FastAPI:
             "n_train": item.n_train,
             "promoted": item.status == "active",
         }
+
+    @app.post("/api/v1/optimizers/train-global", response_model=None)
+    async def train_global_optimizers(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """Train the GLOBAL-default compressor + reranker (from the realistic-benchmark telemetry)
+        and promote each when it beats the heuristic on a held-out split. These are the models every
+        new org inherits via the loader fallback before any of its own data has accrued."""
+        return await train_global_models(session)
+
+    @app.post("/api/v1/optimizers/retrain", response_model=None)
+    async def retrain_optimizers(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """Retrain every learned phase — the global defaults plus each org that has accrued
+        telemetry — promoting only those that beat the heuristic on a held-out split. Idempotent and
+        holdout-gated; intended for a scheduled trigger (e.g. an AWS EventBridge rule)."""
+        return await retrain_learned_models(session)
 
     @app.get("/api/v1/router/workflow-runs", response_model=list[WorkflowRunOut], dependencies=[Depends(require_user_or_dev)])
     async def workflow_runs(session: AsyncSession = Depends(get_session)) -> list[WorkflowRunOut]:
