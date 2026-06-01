@@ -6078,10 +6078,12 @@ def byte_quality_gate_v2(
     if verification_results:
         failed = [r for r in verification_results if not r.passed]
         if failed:
+            typed_failures = [dict(f) for r in failed for f in (getattr(r, "failures", None) or []) if isinstance(f, dict)]
             return {
                 "state": "failed_verification",
                 "score": max(0.1, 0.5 - 0.1 * len(failed)),
                 "reasons": [f"verifier:{r.verifier_type}:claim:{r.claim_id}" for r in failed],
+                "verification_failures": typed_failures,
             }
         reasons.append(f"verification passed ({len(verification_results)} claims)")
         score = min(1.0, score + 0.02)
@@ -6269,9 +6271,20 @@ async def _lookup_response_reuse(
             )
             # Cosine over hashed bag-of-words can score two opposite questions
             # ("benefits of X" vs "risks of X") as near-identical because they
-            # share most tokens. Require lexical term overlap on top of the
-            # cosine floor so a distinctive-term mismatch is treated as a miss.
-            if sem_hit is not None and term_similarity(terms, semantic_terms(sem_hit.matched_prompt_preview or "")) >= 0.6:
+            # share most tokens. Require lexical term overlap on top of the cosine
+            # floor, AND apply the answer-change semantic veto: a polarity, entity,
+            # or number flip vs the matched prompt forces a miss even at high overlap
+            # (the veto only ever reduces reuse — never-worse on accuracy).
+            _preview = (sem_hit.matched_prompt_preview or "") if sem_hit is not None else ""
+            _lexical_ok = sem_hit is not None and term_similarity(terms, semantic_terms(_preview)) >= 0.6
+            _semantic_veto = False
+            if _lexical_ok:
+                try:
+                    from byte_answer_change.equivalence import critical_change, equivalence_signals
+                    _semantic_veto = critical_change(equivalence_signals(prompt_text or request_prompt(request), _preview, intent_class=intent_class))
+                except Exception:
+                    _semantic_veto = False
+            if _lexical_ok and not _semantic_veto:
                 return {
                     **base,
                     "status": "hit",
@@ -8179,20 +8192,22 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["reasoning_budget_state"] = "error"
     if _reasoning_governor_should_cap(request, optimizations):
         try:
-            work_graph_claims = optimizations.get("work_graph_claims")
-            change_report_obj = optimizations.get("change_report")
-            budget = compute_reasoning_budget(
-                messages=compressed_messages,
-                intent_class=intent_class,
-                claims=work_graph_claims if isinstance(work_graph_claims, list) else None,
-                change_report=change_report_obj,
-                model_max_tokens=int(payload.get("max_tokens") or 4096),
-            )
-            max_tokens = payload.get("max_tokens") or 4096
-            if isinstance(max_tokens, int) and budget.max_reasoning_tokens < max_tokens:
-                payload["max_tokens"] = budget.max_reasoning_tokens
-            optimizations["reasoning_budget"] = budget
-            optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
+            budget = optimizations.get("reasoning_budget")
+            if budget is None:
+                work_graph_claims = optimizations.get("work_graph_claims")
+                budget = compute_reasoning_budget(
+                    messages=compressed_messages,
+                    intent_class=intent_class,
+                    claims=work_graph_claims if isinstance(work_graph_claims, list) else None,
+                    change_report=optimizations.get("change_report"),
+                    model_max_tokens=int(payload.get("max_tokens") or 4096),
+                )
+                optimizations["reasoning_budget"] = budget
+                optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
+            # Reasoning effort is steered purely by the emitted provider-native effort tier
+            # (reasoning_effort / adaptive thinking / thinkingBudget). The old max_tokens clamp
+            # conflated the thinking budget with answer length and could truncate the response,
+            # so it is removed (never-worse on accuracy); the governor still records the budget.
         except Exception:
             optimizations["reasoning_governor"] = False
     return decision, requested_model, alias, payload, compression, kv_cache, optimizations
@@ -9425,6 +9440,13 @@ async def _record_chat_metrics(
     quality_guard_state = normalize_quality_gate_state(str(quality_result["state"]))
     quality_guard_score = float(quality_result["score"])
     quality_reasons = [str(item) for item in quality_result.get("reasons", [])]
+    if str(optimizations.get("verification_status") or "") == "error" and quality_guard_state == normalize_quality_gate_state("quality_held"):
+        # A crashed verifier must not pass silently: with no verification signal the
+        # deterministic gate falls through to ``quality_held``, masking the failure. Hold
+        # for review instead so a verifier exception is never an accidental clean pass.
+        quality_guard_state = normalize_quality_gate_state("review")
+        quality_guard_score = min(quality_guard_score, 0.5)
+        quality_reasons = [*quality_reasons, "verifier crashed; held for review"]
     verifier_v2_results = [item for item in (optimizations.get("verifier_v2_results") or []) if isinstance(item, dict)]
     if bool(optimizations.get("verifier_receipts_v2", True)):
         base_receipts = verifier_v2_results or _verifier_receipts_v2(request, output_content, intent_class, required_terms_preserved)
@@ -10076,6 +10098,7 @@ async def _record_chat_metrics(
         "queue_wait_ms": queue_wait_ms,
         "rag_budget_status": rag_budget_status,
         "reasoning_governor": reasoning_governor,
+        "reasoning_tokens": usage_count(usage, "reasoning_tokens", "thinking_tokens", "thoughtsTokenCount"),
         "repair_attempts": repair_attempts,
         "repair_status": repair_status,
         "response_reuse": response_reuse,
