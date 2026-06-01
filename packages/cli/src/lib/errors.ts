@@ -18,6 +18,35 @@ export function exitForStatus(status: number): number {
   if (status === 0) return 5
   if (status === 401 || status === 403) return 3
   if (status === 404 || status === 503) return 4
+  if (status === 429) return 6
   if (status >= 500) return 6
   return 1
+}
+
+// Build a ByteError from a parsed gateway error body. The gateway emits an
+// OpenAI/Anthropic-compatible envelope `{error:{message,type,code}, detail}`: prefer the
+// machine-readable `code` (a BYTE_* code) so remediation maps correctly, and the rich
+// `message` (which carries the real upstream reason) for display. Falls back to the legacy
+// top-level `detail` string and finally the HTTP status text so nothing is ever lost.
+export function byteErrorFromResponse(data: unknown, status: number, statusText: string): ByteError {
+  let code = 'BYTE_HTTP_ERROR'
+  let message = statusText || 'request failed'
+  if (data && typeof data === 'object') {
+    const body = data as Record<string, any>
+    const err = body.error
+    if (err && typeof err === 'object') {
+      if (typeof err.code === 'string' && err.code) code = err.code
+      else if (typeof body.detail === 'string' && body.detail) code = body.detail
+      if (typeof err.message === 'string' && err.message) message = err.message
+    } else if (typeof err === 'string' && err) {
+      code = err
+      message = err
+    } else if (typeof body.detail === 'string' && body.detail) {
+      code = body.detail
+      message = body.detail
+    }
+  } else if (typeof data === 'string' && data) {
+    message = data
+  }
+  return new ByteError(message, code, exitForStatus(status), status)
 }

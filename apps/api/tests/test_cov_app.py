@@ -145,6 +145,26 @@ def _configured_alias(client: TestClient, headers: dict[str, str]) -> str:
     return alias_name
 
 
+def _stub_ok_provider(monkeypatch: Any, content: str = "Byte stub answer") -> None:
+    """Point the native egress at a deterministic in-process stub so the compatible
+    routes exercise a real success path (response shape + request recording) without a
+    live provider. The gateway now surfaces a genuine upstream failure as a non-2xx
+    error envelope, so tests that only need a working route must stub the provider
+    rather than rely on the endpoint pointing at an unreachable URL."""
+    import byte_api.services as services
+    from byte_api.native_adapters import ByteNativeDelta, ByteNativeResult
+
+    async def _complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        return ByteNativeResult(content=content, usage={"prompt_tokens": 4, "completion_tokens": 3}, finish_reason="stop")
+
+    async def _stream(payload: dict[str, Any], timeout_seconds: float):
+        yield ByteNativeDelta(delta=content)
+        yield ByteNativeDelta(usage={"prompt_tokens": 4, "completion_tokens": 3}, finish_reason="stop", done=True)
+
+    monkeypatch.setattr(services, "native_complete", _complete)
+    monkeypatch.setattr(services, "native_stream", _stream)
+
+
 # --------------------------------------------------------------------------- #
 # Root / health / runtime
 # --------------------------------------------------------------------------- #
@@ -522,13 +542,14 @@ def test_compatible_models_lists_org_aliases() -> None:
         assert empty.json()["data"][0]["id"] == "byte-router-auto"
 
 
-def test_compatible_chat_unknown_model_falls_back_to_enabled() -> None:
+def test_compatible_chat_unknown_model_falls_back_to_enabled(monkeypatch: Any) -> None:
     # A harness wired to a model name that is not an enabled alias on this org must route to
     # the org's enabled model (seamless fallback), not fail with BYTE_ALIAS_NOT_FOUND.
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
         _configured_alias(client, headers)
+        _stub_ok_provider(monkeypatch)
         completion = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
@@ -538,13 +559,14 @@ def test_compatible_chat_unknown_model_falls_back_to_enabled() -> None:
         assert completion.json()["object"] == "chat.completion"
 
 
-def test_contract_aliases_resolve() -> None:
+def test_contract_aliases_resolve(monkeypatch: Any) -> None:
     # The public alias contract (auto/fast/deep/cheap/code) must always resolve to an enabled
     # model, regardless of which native model is enabled underneath.
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
         _configured_alias(client, headers)
+        _stub_ok_provider(monkeypatch)
         kh = {"Authorization": f"Bearer {key}"}
         for model in ("auto", "cheap", "fast", "deep", "code"):
             r = client.post("/v1/chat/completions", headers=kh, json={"model": model, "messages": [{"role": "user", "content": "hi"}]})
@@ -575,11 +597,12 @@ def test_request_detail_metrics_breakdown() -> None:
         assert missing.status_code == 404 and missing.json()["detail"] == "BYTE_REQUEST_NOT_FOUND"
 
 
-def test_compatible_chat_completion_and_request_listing() -> None:
+def test_compatible_chat_completion_and_request_listing(monkeypatch: Any) -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
         alias = _configured_alias(client, headers)
+        _stub_ok_provider(monkeypatch)
         key_headers = {"Authorization": f"Bearer {key}"}
 
         # /v1/models now lists the configured alias (normalized id).
@@ -987,11 +1010,12 @@ def test_endpoint_and_alias_create_error_branches() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_paged_requests_with_real_request_rows() -> None:
+def test_paged_requests_with_real_request_rows(monkeypatch: Any) -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
         alias = _configured_alias(client, headers)
+        _stub_ok_provider(monkeypatch)
         key_headers = {"Authorization": f"Bearer {key}"}
         for _ in range(2):
             completion = client.post(
@@ -1120,11 +1144,12 @@ def test_direct_serializers_cover_pure_helpers() -> None:
         asyncio.run(_seed_serializer_rows_async())
 
 
-def test_request_out_serializes_persisted_request() -> None:
+def test_request_out_serializes_persisted_request(monkeypatch: Any) -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
         alias = _configured_alias(client, headers)
+        _stub_ok_provider(monkeypatch)
         completion = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
@@ -1183,11 +1208,35 @@ def _endpoint_map(app: Any) -> dict[tuple[str, str], Any]:
 
 
 async def _drive_routes_async() -> None:
-    from byte_api.auth import CurrentUser
-
     await init_db()
     app = create_app()
     routes = _endpoint_map(app)
+
+    # Stub the native egress so the compatible routes exercise a real success path; the
+    # gateway now returns a non-2xx envelope on a genuine upstream failure, so a dead
+    # endpoint URL would no longer yield the chat.completion shape these assertions check.
+    import byte_api.services as services
+    from byte_api.native_adapters import ByteNativeDelta, ByteNativeResult
+
+    async def _ok_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        return ByteNativeResult(content="Byte stub answer", usage={"prompt_tokens": 4, "completion_tokens": 3}, finish_reason="stop")
+
+    async def _ok_stream(payload: dict[str, Any], timeout_seconds: float):
+        yield ByteNativeDelta(delta="Byte stub answer")
+        yield ByteNativeDelta(usage={"prompt_tokens": 4, "completion_tokens": 3}, finish_reason="stop", done=True)
+
+    saved_complete, saved_stream = services.native_complete, services.native_stream
+    services.native_complete = _ok_complete
+    services.native_stream = _ok_stream
+    try:
+        await _drive_routes_body(routes)
+    finally:
+        services.native_complete = saved_complete
+        services.native_stream = saved_stream
+
+
+async def _drive_routes_body(routes: dict[Any, Any]) -> None:
+    from byte_api.auth import CurrentUser
 
     # Seed an org (the lowest-id org ensure_org resolves) with an endpoint,
     # enabled alias, and a client key so api_key-scoped routes work too.

@@ -1,4 +1,4 @@
-import { ByteError, exitForStatus } from './errors'
+import { ByteError, byteErrorFromResponse } from './errors'
 
 interface RequestOptions {
   body?: unknown
@@ -43,10 +43,7 @@ export class ByteApi {
     }
 
     if (!res.ok) {
-      const detail = (data && typeof data === 'object' && (data.detail ?? data.error)) || res.statusText
-      const code = typeof detail === 'string' ? detail : 'BYTE_HTTP_ERROR'
-      const message = typeof detail === 'string' ? detail : JSON.stringify(detail)
-      throw new ByteError(message, code, exitForStatus(res.status), res.status)
+      throw byteErrorFromResponse(data, res.status, res.statusText)
     }
     return data as T
   }
@@ -238,14 +235,13 @@ export class ByteApi {
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '')
-      let detail: any = res.statusText
+      let parsed: unknown = text
       try {
-        detail = JSON.parse(text).detail ?? detail
+        parsed = JSON.parse(text)
       } catch {
-        /* keep statusText */
+        /* keep raw text */
       }
-      const code = typeof detail === 'string' ? detail : 'BYTE_HTTP_ERROR'
-      throw new ByteError(typeof detail === 'string' ? detail : JSON.stringify(detail), code, exitForStatus(res.status), res.status)
+      throw byteErrorFromResponse(parsed, res.status, res.statusText)
     }
     const reader = res.body?.getReader()
     if (!reader) return
