@@ -4889,6 +4889,34 @@ async def _load_self_consistency_model(session: AsyncSession, org_id: int, kind:
     return payload
 
 
+def _reasoning_active_override_level(mode: str, model: Any, features: dict[str, Any]) -> int | None:
+    """Effort level in [1, 10] that a TRAINED learned reasoning policy would emit for these difficulty
+    features, or None to leave the governor's heuristic tier untouched. Returns None unless the phase is
+    "active" AND ``model`` is a trained (promotion-gated) model: a cold-start or absent model is a no-op,
+    so an untrained org is byte-identical to today (never-worse). When it does fire, the override is the
+    learned multiplier mapped onto the governor's tier scale, bounded by the held-out promotion gate that
+    admitted the model to active status."""
+    if mode != "active" or model is None or getattr(model, "source", "") == "cold_start":
+        return None
+    from byte_reasoning.learned import effort_to_level
+    return effort_to_level(float(model.predict(features)))
+
+
+def _learned_confidence_should_hold(
+    mode: str, model: Any, p_correct: float, quality_guard_state: str, *, threshold: float
+) -> bool:
+    """Whether the learned verifier-confidence model should DOWNGRADE a would-pass verification to a
+    review hold. True only when the phase is "active", ``model`` is trained, the gate state would
+    otherwise PASS, and the calibrated P(correct) is below ``threshold``. It only ever makes the gate
+    stricter (never lets a worse answer through), and a cold-start / shadow / absent model never holds,
+    so an untrained org is never-worse."""
+    if mode != "active" or model is None or getattr(model, "source", "") == "cold_start":
+        return False
+    if quality_guard_state not in QUALITY_GATE_PASS_STATES:
+        return False
+    return float(p_correct) < float(threshold)
+
+
 async def _load_reuse_calibrator(session: AsyncSession, org_id: int, intent_class: str = "default", risk_state: str = "eligible") -> Any:
     """Return a deserialized vCache-class ReuseCalibrator for (org, intent_class, risk_state) from
     ByteReuseCalibratorState, or cold_start_calibrator(0.88) when absent/garbage. The cold-start
@@ -9088,12 +9116,35 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     _apply_constrained_decoding(payload, capability_profile, optimizations, intent_class)
     _apply_adaptive_temperature(payload, optimizations, intent_class, capability_profile)
     compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
+    _reasoning_effort_override: int | None = None
+    if get_settings().reasoning_learned_mode == "active":
+        # Learned reasoning-effort policy (active): a trained, promotion-gated per-org or global model
+        # refines the effort tier the governor emits. Cold-start contributes no override (its tier-rounded
+        # multiplier would shift the heuristic level), so an untrained org is byte-identical -- never
+        # worse. Gated on the mode flag + per-org opt-out (both inside _load_reasoning_model); best-effort
+        # so it can never fail a request.
+        try:
+            from byte_reasoning.engine import byte_reasoning_difficulty
+            from byte_reasoning.learned import deserialize as _deserialize_reasoning_active
+            _reasoning_active_model = _deserialize_reasoning_active(await _load_reasoning_model(session, selected_org_id))
+            _r_score, _r_features = byte_reasoning_difficulty(compressed_messages, intent_class)
+            _reasoning_effort_override = _reasoning_active_override_level(
+                get_settings().reasoning_learned_mode, _reasoning_active_model, _r_features
+            )
+            if _reasoning_effort_override is not None:
+                optimizations["reasoning_learned_active"] = {
+                    "effort_level": _reasoning_effort_override,
+                    "source": getattr(_reasoning_active_model, "source", ""),
+                }
+        except Exception:
+            _reasoning_effort_override = None
     governed_payload, reasoning_metrics = govern_reasoning_payload(
         payload,
         capability=capability_profile,
         messages=compressed_messages,
         intent_class=intent_class,
         preset=str(optimizations.get("preset") or "balanced"),
+        effort_override=_reasoning_effort_override,
     )
     payload.clear()
     payload.update(governed_payload)
@@ -10700,7 +10751,8 @@ async def _record_chat_metrics(
     # the SAME verification evidence the gate just used, alongside the heuristic band that actually
     # scored. Log-only — it never touches quality_guard_state/quality_guard_score or any decision.
     # Gated on the mode flag + the per-org loader opt-out + a model being live; exceptions swallowed.
-    if get_settings().verifier_confidence_learned_mode != "off":
+    _vc_mode = get_settings().verifier_confidence_learned_mode
+    if _vc_mode != "off":
         try:
             from byte_verifier.confidence import deserialize as _deserialize_confidence
             from byte_verifier.confidence import verifier_confidence_features
@@ -10713,11 +10765,25 @@ async def _record_chat_metrics(
                     output_contract=str((request.metadata or {}).get("output_contract") or ""),
                     content=output_content,
                 )
-                optimizations["verifier_confidence_shadow"] = {
-                    "p_correct": round(float(_confidence_model.predict(_conf_features)), 6),
+                _p_correct = round(float(_confidence_model.predict(_conf_features)), 6)
+                # Below this calibrated P(correct) a TRAINED model holds a would-pass for review.
+                _vc_hold_threshold = 0.5
+                _vc_telemetry = {
+                    "p_correct": _p_correct,
                     "source": getattr(_confidence_model, "source", ""),
-                    "mode": get_settings().verifier_confidence_learned_mode,
+                    "mode": _vc_mode,
+                    "threshold": _vc_hold_threshold,
+                    "decision": "scored",
                 }
+                # ACTIVE never-worse: a trained model that scores a would-PASS verification below the
+                # threshold downgrades it to "review" (a hold). Only ever stricter, so it never lets a
+                # worse answer through; cold-start / shadow never holds, so an untrained org is unchanged.
+                if _learned_confidence_should_hold(_vc_mode, _confidence_model, _p_correct, quality_guard_state, threshold=_vc_hold_threshold):
+                    quality_guard_state = normalize_quality_gate_state("review")
+                    quality_guard_score = min(quality_guard_score, _p_correct)
+                    quality_reasons = [*quality_reasons, "learned verifier-confidence below threshold; held for review"]
+                    _vc_telemetry["decision"] = "held"
+                optimizations["verifier_confidence_shadow"] = _vc_telemetry
         except Exception:
             pass
     if str(optimizations.get("verification_status") or "") == "error" and quality_guard_state == normalize_quality_gate_state("quality_held"):

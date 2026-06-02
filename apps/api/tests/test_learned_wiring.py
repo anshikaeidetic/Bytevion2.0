@@ -338,5 +338,42 @@ def test_detector_active_cold_start_serves_clean_pair() -> None:
     asyncio.run(run())
 
 
+def test_reasoning_active_override_level_is_trained_only() -> None:
+    """The reasoning effort override fires ONLY for a trained model in active mode; cold-start, shadow,
+    off, and absent all return None so the governor keeps its heuristic tier (never-worse)."""
+    from byte_reasoning.learned import cold_start_effort_model
+
+    model = cold_start_effort_model(org_id=1)
+    feats = {"score": 0.9, "intent_base": 1.0}
+    assert svc._reasoning_active_override_level("active", model, feats) is None   # cold-start no-op
+    assert svc._reasoning_active_override_level("shadow", model, feats) is None   # shadow no-op
+    assert svc._reasoning_active_override_level("off", model, feats) is None      # off no-op
+    assert svc._reasoning_active_override_level("active", None, feats) is None    # absent no-op
+    # A trained model (source flipped) yields a clamped [1, 10] override level.
+    model.source = "trained"
+    level = svc._reasoning_active_override_level("active", model, feats)
+    assert isinstance(level, int) and 1 <= level <= 10
+    assert svc._reasoning_active_override_level("shadow", model, feats) is None   # still gated on active
+
+
+def test_learned_confidence_should_hold_only_stricter() -> None:
+    """The verifier-confidence hold fires ONLY for a trained model in active mode, on a would-PASS gate
+    state, with calibrated P(correct) below the threshold. cold-start/shadow/off and non-pass states
+    never hold -- it can only ever make the gate stricter (never-worse)."""
+    from byte_verifier.confidence import cold_start_confidence_model
+
+    trained = cold_start_confidence_model(org_id=1)
+    trained.source = "trained"
+    cold = cold_start_confidence_model(org_id=1)
+    passing = "passed_verification"  # a member of QUALITY_GATE_PASS_STATES
+
+    assert svc._learned_confidence_should_hold("active", trained, 0.2, passing, threshold=0.5) is True
+    assert svc._learned_confidence_should_hold("active", trained, 0.9, passing, threshold=0.5) is False  # high p
+    assert svc._learned_confidence_should_hold("active", cold, 0.0, passing, threshold=0.5) is False     # cold-start
+    assert svc._learned_confidence_should_hold("shadow", trained, 0.0, passing, threshold=0.5) is False  # shadow
+    assert svc._learned_confidence_should_hold("off", trained, 0.0, passing, threshold=0.5) is False     # off
+    assert svc._learned_confidence_should_hold("active", trained, 0.0, "review", threshold=0.5) is False  # not a pass
+
+
 if __name__ == "__main__":
     pass

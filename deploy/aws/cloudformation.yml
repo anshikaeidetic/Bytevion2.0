@@ -297,6 +297,19 @@ Resources:
             # veto, promotion is held-out false-reuse <= delta — never-worse. Per-org opt-out applies.
             - Name: BYTE_ANSWER_CHANGE_LEARNED_MODE
               Value: active
+            # Remaining learned gate-phases — active so each engages its trained, promotion-gated model.
+            # Cold-start reproduces the heuristic, per-org opt-out applies, the env is the kill-switch.
+            # reasoning refines the effort tier (trained-only override, cold-start untouched);
+            # verifier-confidence can hold a would-pass for review (only ever stricter); triad and
+            # self-consistency drive their already-wired learned gates. All never-worse by construction.
+            - Name: BYTE_REASONING_LEARNED_MODE
+              Value: active
+            - Name: BYTE_VERIFIER_CONFIDENCE_LEARNED_MODE
+              Value: active
+            - Name: BYTE_TRIAD_LEARNED_MODE
+              Value: active
+            - Name: BYTE_SELF_CONSISTENCY_LEARNED_MODE
+              Value: active
             - Name: BYTE_ROUTER_NWAY_MODE
               Value: active
             - Name: BYTE_ROUTER_KNN_MODE

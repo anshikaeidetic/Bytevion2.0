@@ -172,6 +172,35 @@ def test_govern_reasoning_payload_contract_unchanged_after_unification() -> None
     assert 1 <= reasoning["difficulty_level"] <= 10
 
 
+def test_govern_reasoning_payload_effort_override_drives_tier_none_is_unchanged() -> None:
+    # The learned reasoning policy (active, trained) passes an effort_override level: the governor must
+    # emit that tier instead of the heuristic one. effort_override=None leaves the heuristic level
+    # untouched -- the never-worse cold-start / untrained path.
+    messages = [{"role": "user", "content": "hi"}]  # trivially easy -> heuristic emits a low tier
+    capability = model_capability_profile("byte_compatible", "gpt-5-mini")
+    base = {"model_ref": "gpt-5-mini", "adapter_profile": "byte_compatible", "messages": messages}
+
+    _p_none, m_none = govern_reasoning_payload(
+        dict(base), capability=capability, messages=messages, intent_class="conversation",
+        preset="balanced", effort_override=None,
+    )
+    p_hi, m_hi = govern_reasoning_payload(
+        dict(base), capability=capability, messages=messages, intent_class="conversation",
+        preset="balanced", effort_override=10,
+    )
+    p_clamp, m_clamp = govern_reasoning_payload(
+        dict(base), capability=capability, messages=messages, intent_class="conversation",
+        preset="balanced", effort_override=99,
+    )
+
+    assert m_none["effort_override"] is None
+    assert m_none["difficulty_level"] <= 3            # heuristic easy tier, unchanged (never-worse)
+    assert m_hi["effort_override"] == 10
+    assert m_hi["difficulty_level"] == 10
+    assert p_hi["reasoning_effort"] == "high"          # override lifted the emitted tier
+    assert m_clamp["difficulty_level"] == 10           # out-of-range override clamps into [1,10]
+
+
 def test_provider_temperature_max_anthropic_vs_openai_compatible() -> None:
     # P0 emission-safety ceiling source: Anthropic Messages caps at 1.0; the
     # OpenAI-compatible, generative, and reasoning families accept up to 2.0.

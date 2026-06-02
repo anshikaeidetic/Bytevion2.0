@@ -255,9 +255,15 @@ def govern_reasoning_payload(
     messages: list[dict[str, Any]],
     intent_class: str,
     preset: str,
+    effort_override: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     score = _difficulty_score(messages, intent_class)
     level = _difficulty_level_from_score(score)
+    if effort_override is not None:
+        # A trained, promotion-gated learned reasoning policy refines the heuristic effort tier. The
+        # caller passes None for a cold-start / untrained org (and whenever the phase is off or shadow),
+        # so the heuristic level is untouched there -- never-worse. Clamp into the governor's band.
+        level = max(1, min(10, int(effort_override)))
     difficulty = "simple" if level <= 3 else "hard" if level >= 8 else "normal"
     next_payload = dict(payload)
     applied = "none"
@@ -299,6 +305,7 @@ def govern_reasoning_payload(
         "difficulty_level": level,
         "applied": applied,
         "budget_tokens": budget_tokens,
+        "effort_override": effort_override,
     }
 
 
