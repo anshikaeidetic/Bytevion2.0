@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import services
 from .attachments import expand_request_attachments_full
 from .auth import (
     ASSIGNABLE_ROLES,
@@ -131,6 +132,10 @@ from .schemas import (
 )
 from .services import (
     AUTO_ROUTER_SELECTOR,
+    QUALITY_GATE_PASS_STATES,
+    _intent_class,
+    _required_terms_preserved,
+    _verify_work_claims,
     approx_tokens,
     assert_compare_priced,
     audit,
@@ -138,6 +143,7 @@ from .services import (
     auto_pair_status,
     billing_quote_for_alias,
     byte_dominance_status,
+    byte_quality_gate_v2,
     clear_session_memory,
     compressor_health,
     configure_managed_sandbox_url,
@@ -836,6 +842,104 @@ def _apply_compare_path(chat: ChatRequest, model: str, *, routed: bool) -> ChatR
     chat.model = model
     chat.optimization_overrides = _compare_optimization_overrides(chat.optimization_overrides, routed=routed)
     return chat
+
+# Native-provider family for each adapter profile. The adapter profile IS Byte's
+# native-provider attribution -- byte_compatible drives the OpenAI-compatible API,
+# byte_messages the Anthropic Messages API, byte_generative the Gemini generateContent
+# API, etc. -- so a compare win can be read as proven against THAT native provider.
+_COMPARE_PROVIDER_BY_ADAPTER: dict[str, str] = {
+    BYTE_COMPATIBLE: "openai_compatible",
+    BYTE_REASONING: "openai_reasoning",
+    BYTE_MESSAGES: "anthropic_messages",
+    BYTE_GENERATIVE: "google_generative",
+    BYTE_PRIVATE: "byte_private",
+    BYTE_AUTO: "byte_auto",
+}
+
+def _compare_provider_for_adapter(adapter_profile: str | None) -> str:
+    return _COMPARE_PROVIDER_BY_ADAPTER.get(normalize_adapter_profile(adapter_profile), "byte_native")
+
+async def _compare_lane_provider(session: AsyncSession, alias_name: str, org_id: int) -> str:
+    """Resolve a lane's model alias to its native-provider family.
+
+    Defensive: a lane whose alias cannot be resolved (mid-compare race, dropped
+    connection) attributes to ``byte_native`` rather than failing the compare.
+    """
+    if not alias_name:
+        return "byte_native"
+    try:
+        _alias, endpoint = await resolve_alias(session, alias_name, org_id=org_id)
+    except (LookupError, ValueError):
+        return "byte_native"
+    return _compare_provider_for_adapter(endpoint.adapter_profile)
+
+def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class: str = "", output_contract: str = "") -> dict[str, Any]:
+    """Run Byte's REAL verifier + deterministic quality gate over a single lane's answer.
+
+    Pure and synchronous: the exact production path (claim extraction -> deterministic
+    verifier -> ``byte_quality_gate_v2`` with the no-silent-pass guard), so the compare
+    measures the real verdict instead of a proxy term/shape score. Prefers a shared
+    ``services.evaluate_answer_quality`` when one is available so this stays a single
+    source of truth, and otherwise composes the same primitives in place.
+
+    Returns ``{state, score, passed, verified, verifier_failed, failures}``. A lane with
+    no verifiable claims yields ``quality_held`` (never-worse: no claim, no penalty).
+    """
+    shared = getattr(services, "evaluate_answer_quality", None)
+    if callable(shared):
+        result = dict(shared(request=request, content=content, intent_class=intent_class, output_contract=output_contract))
+        result.setdefault("state", "not_measured")
+        result["state"] = normalize_quality_gate_state(str(result.get("state") or "not_measured"))
+        result.setdefault("score", 0.0)
+        result["passed"] = bool(result.get("passed", result["state"] in QUALITY_GATE_PASS_STATES))
+        result.setdefault("verified", result["state"] == "passed_verification")
+        result.setdefault("verifier_failed", result["state"] == "failed_verification")
+        result.setdefault("failures", [])
+        return result
+    resolved_intent = intent_class or _intent_class(request)
+    contract = output_contract or str((request.metadata or {}).get("output_contract") or "")
+    verifier_crashed = False
+    verification_results: list[Any] = []
+    if content.strip():
+        try:
+            from byte_work_graph.engine import extract_claims
+
+            claims = extract_claims([content], intent_class=resolved_intent, output_contract=contract)
+            verification_results = _verify_work_claims(
+                request=request,
+                claims=claims,
+                output_content=content,
+                intent_class=resolved_intent,
+                output_contract=contract,
+            )
+        except Exception:
+            verifier_crashed = True
+            verification_results = []
+    quality = byte_quality_gate_v2(
+        request=request,
+        content=content,
+        intent_class=resolved_intent,
+        status="ok",
+        finish_reason="",
+        required_terms_preserved=_required_terms_preserved(request, content, resolved_intent),
+        enabled=True,
+        verification_results=verification_results or None,
+    )
+    state = normalize_quality_gate_state(str(quality.get("state") or "not_measured"))
+    score = float(quality.get("score") or 0.0)
+    # No-silent-pass: a crashed verifier must not fall through to a clean ``quality_held``.
+    if verifier_crashed and state == "quality_held":
+        state = "review"
+        score = min(score, 0.5)
+    failed_results = [item for item in verification_results if not bool(getattr(item, "passed", False))]
+    return {
+        "state": state,
+        "score": score,
+        "passed": state in QUALITY_GATE_PASS_STATES,
+        "verified": bool(verification_results) and not failed_results,
+        "verifier_failed": state == "failed_verification",
+        "failures": [dict(f) for item in failed_results for f in (getattr(item, "failures", None) or []) if isinstance(f, dict)],
+    }
 
 def _usage_count(source: dict[str, Any] | None, *keys: str) -> int | None:
     if not source:
@@ -3735,7 +3839,21 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_alias = str(byte_metrics.get("selected_alias") or byte_metrics.get("byte_model_alias") or "")
                     signed_latency_delta = int(byte_metrics.get("latency_ms") or 0) - int(direct_metrics.get("latency_ms") or 0)
                     signed_cost_delta = float(byte_metrics.get("cost_usd") or 0.0) - float(direct_metrics.get("cost_usd") or 0.0)
-                    byte_quality_state = normalize_quality_gate_state(str(byte_metrics.get("quality_guard_state") or "not_measured"))
+                    # Per native-provider attribution: the win is proven against THIS
+                    # provider's native lane, derived from each lane's resolved adapter.
+                    direct_provider = await _compare_lane_provider(byte_session, direct_alias, current.org_id)
+                    byte_provider = await _compare_lane_provider(byte_session, byte_alias, current.org_id)
+                    # Counterfactual accuracy: run Byte's REAL verifier+gate over BOTH
+                    # lanes' answers and measure accuracy_lift = P(byte passed) - P(direct
+                    # passed). The byte lane's authoritative quality state is the real
+                    # verifier verdict, so a verifier failure cannot be branded ``dominant``.
+                    direct_content = str((completed.get("direct") or {}).get("content") or "")
+                    byte_content = str((completed.get("byte") or {}).get("content") or "")
+                    direct_quality = _evaluate_answer_quality(request=_chat_request_for_compare(payload, byte_side=False), content=direct_content)
+                    byte_quality = _evaluate_answer_quality(request=_chat_request_for_compare(payload, byte_side=True), content=byte_content)
+                    direct_quality_state = normalize_quality_gate_state(str(direct_quality["state"]))
+                    byte_quality_state = normalize_quality_gate_state(str(byte_quality["state"]))
+                    accuracy_lift = float(bool(byte_quality["passed"])) - float(bool(direct_quality["passed"]))
                     dominance_status = byte_dominance_status(signed_cost_delta, signed_latency_delta, byte_quality_state, token_delta)
                     compare_failed = (
                         str(direct_metrics.get("status") or "") == "error"
@@ -3744,13 +3862,15 @@ def register_product_routes(app: FastAPI) -> None:
                         or bool(byte_metrics.get("error_code"))
                     )
                     if compare_failed:
-                        # A failed lane never produced a real result -- never count it as savings.
+                        # A failed lane never produced a real result -- never count it as
+                        # savings, and a missing lane means no accuracy comparison happened.
                         byte_savings = 0.0
                         signed_cost_delta = 0.0
                         signed_latency_delta = 0
                         latency_saved = 0
                         token_delta = 0
                         compare_tokens_avoided = 0
+                        accuracy_lift = 0.0
                         dominance_status = "failed"
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
@@ -3780,7 +3900,13 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["budget_reduced_tokens"] = compare_tokens_avoided
                     byte_metrics["token_delta"] = token_delta
                     byte_metrics["quality_guard_state"] = byte_quality_state
+                    byte_metrics["quality_gate_state"] = byte_quality_state
                     byte_metrics["dominance_status"] = dominance_status
+                    byte_metrics["accuracy_lift"] = accuracy_lift
+                    byte_metrics["direct_quality_state"] = direct_quality_state
+                    byte_metrics["byte_quality_state"] = byte_quality_state
+                    byte_metrics["direct_provider"] = direct_provider
+                    byte_metrics["byte_provider"] = byte_provider
                     byte_metrics["triad_win"] = not compare_failed and (bool(byte_metrics.get("triad_win")) or dominance_status == "dominant")
                     byte_metrics["triad_state"] = "failed" if compare_failed else ("won" if byte_metrics["triad_win"] else str(byte_metrics.get("triad_state") or "no_opportunity"))
                     byte_metrics["actual_cost_delta_usd"] = signed_cost_delta
@@ -3812,6 +3938,11 @@ def register_product_routes(app: FastAPI) -> None:
                         "compare_tokens_avoided": compare_tokens_avoided,
                         "verifier_state": byte_quality_state,
                         "dominance_status": dominance_status,
+                        "accuracy_lift": accuracy_lift,
+                        "direct_quality_state": direct_quality_state,
+                        "byte_quality_state": byte_quality_state,
+                        "direct_provider": direct_provider,
+                        "byte_provider": byte_provider,
                         "triad_state": byte_metrics.get("triad_state"),
                         "triad_mode": byte_metrics.get("triad_mode"),
                         "triad_win": bool(byte_metrics.get("triad_win")),
@@ -3840,6 +3971,11 @@ def register_product_routes(app: FastAPI) -> None:
                     direct_metrics["signed_latency_delta_ms"] = 0
                     direct_metrics["token_delta"] = 0
                     direct_metrics["dominance_status"] = "baseline"
+                    direct_metrics["accuracy_lift"] = accuracy_lift
+                    direct_metrics["direct_quality_state"] = direct_quality_state
+                    direct_metrics["byte_quality_state"] = byte_quality_state
+                    direct_metrics["direct_provider"] = direct_provider
+                    direct_metrics["byte_provider"] = byte_provider
                     direct_metrics["compare_summary"] = compare_summary
                     byte_request_id = byte_metrics.get("request_id")
                     if byte_request_id:

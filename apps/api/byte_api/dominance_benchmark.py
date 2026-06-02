@@ -3,19 +3,30 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
+from byte_verifier.engine import verify_claim
+from byte_work_graph.engine import ByteClaim, build_claim, extract_claims
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .schemas import ChatRequest, OptimizationOverrides
 from .services import (
     AUTO_ROUTER_SELECTOR,
+    QUALITY_GATE_PASS_STATES,
     auto_pair_status,
     byte_dominance_status,
+    byte_quality_gate_v2,
     ensure_optimization_settings,
     execute_chat,
     first_enabled_alias,
     resolve_alias,
+)
+from .services import (
+    _intent_class as _request_intent_class,
+)
+from .services import (
+    _required_terms_preserved as _request_required_terms_preserved,
 )
 
 DOMINANCE_BENCHMARK_PRESETS = ("balanced", "max_savings", "lowest_latency")
@@ -103,6 +114,96 @@ def _verifier_confidence(byte_metrics: dict[str, Any]) -> float:
     contract_status = str(byte_metrics.get("output_contract_status") or byte_metrics.get("output_contract_state") or "")
     confidence = 0.12 if verifier_status in {"held", "repaired"} else 0.0
     return confidence + (0.08 if contract_status in {"prepared", "preserved", "shaped", "bounded"} else 0.0)
+
+
+def evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class: str = "", output_contract: str = "") -> dict[str, Any]:
+    """Run Byte's PRODUCTION deterministic verifier + quality gate over a single answer.
+
+    This is the measurement-truth substrate for the offline benchmark: instead of a term/shape
+    PROXY it executes the exact hot-path components — content-dispatched ``verify_claim`` over the
+    claims ``extract_claims`` finds in the answer, then ``byte_quality_gate_v2`` with those typed
+    verification results. Pure + synchronous (no DB, no provider call), so it runs on both lanes of
+    every benchmark sample. Returns the gate ``state``/``score`` plus three booleans the dominance
+    logic consumes directly: ``passed`` (state is a quality-pass state), ``verified`` (>=1 claim
+    verified and none failed), ``verifier_failed`` (a deterministic verifier rejected the answer),
+    and the typed ``failures`` list. Mirrors ``services._work_claims_for_response`` ->
+    ``_verify_work_claims`` -> ``byte_quality_gate_v2``; kept identical so a byte lane the real
+    verifier fails can never be scored dominant.
+    """
+    resolved_intent = intent_class or _request_intent_class(request)
+    text = str(content or "")
+    verification_results: list[Any] = []
+    if text.strip():
+        try:
+            verification_results = _verify_answer(text, intent_class=resolved_intent, output_contract=output_contract, request=request)
+        except Exception:
+            # A crashed verifier must never read as a clean pass: surface it as a non-pass review
+            # state with the failure recorded, exactly like the hot path's swallowed-exception guard.
+            return {"state": "review", "score": 0.5, "passed": False, "verified": False, "verifier_failed": False, "failures": [{"verifier_type": "verifier", "code": "verifier_crashed"}]}
+    required_terms_preserved = _request_required_terms_preserved(request, text, resolved_intent)
+    gate = byte_quality_gate_v2(
+        request=request,
+        content=text,
+        intent_class=resolved_intent,
+        status="ok",
+        finish_reason="",
+        required_terms_preserved=required_terms_preserved,
+        enabled=True,
+        verification_results=verification_results or None,
+    )
+    state = str(gate.get("state") or "not_measured")
+    failed_results = [item for item in verification_results if not bool(getattr(item, "passed", False))]
+    failures: list[dict[str, Any]] = []
+    seen_failures: set[str] = set()
+    for item in failed_results:
+        for failure in getattr(item, "failures", None) or []:
+            if not isinstance(failure, dict):
+                continue
+            key = json.dumps(failure, sort_keys=True, default=str)
+            if key in seen_failures:
+                continue
+            seen_failures.add(key)
+            failures.append(dict(failure))
+    return {
+        "state": state,
+        "score": float(gate.get("score") or 0.0),
+        "passed": state in QUALITY_GATE_PASS_STATES,
+        "verified": bool(verification_results) and not failed_results,
+        "verifier_failed": state == "failed_verification" or bool(failed_results),
+        "failures": failures,
+    }
+
+
+def _verify_answer(text: str, *, intent_class: str, output_contract: str, request: ChatRequest) -> list[Any]:
+    """Run the production verifier over the ANSWER via content-based dispatch.
+
+    ``verify_claim`` content-classifies the answer into typed artifacts (json / code / numeric /
+    citation / secret) and routes each to its verifier, but it only fires per claim. The regex
+    ``extract_claims`` misses whole classes of answers (e.g. plain-integer arithmetic ``2+2=5`` is
+    not a decimal/date ``fact``), so we ALSO seed one content claim whose ``claim_type`` has no
+    routing hint — forcing the answer-content dispatch to run regardless — then verify every
+    extracted claim too. De-duplicated by ``claim_id`` so a claim is never checked twice."""
+    now = datetime.now(UTC).isoformat()
+    source_hashes = [str(len(text))]
+    extracted = [item for item in extract_claims([text], intent_class=intent_class, output_contract=output_contract) if isinstance(item, ByteClaim)]
+    seed = build_claim(text[:240], "output_text", source_hashes, output_contract or None, now)
+    context_messages = [message.model_dump() for message in request.messages]
+    results: list[Any] = []
+    seen_claims: set[str] = set()
+    for claim in [seed, *extracted][:64]:
+        if claim.claim_id in seen_claims:
+            continue
+        seen_claims.add(claim.claim_id)
+        result = verify_claim(
+            claim=claim,
+            content=text,
+            intent_class=intent_class,
+            output_contract=output_contract or claim.output_contract,
+            context_messages=context_messages,
+        )
+        if result is not None:
+            results.append(result)
+    return results
 
 
 def _benchmark_attribution(byte_metrics: dict[str, Any], sample_tokens_saved: int) -> dict[str, Any]:
@@ -303,20 +404,29 @@ async def _run_sample(
     optimized_overrides: OptimizationOverrides,
 ) -> dict[str, Any]:
     messages = [{"role": "user", "content": prompt}]
-    direct_content, direct_metrics = await execute_chat(session, ChatRequest(model=direct_alias.alias, messages=messages, metadata=metadata, optimization_overrides=direct_overrides), "byte_benchmark_direct", org_id=org_id)
-    byte_content, byte_metrics = await execute_chat(session, ChatRequest(model=benchmark_model, messages=messages, metadata=metadata, optimization_overrides=optimized_overrides), "byte_benchmark_optimized", org_id=org_id)
+    direct_request = ChatRequest(model=direct_alias.alias, messages=messages, metadata=metadata, optimization_overrides=direct_overrides)
+    byte_request = ChatRequest(model=benchmark_model, messages=messages, metadata=metadata, optimization_overrides=optimized_overrides)
+    direct_content, direct_metrics = await execute_chat(session, direct_request, "byte_benchmark_direct", org_id=org_id)
+    byte_content, byte_metrics = await execute_chat(session, byte_request, "byte_benchmark_optimized", org_id=org_id)
     if direct_metrics.get("status") == "error" or byte_metrics.get("status") == "error":
         return {"error": True, "direct": direct_metrics, "byte": byte_metrics}
-    return _measured_sample(prompt, direct_content, direct_metrics, byte_content, byte_metrics)
+    return _measured_sample(prompt, direct_content, direct_metrics, byte_content, byte_metrics, metadata=metadata, direct_request=direct_request, byte_request=byte_request)
 
 
-def _measured_sample(prompt: str, direct_content: str, direct_metrics: dict[str, Any], byte_content: str, byte_metrics: dict[str, Any]) -> dict[str, Any]:
+def _measured_sample(prompt: str, direct_content: str, direct_metrics: dict[str, Any], byte_content: str, byte_metrics: dict[str, Any], *, metadata: dict[str, Any] | None = None, direct_request: ChatRequest | None = None, byte_request: ChatRequest | None = None) -> dict[str, Any]:
     direct_cost = float(direct_metrics.get("cost_usd") or 0.0)
     byte_cost = float(byte_metrics.get("cost_usd") or 0.0)
     direct_latency = int(direct_metrics.get("latency_ms") or 0)
     byte_latency = int(byte_metrics.get("latency_ms") or 0)
     tokens_saved = _sample_tokens_saved(direct_metrics, byte_metrics)
+    meta = metadata if isinstance(metadata, dict) else {}
+    intent_class, output_contract = _family_verifier_context(meta)
+    direct_request = direct_request if direct_request is not None else _verifier_request(prompt, meta)
+    byte_request = byte_request if byte_request is not None else _verifier_request(prompt, meta)
+    direct_verdict = evaluate_answer_quality(request=direct_request, content=direct_content, intent_class=intent_class, output_contract=output_contract)
+    byte_verdict = evaluate_answer_quality(request=byte_request, content=byte_content, intent_class=intent_class, output_contract=output_contract)
     accuracy = _benchmark_accuracy_lift_pct(prompt=prompt, direct_content=direct_content, byte_content=byte_content, byte_metrics=byte_metrics)
+    accuracy = _apply_measured_verdicts(accuracy, direct_verdict, byte_verdict)
     quality = _sample_quality_state(accuracy)
     dominance = byte_dominance_status(byte_cost - direct_cost, byte_latency - direct_latency, quality, tokens_saved)
     return {
@@ -325,8 +435,74 @@ def _measured_sample(prompt: str, direct_content: str, direct_metrics: dict[str,
         "cached_tokens": int(byte_metrics.get("cached_input_tokens") or 0), "fallback_attempts": int(byte_metrics.get("fallback_attempts") or 0),
         "last_byte_alias": str(byte_metrics.get("selected_alias") or ""), "accuracy": accuracy, "quality": quality, "dominance": dominance,
         "attribution": _benchmark_attribution(byte_metrics, tokens_saved), "direct_request_id": direct_metrics.get("request_id"), "byte_request_id": byte_metrics.get("request_id"),
+        "provider": _sample_provider_label(meta, byte_metrics, direct_metrics),
         "same_model_savings_usd": float(byte_metrics.get("same_model_savings_usd") or byte_metrics.get("single_model_savings_usd") or 0.0),
         "multi_model_savings_usd": float(byte_metrics.get("multi_model_savings_usd") or byte_metrics.get("routing_savings_usd") or byte_metrics.get("cascade_savings_usd") or 0.0),
+    }
+
+
+def _family_verifier_context(metadata: dict[str, Any]) -> tuple[str, str]:
+    """The family's intent_class + output_contract for the real verifier. structured_output carries
+    a JSON contract; otherwise the contract is whatever the case set, and intent is left for
+    ``evaluate_answer_quality`` to derive from the prompt (matching the production hot path)."""
+    output_contract = str(metadata.get("output_contract") or "")
+    intent_class = str(metadata.get("intent_class") or "")
+    return intent_class, output_contract
+
+
+def _verifier_request(prompt: str, metadata: dict[str, Any]) -> ChatRequest:
+    return ChatRequest(model="byte_benchmark_verifier", messages=[{"role": "user", "content": prompt}], metadata=dict(metadata))
+
+
+def _sample_provider_label(metadata: dict[str, Any], byte_metrics: dict[str, Any], direct_metrics: dict[str, Any]) -> dict[str, Any]:
+    """Label each sample with its native provider/family so results are attributable per provider
+    when the matrix sweeps model families. Pulls the provider/adapter recorded by each lane's run
+    and the benchmark family; the sweep size is unchanged — this is pure labeling."""
+    return {
+        "family": str(metadata.get("benchmark_family") or ""),
+        "byte_provider": str(byte_metrics.get("provider") or byte_metrics.get("adapter_profile") or byte_metrics.get("provider_family") or ""),
+        "direct_provider": str(direct_metrics.get("provider") or direct_metrics.get("adapter_profile") or direct_metrics.get("provider_family") or ""),
+        "byte_alias": str(byte_metrics.get("selected_alias") or ""),
+        "direct_alias": str(direct_metrics.get("selected_alias") or ""),
+    }
+
+
+def _apply_measured_verdicts(accuracy: dict[str, Any], direct_verdict: dict[str, Any], byte_verdict: dict[str, Any]) -> dict[str, Any]:
+    """Make the REAL verifier authoritative. ``accuracy_lift_pct`` becomes the MEASURED lift
+    ``(byte_passed - direct_passed) * 100`` from the production verifier; the prior term/shape PROXY
+    is demoted to a tiebreaker used ONLY at measured parity (both lanes pass) so cheaper-at-parity
+    samples still register a lift. A byte lane the real verifier rejects can never go positive — the
+    proxy is forbidden from masking a real fail. ``quality_state`` is taken from the byte lane's
+    real verdict so the dominance guard sees a non-passing state on any verifier failure."""
+    direct_passed = bool(direct_verdict.get("passed"))
+    byte_passed = bool(byte_verdict.get("passed"))
+    measured_lift_pct = (1.0 if byte_passed else 0.0) - (1.0 if direct_passed else 0.0)
+    measured_lift_pct *= 100.0
+    proxy_lift_pct = float(accuracy.get("accuracy_lift_pct") or 0.0)
+    if not byte_passed:
+        # Real-verifier fail (or non-pass) on the byte lane: never positive, proxy cannot rescue it.
+        final_lift = min(measured_lift_pct, 0.0)
+        method = "measured_verifier_fail"
+    elif measured_lift_pct > 0.0:
+        final_lift = measured_lift_pct
+        method = "measured_verifier_lift"
+    else:
+        # Measured parity (both lanes pass): the proxy term/shape score breaks the tie.
+        final_lift = max(0.0, proxy_lift_pct)
+        method = "measured_parity_proxy_tiebreaker"
+    return {
+        **accuracy,
+        "accuracy_lift_pct": round(final_lift, 2),
+        "measured_accuracy_lift_pct": round(measured_lift_pct, 2),
+        "proxy_accuracy_lift_pct": round(proxy_lift_pct, 2),
+        "method": method,
+        "quality_state": str(byte_verdict.get("state") or "not_measured"),
+        "byte_verifier_passed": byte_passed,
+        "direct_verifier_passed": direct_passed,
+        "byte_verifier_failed": bool(byte_verdict.get("verifier_failed")),
+        "byte_verifier_state": str(byte_verdict.get("state") or "not_measured"),
+        "direct_verifier_state": str(direct_verdict.get("state") or "not_measured"),
+        "byte_verifier_failures": list(byte_verdict.get("failures") or []),
     }
 
 
@@ -334,10 +510,24 @@ def _sample_tokens_saved(direct_metrics: dict[str, Any], byte_metrics: dict[str,
     prompt_module = byte_metrics.get("prompt_module") if isinstance(byte_metrics.get("prompt_module"), dict) else {}
     explicit_saved = int(byte_metrics.get("input_tokens_removed") or 0) + int(byte_metrics.get("schema_tokens_avoided") or 0) + int(byte_metrics.get("output_tokens_avoided") or 0)
     module_saved = int(byte_metrics.get("deep_context_tokens_saved") or 0) + int(prompt_module.get("tokens_saved") or 0)
-    return max(0, int(direct_metrics.get("tokens_in") or 0) - int(byte_metrics.get("tokens_in") or 0), explicit_saved + module_saved)
+    input_floor = max(0, int(direct_metrics.get("tokens_in") or 0) - int(byte_metrics.get("tokens_in") or 0), explicit_saved + module_saved)
+    # Credit the MEASURED reasoning-token delta on top of the input-token floor. The reasoning
+    # governor saves thinking tokens that never appear in tokens_in, so the input-only figure
+    # undercounts Byte's win; add the per-lane measured delta (never-negative, additive, so today's
+    # number stays a floor). Both lanes now carry ``reasoning_tokens`` from the usage parsers.
+    reasoning_saved = max(0, int(direct_metrics.get("reasoning_tokens") or 0) - int(byte_metrics.get("reasoning_tokens") or 0))
+    return input_floor + reasoning_saved
 
 
 def _sample_quality_state(accuracy: dict[str, Any]) -> str:
+    """The byte lane's REAL verifier verdict is authoritative. ``evaluate_answer_quality`` already
+    ran the production deterministic verifier + quality gate, so its state (``quality_held`` /
+    ``review`` / ``failed_guard`` / ``failed_verification``) drives the dominance guard directly — a
+    verifier-rejected byte lane is a non-passing state and can never be scored dominant. The
+    term/shape proxy bands are retained only as a fallback for callers that have no real verdict."""
+    verdict_state = str(accuracy.get("quality_state") or "")
+    if verdict_state:
+        return verdict_state
     if accuracy["byte_score"] >= 0.88 and accuracy["equivalence_score"] >= 0.88:
         return "quality_held"
     return "review" if accuracy["byte_score"] >= 0.68 and accuracy["equivalence_score"] >= 0.68 else "failed_guard"
@@ -359,10 +549,16 @@ def _metadata(row: dict[str, Any], preset_name: str, same_model: bool) -> dict[s
 
 def _record_sample(family: str, replicate_index: int, same_model: bool, preset_name: str, sample: dict[str, Any]) -> dict[str, Any]:
     accuracy = sample["accuracy"]
+    provider = sample.get("provider") if isinstance(sample.get("provider"), dict) else {}
     return {
         "family": family, "replicate": replicate_index + 1, "same_model": same_model, "preset": preset_name, "quality_guard_state": sample["quality"],
         "quality_guard_score": round(float(accuracy["byte_score"]), 4), "direct_quality_score": round(float(accuracy["direct_score"]), 4),
         "accuracy_lift_pct": float(accuracy["accuracy_lift_pct"]), "accuracy_lift_method": accuracy["method"], "dominance_status": sample["dominance"],
+        "measured_accuracy_lift_pct": float(accuracy.get("measured_accuracy_lift_pct") or 0.0), "proxy_accuracy_lift_pct": float(accuracy.get("proxy_accuracy_lift_pct") or 0.0),
+        "byte_verifier_state": str(accuracy.get("byte_verifier_state") or ""), "direct_verifier_state": str(accuracy.get("direct_verifier_state") or ""),
+        "byte_verifier_passed": bool(accuracy.get("byte_verifier_passed")), "direct_verifier_passed": bool(accuracy.get("direct_verifier_passed")),
+        "byte_verifier_failed": bool(accuracy.get("byte_verifier_failed")), "byte_verifier_failures": list(accuracy.get("byte_verifier_failures") or []),
+        "provider": provider, "byte_provider": str(provider.get("byte_provider") or ""), "direct_provider": str(provider.get("direct_provider") or ""),
         "cost_reduction_pct": _safe_reduction_pct(sample["direct_cost"], sample["byte_cost"]),
         "latency_reduction_pct": _safe_reduction_pct(float(sample["direct_latency"]), float(sample["byte_latency"])),
         "cost_delta_usd": sample["byte_cost"] - sample["direct_cost"], "latency_delta_ms": sample["byte_latency"] - sample["direct_latency"],

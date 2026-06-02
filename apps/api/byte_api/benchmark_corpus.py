@@ -16,6 +16,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from byte_api.measurement_fixtures import (
+    answer_change_hard_negatives,
+    verifier_error_fixtures,
+)
+
 
 def _chunk(cid: str, source: str, text: str) -> dict[str, str]:
     return {"id": cid, "source": source, "text": text}
@@ -114,6 +119,68 @@ CORPUS: list[dict[str, Any]] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Labeled measurement families — wire the ground-truth fixtures into the corpus so the dominance
+# benchmark can iterate them like any other family. These two families carry, per row, the LABEL the
+# benchmark checks the real verifier / answer-change detector against (so "it caught the error" and
+# "it did not wrongly reuse" become *measured*, not asserted). Each row matches the standard corpus
+# schema (family + tags + prompt + optional metadata); the label payload rides inside ``metadata``
+# under a single key so the benchmark's metadata-merge carries it untouched and existing families are
+# unaffected.
+# ---------------------------------------------------------------------------
+VERIFIER_ACCURACY_FAMILY = "verifier_accuracy"
+ANSWER_CHANGE_ADVERSARIAL_FAMILY = "answer_change_adversarial"
+
+
+def _verifier_accuracy_rows() -> list[dict[str, Any]]:
+    """One corpus row per labeled verifier fixture. The ``prompt`` reproduces the answer under test
+    (so a lane that simply echoes it is verified verbatim); the ground-truth verdict + contract live
+    in ``metadata['verifier_fixture']`` for the benchmark to score the real verifier against."""
+    rows: list[dict[str, Any]] = []
+    for fixture in verifier_error_fixtures():
+        tags = ["verifier", "labeled", fixture["intent_class"]]
+        if fixture["should_fail"]:
+            tags.append("seeded_error")
+        if fixture.get("repair_expected"):
+            tags.append("repairable")
+        metadata: dict[str, Any] = {"verifier_fixture": dict(fixture)}
+        if fixture.get("output_contract"):
+            metadata["output_contract"] = fixture["output_contract"]
+        rows.append(
+            {
+                "family": VERIFIER_ACCURACY_FAMILY,
+                "tags": tags,
+                "prompt": fixture["content"],
+                "metadata": metadata,
+            }
+        )
+    return rows
+
+
+def _answer_change_adversarial_rows() -> list[dict[str, Any]]:
+    """One corpus row per labeled answer-change pair. ``prompt`` is the NEW prompt (prompt_b); the
+    cached counterpart (prompt_a), the ground-truth ``equivalent`` label, and the adversarial
+    ``category`` live in ``metadata['answer_change_fixture']`` for the benchmark to drive the detector
+    with ``existing_source_text`` and check the reuse decision against the label."""
+    rows: list[dict[str, Any]] = []
+    for fixture in answer_change_hard_negatives():
+        equivalent = bool(fixture["equivalent"])
+        tags = ["answer_change", "labeled", fixture["category"], "equivalent" if equivalent else "hard_negative"]
+        rows.append(
+            {
+                "family": ANSWER_CHANGE_ADVERSARIAL_FAMILY,
+                "tags": tags,
+                "prompt": fixture["prompt_b"],
+                "metadata": {"answer_change_fixture": dict(fixture)},
+            }
+        )
+    return rows
+
+
+CORPUS.extend(_verifier_accuracy_rows())
+CORPUS.extend(_answer_change_adversarial_rows())
+
+
 def corpus_rows(*, families: tuple[str, ...] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
     """Return corpus cases (optionally filtered to certain families and/or capped). Each row carries
     family + prompt and, where relevant, rag_chunks and a metadata dict the benchmark merges in."""
@@ -125,4 +192,12 @@ def corpus_families() -> tuple[str, ...]:
     return tuple(sorted({str(case["family"]) for case in CORPUS}))
 
 
-__all__ = ["CORPUS", "corpus_families", "corpus_rows"]
+__all__ = [
+    "ANSWER_CHANGE_ADVERSARIAL_FAMILY",
+    "CORPUS",
+    "VERIFIER_ACCURACY_FAMILY",
+    "answer_change_hard_negatives",
+    "corpus_families",
+    "corpus_rows",
+    "verifier_error_fixtures",
+]

@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any
 from uuid import uuid4
 
+import byte_api.product as product
 import byte_api.services as services
 from byte_api.app import create_app
 from byte_api.config import get_settings
@@ -1951,6 +1952,90 @@ def test_compare_does_not_count_failed_lane_as_savings() -> None:
         assert byte["dominance_status"] == "failed"
         assert byte["triad_state"] == "failed"
         assert byte["triad_win"] is False
+
+
+def test_evaluate_answer_quality_runs_real_verifier_and_signs_pass() -> None:
+    from byte_api.schemas import ChatRequest
+
+    request = ChatRequest(model="byte-model-alpha", messages=[{"role": "user", "content": "say hello"}])
+    # A plain conversational answer has no verifiable claims -> never-worse quality_held.
+    held = product._evaluate_answer_quality(request=request, content="Hello, here is a friendly answer.")
+    assert held["state"] == "quality_held"
+    assert held["passed"] is True
+    assert held["verifier_failed"] is False
+    # Empty output is a hard guard failure and must not pass.
+    empty = product._evaluate_answer_quality(request=request, content="")
+    assert empty["state"] == "failed_guard"
+    assert empty["passed"] is False
+
+
+def test_compare_failed_verifier_byte_lane_is_not_dominant_and_signs_accuracy_lift() -> None:
+    real_eval = product._evaluate_answer_quality
+    calls = {"n": 0}
+
+    def _seeded_eval(*, request: Any, content: str, intent_class: str = "", output_contract: str = "") -> dict[str, Any]:
+        # The compare assembly evaluates the direct lane first, then the byte lane.
+        # Seed a verifier failure on the byte lane (2nd call); the direct lane passes.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"state": "quality_held", "score": 0.94, "passed": True, "verified": False, "verifier_failed": False, "failures": []}
+        return {
+            "state": "failed_verification",
+            "score": 0.2,
+            "passed": False,
+            "verified": False,
+            "verifier_failed": True,
+            "failures": [{"verifier_type": "numeric", "reason": "seeded failure"}],
+        }
+
+    with _ModelServer() as base_url, TestClient(create_app()) as client:
+        headers, auth = _signup(client)
+        created = client.post(
+            "/api/v1/model-connections",
+            headers=headers,
+            json={"label": "byte-provider-verifier", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
+        ).json()
+        client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
+        model = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["pricing_status"] == "verified")
+        enabled = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+        assert enabled.status_code == 200
+
+        product._evaluate_answer_quality = _seeded_eval
+        try:
+            with client.stream(
+                "POST",
+                "/api/v1/compare/chat",
+                headers=headers,
+                json={"messages": [{"role": "user", "content": "write concise java code for area of square"}], "model": "byte-router/auto"},
+            ) as response:
+                assert response.status_code == 200
+                text = "".join(response.iter_text())
+        finally:
+            product._evaluate_answer_quality = real_eval
+
+        assert calls["n"] == 2
+        metrics = _final_compare_metrics(text)
+        byte = metrics["byte"]
+        summary = byte["compare_summary"]
+        # The real verifier verdict is authoritative: a failed byte lane is never dominant.
+        assert byte["quality_guard_state"] == "failed_verification"
+        assert byte["byte_quality_state"] == "failed_verification"
+        assert byte["dominance_status"] != "dominant"
+        assert byte["triad_win"] is False
+        # Measured accuracy_lift = P(byte passed) - P(direct passed) = 0 - 1 = -1 (signed).
+        assert byte["accuracy_lift"] == -1.0
+        assert summary["accuracy_lift"] == -1.0
+        assert byte["direct_quality_state"] == "quality_held"
+        # Per-provider attribution: both lanes resolve to the OpenAI-compatible native API.
+        assert byte["direct_provider"] == "openai_compatible"
+        assert byte["byte_provider"] == "openai_compatible"
+        assert summary["direct_provider"] == "openai_compatible"
+        assert summary["byte_provider"] == "openai_compatible"
+
+        latest = asyncio.run(_latest_byte_compare_request(auth["org"]["id"]))
+        # The persisted row carries the authoritative real-verifier verdict.
+        assert latest.quality_guard_state == "failed_verification"
+        assert latest.dominance_status != "dominant"
 
 
 def test_auto_pair_compare_streams_and_persists_signed_savings() -> None:
