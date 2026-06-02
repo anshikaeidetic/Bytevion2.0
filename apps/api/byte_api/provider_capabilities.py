@@ -165,6 +165,23 @@ def estimated_prompt_tokens(request: ChatRequest) -> int:
 # Candidate filtering
 # ---------------------------------------------------------------------------
 
+# Model-id markers for upstreams that only serve a non-chat endpoint (audio, embeddings, image,
+# moderation, realtime). The auto router must never hand a chat request to one of these or the
+# upstream returns a 404. Conservative: an id that matches no marker is treated as chat-capable.
+_NON_CHAT_MODEL_MARKERS = (
+    "whisper", "tts", "text-to-speech", "transcrib", "realtime", "speech-",
+    "embedding", "moderation", "dall-e", "dalle", "gpt-image", "image-generation",
+    "stable-diffusion", "sdxl", "flux-", "imagen", "sora", "rerank",
+)
+
+
+def is_non_chat_model(model_ref: str) -> bool:
+    """True when the model id clearly belongs to a non-chat endpoint, so it is dropped from chat
+    routing. Errs toward chat: an id that matches no marker is kept."""
+    ref = (model_ref or "").lower()
+    return any(marker in ref for marker in _NON_CHAT_MODEL_MARKERS)
+
+
 def filter_candidates_by_capability(
     candidates: list[dict[str, Any]],
     request: ChatRequest,
@@ -187,6 +204,8 @@ def filter_candidates_by_capability(
     for candidate in candidates:
         model_ref = str(candidate.get("model_ref") or "")
         adapter_profile = str(candidate.get("adapter_profile") or "") or None
+        if is_non_chat_model(model_ref):
+            continue
         cap = capabilities_for(adapter_profile, model_ref)
         if needs_vision and not cap.vision:
             continue
