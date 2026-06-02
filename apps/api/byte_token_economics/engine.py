@@ -136,6 +136,18 @@ def compute_token_economics(
         return _compute_prefill_strategy(messages, expected_format)
 
     if supports_prediction:
+        if has_response_format:
+            # Predicted Outputs cannot coexist with response_format on OpenAI; the prefill path
+            # already handles structured output, so just skip prediction here.
+            return TokenEconomicsResult(
+                status="response_format_conflict",
+                strategy="none",
+                prefill_tokens=0,
+                predicted_tokens=0,
+                estimated_input_cost_ratio=1.0,
+                estimated_output_cost_ratio=1.0,
+                estimated_savings_pct=0.0,
+            )
         return _compute_prediction_strategy(messages, intent_class)
 
     return TokenEconomicsResult(
@@ -239,6 +251,8 @@ def inject_prediction(
     intent_class: str,
 ) -> dict[str, Any]:
     if result.status != "prediction_ready" or result.strategy != "prediction_injection":
+        return payload
+    if "response_format" in payload:
         return payload
 
     prediction_content = _build_prediction_content(messages, intent_class)

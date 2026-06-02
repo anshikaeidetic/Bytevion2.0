@@ -262,3 +262,33 @@ def test_prediction_cost_ratio() -> None:
     )
     if result.status == "prediction_ready":
         assert result.estimated_output_cost_ratio < 1.0
+
+
+def test_prediction_skipped_when_response_format_present() -> None:
+    # issue #5: OpenAI rejects prediction + response_format together, so skip prediction.
+    result = compute_token_economics(
+        _messages_with_history(3),
+        capability={"family": "compatible", "supports_prediction": True},
+        intent_class="code_edit",
+        has_response_format=True,
+    )
+    assert result.status == "response_format_conflict"
+    assert result.strategy == "none"
+    assert result.predicted_tokens == 0
+
+
+def test_inject_prediction_noop_when_payload_has_response_format() -> None:
+    # issue #5: never inject prediction into a payload that already carries response_format.
+    msgs = _messages_with_history(2)
+    result = TokenEconomicsResult(
+        status="prediction_ready",
+        strategy="prediction_injection",
+        prefill_tokens=0,
+        predicted_tokens=100,
+        estimated_input_cost_ratio=1.0,
+        estimated_output_cost_ratio=0.0625,
+        estimated_savings_pct=0.0,
+    )
+    payload = {"model_ref": "gpt-4.1", "messages": msgs, "response_format": {"type": "json_object"}}
+    updated = inject_prediction(payload, result, msgs, "code_edit")
+    assert "prediction" not in updated
