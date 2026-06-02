@@ -187,8 +187,10 @@ from .models import (
     ByteOptimizationSettings,
     BytePricingSnapshot,
     ByteProviderModel,
+    ByteReasoningModel,
     ByteRequest,
     ByteRerankerModel,
+    ByteReuseValidityModel,
     ByteRouterDecision,
     ByteRouterModel,
     ByteRouterPolicy,
@@ -199,6 +201,7 @@ from .models import (
     ByteToolResultCache,
     ByteTriadLedger,
     ByteVerificationReceipt,
+    ByteVerifierConfidenceModel,
     ByteWorkClaim,
     ByteWorkflowRun,
     Organization,
@@ -4286,6 +4289,13 @@ _LEARNED_ROUTER_TTL = 60.0
 # so the load stays off the hot path. Pop on retrain/promote.
 _COMPRESSOR_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _RERANKER_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+# Learned-phase loaders mirror the compressor/reranker contract: a short-TTL serialized-model cache
+# keyed by (org_id, kind) keeps the SHADOW consumers off the DB hot path. Reasoning (effort), verifier
+# confidence (P(correct)), and reuse-validity (P(reuse valid)) each get their own cache, cleared by
+# train_global_models like _COMPRESSOR_MODEL_CACHE.
+_REASONING_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_VERIFIER_CONF_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_REUSE_VALIDITY_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _LEARNED_AUX_TTL = 60.0
 
 # The dedicated org that holds the GLOBAL DEFAULT learned models. The realistic benchmark runs under
@@ -4509,6 +4519,113 @@ async def _load_reranker_model(session: AsyncSession, org_id: int, kind: str = "
     return payload
 
 
+async def _load_reasoning_model(session: AsyncSession, org_id: int, kind: str = "byte_reasoning") -> str:
+    """Serialized learned reasoning-effort model JSON for (org, kind), or '' to keep the heuristic
+    tier map. active: the promoted model (cold-start if none yet, so a new org reproduces today's
+    compute_reasoning_budget exactly — never worse); shadow: the latest model for logging; '' if none."""
+    mode = get_settings().reasoning_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _REASONING_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    # Per-org opt-out (default on): a customer who disabled the learned reasoning policy in settings
+    # falls back to the heuristic; cached with the same TTL so it stays off the hot path.
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "reasoning_learned_enabled", True)):
+        _REASONING_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteReasoningModel)
+        .where(ByteReasoningModel.org_id == org_id, ByteReasoningModel.kind == kind, ByteReasoningModel.status.in_(statuses))
+        .order_by(ByteReasoningModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteReasoningModel, kind)
+        if not payload:
+            from byte_reasoning.learned import cold_start_effort_model, serialize
+            payload = serialize(cold_start_effort_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _REASONING_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_verifier_confidence_model(session: AsyncSession, org_id: int, kind: str = "byte_verifier_conf") -> str:
+    """Serialized learned verifier-confidence model JSON for (org, kind), or '' to keep the gate's
+    fixed confidence bands. active: the promoted model (cold-start if none yet, so a new org scores
+    exactly like today's bands — never worse); shadow: the latest model for logging; '' if none."""
+    mode = get_settings().verifier_confidence_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _VERIFIER_CONF_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "verifier_confidence_learned_enabled", True)):
+        _VERIFIER_CONF_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteVerifierConfidenceModel)
+        .where(ByteVerifierConfidenceModel.org_id == org_id, ByteVerifierConfidenceModel.kind == kind, ByteVerifierConfidenceModel.status.in_(statuses))
+        .order_by(ByteVerifierConfidenceModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteVerifierConfidenceModel, kind)
+        if not payload:
+            from byte_verifier.confidence import cold_start_confidence_model, serialize
+            payload = serialize(cold_start_confidence_model(org_id=int(org_id)))
+    else:
+        payload = ""
+    _VERIFIER_CONF_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_reuse_validity_model(session: AsyncSession, org_id: int, kind: str = "byte_answer_change") -> str:
+    """Serialized learned reuse-validity model JSON for (org, kind), or '' to keep the heuristic veto
+    + threshold. active: the promoted model (cold-start if none yet, which honors the hard veto so a
+    new org is never worse); shadow: the latest model for logging; '' if none."""
+    mode = get_settings().answer_change_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _REUSE_VALIDITY_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "answer_change_learned_enabled", True)):
+        _REUSE_VALIDITY_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteReuseValidityModel)
+        .where(ByteReuseValidityModel.org_id == org_id, ByteReuseValidityModel.kind == kind, ByteReuseValidityModel.status.in_(statuses))
+        .order_by(ByteReuseValidityModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteReuseValidityModel, kind)
+        if not payload:
+            from byte_answer_change.learned import cold_start_reuse_model, serialize
+            payload = serialize(cold_start_reuse_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _REUSE_VALIDITY_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
 def _examples_from_trace(payload_json: str) -> list[dict[str, Any]]:
     """Flatten a recorded telemetry blob (list of, or {'examples': [...]}) into training examples
     {features, label, weight}. Tolerant of malformed rows so one bad blob can't poison training."""
@@ -4667,11 +4784,113 @@ async def _train_global_one(
     return {"version": version, "status": item.status, "auc": model_auc, "holdout_pgr": round(model_auc - base_auc, 5), "n_train": model.n_train, "promoted": item.status == "active"}
 
 
+async def _store_global_learned_row(
+    session: AsyncSession,
+    org_id: int,
+    kind: str,
+    *,
+    model_cls: Any,
+    serialized: str,
+    promote: bool,
+    n_train: int,
+    auc: float,
+    holdout_pgr: float,
+    false_reuse: float | None = None,
+) -> dict[str, Any]:
+    """Persist a globally-trained learned-model row whose promotion decision was already made by the
+    module's own trainer (reasoning/verifier-confidence/reuse-validity each gate differently — MAE,
+    AUC, AUC+false-reuse — so we cannot reuse _train_global_one's AUC-only gate). Retires the prior
+    active row when promoting to active, then inserts the new shadow|active row with the right columns
+    (false_reuse only exists on ByteReuseValidityModel). Best-effort: never raises; commits on success."""
+    last = (await session.execute(
+        select(model_cls).where(model_cls.org_id == org_id, model_cls.kind == kind).order_by(model_cls.version.desc()).limit(1)
+    )).scalar_one_or_none()
+    version = int(getattr(last, "version", 0) or 0) + 1
+    status = "active" if promote else "shadow"
+    if promote:
+        for prior in (await session.execute(
+            select(model_cls).where(model_cls.org_id == org_id, model_cls.kind == kind, model_cls.status == "active")
+        )).scalars().all():
+            prior.status = "retired"
+    fields: dict[str, Any] = {
+        "org_id": org_id, "kind": kind, "version": version, "status": status,
+        "model_json": serialized, "n_train": int(n_train), "auc": float(auc),
+        "holdout_pgr": float(holdout_pgr),
+    }
+    if false_reuse is not None and hasattr(model_cls, "false_reuse"):
+        fields["false_reuse"] = float(false_reuse)
+    item = model_cls(**fields)
+    session.add(item)
+    await session.commit()
+    out: dict[str, Any] = {"version": version, "status": status, "auc": float(auc), "holdout_pgr": float(holdout_pgr), "n_train": int(n_train), "promoted": status == "active"}
+    if false_reuse is not None:
+        out["false_reuse"] = float(false_reuse)
+    return out
+
+
+async def _train_global_reasoning(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default reasoning-effort policy from the OFFLINE synthetic trainset. REGRESSION: the
+    module promotes on lower held-out MAE vs the heuristic tier map (NOT AUC), so we defer to its own
+    train_reasoning_model() decision and just persist the row. Best-effort."""
+    from byte_reasoning.learned import reasoning_training_examples, train_reasoning_model
+    examples = reasoning_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    serialized, metrics = train_reasoning_model(
+        examples, org_id=int(org_id), kind="byte_reasoning", min_auc=get_settings().reasoning_learned_min_auc,
+    )
+    return await _store_global_learned_row(
+        session, int(org_id), "byte_reasoning", model_cls=ByteReasoningModel, serialized=serialized,
+        promote=bool(metrics.get("promoted")), n_train=int(metrics.get("n_train") or 0),
+        auc=float(metrics.get("model_auc") or 0.5), holdout_pgr=float(metrics.get("holdout_pgr") or 0.0),
+    )
+
+
+async def _train_global_verifier_confidence(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default verifier-confidence model from the OFFLINE synthetic trainset. CLASSIFICATION:
+    promote when held-out AUC beats the cold-start baseline AND clears the min-auc floor (the module's
+    train_confidence_model_with_holdout returns both AUCs; the gate matches the other phases)."""
+    from byte_verifier.confidence import train_confidence_model_with_holdout, verifier_confidence_training_examples
+    examples = verifier_confidence_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    result = train_confidence_model_with_holdout(examples, org_id=int(org_id))
+    model_auc = float(result.get("model_auc") or 0.5)
+    base_auc = float(result.get("base_auc") or 0.5)
+    promote = model_auc >= get_settings().verifier_confidence_learned_min_auc and model_auc > base_auc
+    return await _store_global_learned_row(
+        session, int(org_id), "byte_verifier_conf", model_cls=ByteVerifierConfidenceModel,
+        serialized=str(result.get("model") or ""), promote=promote, n_train=int(result.get("n_train") or 0),
+        auc=model_auc, holdout_pgr=float(result.get("holdout_pgr") or 0.0),
+    )
+
+
+async def _train_global_reuse_validity(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default reuse-validity model from the OFFLINE synthetic trainset. CLASSIFICATION +
+    precision-first: the module's train_reuse_model_with_holdout already gates on AUC>=cold-start AND
+    held-out false-reuse <= delta; we defer to its ``promote`` flag and persist false_reuse too."""
+    from byte_answer_change.learned import reuse_validity_training_examples, train_reuse_model_with_holdout
+    examples = reuse_validity_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    result = train_reuse_model_with_holdout(examples, org_id=int(org_id), version=1)
+    return await _store_global_learned_row(
+        session, int(org_id), "byte_answer_change", model_cls=ByteReuseValidityModel,
+        serialized=str(result.get("serialized") or ""), promote=bool(result.get("promote")),
+        n_train=int(result.get("n_train") or 0), auc=float(result.get("model_auc") or 0.5),
+        holdout_pgr=float(round(float(result.get("model_auc") or 0.5) - float(result.get("base_auc") or 0.5), 5)),
+        false_reuse=float(result.get("false_reuse") or 0.0),
+    )
+
+
 async def train_global_models(session: AsyncSession) -> dict[str, Any]:
-    """Train the GLOBAL-default compressor + reranker from an OFFLINE synthetic, ground-truth-labelled
-    dataset (byte_api.optimizer_trainset) — no provider API calls — and promote each when it beats the
-    cold-start heuristic on a held-out split. Ensures the global org exists and clears the loader
-    caches so a promoted default takes effect immediately for every org with no model of its own."""
+    """Train the GLOBAL-default compressor + reranker + the 3 learned phases (reasoning effort,
+    verifier confidence, reuse validity) from OFFLINE synthetic, ground-truth-labelled datasets — no
+    provider API calls — and promote each when it beats its cold-start baseline on the module's own
+    held-out gate (compressor/reranker/verifier on AUC, reasoning on MAE, reuse on AUC+false-reuse).
+    Ensures the global org exists and clears the loader caches so a promoted default takes effect
+    immediately for every org with no model of its own. Each model's training is best-effort: one
+    failure cannot break the others."""
     from byte_compressor.learned import _auc as c_auc
     from byte_compressor.learned import cold_start_model as c_cold
     from byte_compressor.learned import drop_probability as c_prob
@@ -4698,9 +4917,27 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
         model_cls=ByteRerankerModel, train_fn=train_relevance_model, prob_fn=r_prob, cold_fn=r_cold,
         serialize_fn=r_ser, auc_fn=r_auc, min_auc=settings.rag_reranker_learned_min_auc,
     )
+    # The 3 learned phases each gate promotion differently (MAE / AUC / AUC+false-reuse), so they use
+    # their own module trainers instead of _train_global_one. Best-effort and independent: a single
+    # phase's training failure (or a rolled-back session) must not break the others or the compressor
+    # /reranker above. A rollback clears the failed flush so the next trainer starts clean.
+    for name, trainer in (
+        ("reasoning", _train_global_reasoning),
+        ("verifier_confidence", _train_global_verifier_confidence),
+        ("reuse_validity", _train_global_reuse_validity),
+    ):
+        try:
+            out[name] = await trainer(session, int(org.id))
+        except Exception as exc:  # never let one phase abort the global retrain
+            with contextlib.suppress(Exception):
+                await session.rollback()  # clear the failed flush so the next trainer starts clean
+            out[name] = {"status": "error", "error": type(exc).__name__}
     _GLOBAL_MODELS_ORG_CACHE.pop(_GLOBAL_MODELS_SLUG, None)
     _COMPRESSOR_MODEL_CACHE.clear()
     _RERANKER_MODEL_CACHE.clear()
+    _REASONING_MODEL_CACHE.clear()
+    _VERIFIER_CONF_MODEL_CACHE.clear()
+    _REUSE_VALIDITY_MODEL_CACHE.clear()
     return out
 
 
@@ -6320,13 +6557,33 @@ async def _lookup_response_reuse(
             _preview = (sem_hit.matched_prompt_preview or "") if sem_hit is not None else ""
             _lexical_ok = sem_hit is not None and term_similarity(terms, semantic_terms(_preview)) >= 0.6
             _semantic_veto = False
+            _equiv_signals: dict[str, Any] | None = None
             if _lexical_ok:
                 try:
                     from byte_answer_change.equivalence import critical_change, equivalence_signals
-                    _semantic_veto = critical_change(equivalence_signals(prompt_text or request_prompt(request), _preview, intent_class=intent_class))
+                    _equiv_signals = equivalence_signals(prompt_text or request_prompt(request), _preview, intent_class=intent_class)
+                    _semantic_veto = critical_change(_equiv_signals)
                 except Exception:
                     _semantic_veto = False
             if _lexical_ok and not _semantic_veto:
+                # SHADOW: the learned reuse-validity model logs P(reuse is valid) on the SAME
+                # equivalence signals the heuristic veto just cleared, for the chosen candidate. This is
+                # the one reuse path where the cached prompt text (the in-mem preview) is available, so
+                # the signals can be featurized cleanly. Log-only — it never alters the reuse decision
+                # or the returned hit. Gated on the mode flag + per-org opt-out + a live model.
+                if get_settings().answer_change_learned_mode != "off" and _equiv_signals is not None:
+                    try:
+                        from byte_answer_change.learned import deserialize as _deserialize_reuse
+                        _reuse_model = _deserialize_reuse(await _load_reuse_validity_model(session, org_id))
+                        if _reuse_model is not None:
+                            optimizations["reuse_validity_shadow"] = {
+                                "p_valid": round(float(_reuse_model.predict(_equiv_signals)), 6),
+                                "kind": "semantic_inmem",
+                                "source": getattr(_reuse_model, "source", ""),
+                                "mode": get_settings().answer_change_learned_mode,
+                            }
+                    except Exception:
+                        pass
                 return {
                     **base,
                     "status": "hit",
@@ -8252,6 +8509,24 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             # so it is removed (never-worse on accuracy); the governor still records the budget.
         except Exception:
             optimizations["reasoning_governor"] = False
+    # SHADOW: the learned reasoning-effort policy logs the budget multiplier it WOULD apply for this
+    # prompt's difficulty, alongside the heuristic that actually decided. Log-only — it never alters
+    # the payload, budget, or effort tier. Gated on the mode flag, the per-org loader's opt-out, and a
+    # trained model being live; any exception is swallowed so this can never affect a request.
+    if get_settings().reasoning_learned_mode != "off":
+        try:
+            from byte_reasoning.engine import byte_reasoning_difficulty
+            from byte_reasoning.learned import deserialize as _deserialize_reasoning
+            _reasoning_model = _deserialize_reasoning(await _load_reasoning_model(session, selected_org_id))
+            if _reasoning_model is not None:
+                _score, _difficulty_features = byte_reasoning_difficulty(compressed_messages, intent_class)
+                optimizations["reasoning_learned_shadow"] = {
+                    "effort_mult": round(float(_reasoning_model.predict(_difficulty_features)), 6),
+                    "source": getattr(_reasoning_model, "source", ""),
+                    "mode": get_settings().reasoning_learned_mode,
+                }
+        except Exception:
+            pass
     return decision, requested_model, alias, payload, compression, kv_cache, optimizations
 
 def _record_stream_interceptor(optimizations: dict[str, Any], state: InterceptorState | None, tokens_out: int) -> None:
@@ -9482,6 +9757,30 @@ async def _record_chat_metrics(
     quality_guard_state = normalize_quality_gate_state(str(quality_result["state"]))
     quality_guard_score = float(quality_result["score"])
     quality_reasons = [str(item) for item in quality_result.get("reasons", [])]
+    # SHADOW: the learned verifier-confidence model logs the calibrated P(correct) it WOULD assign to
+    # the SAME verification evidence the gate just used, alongside the heuristic band that actually
+    # scored. Log-only — it never touches quality_guard_state/quality_guard_score or any decision.
+    # Gated on the mode flag + the per-org loader opt-out + a model being live; exceptions swallowed.
+    if get_settings().verifier_confidence_learned_mode != "off":
+        try:
+            from byte_verifier.confidence import deserialize as _deserialize_confidence
+            from byte_verifier.confidence import verifier_confidence_features
+            _confidence_model = _deserialize_confidence(await _load_verifier_confidence_model(session, selected_org_id))
+            if _confidence_model is not None:
+                _conf_features = verifier_confidence_features(
+                    verification_results,
+                    intent_class=intent_class,
+                    required_terms_preserved=required_terms_preserved,
+                    output_contract=str((request.metadata or {}).get("output_contract") or ""),
+                    content=output_content,
+                )
+                optimizations["verifier_confidence_shadow"] = {
+                    "p_correct": round(float(_confidence_model.predict(_conf_features)), 6),
+                    "source": getattr(_confidence_model, "source", ""),
+                    "mode": get_settings().verifier_confidence_learned_mode,
+                }
+        except Exception:
+            pass
     if str(optimizations.get("verification_status") or "") == "error" and quality_guard_state == normalize_quality_gate_state("quality_held"):
         # A crashed verifier must not pass silently: with no verification signal the
         # deterministic gate falls through to ``quality_held``, masking the failure. Hold
