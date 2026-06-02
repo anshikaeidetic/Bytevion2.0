@@ -21,9 +21,14 @@ from byte_api.config import get_settings
 from byte_api.db import SessionLocal, init_db
 from byte_api.models import (
     ByteAdaptiveTempModel,
+    ByteCompressorModel,
+    ByteReasoningModel,
+    ByteRerankerModel,
     ByteReuseCalibratorState,
+    ByteReuseValidityModel,
     ByteSelfConsistencyModel,
     ByteTriadValueModel,
+    ByteVerifierConfidenceModel,
     Organization,
 )
 from byte_api.native_adapters import BYTE_COMPATIBLE, BYTE_MESSAGES
@@ -63,9 +68,17 @@ async def _retire_global_learned(session) -> None:
     tests through the shared sqlite DB (the loaders fall back to the global org in active mode)."""
     gid = (await session.execute(select(Organization.id).where(Organization.slug == "byte-global-defaults"))).scalar_one_or_none()
     if gid is not None:
-        for cls in (ByteTriadValueModel, ByteAdaptiveTempModel, ByteSelfConsistencyModel):
+        # Retire the FULL global set train_global_models writes (not just the 3 new ones) so a leaked
+        # compressor/reranker/reasoning global can't break a later test's cold-start assertion.
+        for cls in (
+            ByteTriadValueModel, ByteAdaptiveTempModel, ByteSelfConsistencyModel,
+            ByteCompressorModel, ByteRerankerModel, ByteReasoningModel,
+            ByteVerifierConfidenceModel, ByteReuseValidityModel,
+        ):
             for m in (await session.execute(select(cls).where(cls.org_id == gid))).scalars().all():
                 m.status = "retired"
+        for cal in (await session.execute(select(ByteReuseCalibratorState).where(ByteReuseCalibratorState.org_id == gid))).scalars().all():
+            await session.delete(cal)
         await session.commit()
     svc._GLOBAL_MODELS_ORG_CACHE.clear()
     _clear_caches()
