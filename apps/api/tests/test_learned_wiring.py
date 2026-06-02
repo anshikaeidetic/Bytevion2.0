@@ -233,5 +233,110 @@ def test_detector_shadow_consumer_stashes_without_changing_decision() -> None:
     asyncio.run(run())
 
 
+async def _drive_inmem_reuse(session, org):
+    """Record an in-memory semantic entry, then look up a stopword-only paraphrase of it (no critical
+    flip, high overlap -> clears the heuristic veto and reaches the learned gate). Returns
+    (result, optimizations, answer)."""
+    from byte_semantic_cache import record_semantic_response
+
+    cached_prompt = "explain how the deploy pipeline rolls back the release"
+    new_prompt = "explain how a deploy pipeline rolls back a release"
+    answer = "It promotes the previous known-good build and drains the failed one."
+    record_semantic_response(
+        org_id=int(org.id), alias="byte-alias", prompt=cached_prompt,
+        content=answer, prompt_tokens=12, completion_tokens=14,
+    )
+    alias = ByteAlias(alias="byte-alias", input_price_per_million=1.0, output_price_per_million=2.0, enabled=True)
+    request = ChatRequest(model="byte-default", messages=[{"role": "user", "content": new_prompt}], temperature=0.0)
+    optimizations: dict = {
+        "intent_class": "explanation", "semantic_reuse": True, "cache_mode": "hybrid",
+        "verified_reuse": True, "response_cache": True,
+    }
+    result = await svc._lookup_response_reuse(
+        session, org_id=int(org.id), alias=alias, model_ref="byte-model",
+        adapter_profile="byte_compatible", request=request,
+        messages=[{"role": "user", "content": new_prompt}],
+        optimizations=optimizations, surface="byte_chat",
+    )
+    return result, optimizations, answer
+
+
+def test_detector_active_declines_low_validity_inmem_reuse() -> None:
+    """active mode + a live model that scores the (heuristic-cleared) candidate BELOW the reuse
+    threshold DECLINES the in-memory semantic reuse: the hit downgrades to a miss instead of serving
+    the cached answer. A decline only ever removes a reuse, so it is never-worse on accuracy."""
+    from byte_answer_change.learned import FEATURE_ORDER, ReuseValidityModel, serialize
+
+    async def run() -> None:
+        await init_db()
+        _set_mode("active")
+        _clear_caches()
+        try:
+            async with SessionLocal() as session:
+                org = await _fresh_org(session, "reuse-active-decline")
+                await session.commit()
+                await _retire_global_learned(session)
+                # An ACTIVE model that scores every pair ~0 (bias hugely negative) forces a decline on
+                # the otherwise-eligible clean pair, exercising the active veto path deterministically.
+                degenerate = ReuseValidityModel(
+                    org_id=int(org.id), kind="byte_answer_change", version=1,
+                    weights=[0.0] * len(FEATURE_ORDER), bias=-20.0,
+                    feature_means=[0.0] * len(FEATURE_ORDER), feature_scales=[1.0] * len(FEATURE_ORDER),
+                    n_train=10, auc=0.9, source="trained",
+                )
+                session.add(ByteReuseValidityModel(
+                    org_id=int(org.id), kind="byte_answer_change", version=1,
+                    status="active", model_json=serialize(degenerate), n_train=10, auc=0.9, false_reuse=0.0,
+                ))
+                await session.commit()
+                _clear_caches()
+
+                result, optimizations, answer = await _drive_inmem_reuse(session, org)
+
+                assert result.get("status") != "hit", result
+                assert result.get("content") != answer
+                shadow = optimizations.get("reuse_validity_shadow")
+                assert isinstance(shadow, dict)
+                assert shadow["mode"] == "active"
+                assert shadow["decision"] == "declined"
+                assert float(shadow["p_valid"]) < float(shadow["threshold"])
+        finally:
+            _set_mode("shadow")
+            _clear_caches()
+
+    asyncio.run(run())
+
+
+def test_detector_active_cold_start_serves_clean_pair() -> None:
+    """Never-worse: active mode + a cold-start model (no trained row) STILL serves a heuristic-cleared
+    high-similarity pair, because the cold-start reproduces the hard veto's direction and so never
+    declines a clean pair. The reuse decision is identical to shadow/off."""
+
+    async def run() -> None:
+        await init_db()
+        _set_mode("active")
+        _clear_caches()
+        try:
+            async with SessionLocal() as session:
+                org = await _fresh_org(session, "reuse-active-coldstart-serve")
+                await session.commit()
+                await _retire_global_learned(session)  # no trained row -> loader returns cold-start
+
+                result, optimizations, answer = await _drive_inmem_reuse(session, org)
+
+                assert result["status"] == "hit"
+                assert result["content"] == answer
+                shadow = optimizations.get("reuse_validity_shadow")
+                assert isinstance(shadow, dict)
+                assert shadow["mode"] == "active"
+                assert shadow["source"] == "cold_start"
+                assert shadow["decision"] == "served"
+        finally:
+            _set_mode("shadow")
+            _clear_caches()
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     pass

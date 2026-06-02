@@ -291,6 +291,12 @@ Resources:
               Value: active
             - Name: BYTE_ROUTER_BANDIT_MODE
               Value: active
+            # Answer-change reuse-validity detector — active so the learned gate can DECLINE an
+            # unverified in-memory semantic reuse it scores below the false-reuse-bounded threshold
+            # (downgrade to a fresh call). Only ever removes a reuse, cold-start reproduces the hard
+            # veto, promotion is held-out false-reuse <= delta — never-worse. Per-org opt-out applies.
+            - Name: BYTE_ANSWER_CHANGE_LEARNED_MODE
+              Value: active
             - Name: BYTE_ROUTER_NWAY_MODE
               Value: active
             - Name: BYTE_ROUTER_KNN_MODE

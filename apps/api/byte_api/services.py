@@ -7064,24 +7064,41 @@ async def _lookup_response_reuse(
                 except Exception:
                     _semantic_veto = False
             if _lexical_ok and not _semantic_veto:
-                # SHADOW: the learned reuse-validity model logs P(reuse is valid) on the SAME
-                # equivalence signals the heuristic veto just cleared, for the chosen candidate. This is
-                # the one reuse path where the cached prompt text (the in-mem preview) is available, so
-                # the signals can be featurized cleanly. Log-only — it never alters the reuse decision
-                # or the returned hit. Gated on the mode flag + per-org opt-out + a live model.
-                if get_settings().answer_change_learned_mode != "off" and _equiv_signals is not None:
+                # The learned reuse-validity detector scores P(reuse is valid) on the SAME equivalence
+                # signals the heuristic veto just cleared, for the chosen candidate. This is the one
+                # reuse path where both prompts are available so the signals featurize cleanly, AND the
+                # one reuse lane with no on-hit verifier (the DB lane below re-verifies), so an active
+                # gate adds the most safety here. In SHADOW it only logs; in ACTIVE it can additionally
+                # DECLINE the hit when P(valid) is below the promotion-bounded reuse threshold,
+                # downgrading to a miss (a fresh call). A decline only ever removes a reuse — it never
+                # serves a different answer — so it is never-worse on accuracy; the cold-start model
+                # reproduces the hard veto's direction, so an untrained org never declines a
+                # heuristic-cleared pair. Gated on the mode flag and the per-org opt-out (both resolved
+                # inside _load_reuse_validity_model) and a live model.
+                _ac_mode = get_settings().answer_change_learned_mode
+                _reuse_declined = False
+                if _ac_mode != "off" and _equiv_signals is not None:
                     try:
+                        from byte_answer_change.learned import DEFAULT_REUSE_THRESHOLD
                         from byte_answer_change.learned import deserialize as _deserialize_reuse
                         _reuse_model = _deserialize_reuse(await _load_reuse_validity_model(session, org_id))
                         if _reuse_model is not None:
+                            _p_valid = round(float(_reuse_model.predict(_equiv_signals)), 6)
+                            _reuse_declined = _ac_mode == "active" and _p_valid < DEFAULT_REUSE_THRESHOLD
                             optimizations["reuse_validity_shadow"] = {
-                                "p_valid": round(float(_reuse_model.predict(_equiv_signals)), 6),
+                                "p_valid": _p_valid,
                                 "kind": "semantic_inmem",
                                 "source": getattr(_reuse_model, "source", ""),
-                                "mode": get_settings().answer_change_learned_mode,
+                                "mode": _ac_mode,
+                                "threshold": DEFAULT_REUSE_THRESHOLD,
+                                "decision": "declined" if _reuse_declined else "served",
                             }
                     except Exception:
-                        pass
+                        _reuse_declined = False
+                if _reuse_declined:
+                    # The detector judged this unverified in-memory reuse below the false-reuse-bounded
+                    # threshold: regenerate fresh instead of serving it (safe — only removes a reuse).
+                    return {**base, "reason": "in-memory semantic reuse declined by learned validity gate", "semantic_risk_state": "collision_rejected"}
                 return {
                     **base,
                     "status": "hit",
