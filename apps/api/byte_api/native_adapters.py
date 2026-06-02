@@ -454,6 +454,8 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "prompt_cache_retention",
         "prompt_cache_enabled",
         "prompt_cache_boundary",
+        "prompt_cache_breakpoints",
+        "prompt_cache_ttl",
         "reasoning_effort",
         "verbosity",
         "thinking_budget",
@@ -529,9 +531,19 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
     }
     if system_parts:
         if generation.get("prompt_cache_enabled"):
+            # Multi-breakpoint placement (plan B / C6): the provider-cache planner hands a segment set
+            # (tools / system / stable_history) and a TTL class. Anthropic honours up to 4 cache_control
+            # breakpoints; we place one on the last system block (the always-present boundary, back-
+            # compatible) and, when the plan emitted a non-default TTL, request the matching window. The
+            # tools-block breakpoint is applied to the tools array below. A missing plan keeps today's
+            # single system breakpoint exactly.
             boundary = min(int(generation.get("prompt_cache_boundary") or len(system_parts) - 1), len(system_parts) - 1)
-            blocks = [{"type": "text", "text": p, **({"cache_control": {"type": "ephemeral"}} if i == boundary else {})} for i, p in enumerate(system_parts) if p]
-            body["system"] = blocks or [{"type": "text", "text": system_parts[0], "cache_control": {"type": "ephemeral"}}]
+            ttl_class = str(generation.get("prompt_cache_ttl") or "")
+            cache_control = {"type": "ephemeral"}
+            if ttl_class == "1h":
+                cache_control = {"type": "ephemeral", "ttl": "1h"}
+            blocks = [{"type": "text", "text": p, **({"cache_control": cache_control} if i == boundary else {})} for i, p in enumerate(system_parts) if p]
+            body["system"] = blocks or [{"type": "text", "text": system_parts[0], "cache_control": cache_control}]
         else:
             body["system"] = "\n\n".join(part for part in system_parts if part)
     if generation.get("temperature") is not None:
@@ -564,6 +576,18 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
                 "input_schema": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
             })
     if converted_tools:
+        # Tools-block cache breakpoint (plan B / C6): when the planner placed a "tools" segment
+        # breakpoint, mark the LAST tool definition with cache_control so the (byte-stable, front-of-
+        # prompt) tool block is cached too. Anthropic caches the whole prefix up to a breakpoint, so a
+        # single cache_control on the final tool covers the entire tools array. No tools breakpoint ->
+        # today's behaviour (no cache_control on tools).
+        breakpoints = generation.get("prompt_cache_breakpoints")
+        if generation.get("prompt_cache_enabled") and isinstance(breakpoints, list) and any(
+            isinstance(bp, dict) and str(bp.get("segment") or bp.get("segment_kind") or "") == "tools" for bp in breakpoints
+        ):
+            ttl_class = str(generation.get("prompt_cache_ttl") or "")
+            tools_cc = {"type": "ephemeral", "ttl": "1h"} if ttl_class == "1h" else {"type": "ephemeral"}
+            converted_tools[-1] = {**converted_tools[-1], "cache_control": tools_cc}
         body["tools"] = converted_tools
         choice = _anthropic_tool_choice(generation.get("tool_choice"))
         if choice is not None:
@@ -627,7 +651,7 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
     }
     body.update(generation)
-    for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
+    for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
         body.pop(unsupported, None)
     # OpenAI rejects `metadata` unless `store=true` is set on the same request.
     # We don't auto-opt callers into OpenAI's data retention -- if they didn't
@@ -845,11 +869,29 @@ def _compatible_usage(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _provider_cache_write_tokens(usage: dict[str, Any] | None) -> int:
+    """The provider cache-WRITE token count (Anthropic ``cache_creation_input_tokens``), defensively
+    across field-name shapes. This is the 1.25x-priced creation cost the savings math must subtract so a
+    write that is never read shows as a net loss, not a phantom saving (plan B / L3). 0 when absent."""
+    usage = usage or {}
+    for key in ("cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens"):
+        value = usage.get(key)
+        if value is not None:
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+    return 0
+
+
 def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     input_tokens = usage.get("input_tokens")
     output_tokens = usage.get("output_tokens")
     cached_tokens = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
+    # Provider cache-WRITE tokens (Anthropic cache_creation_input_tokens, 1.25x priced). Surfaced so
+    # the savings math can subtract the write premium instead of only crediting reads (plan B / L3).
+    cache_creation_tokens = _provider_cache_write_tokens(usage)
     # Extended/adaptive-thinking tokens, when the provider surfaces them. Defensive across field
     # shapes; absent => None (harmless). Lets Byte MEASURE reasoning spend instead of proxying it.
     output_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
@@ -863,6 +905,7 @@ def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
             "tokens_in": input_tokens,
             "tokens_out": output_tokens,
             "cached_tokens": cached_tokens,
+            "cache_creation_input_tokens": cache_creation_tokens or None,
             "reasoning_tokens": reasoning_tokens,
         },
     )

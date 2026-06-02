@@ -771,6 +771,10 @@ class ByteCacheEntry(Base):
     answer_cipher: Mapped[str] = mapped_column(Text)
     prompt_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     semantic_terms_json: Mapped[str] = mapped_column(Text, default="[]")
+    # Quantized dense embedding of the cached prompt (JSON list[float]), nullable. Lets the in-memory
+    # ByteVectorIndex rewarm across restarts and lets the DB rerank reuse a precomputed vector. NULL ==
+    # no warm boost / re-embed on next write (today's behaviour), so a model-less box is unaffected.
+    vector_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
     quality_guard_state: Mapped[str] = mapped_column(String(40), default="quality_held")
@@ -1368,6 +1372,15 @@ class ByteKVCacheEvent(Base):
     transfer_ms: Mapped[int] = mapped_column(Integer, default=0)
     kv_footprint_mb: Mapped[float] = mapped_column(Float, default=0.0)
     placement_json: Mapped[str] = mapped_column(Text, default="[]")
+    # Cross-call provider-cache ledger (plan B): the observed provider read/creation tokens + the
+    # warm-prefix snapshot per (org, route, prefix-hash) that the amortization-gated provider planner
+    # reads back. Default to the inert legacy values, so a row written with the planner gated OFF is
+    # indistinguishable from today's "not_reported" / 0 emission.
+    provider_cache_state: Mapped[str] = mapped_column(String(40), default="not_reported")
+    provider_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    provider_write_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    provider_ttl_class: Mapped[str] = mapped_column(String(8), default="")
+    provider_ledger_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

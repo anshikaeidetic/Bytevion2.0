@@ -26,7 +26,13 @@ from byte_compressor import (
     ByteCompressionConfig,
     compress_message_list,
 )
-from byte_kv_cache import ByteKVCacheConfig, build_cache_plan
+from byte_kv_cache import (
+    ByteKVCacheConfig,
+    build_cache_plan,
+    empty_ledger_snapshot,
+    plan_provider_cache,
+    update_ledger_snapshot,
+)
 from byte_output_compiler.engine import (
     compile_output_contract,
     derive_stop_sequences,
@@ -37,7 +43,9 @@ from byte_output_compiler.engine import (
 from byte_prefix_engine.engine import (
     apply_prefix_to_payload,
     compute_prefix_immutability,
+    observed_prefix_hit_ratio,
     prefix_immutability_metrics,
+    resolve_prefix_boundary,
 )
 from byte_provider_arbitrage.engine import (
     arbitrage_metrics,
@@ -1481,6 +1489,21 @@ def _provider_cached_tokens(usage: dict[str, Any] | None) -> int:
         return direct
     details = usage.get("prompt_tokens_details")
     return usage_count(details, "cached_tokens") if isinstance(details, dict) else 0
+
+
+# The 0.25x cache-WRITE surcharge over the base input price (Anthropic prices a cache_creation token at
+# 1.25x the base input token). A breakpoint write that is never read is a net loss of this premium, so
+# the honest savings math subtracts it from the read savings (plan B / L3, C5).
+_PROVIDER_CACHE_WRITE_PREMIUM_RATIO = 0.25
+
+
+def _provider_cache_creation_tokens(usage: dict[str, Any] | None) -> int:
+    """Provider cache-WRITE tokens (Anthropic cache_creation_input_tokens, surfaced by
+    native_adapters._messages_usage). The 1.25x-priced creation cost the savings math subtracts so a
+    write with no read shows as a net loss rather than a phantom saving. 0 when absent (today)."""
+    if not usage:
+        return 0
+    return usage_count(usage, "cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens")
 
 def _context_pressure_score(tokens: int, hit_rate: float, cached_tokens: int) -> float:
     size_component = min(1.0, math.log(max(tokens, 1), 2) / 15.0)
@@ -4069,6 +4092,11 @@ async def execute_kv_cache_plan(
     policy_slug: str = "default",
     cache_mode: str | None = None,
     org_id: int | None = None,
+    capability: dict[str, Any] | None = None,
+    model_ref: str = "",
+    prices: dict[str, Any] | None = None,
+    provider_cache_signals: bool = True,
+    route_key: str = "",
 ) -> dict[str, Any]:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else int(org_id)
@@ -4210,6 +4238,50 @@ async def execute_kv_cache_plan(
                 if existing_chunk is not None:
                     rows_by_key[key] = existing_chunk
             placement["reuse_count"] = 0
+    # Cross-call provider-cache planning (plan B / C1-C4). Build the warm-prefix ledger snapshot from
+    # the most recent event for this (org, alias, policy), then ask the amortization-gated provider
+    # planner WHERE to place breakpoints + WHICH TTL class + WHETHER emitting is even worth the 1.25x
+    # write. The decision replaces the hardcoded inert provider fields. Entirely gated on the
+    # provider_cache_signals opt-out: OFF -> we keep today's "not_reported" / cached=0 emission exactly.
+    provider_plan_dump: dict[str, Any] = {}
+    provider_cache_state = "not_reported"
+    forwarded_ledger = empty_ledger_snapshot()
+    plan_route_key = route_key or f"{selected_org_id}:{alias}:{surface}"
+    if provider_cache_signals and (capability or model_ref):
+        prior_event = (await session.execute(
+            select(ByteKVCacheEvent)
+            .where(ByteKVCacheEvent.org_id == selected_org_id)
+            .where(ByteKVCacheEvent.alias == alias)
+            .where(ByteKVCacheEvent.policy_slug == plan.policy_slug)
+            .order_by(ByteKVCacheEvent.id.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+        ledger_snapshot = _decode_ledger_snapshot(getattr(prior_event, "provider_ledger_json", "") if prior_event else "")
+        try:
+            provider_plan = plan_provider_cache(
+                capability=capability or {},
+                messages=messages,
+                route_key=plan_route_key,
+                ledger_snapshot=ledger_snapshot,
+                model_ref=model_ref,
+                prices=prices,
+                extra={"org": str(selected_org_id)},
+            )
+            provider_plan_dump = provider_plan.model_dump()
+            # State reflects the PLAN's decision (not a hardcoded constant): an emitted breakpoint is a
+            # planned cache signal; a warm prior ledger that didn't clear the gate is observed-only.
+            if provider_plan.emit:
+                provider_cache_state = "planned_breakpoint"
+            elif ledger_snapshot.get("is_warm"):
+                provider_cache_state = "warm_observed"
+            else:
+                provider_cache_state = provider_plan.reason or "not_reported"
+            # Carry the prior ledger forward unchanged here; the OBSERVED read/creation tokens are
+            # folded in post-call by _record_provider_cache_observation once usage is known.
+            forwarded_ledger = ledger_snapshot
+        except Exception:
+            provider_plan_dump = {}
+            provider_cache_state = "not_reported"
     event = ByteKVCacheEvent(
         org_id=selected_org_id,
         policy_slug=plan.policy_slug,
@@ -4231,6 +4303,9 @@ async def execute_kv_cache_plan(
         transfer_ms=plan.transfer_ms,
         kv_footprint_mb=plan.kv_footprint_mb,
         placement_json=json.dumps(plan.placement, sort_keys=True),
+        provider_cache_state=provider_cache_state,
+        provider_ttl_class=str(provider_plan_dump.get("ttl_class") or ""),
+        provider_ledger_json=json.dumps(forwarded_ledger, sort_keys=True),
     )
     session.add(event)
     await session.commit()
@@ -4238,10 +4313,64 @@ async def execute_kv_cache_plan(
     payload["alias"] = alias
     payload["cache_mode"] = plan.cache_mode
     payload["context_reuse_state"] = "warm" if payload["hit_tokens"] else "cold"
-    payload["provider_cache_state"] = "not_reported"
-    payload["cached_input_tokens"] = 0
+    # Provider-cache fields now reflect the planner instead of the hardcoded inert values (plan B / C3).
+    payload["provider_cache_state"] = provider_cache_state
+    payload["cached_input_tokens"] = 0  # the OBSERVED read count is set post-call from real usage
+    payload["provider_cache_plan"] = provider_plan_dump
+    payload["provider_cache_event_id"] = int(event.id)
+    payload["provider_cache_route_key"] = plan_route_key
     payload["cache_savings_source"] = "latency_only"
     return payload
+
+def _decode_ledger_snapshot(ledger_json: str | None) -> dict[str, Any]:
+    """Decode a persisted provider-cache ledger snapshot, or a cold snapshot on absent/garbage input.
+    Never raises (a malformed blob degrades to cold == today's never-warm behaviour)."""
+    if not ledger_json:
+        return empty_ledger_snapshot()
+    try:
+        data = json.loads(ledger_json)
+    except (TypeError, json.JSONDecodeError):
+        return empty_ledger_snapshot()
+    if not isinstance(data, dict):
+        return empty_ledger_snapshot()
+    base = empty_ledger_snapshot()
+    base.update({k: data[k] for k in base if k in data})
+    return base
+
+
+async def _record_provider_cache_observation(
+    session: AsyncSession,
+    *,
+    event_id: int,
+    read_tokens: int,
+    write_tokens: int,
+    ttl_class: str = "",
+) -> None:
+    """Post-call write-back of the OBSERVED provider read/creation tokens into the KV event's cross-call
+    ledger (plan B / C2). Folds this request's outcome into the warm-prefix snapshot via the planner's
+    pure update_ledger_snapshot so the NEXT call's plan_provider_cache sees real reuse cadence. Stores
+    the observed tokens in the dedicated columns too. Best-effort: a missing event or error is swallowed
+    so cache telemetry can never fail a finished request. No-op when there is nothing observed."""
+    if event_id <= 0 or (read_tokens <= 0 and write_tokens <= 0):
+        return
+    try:
+        event = await session.get(ByteKVCacheEvent, int(event_id))
+        if event is None:
+            return
+        next_ledger = update_ledger_snapshot(
+            _decode_ledger_snapshot(event.provider_ledger_json),
+            read_tokens=max(0, int(read_tokens)),
+            write_tokens=max(0, int(write_tokens)),
+            ttl_class=str(ttl_class or event.provider_ttl_class or ""),
+        )
+        event.provider_read_tokens = int(event.provider_read_tokens or 0) + max(0, int(read_tokens))
+        event.provider_write_tokens = int(event.provider_write_tokens or 0) + max(0, int(write_tokens))
+        event.provider_ledger_json = json.dumps(next_ledger, sort_keys=True)
+        if int(read_tokens) > 0 and event.provider_cache_state in {"not_reported", "planned_breakpoint", "warm_observed"}:
+            event.provider_cache_state = "read_observed"
+    except Exception:
+        return
+
 
 async def list_kv_cache_events(session: AsyncSession, org_id: int | None = None) -> list[ByteKVCacheEvent]:
     org = await ensure_org(session) if org_id is None else None
@@ -4788,6 +4917,97 @@ async def _load_reuse_calibrator(session: AsyncSession, org_id: int, intent_clas
     if calibrator is not None:
         return calibrator
     return cold_start_calibrator(org_id=int(org_id), intent_class=str(intent_class or "default"), risk_state=str(risk_state or "eligible"), cold_threshold=0.88)
+
+
+async def _persist_reuse_calibrator(session: AsyncSession, org_id: int, intent_class: str, risk_state: str, calibrator: Any) -> None:
+    """Upsert the serialized ReuseCalibrator into ByteReuseCalibratorState for (org, intent, risk) and
+    pop the TTL cache so the next lookup rehydrates the trained boundary. Best-effort: a write conflict
+    or serialize error is swallowed so a cache hit can never turn into a 500. Mirrors _update_cache_threshold."""
+    from byte_answer_change.calibration import serialize as _serialize_calibrator
+    try:
+        payload = _serialize_calibrator(calibrator)
+    except Exception:
+        return
+    intent = str(intent_class or "default")
+    risk = str(risk_state or "eligible")
+    row = (await session.execute(
+        select(ByteReuseCalibratorState).where(
+            ByteReuseCalibratorState.org_id == org_id,
+            ByteReuseCalibratorState.intent_class == intent,
+            ByteReuseCalibratorState.risk_state == risk,
+        )
+    )).scalar_one_or_none()
+    if row is None:
+        row = ByteReuseCalibratorState(org_id=org_id, intent_class=intent, risk_state=risk)
+        session.add(row)
+    row.calibrator_json = payload
+    row.observe_count = int(getattr(calibrator, "observe_count", 0) or 0)
+    row.updated_at = datetime.now(UTC)
+    _REUSE_CALIBRATOR_CACHE.pop((int(org_id), intent, risk), None)
+
+
+# Plan A semantic-reuse tuning. The lexical Jaccard is kept as a conservative PRE-FILTER even on the
+# dense rerank path: a candidate must clear this modest term-overlap floor before its cosine is trusted,
+# so a high-cosine / low-overlap polarity flip ("benefits of X" vs "risks of X") can never auto-serve on
+# the dense path. Below this the candidate is skipped and falls through to the veto-gated lexical path.
+_SEMANTIC_DENSE_LEXICAL_PREFILTER = 0.2
+# The in-memory tier keeps the historical lexical-overlap gate (the 0.6 the shipped code used) as a hard
+# floor UNDER the calibrated boundary, so the in-mem path is never looser than today even cold-start.
+_SEMANTIC_INMEM_LEXICAL_FLOOR = 0.6
+
+
+def _calibrator_delta(risk_state: str, learned_threshold: float) -> float:
+    """False-reuse budget delta for the calibrator's should_reuse, derived from the risk state so a
+    higher-risk intent demands a tighter (more precise) reuse boundary. Defaults to the calibration
+    module's 0.05; strict-match risk drops to a very small delta (near-exact only). Kept conservative so
+    the cold-start boundary still reproduces the incumbent threshold at the default delta (never-worse)."""
+    if risk_state == "strict_match_only":
+        return 0.005
+    if learned_threshold >= 0.92:
+        return 0.02
+    return 0.05
+
+
+def _embed_prompt_vector(text: str) -> list[float] | None:
+    """Dense embedding of ``text`` via the shipped local encoder (byte_rag.embedder), or None when no
+    encoder is available / it errors / returns an empty vector. None makes every caller silently degrade
+    to the lexical path, so a model-less box behaves exactly as before (plan A / R2 never-worse)."""
+    try:
+        from byte_rag import embedder as _embedder
+        vectors = _embedder.embed_texts([text])
+        if vectors:
+            vec = vectors[0]
+            if vec and any(float(v) != 0.0 for v in vec):
+                return [float(v) for v in vec]
+    except Exception:
+        return None
+    return None
+
+
+def _embedder_cosine(a: list[float], b: list[float]) -> float:
+    """Cosine between two dense vectors via the shipped embedder helper, 0.0 on any mismatch/error."""
+    try:
+        from byte_rag import embedder as _embedder
+        return float(_embedder.cosine(a, b))
+    except Exception:
+        return 0.0
+
+
+def _decode_cache_vector(vector_json: str | None) -> list[float] | None:
+    """Decode a ByteCacheEntry.vector_json (JSON list[float]) into a dense vector, or None when absent
+    or malformed. None routes the candidate to the lexical comparison (never-worse)."""
+    if not vector_json:
+        return None
+    try:
+        data = json.loads(vector_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if isinstance(data, list) and data:
+        try:
+            return [float(v) for v in data]
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _examples_from_trace(payload_json: str) -> list[dict[str, Any]]:
@@ -6751,8 +6971,20 @@ async def _lookup_response_reuse(
         .limit(320)
     )
     learned_threshold, learned_delta_cap = await _learned_cache_threshold(session, org_id, intent_class, semantic_risk_state)
+    # vCache-class per-item reuse calibrator (plan A / R1). Cold-start boundary == today's incumbent
+    # 0.88, so a new (org, intent, risk) reuses exactly as before; the calibrator only ever TIGHTENS a
+    # borderline reuse, never loosens it. Drives the floor via should_reuse instead of the flat
+    # >= learned_threshold check. Loaded once per lookup; never raises (falls back to cold-start).
+    _semantic_calibrator = await _load_reuse_calibrator(session, org_id, intent_class, semantic_risk_state)
+    # Embed the query ONCE with the real dense encoder (plan A / R2). When an encoder is present the
+    # <=320 candidates are reranked by embedder.cosine (captures order/IDF/n-gram structure the lexical
+    # Jaccard cannot); when absent (model-less box) the dense path silently degrades to the historical
+    # lexical Jaccard, byte-identically. The lexical score is ALSO computed and kept as a conservative
+    # pre-filter even on the dense path, so a high-cosine/low-overlap polarity flip stays gated.
+    _query_vector = _embed_prompt_vector(prompt_text or request_prompt(request))
     best_row: ByteCacheEntry | None = None
     best_score = 0.0
+    best_vector: list[float] | None = None
     for row in candidate_result.scalars():
         if row.cache_key == cache_key:
             continue
@@ -6765,11 +6997,30 @@ async def _lookup_response_reuse(
             row_terms = json.loads(row.semantic_terms_json or "[]")
         except json.JSONDecodeError:
             row_terms = []
-        score = term_similarity(terms, [str(item) for item in row_terms])
+        lexical = term_similarity(terms, [str(item) for item in row_terms])
         token_delta = abs(int(row.prompt_tokens or 0) - prompt_tokens) / max(prompt_tokens, int(row.prompt_tokens or 0), 1)
-        if score > best_score and score >= learned_threshold and token_delta <= learned_delta_cap:
+        if token_delta > learned_delta_cap:
+            continue
+        # Dense rerank when both the query and the row carry a vector; the lexical Jaccard is the
+        # pre-filter (a candidate must clear a modest lexical floor before its cosine is trusted, so a
+        # dense false-friend can't auto-serve). Falls back to lexical-only when no vector is available.
+        row_vector = _decode_cache_vector(row.vector_json) if _query_vector is not None else None
+        if _query_vector is not None and row_vector is not None:
+            if lexical < _SEMANTIC_DENSE_LEXICAL_PREFILTER:
+                continue
+            score = _embedder_cosine(_query_vector, row_vector)
+        else:
+            score = lexical
+            row_vector = None
+        # Calibrated, false-reuse-bounded decision (replaces the flat >= learned_threshold floor).
+        # delta tightens for higher-risk intents; explore=0.0 keeps the hot path deterministic (the
+        # exploration label-gathering happens on the dedicated learning path, not the serve path).
+        if score > best_score and _semantic_calibrator.should_reuse(
+            score, delta=_calibrator_delta(semantic_risk_state, learned_threshold), explore=0.0,
+        ):
             best_score = score
             best_row = row
+            best_vector = row_vector
     if best_row is None:
         # Last-resort: in-memory semantic cache (cosine on hashed bag-of-words).
         # Opt-in via settings.semantic_cache_enabled; the floor is conservative
@@ -6779,18 +7030,30 @@ async def _lookup_response_reuse(
             from byte_semantic_cache import lookup_semantic_response
             sem_hit = lookup_semantic_response(
                 org_id=int(org_id),
-                alias="__org__",
+                # Real per-alias scope (fix L4): the cache is keyed per (org, alias), not a fixed
+                # "__org__" sentinel that cross-contaminated every alias under an org. Pass the
+                # wall-clock ``now`` so an entry that carries an absolute expires_at ages out in step
+                # with the DB row instead of on the deploy-resetting monotonic clock.
+                alias=alias.alias,
                 prompt=prompt_text or request_prompt(request),
                 threshold=get_settings().semantic_cache_similarity_floor,
+                now=now.timestamp(),
             )
             # Cosine over hashed bag-of-words can score two opposite questions
             # ("benefits of X" vs "risks of X") as near-identical because they
             # share most tokens. Require lexical term overlap on top of the cosine
             # floor, AND apply the answer-change semantic veto: a polarity, entity,
             # or number flip vs the matched prompt forces a miss even at high overlap
-            # (the veto only ever reduces reuse — never-worse on accuracy).
+            # (the veto only ever reduces reuse — never-worse on accuracy). The lexical
+            # floor here is the calibrated boundary (cold-start == today's 0.6 gate via the
+            # incumbent threshold) rather than a flat constant.
             _preview = (sem_hit.matched_prompt_preview or "") if sem_hit is not None else ""
-            _lexical_ok = sem_hit is not None and term_similarity(terms, semantic_terms(_preview)) >= 0.6
+            _inmem_lexical = term_similarity(terms, semantic_terms(_preview)) if sem_hit is not None else 0.0
+            _lexical_ok = sem_hit is not None and _semantic_calibrator.should_reuse(
+                max(float(sem_hit.similarity), _inmem_lexical),
+                delta=_calibrator_delta(semantic_risk_state, learned_threshold),
+                explore=0.0,
+            ) and _inmem_lexical >= _SEMANTIC_INMEM_LEXICAL_FLOOR
             _semantic_veto = False
             _equiv_signals: dict[str, Any] | None = None
             if _lexical_ok:
@@ -6830,14 +7093,46 @@ async def _lookup_response_reuse(
                     "semantic_risk_state": "safe_semantic",
                 }
         return {**base, "semantic_risk_state": "collision_rejected" if semantic_risk_state == "strict_match_only" else "miss"}
+    reused_content = decrypt_text(best_row.answer_cipher)
+    # On a fired hit, verify the reused answer with the SAME verifier production gates with and feed
+    # the (similarity, correct) outcome back into the calibrator (plan A / R1). A verifier failure both
+    # vetoes the reuse (downgrade to miss — serving a failing reuse would be strictly worse) AND
+    # teaches the calibrator that this similarity was not reusable, so the boundary tightens. observe()
+    # only adjusts the threshold; it never loosens an already-served decision. Best-effort: a verifier
+    # crash leaves the reuse intact (today's behaviour) and skips the label.
+    try:
+        _verdict = evaluate_answer_quality(request=request, content=reused_content, intent_class=intent_class)
+        _correct = bool(_verdict.get("passed"))
+        _semantic_calibrator.observe(best_score, _correct, reused=True)
+        await _persist_reuse_calibrator(session, org_id, intent_class, semantic_risk_state, _semantic_calibrator)
+        if not _correct and not bool(_verdict.get("verifier_failed")):
+            return {**base, "reason": "semantic reuse vetoed by verifier", "semantic_risk_state": "collision_rejected"}
+    except Exception:
+        pass
     best_row.reuse_count = int(best_row.reuse_count or 0) + 1
     best_row.last_hit_at = now
+    # Rewarm the in-memory semantic cache with the matched entry's dense vector (cross-restart warm
+    # boost, plan A / R5): the next semantically-similar prompt can short-circuit before the DB. Pass
+    # the wall-clock expires_at so the in-mem TTL tracks the DB row. Best-effort + opt-in.
+    if get_settings().semantic_cache_enabled and best_vector is not None:
+        try:
+            from byte_semantic_cache import record_semantic_response
+            record_semantic_response(
+                org_id=int(org_id), alias=alias.alias, prompt=prompt_text or request_prompt(request),
+                content=reused_content, prompt_tokens=int(best_row.prompt_tokens or 0),
+                completion_tokens=int(best_row.completion_tokens or 0),
+                now=now.timestamp(),
+                expires_at=best_row.expires_at.timestamp() if best_row.expires_at is not None else None,
+                vector=best_vector,
+            )
+        except Exception:
+            pass
     return {
         **base,
         "status": "hit",
         "kind": "semantic",
         "reason": "verified similar response reuse",
-        "content": decrypt_text(best_row.answer_cipher),
+        "content": reused_content,
         "completion_tokens": int(best_row.completion_tokens or 0),
         "similarity": round(best_score, 4),
         "semantic_risk_state": "safe_semantic",
@@ -6917,6 +7212,11 @@ async def _store_response_reuse(
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     completion_tokens = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
     now = datetime.now(UTC)
+    # Dense embedding of the cached prompt (plan A / R5), persisted so the in-memory ANN can rewarm
+    # across restarts and the next DB rerank can skip re-embedding. None on a model-less box -> the
+    # column stays NULL (today's behaviour). Computed once and reused for both the row and the in-mem mirror.
+    _store_vector = _embed_prompt_vector(prompt_text or request_prompt(request))
+    _store_vector_json = json.dumps(_store_vector, separators=(",", ":")) if _store_vector else None
     existing_result = await session.execute(
         select(ByteCacheEntry)
         .where(ByteCacheEntry.org_id == org_id)
@@ -6936,6 +7236,7 @@ async def _store_response_reuse(
             answer_cipher=encrypt_text(content),
             prompt_hash=_response_cache_key("", "", "", messages, request),
             semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
+            vector_json=_store_vector_json,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
             quality_guard_state="quality_held",
@@ -6964,6 +7265,8 @@ async def _store_response_reuse(
         row.answer_cipher = encrypt_text(content)
         row.prompt_hash = _response_cache_key("", "", "", messages, request)
         row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
+        if _store_vector_json is not None:
+            row.vector_json = _store_vector_json
         row.prompt_tokens = int(prompt_tokens or 0)
         row.completion_tokens = int(completion_tokens or 0)
         row.quality_guard_state = "quality_held"
@@ -6977,12 +7280,18 @@ async def _store_response_reuse(
     if get_settings().semantic_cache_enabled and str(optimizations.get("cache_mode") or "hybrid") in {"semantic", "hybrid"}:
         from byte_semantic_cache import record_semantic_response
         record_semantic_response(
+            # Real per-alias scope (fix L4) + the durable wall-clock expires_at so the in-mem TTL
+            # tracks the DB row, + the dense vector (when embedded) so the ANN is warm immediately and
+            # survives a restart (plan A / R5). All extra args degrade to today's behaviour when absent.
             org_id=int(org_id),
-            alias="__org__",
+            alias=alias.alias,
             prompt=prompt_text or request_prompt(request),
             content=content,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
+            now=now.timestamp(),
+            expires_at=(row.expires_at.timestamp() if row is not None and row.expires_at is not None else (now + timedelta(hours=ttl_hours)).timestamp()),
+            vector=_store_vector,
         )
     optimizations["response_reuse"] = {
         **dict(optimizations.get("response_reuse") or {}),
@@ -8117,6 +8426,32 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
     payload["prediction"] = {"type": "content", "content": predicted}
     optimizations["code_delta_metrics"] = {"status": "prepared", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0, "predicted_tokens": approx_tokens(predicted)}
 
+def _apply_provider_cache_plan_hints(payload: dict[str, Any], kv_cache: dict[str, Any], capability: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    """Thread the amortization-gated provider-cache plan onto the outbound payload (plan B / C3, C6).
+
+    Anthropic: surface the multi-breakpoint set + TTL class so ``_messages_payload`` emits cache_control
+    on tools/system instead of a single system breakpoint. OpenAI: pin the plan's ONE stable per-route
+    ``prompt_cache_key`` (kills the governor-vs-prefix key churn — plan B / L7). Only acts when the
+    planner emitted (emit=True); otherwise leaves today's behaviour untouched (never-worse), and the
+    whole helper is gated by the provider_cache_signals opt-out at the call site."""
+    plan = kv_cache.get("provider_cache_plan") if isinstance(kv_cache, dict) else None
+    if not isinstance(plan, dict) or not plan.get("emit"):
+        return
+    hint = str(plan.get("provider_hint") or "")
+    if hint == "anthropic" and capability.get("supports_prompt_cache_control"):
+        payload["prompt_cache_enabled"] = True
+        payload["prompt_cache_breakpoints"] = list(plan.get("breakpoints") or [])
+        payload["prompt_cache_ttl"] = str(plan.get("ttl_class") or "")
+        optimizations["provider_cache_plan_state"] = "anthropic_multi_breakpoint"
+    elif hint == "openai" and capability.get("supports_prompt_cache_key"):
+        # One canonical sticky key from the planner; defer the governor/prefix writers to it so the
+        # provider's auto-prefix routing stops churning (the single authoritative cache key).
+        stable_key = str(plan.get("cache_key") or "")
+        if stable_key:
+            payload["prompt_cache_key"] = stable_key
+            optimizations["provider_cache_plan_state"] = "openai_stable_key"
+
+
 def _apply_prefix_cache_hints(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
     if not bool(optimizations.get("prefix_cache", True)):
         optimizations["prefix_cache_state"] = "disabled"
@@ -8629,14 +8964,34 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             if _candidate is not None and getattr(_candidate, "source", "") == "trained":
                 _compressor_model = _candidate
         compressor_decisions: list[dict[str, Any]] = []
-        compressed_messages, compression = await compress_messages(
-            session, original_messages, surface,
+        # FREEZE-then-compress (plan C / C1): pin the cacheable leading prefix region BEFORE compression
+        # so the bytes the provider keys on stay identical across calls, and compress only the volatile
+        # suffix. protected_prefix_count==0 (no cache surface / prefix engine off / nothing stable) means
+        # the whole list compresses exactly as today (never-worse).
+        protected_prefix_count = _freeze_prefix_region(original_messages, capability_profile)
+        frozen_prefix = original_messages[:protected_prefix_count]
+        volatile_suffix = original_messages[protected_prefix_count:]
+        compressed_suffix, compression = await compress_messages(
+            session, volatile_suffix, surface,
             query_terms=tuple(semantic_terms(request_prompt(request), limit=96)),
             model_ref=model_ref,
             model=_compressor_model,
             decisions=compressor_decisions,
             use_pruner=bool(optimizations.get("compressor_pruner", True)),
         )
+        # Re-prepend the byte-identical frozen prefix; it is NOT counted as compression saving (its
+        # tokens were never a candidate for compression), so the savings math stays honest.
+        compressed_messages = [*frozen_prefix, *compressed_suffix]
+        if protected_prefix_count:
+            frozen_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in frozen_prefix)
+            compression = {
+                **compression,
+                "original_tokens": int(compression.get("original_tokens") or 0) + frozen_tokens,
+                "compressed_tokens": int(compression.get("compressed_tokens") or 0) + frozen_tokens,
+                "prefix_frozen_messages": protected_prefix_count,
+                "prefix_frozen_tokens": frozen_tokens,
+            }
+            optimizations["prefix_freeze_metrics"] = {"status": "frozen", "protected_prefix_count": protected_prefix_count, "frozen_tokens": frozen_tokens}
         if compressor_decisions:
             optimizations["compressor_decision_trace"] = compressor_decisions
     else:
@@ -8669,6 +9024,17 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             surface=surface,
             cache_mode=str(optimizations.get("cache_mode") or "hybrid"),
             org_id=selected_org_id,
+            # Provider-cache planning inputs (plan B): the real capability flags, target model (drives
+            # the Opus-2048 floor), and prices for the amortization gate. Gated on the same
+            # provider_cache_signals opt-out so the whole layer toggles together.
+            capability=capability_profile,
+            model_ref=model_ref,
+            prices={
+                "input_price_per_million": float(alias.input_price_per_million or 0.0),
+                "cached_input_price_ratio": float(get_settings().provider_cached_input_price_ratio),
+            },
+            provider_cache_signals=bool(optimizations.get("provider_cache_signals", True)),
+            route_key=f"{selected_org_id}:{alias.alias}:{surface}",
         )
     else:
         kv_cache = _passthrough_kv_cache(compressed_messages)
@@ -8694,6 +9060,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         )
     )
     compressed_messages = _apply_prefix_immutability(payload, compressed_messages, capability_profile, optimizations)
+    # Apply the amortization-gated provider-cache plan LAST among the cache-key writers so its single
+    # canonical sticky key wins over the governor (apply_prompt_hints) and prefix (apply_prefix_to_payload)
+    # writers — killing the key churn (plan B / L7) — and so the Anthropic multi-breakpoint set + TTL
+    # reaches _messages_payload. Gated on the provider_cache_signals opt-out (never-worse when OFF).
+    if bool(optimizations.get("provider_cache_signals", True)):
+        _apply_provider_cache_plan_hints(payload, kv_cache, capability_profile, optimizations)
     compressed_messages = _apply_token_economics(payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     _apply_output_stop_sequences(payload, optimizations)
     _apply_constrained_decoding(payload, capability_profile, optimizations, intent_class)
@@ -8830,6 +9202,36 @@ def _create_stream_interceptor(optimizations: dict[str, Any]) -> InterceptorStat
     if not get_settings().stream_interceptor_enabled:
         state.min_content_chars = 2**31
     return state
+
+def _freeze_prefix_region(messages: list[dict[str, Any]], capability: dict[str, Any]) -> int:
+    """Count of leading messages to FREEZE (pass through compression byte-identical) so the cacheable
+    prefix region the provider keys on stays stable across calls (plan C / C1 — the dominant loss fix).
+
+    Uses the prefix engine's single authoritative ``resolve_prefix_boundary`` to find the stable region,
+    then returns the length of the leading CONTIGUOUS stable run ([0..k) all stable). A contiguous
+    leading run guarantees a byte-identical *prefix* slice (the provider caches the prefix up to a
+    breakpoint, so only a contiguous head is cacheable). Returns 0 when the prefix engine is disabled,
+    the provider has no prefix-cache surface, or nothing is stable — i.e. compression runs over the
+    whole list exactly as today (never-worse). Never raises."""
+    if not get_settings().prefix_immutability_enabled:
+        return 0
+    if not (capability.get("supports_prompt_cache_control") or capability.get("supports_prompt_cache_key") or capability.get("supports_implicit_prefix_cache")):
+        return 0
+    try:
+        boundary = resolve_prefix_boundary(messages, capability=capability)
+        stable_set = set(int(i) for i in (boundary.get("indices") or []))
+    except Exception:
+        return 0
+    protected = 0
+    for index in range(len(messages)):
+        if index in stable_set:
+            protected += 1
+        else:
+            break
+    # Never freeze the entire list: the final (volatile) turn must remain compressible, and freezing
+    # everything would be a no-op that also disables compression. Cap at len-1.
+    return min(protected, max(0, len(messages) - 1))
+
 
 def _apply_prefix_immutability(payload: dict[str, Any], messages: list[dict[str, Any]], capability: dict[str, Any], optimizations: dict[str, Any]) -> list[dict[str, Any]]:
     if not get_settings().prefix_immutability_enabled:
@@ -10118,11 +10520,17 @@ async def _record_chat_metrics(
         ttft_ms=ttft_ms,
     )
     cached_input_tokens = int(native_outcome.get("cached_input_tokens") or 0)
+    # Provider cache-WRITE tokens (plan B / L3): the 1.25x-priced creation cost. Gated on the same
+    # provider_cache_signals opt-out as reads so the whole provider-cache accounting layer toggles
+    # together. 0 when the opt-out is off or the provider never reported a write (today's behaviour).
+    provider_cache_write_tokens = _provider_cache_creation_tokens(usage)
     if not bool(optimizations.get("provider_cache_signals", True)):
         cached_input_tokens = 0
+        provider_cache_write_tokens = 0
         native_outcome["provider_cache_state"] = "disabled"
     cache_savings_source = "none"
     cache_savings_usd = 0.0
+    provider_cache_write_premium_usd = 0.0
     prediction_accepted_tokens = int(code_delta.get("prediction_accepted_tokens") or usage_count(usage, "prediction_accepted_tokens", "accepted_prediction_tokens") or 0)
     prediction_rejected_tokens = int(code_delta.get("prediction_rejected_tokens") or usage_count(usage, "prediction_rejected_tokens", "rejected_prediction_tokens") or 0)
     prediction_prepared_tokens = int(code_delta.get("prediction_prepared_tokens") or code_delta.get("predicted_tokens") or 0)
@@ -10141,7 +10549,38 @@ async def _record_chat_metrics(
             cache_savings_usd = 0.0
     elif cached_input_tokens:
         input_price = float(billing["input_price_per_million"]); cache_savings_usd = max(0.0, (cached_input_tokens / 1_000_000) * input_price * (1.0 - get_settings().provider_cached_input_price_ratio)); cost = max(0.0, cost - cache_savings_usd); cache_savings_source = "provider_cached_tokens"
+    # Honest net: subtract the 1.25x cache-WRITE premium from the cache savings (plan B / C5). The
+    # write was actually billed, so it is also added back to cost; the NET cache benefit (read savings
+    # minus the write premium) lands in runtime_savings_usd. A write that earned no read this request
+    # therefore correctly shows a NEGATIVE net, never a phantom saving. Skipped when the provider call
+    # was skipped entirely (response-reuse path already books the full avoided cost below).
+    if provider_cache_write_tokens and not provider_call_skipped:
+        input_price = float(billing["input_price_per_million"])
+        provider_cache_write_premium_usd = (provider_cache_write_tokens / 1_000_000) * input_price * _PROVIDER_CACHE_WRITE_PREMIUM_RATIO
+        cost = cost + provider_cache_write_premium_usd
+        cache_savings_usd = cache_savings_usd - provider_cache_write_premium_usd
+        if cache_savings_source == "none":
+            cache_savings_source = "provider_cache_write_only"
     provider_cached_tokens = cached_input_tokens
+    # Replace the fictional estimated_cache_hit_ratio (a static coverage fraction that reported "high"
+    # precisely when missing) with the OBSERVED prefix hit ratio from the real cache_read_input_tokens
+    # over the cacheable prefix region (plan C / C6, A8). Additive: the estimate stays for back-compat.
+    _prefix_metrics = optimizations.get("prefix_immutability_metrics")
+    if isinstance(_prefix_metrics, dict):
+        _prefix_metrics["observed_prefix_hit_ratio"] = observed_prefix_hit_ratio(cached_input_tokens, int(_prefix_metrics.get("stable_tokens") or 0))
+    provider_cache_net_savings_usd = cache_savings_usd if cache_savings_source in {"provider_cached_tokens", "provider_cache_write_only"} else 0.0
+    # Fold this request's OBSERVED provider read/creation tokens into the cross-call ledger (plan B /
+    # C2) so the next request's plan_provider_cache sees real reuse cadence. Gated with the rest of the
+    # provider-cache layer; only runs when the KV planner stamped an event id and the provider reported
+    # something. Best-effort (never fails the request).
+    if bool(optimizations.get("provider_cache_signals", True)) and (cached_input_tokens or provider_cache_write_tokens):
+        _kv_event_id = int(kv_cache.get("provider_cache_event_id") or 0)
+        if _kv_event_id > 0:
+            await _record_provider_cache_observation(
+                session, event_id=_kv_event_id,
+                read_tokens=cached_input_tokens, write_tokens=provider_cache_write_tokens,
+                ttl_class=str((kv_cache.get("provider_cache_plan") or {}).get("ttl_class") or ""),
+            )
     billing_summary = await request_billing_summary(
         session,
         org_id=selected_org_id,
@@ -10153,6 +10592,11 @@ async def _record_chat_metrics(
         actual_cost_usd=cost,
         cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
     )
+    if not provider_call_skipped and (provider_cache_write_tokens or provider_cache_net_savings_usd):
+        # Surface the NET provider-cache benefit (read savings minus the 1.25x write premium) into the
+        # previously-unused runtime_savings_usd slot (plan B / C5). request_billing_summary returns 0.0
+        # here; the unattributed bucket already nets out because cache_savings_usd carried the premium.
+        billing_summary["runtime_savings_usd"] = round(provider_cache_net_savings_usd, 10)
     if provider_call_skipped:
         raw_cost = float(billing_summary["raw_cost_usd"])
         billing_summary["byte_cost_usd"] = 0.0
@@ -10964,6 +11408,11 @@ async def _record_chat_metrics(
         "provider_cache_state": str(native_outcome.get("provider_cache_state") or ""),
         "cached_input_tokens": cached_input_tokens,
         "provider_cached_tokens": provider_cached_tokens,
+        # Provider cache-WRITE tokens (Anthropic cache_creation_input_tokens) + the net cache benefit
+        # after the 1.25x write premium, surfaced for honest cache measurement (plan B / d).
+        "cache_creation_input_tokens": provider_cache_write_tokens,
+        "provider_cache_write_tokens": provider_cache_write_tokens,
+        "provider_cache_net_savings_usd": round(provider_cache_net_savings_usd, 10),
         "prompt_tokens_saved": prompt_tokens_saved,
         "dictionary_tokens_saved": dictionary_tokens_saved,
         "context_tokens_saved": context_tokens_saved,

@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from byte_prefix_engine.engine import model_prefix_cache_floor, resolve_prefix_boundary
 from byte_reasoning.engine import byte_reasoning_difficulty
 
 from .byte_utils import approx_tokens, prompt_hash, semantic_terms
@@ -145,7 +146,11 @@ def compile_prompt_module(
     compiled = [*system_items, *body_items]
     compiled_tokens = sum(approx_tokens(_message_text(item)) for item in compiled)
     profile = model_capability_profile(adapter_profile, model_ref)
-    cache_floor = 1024 if profile.get("supports_implicit_prefix_cache") or profile.get("supports_prompt_cache_key") or profile.get("supports_prompt_cache_control") else 0
+    # Real per-model prompt-cache floor (plan C / A4, B-L5): Opus 2048, else 1024 — the single
+    # authoritative floor from the prefix engine, shared with plan_breakpoints so the two can never
+    # disagree. 0 when the model has no prefix-cache surface (today's behaviour for those models).
+    _has_cache_surface = profile.get("supports_implicit_prefix_cache") or profile.get("supports_prompt_cache_key") or profile.get("supports_prompt_cache_control")
+    cache_floor = model_prefix_cache_floor(model_ref) if _has_cache_surface else 0
     stable_prefix = "\n\n".join(_message_text(item) for item in system_items if _message_text(item).strip())
     stable_source = "system"
     stable_tokens = approx_tokens(stable_prefix)
@@ -164,7 +169,18 @@ def compile_prompt_module(
     deduped_lines = int(body_metrics.get("deduped_lines") or 0)
     if deduped_lines or compiled_tokens < original_tokens:
         status = "deduped_cache_aligned" if cacheable else "deduped"
-    stable_prefix_boundary = len(system_items) - 1 if system_items else -1
+    # Unify the stable-prefix boundary on the prefix engine's single authoritative resolver (plan C /
+    # A3), ending the governor-vs-engine split. The resolver returns the index of the last stable
+    # message; for a system-only stable region this equals len(system_items)-1 (the historical value),
+    # so this is never-worse for the common case while staying correct for tools + stable-history. Never
+    # raises (degrades to the system-block boundary).
+    try:
+        _boundary = resolve_prefix_boundary(compiled, capability=profile)
+        stable_prefix_boundary = int(_boundary.get("boundary", -1))
+        if stable_prefix_boundary < 0:
+            stable_prefix_boundary = len(system_items) - 1 if system_items else -1
+    except Exception:
+        stable_prefix_boundary = len(system_items) - 1 if system_items else -1
     hints = {
         "cache_key": "byte_" + prompt_hash(cache_key_seed, length=24),
         "cacheable": cacheable,

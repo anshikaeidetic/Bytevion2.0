@@ -807,3 +807,100 @@ async def _store_unavailable(store_result_fn: StoreBenchmarkFn, session: AsyncSe
         baseline_alias=requested_alias, byte_alias=str(error.get("byte", {}).get("selected_alias") or ""),
         metrics={"reason": str(error.get("byte", {}).get("error_code") or error.get("direct", {}).get("error_code") or "BYTE_PROVIDER_UNAVAILABLE"), "direct": error.get("direct"), "byte": error.get("byte"), "quality_guard_state": "not_measured", "dominance_status": "neutral", "scenario_results": [result["scenario"]] if isinstance(result.get("scenario"), dict) else result.get("scenario", [])},
     )
+
+
+# ---------------------------------------------------------------------------
+# Repeated-call provider/semantic-cache harness (plan d / measurement-truth).
+#
+# The dominance families are SINGLE ROWS, so a provider prompt cache / semantic
+# cache can never hit there: call 1 always writes, and there is no call 2. This
+# harness issues the SAME stable-prefix request K times against the SAME alias so
+# calls 2..K can hit the warm provider cache (and the semantic cache), then rolls
+# up the OBSERVED cache_read (cached_input_tokens) + cache_creation
+# (cache_creation_input_tokens) tokens per provider and the NET savings after the
+# 1.25x write premium. Without this, no cache win is observable at all.
+# ---------------------------------------------------------------------------
+
+
+def _repeated_prompt_rows(payload: Any) -> list[dict[str, Any]]:
+    """Stable-prefix prompts for the repeated-call probe: a large shared system/context prefix plus a
+    short volatile tail, so the cacheable prefix clears the per-model floor and is byte-identical across
+    calls. Drawn from the corpus rows that carry a sizeable prefix; falls back to a synthetic one."""
+    rows = [row for row in _dominance_benchmark_prompts(payload) if len(str(row.get("prompt") or "")) >= 1200]
+    if rows:
+        return rows[:3]
+    big_prefix = "You are a meticulous financial analyst. Preserve every figure and source id. " * 80
+    return [{"family": "repeated_prefix", "prompt": f"{big_prefix}\n\nQuestion: summarize the key risk in one sentence."}]
+
+
+def _empty_provider_cache_rollup() -> dict[str, Any]:
+    return {"calls": 0, "warm_calls": 0, "read_tokens": 0, "write_tokens": 0, "net_savings_usd": 0.0, "cache_savings_usd": 0.0}
+
+
+def _fold_provider_cache_call(rollup: dict[str, Any], byte_metrics: dict[str, Any], *, is_warm_candidate: bool) -> None:
+    read_tokens = int(byte_metrics.get("cached_input_tokens") or 0)
+    write_tokens = int(byte_metrics.get("cache_creation_input_tokens") or byte_metrics.get("provider_cache_write_tokens") or 0)
+    rollup["calls"] += 1
+    rollup["read_tokens"] += read_tokens
+    rollup["write_tokens"] += write_tokens
+    rollup["net_savings_usd"] += float(byte_metrics.get("provider_cache_net_savings_usd") or 0.0)
+    rollup["cache_savings_usd"] += float(byte_metrics.get("cache_savings_usd") or 0.0)
+    # A warm hit is a call (2..K) that read cached tokens — the cross-call hit the single-row families
+    # can never produce.
+    if is_warm_candidate and read_tokens > 0:
+        rollup["warm_calls"] += 1
+
+
+async def run_provider_cache_probe(
+    session: AsyncSession,
+    org_id: int,
+    payload: Any,
+    *,
+    repeats: int = 3,
+) -> dict[str, Any]:
+    """Issue each stable-prefix prompt ``repeats`` times against the optimized lane so calls 2..K can hit
+    the warm provider/semantic cache, and roll up the OBSERVED read/creation tokens + NET savings (after
+    the 1.25x write premium) PER PROVIDER. Pure measurement: it stores nothing and never alters a gate,
+    so it is safe to call independently of the dominance matrix. ``status`` is ``needs_setup`` when no
+    priced model is connected (mirrors the dominance benchmark)."""
+    repeats = max(2, int(repeats))
+    cache_mode = "hybrid"
+    try:
+        pair, requested_alias = await _requested_alias(session, org_id, payload)
+    except LookupError:
+        return {"status": "needs_setup", "reason": "Connect and enable at least one priced model.", "repeats": repeats, "providers": {}}
+    overrides = _optimized_overrides(True, "balanced", cache_mode)
+    by_provider: dict[str, dict[str, Any]] = {}
+    overall = _empty_provider_cache_rollup()
+    per_prompt: list[dict[str, Any]] = []
+    for prompt_row in _repeated_prompt_rows(payload):
+        metadata = _metadata(prompt_row, "balanced", True)
+        prompt_summary = {"family": str(prompt_row.get("family") or ""), "calls": []}
+        for call_index in range(repeats):
+            byte_request = ChatRequest(model=requested_alias.alias, messages=[{"role": "user", "content": prompt_row["prompt"]}], metadata=metadata, optimization_overrides=overrides)
+            _content, byte_metrics = await execute_chat(session, byte_request, "byte_cache_probe", org_id=org_id)
+            if byte_metrics.get("status") == "error":
+                return {"status": "unavailable", "reason": str(byte_metrics.get("error_code") or "BYTE_PROVIDER_UNAVAILABLE"), "repeats": repeats, "providers": by_provider}
+            provider = str(byte_metrics.get("byte_provider") or (byte_metrics.get("provider") or {}).get("byte_provider") or byte_metrics.get("selected_alias") or "unknown")
+            rollup = by_provider.setdefault(provider, _empty_provider_cache_rollup())
+            is_warm_candidate = call_index >= 1
+            _fold_provider_cache_call(rollup, byte_metrics, is_warm_candidate=is_warm_candidate)
+            _fold_provider_cache_call(overall, byte_metrics, is_warm_candidate=is_warm_candidate)
+            prompt_summary["calls"].append({
+                "call": call_index + 1,
+                "cached_input_tokens": int(byte_metrics.get("cached_input_tokens") or 0),
+                "cache_creation_input_tokens": int(byte_metrics.get("cache_creation_input_tokens") or 0),
+                "provider_cache_state": str(byte_metrics.get("provider_cache_state") or ""),
+                "provider_cache_net_savings_usd": float(byte_metrics.get("provider_cache_net_savings_usd") or 0.0),
+            })
+        per_prompt.append(prompt_summary)
+    # Never-worse summary: write-waste rate (writes that earned no read) ~ 0, and NET savings >= the raw
+    # write premium loss only when reads materialized; surfaced so the gate can assert NET >= 0.
+    warm_hit_rate = round(overall["warm_calls"] / max(1, overall["calls"] - len(per_prompt)), 4) if overall["calls"] > len(per_prompt) else 0.0
+    return {
+        "status": "measured",
+        "repeats": repeats,
+        "providers": by_provider,
+        "overall": {**overall, "warm_hit_rate": warm_hit_rate, "net_savings_nonnegative": overall["net_savings_usd"] >= -1e-9},
+        "per_prompt": per_prompt,
+    }
