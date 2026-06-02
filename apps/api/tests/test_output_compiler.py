@@ -147,7 +147,11 @@ def test_compile_structured_output_with_response_format() -> None:
         has_response_format=True,
         context_kind="chat",
     )
-    assert contract.intent_class == "structured_output"
+    # B6/L6 fix: a response_format no longer overwrites the real intent. The intent
+    # is preserved and the response_format presence is tracked separately, while the
+    # structured-output guidance text is still injected.
+    assert contract.intent_class == "explanation"
+    assert contract.has_response_format is True
     assert "data only" in contract.contract_text.lower()
 
 

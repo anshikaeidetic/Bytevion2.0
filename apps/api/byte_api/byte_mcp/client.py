@@ -54,6 +54,26 @@ def _args_hash(name: str, arguments: Any) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+# MCP tool annotation hints we propagate for the cache layer. Only these keys are
+# carried through; anything else a server attaches is ignored so the emitted tool
+# stays a stable, minimal shape.
+_ANNOTATION_HINTS = ("readOnlyHint", "idempotentHint", "destructiveHint", "openWorldHint")
+
+
+def _normalize_annotations(raw: Any) -> dict[str, bool]:
+    """Extract the recognized boolean cacheability hints from a tool's MCP
+    `annotations`. Returns a dict containing only the hints that were present
+    and boolean-coercible; an empty dict when none apply (so callers can treat
+    'no annotations' as the cold-start path)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, bool] = {}
+    for hint in _ANNOTATION_HINTS:
+        if hint in raw:
+            out[hint] = bool(raw[hint])
+    return out
+
+
 def _parse_rpc(resp: httpx.Response) -> dict[str, Any]:
     ctype = resp.headers.get("content-type", "")
     text = resp.text
@@ -126,19 +146,25 @@ class McpClient:
             if not name:
                 continue
             schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {"type": "object", "properties": {}}
-            out.append({
-                "type": "function",
-                "function": {
-                    "name": mcp_tool_name(server.name, name),
-                    "description": str(tool.get("description") or ""),
-                    "parameters": schema,
-                },
-            })
+            function: dict[str, Any] = {
+                "name": mcp_tool_name(server.name, name),
+                "description": str(tool.get("description") or ""),
+                "parameters": schema,
+            }
+            # Carry MCP cacheability hints (readOnlyHint / idempotentHint /
+            # destructiveHint / openWorldHint) through to the emitted tool so the
+            # cache layer can decide cacheability per tool instead of guessing.
+            annotations = _normalize_annotations(tool.get("annotations"))
+            if annotations:
+                function["x_byte_annotations"] = annotations
+            out.append({"type": "function", "function": function})
         return out
 
     # --- tool execution --------------------------------------------------------------
-    async def call_tool(self, server: McpServer, tool: str, arguments: Any, *, use_cache: bool = True) -> str:
-        key = f"{server.url}::{_args_hash(tool, arguments)}"
+    async def call_tool(self, server: McpServer, tool: str, arguments: Any, *, use_cache: bool = True, org_id: Any = 0) -> str:
+        # Org-scope the per-process result cache so one tenant can never read
+        # another tenant's cached tool output. org_id defaults to 0 for back-compat.
+        key = f"{org_id}::{server.url}::{_args_hash(tool, arguments)}"
         now = time.time()
         cached = self._results.get(key)
         if use_cache and cached and cached.expires_at > now:

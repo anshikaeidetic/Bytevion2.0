@@ -6,6 +6,13 @@ from typing import Any
 
 from byte_api.native_adapters import breaker_is_open
 
+from byte_provider_arbitrage.viability import (
+    ChannelHealth,
+    effective_price,
+    never_worse,
+    viability_score,
+)
+
 _PROVIDER_HINTS: dict[str, str] = {
     "anthropic": "anthropic_direct",
     "bedrock": "aws_bedrock",
@@ -75,9 +82,45 @@ class ByteArbitrageResult:
     provider_channel: str
     status: str
     candidates_evaluated: int
+    # Best-execution (viability) fields. Defaults keep every existing positional/keyword
+    # construction byte-identical: when the viability layer is inactive (health_by_alias is None)
+    # these stay at their price-only defaults (viability 1.0 == "no adjustment", zero effective
+    # prices, no drift) and arbitrage_metrics simply does not surface them.
+    viability_score: float = 1.0
+    effective_price: float = 0.0
+    original_effective_price: float = 0.0
+    quality_drift: float = 0.0
 
 
-def canonical_model_name(model_ref: str) -> str:
+def _apply_equivalence_overrides(
+    canonical: str,
+    equivalence_overrides: dict[str, str] | None,
+) -> str:
+    """Remap a detected canonical name through a curated equivalence table, additively.
+
+    ``equivalence_overrides`` maps a detected canonical -> a curated equivalence-group key. Two
+    different canonicals that map to the SAME group key become true twins (they merge into one
+    arbitrage group); a canonical that maps to a DISTINCT key (e.g. its own name plus a suffix)
+    stays separate from lookalikes. Curation is the only source of merges/splits here: the table is
+    applied on top of pattern detection and never auto-merges anything not explicitly listed, so an
+    empty/missing table leaves behaviour byte-identical. Lookup is case-insensitive on the canonical;
+    a non-dict table is ignored.
+    """
+    if not equivalence_overrides or not isinstance(equivalence_overrides, dict) or not canonical:
+        return canonical
+    override = equivalence_overrides.get(canonical)
+    if override is None:
+        override = equivalence_overrides.get(canonical.lower())
+    if override is None:
+        return canonical
+    mapped = str(override).strip()
+    return mapped.lower() if mapped else canonical
+
+
+def canonical_model_name(
+    model_ref: str,
+    equivalence_overrides: dict[str, str] | None = None,
+) -> str:
     if not model_ref:
         return ""
     cleaned = model_ref.strip()
@@ -90,12 +133,13 @@ def canonical_model_name(model_ref: str) -> str:
 
     for pattern, canonical in _CANONICAL_PATTERNS:
         if pattern.search(cleaned):
-            return canonical
+            return _apply_equivalence_overrides(canonical, equivalence_overrides)
 
     cleaned = re.sub(r"[-_]20\d{6,}", "", cleaned)
     cleaned = re.sub(r"[:@].*$", "", cleaned)
     cleaned = cleaned.strip("-_./")
-    return cleaned.lower() if cleaned else model_ref.lower()
+    base = cleaned.lower() if cleaned else model_ref.lower()
+    return _apply_equivalence_overrides(base, equivalence_overrides)
 
 
 def detect_provider_channel(endpoint_url: str, adapter_profile: str) -> str:
@@ -128,11 +172,12 @@ def detect_provider_channel(endpoint_url: str, adapter_profile: str) -> str:
 
 def build_arbitrage_registry(
     aliases: list[dict[str, Any]],
+    equivalence_overrides: dict[str, str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     registry: dict[str, list[dict[str, Any]]] = {}
     for alias_info in aliases:
         model_ref = str(alias_info.get("model_ref") or "")
-        canonical = canonical_model_name(model_ref)
+        canonical = canonical_model_name(model_ref, equivalence_overrides)
         if not canonical:
             continue
         entry = {
@@ -165,44 +210,109 @@ def find_cheapest_channel(
     input_weight: float = 0.4,
     output_weight: float = 0.6,
     min_savings_pct: float = 0.02,
+    health_by_alias: dict[str, ChannelHealth] | None = None,
+    incumbent_health: ChannelHealth | None = None,
+    viability_weights: dict[str, float] | None = None,
+    floor_requests: int = 20,
+    equivalence_overrides: dict[str, str] | None = None,
 ) -> ByteArbitrageResult:
-    canonical = canonical_model_name(current_model_ref)
+    """Pick the best channel for a canonical model.
+
+    Price-only mode (``health_by_alias is None``): byte-identical to the original heuristic -
+    minimize the input/output-weighted price, gated by the breaker, enabled flag, and
+    ``min_savings_pct``.
+
+    Viability-weighted best-execution mode (``health_by_alias`` provided): rank candidates by
+    viability-adjusted *effective* price (cheap-but-unhealthy loses to slightly-pricier-but-healthy),
+    still require a real raw-dollar saving over ``min_savings_pct`` (the layer never spends MORE), and
+    admit the winner ONLY if ``never_worse(best, incumbent)`` holds - otherwise hold the incumbent and
+    report ``held_not_viable``. An under-observed candidate scores at the conservative parity prior and
+    cannot clear the never-worse gate until it has passed the observation ``floor_requests``.
+
+    ``equivalence_overrides`` (additive) curates true-twin merges / non-equivalent splits at
+    canonicalisation time. ``viability_weights`` / ``floor_requests`` tune the viability scoring.
+    """
+    viability_active = health_by_alias is not None
+    canonical = canonical_model_name(current_model_ref, equivalence_overrides)
     candidates = registry.get(canonical, [])
     current_channel = detect_provider_channel(current_endpoint_url, current_adapter_profile)
 
-    if len(candidates) < 2:
+    # Resolve the incumbent's health once. When viability is active but the caller did not pass an
+    # explicit incumbent_health, fall back to the current alias's entry in health_by_alias (may be
+    # None, in which case the incumbent scores at the parity prior and the never-worse gate, which
+    # requires a real incumbent, will hold).
+    inc_health = incumbent_health
+    if viability_active and inc_health is None and health_by_alias is not None:
+        inc_health = health_by_alias.get(current_alias)
+    incumbent_score = viability_score(
+        inc_health, floor_requests=floor_requests, weights=viability_weights
+    ) if viability_active else 1.0
+
+    def _result(
+        *,
+        selected_alias: str,
+        selected_input_price: float,
+        selected_output_price: float,
+        savings_pct: float,
+        provider_channel: str,
+        status: str,
+        sel_score: float,
+        sel_effective: float,
+        sel_drift: float,
+    ) -> ByteArbitrageResult:
         return ByteArbitrageResult(
             original_alias=current_alias,
-            selected_alias=current_alias,
+            selected_alias=selected_alias,
             canonical_model=canonical,
             original_input_price=current_input_price,
             original_output_price=current_output_price,
-            selected_input_price=current_input_price,
-            selected_output_price=current_output_price,
-            savings_pct=0.0,
-            provider_channel=current_channel,
-            status="single_channel",
+            selected_input_price=selected_input_price,
+            selected_output_price=selected_output_price,
+            savings_pct=savings_pct,
+            provider_channel=provider_channel,
+            status=status,
             candidates_evaluated=len(candidates),
+            viability_score=round(sel_score, 6),
+            effective_price=round(sel_effective, 8),
+            original_effective_price=round(current_effective, 8) if viability_active else 0.0,
+            quality_drift=round(sel_drift, 6),
         )
 
     current_weighted = (current_input_price * input_weight) + (current_output_price * output_weight)
-    if current_weighted <= 0:
-        return ByteArbitrageResult(
-            original_alias=current_alias,
+    current_effective = effective_price(current_weighted, incumbent_score) if viability_active else 0.0
+    incumbent_drift = (
+        float(inc_health.quality_drift or 0.0) if (viability_active and inc_health is not None) else 0.0
+    )
+
+    def _hold(status: str, savings: float = 0.0) -> ByteArbitrageResult:
+        # Keep the incumbent: every selected_* field mirrors the current channel.
+        return _result(
             selected_alias=current_alias,
-            canonical_model=canonical,
-            original_input_price=current_input_price,
-            original_output_price=current_output_price,
             selected_input_price=current_input_price,
             selected_output_price=current_output_price,
-            savings_pct=0.0,
+            savings_pct=savings,
             provider_channel=current_channel,
-            status="zero_price",
-            candidates_evaluated=len(candidates),
+            status=status,
+            sel_score=incumbent_score,
+            sel_effective=current_effective,
+            sel_drift=incumbent_drift,
         )
 
+    if len(candidates) < 2:
+        return _hold("single_channel")
+
+    if current_weighted <= 0:
+        return _hold("zero_price")
+
     best = None
+    best_input = 0.0
+    best_output = 0.0
     best_weighted = current_weighted
+    best_score = incumbent_score
+    best_drift = 0.0
+    # Ranking key: raw weighted price in price-only mode, viability-adjusted effective price when
+    # viability is active. Either way the incumbent's own key is the bar to beat.
+    best_key = current_effective if viability_active else current_weighted
 
     for candidate in candidates:
         if not candidate.get("enabled", True):
@@ -220,57 +330,62 @@ def find_cheapest_channel(
         if c_input <= 0 and c_output <= 0:
             continue
         c_weighted = (c_input * input_weight) + (c_output * output_weight)
-        if c_weighted < best_weighted:
+        if viability_active:
+            c_health = health_by_alias.get(str(candidate["alias"])) if health_by_alias is not None else None
+            c_score = viability_score(c_health, floor_requests=floor_requests, weights=viability_weights)
+            c_key = effective_price(c_weighted, c_score)
+            c_drift = float(c_health.quality_drift or 0.0) if c_health is not None else 0.0
+        else:
+            c_score = 1.0
+            c_key = c_weighted
+            c_drift = 0.0
+        if c_key < best_key:
+            best_key = c_key
             best_weighted = c_weighted
+            best_input = c_input
+            best_output = c_output
+            best_score = c_score
+            best_drift = c_drift
             best = candidate
 
     if best is None:
-        return ByteArbitrageResult(
-            original_alias=current_alias,
-            selected_alias=current_alias,
-            canonical_model=canonical,
-            original_input_price=current_input_price,
-            original_output_price=current_output_price,
-            selected_input_price=current_input_price,
-            selected_output_price=current_output_price,
-            savings_pct=0.0,
-            provider_channel=current_channel,
-            status="current_is_cheapest",
-            candidates_evaluated=len(candidates),
-        )
+        return _hold("current_is_cheapest")
 
+    # Savings is always the real raw-dollar delta (never the effective price), so the dollar
+    # guarantee the user is shown is honest and the layer never moves traffic to a pricier channel.
     savings_pct = max(0.0, (current_weighted - best_weighted) / current_weighted)
     if savings_pct < min_savings_pct:
-        return ByteArbitrageResult(
-            original_alias=current_alias,
-            selected_alias=current_alias,
-            canonical_model=canonical,
-            original_input_price=current_input_price,
-            original_output_price=current_output_price,
-            selected_input_price=current_input_price,
-            selected_output_price=current_output_price,
-            savings_pct=round(savings_pct, 6),
-            provider_channel=current_channel,
-            status="below_threshold",
-            candidates_evaluated=len(candidates),
-        )
+        return _hold("below_threshold", savings=round(savings_pct, 6))
 
-    return ByteArbitrageResult(
-        original_alias=current_alias,
+    if viability_active:
+        # THE never-worse gate: only move once the winner is provably not materially worse than the
+        # incumbent on quality, latency, and errors (and has cleared the observation floor).
+        best_health = health_by_alias.get(str(best["alias"])) if health_by_alias is not None else None
+        if not never_worse(best_health, inc_health, floor_requests=floor_requests):
+            return _hold("held_not_viable", savings=round(savings_pct, 6))
+
+    return _result(
         selected_alias=str(best["alias"]),
-        canonical_model=canonical,
-        original_input_price=current_input_price,
-        original_output_price=current_output_price,
-        selected_input_price=float(best.get("input_price") or 0.0),
-        selected_output_price=float(best.get("output_price") or 0.0),
+        selected_input_price=best_input,
+        selected_output_price=best_output,
         savings_pct=round(savings_pct, 6),
         provider_channel=str(best.get("provider_channel") or "unknown"),
         status="arbitraged",
-        candidates_evaluated=len(candidates),
+        sel_score=best_score,
+        sel_effective=best_key if viability_active else 0.0,
+        sel_drift=best_drift,
     )
 
 
 def arbitrage_metrics(result: ByteArbitrageResult) -> dict[str, Any]:
+    # ``viability_applied`` marks decisions that actually ran the best-execution layer: either an
+    # effective price was computed (viability active) or the never-worse gate held the incumbent.
+    # Price-only decisions carry zeroed viability fields, so the extra keys are inert there.
+    viability_applied = (
+        result.status == "held_not_viable"
+        or result.effective_price > 0.0
+        or result.original_effective_price > 0.0
+    )
     return {
         "status": result.status,
         "canonical_model": result.canonical_model,
@@ -281,4 +396,9 @@ def arbitrage_metrics(result: ByteArbitrageResult) -> dict[str, Any]:
         "candidates_evaluated": result.candidates_evaluated,
         "input_price_delta": round(result.original_input_price - result.selected_input_price, 6),
         "output_price_delta": round(result.original_output_price - result.selected_output_price, 6),
+        "viability_score": result.viability_score,
+        "effective_price": result.effective_price,
+        "original_effective_price": result.original_effective_price,
+        "quality_drift": result.quality_drift,
+        "viability_applied": viability_applied,
     }

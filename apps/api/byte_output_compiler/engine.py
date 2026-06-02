@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
+
+# Byte verifier is the single source of truth for JSON-Schema validation and the
+# value-preserving deterministic repair ladder. The compiler delegates to it so
+# compliance checking and repair share the exact Draft-2020-12 semantics the
+# verifier already runs on the hot path -- we never reimplement either here.
+from byte_verifier.engine import repair_deterministic
+from byte_verifier.jsonschema import validate_schema
 
 _PREAMBLE_PATTERNS: re.Pattern[str] = re.compile(
     r"^(?:Sure[!,.]|Of course[!,.]|Certainly[!,.]|Absolutely[!,.]|Great question[!,.]|"
@@ -28,8 +36,6 @@ _HEDGING_PATTERNS: re.Pattern[str] = re.compile(
 )
 
 _CODE_FENCE_RE: re.Pattern[str] = re.compile(r"```[\s\S]*?```", re.MULTILINE)
-
-_JSON_WHITESPACE_RE: re.Pattern[str] = re.compile(r'(?<=[:,\[{])\s+|\s+(?=[}\]:])')
 
 _INTENT_CONTRACTS: dict[str, str] = {
     "code_edit": (
@@ -87,6 +93,19 @@ class ByteOutputContract:
     strip_preamble: bool = True
     strip_trailing: bool = True
     strip_hedging: bool = True
+    # B6/L6: the caller's response_format presence is tracked SEPARATELY from the
+    # intent so a JSON-shaped request no longer collapses code_edit/analysis into
+    # "structured_output". The real intent_class is preserved above.
+    has_response_format: bool = False
+    # Canonical JSON-Schema-2020-12 IR for this contract (None when the output is
+    # not schema-constrained). Populated by ``compile_output_grammar``.
+    schema: dict[str, Any] | None = None
+    # The provider-family enforcement channel selected for this contract. "prompt"
+    # is today's behavior (instruction-only) and the safe default when no schema or
+    # capability flag is available.
+    enforcement: str = "prompt"
+    # Tri-state compliance verdict: None = not yet verified, True/False = verified.
+    compliant: bool | None = None
 
 
 def compile_output_contract(
@@ -115,8 +134,14 @@ def compile_output_contract(
                 status="preserved_artifact",
             )
 
-    effective_intent = "structured_output" if has_response_format else intent_class
-    contract_text = _INTENT_CONTRACTS.get(effective_intent, "")
+    json_compact = has_response_format or _expects_json(messages)
+
+    # B6/L6 fix: keep the REAL intent_class on the contract. A response_format only
+    # selects the structured-output *guidance text* and savings band; it no longer
+    # rewrites the intent (which downstream telemetry, stop-sequence safety, and the
+    # verifier route off of). ``text_intent`` is a local choice for prompt text only.
+    text_intent = "structured_output" if has_response_format else intent_class
+    contract_text = _INTENT_CONTRACTS.get(text_intent, "")
 
     if not contract_text and intent_class not in {"full_generation"}:
         contract_text = (
@@ -124,29 +149,37 @@ def compile_output_contract(
             "no offers for further help."
         )
 
-    json_compact = has_response_format or _expects_json(messages)
     if json_compact and "structured" not in contract_text.lower():
         contract_text += " Minimize whitespace in JSON output."
 
-    if context_kind == "code" and effective_intent not in {"code_edit", "code_example"}:
+    if context_kind == "code" and intent_class not in {"code_edit", "code_example"}:
         contract_text += " For code output: omit unchanged code, show only modified sections."
 
-    savings = _CONTRACT_SAVINGS_ESTIMATE.get(effective_intent, 0.10)
+    savings = _CONTRACT_SAVINGS_ESTIMATE.get(text_intent, 0.10)
     if preset == "max_savings":
         savings = min(0.55, savings * 1.3)
     elif preset == "lowest_latency":
         savings = min(0.50, savings * 1.2)
 
+    # Never truncate JSON/structured output: a stop sequence could cut a value mid
+    # string. ``derive_stop_sequences`` gates on ``strip_trailing``, so disabling it
+    # here (when JSON is expected) keeps structured output safe even though the real
+    # intent_class is no longer the always-empty "structured_output" bucket.
+    strip_trailing = (
+        intent_class not in {"full_generation", "creative"} and not json_compact
+    )
+
     status = "compiled" if contract_text else "skipped"
     return ByteOutputContract(
-        intent_class=effective_intent,
+        intent_class=intent_class,
         contract_text=contract_text.strip(),
         estimated_savings_pct=round(savings, 4),
         status=status,
         json_compact=json_compact,
-        strip_preamble=effective_intent != "full_generation",
-        strip_trailing=effective_intent not in {"full_generation", "creative"},
+        strip_preamble=intent_class != "full_generation",
+        strip_trailing=strip_trailing,
         strip_hedging=preset in {"max_savings", "lowest_latency", "balanced"},
+        has_response_format=has_response_format,
     )
 
 
@@ -208,6 +241,16 @@ def expand_compiled_output(
     if contract.status in {"disabled_preset", "preserved_artifact", "skipped"} or not content:
         return content, {"status": "skipped", "tokens_saved": 0}
 
+    # B1 (P0 never-worse): when the contract expects JSON, compact ONLY by a real
+    # parse -> re-emit round trip. The old regex path stripped whitespace inside
+    # string literals (e.g. {"note":"a, b"} -> {"note":"a,b"}), corrupting values.
+    # json.dumps(separators=(",",":")) removes only INSIGNIFICANT whitespace, so
+    # every byte inside a string is preserved exactly. On ANY parse failure we
+    # return the ORIGINAL text untouched -- a non-JSON or malformed body is never
+    # transformed (and is never fed to the prose strippers, which would corrupt it).
+    if contract.json_compact:
+        return _safe_compact_json(content, original_len=len(content))
+
     original_len = len(content)
     expanded = content
 
@@ -243,9 +286,232 @@ def output_compiler_metrics(contract: ByteOutputContract, expansion: dict[str, A
         "estimated_savings_pct": contract.estimated_savings_pct,
         "contract_injected": contract.status == "compiled",
         "json_compact": contract.json_compact,
+        "has_response_format": contract.has_response_format,
+        "enforcement": contract.enforcement,
+        "schema_present": contract.schema is not None,
+        "contract_compliant": contract.compliant,
         "expansion_status": str(expansion.get("status") or "pending"),
         "tokens_saved": int(expansion.get("tokens_saved") or 0),
     }
+
+
+# ---------------------------------------------------------------------------
+# B1: safe JSON compaction (parse -> canonical re-emit, never corrupting values).
+# ---------------------------------------------------------------------------
+def _safe_compact_json(content: str, *, original_len: int) -> tuple[str, dict[str, Any]]:
+    """Minify a JSON body by ``json.loads`` then ``json.dumps`` with the tightest
+    separators. Returns ``(text, info)``. On any parse failure (non-JSON / malformed
+    / JSON wrapped in prose), returns the ORIGINAL ``content`` untouched -- this layer
+    is strictly never-worse: a valid value is byte-for-byte preserved inside its
+    string literals, and an unparseable body is returned exactly as received."""
+    try:
+        obj = json.loads(content)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return content, {
+            "status": "json_not_parsed",
+            "tokens_saved": 0,
+            "chars_before": original_len,
+            "chars_after": original_len,
+            "json_compacted": False,
+        }
+    compacted = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    # Re-emitting can never produce a larger document than the original whitespace
+    # form, but clamp savings at 0 defensively so metrics are never negative.
+    chars_saved = max(0, original_len - len(compacted))
+    return compacted, {
+        "status": "json_compacted" if chars_saved > 0 else "no_change",
+        "tokens_saved": chars_saved // 4,
+        "chars_before": original_len,
+        "chars_after": len(compacted),
+        "json_compacted": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Contract grammar (canonical JSON-Schema-2020-12 IR) + enforcement selection.
+# ---------------------------------------------------------------------------
+_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+# Byte default per-intent schemas. Deliberately permissive object envelopes: they
+# constrain the SHAPE (object, no stray top-level scalars) without inventing
+# required fields a caller never asked for -- never-worse, the model keeps full
+# latitude over content. ``additionalProperties`` is left open so a default schema
+# is a floor, not a cage.
+_BYTE_DEFAULT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "classification": {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["label"],
+    },
+}
+_BYTE_DEFAULT_OBJECT_SCHEMA: dict[str, Any] = {"type": "object"}
+
+
+def compile_output_grammar(
+    contract: ByteOutputContract,
+    caller_response_format: dict[str, Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Derive the ONE canonical JSON-Schema-2020-12 IR for ``contract``.
+
+    Resolution order (highest fidelity first):
+      1. A caller ``response_format`` of type ``json_schema`` -> its ``json_schema.schema``.
+      2. A single forced tool's ``function.parameters`` (the schema the model fills).
+      3. A Byte default object schema keyed by the contract's intent.
+
+    The returned schema always carries the 2020-12 ``$schema`` dialect tag and is a
+    plain dict (safe to embed in any provider payload). Pure function -- no mutation
+    of the inputs."""
+    derived = _schema_from_response_format(caller_response_format)
+    if derived is None:
+        derived = _schema_from_tools(tools)
+    if derived is None:
+        derived = _default_schema_for_intent(contract.intent_class)
+    schema = dict(derived)
+    schema.setdefault("$schema", _SCHEMA_DIALECT)
+    return schema
+
+
+def _schema_from_response_format(response_format: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(response_format, dict):
+        return None
+    if response_format.get("type") != "json_schema":
+        return None
+    json_schema = response_format.get("json_schema")
+    if not isinstance(json_schema, dict):
+        return None
+    inner = json_schema.get("schema")
+    if isinstance(inner, dict):
+        return inner
+    return None
+
+
+def _schema_from_tools(tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """If exactly one tool is supplied, use its function ``parameters`` as the schema
+    (this is the object the model emits as the tool call arguments). With zero or
+    multiple tools the choice is ambiguous, so we defer to the intent default."""
+    if not isinstance(tools, list) or len(tools) != 1:
+        return None
+    tool = tools[0]
+    if not isinstance(tool, dict):
+        return None
+    fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    if not isinstance(fn, dict):
+        return None
+    params = fn.get("parameters")
+    if isinstance(params, dict) and params:
+        return params
+    return None
+
+
+def _default_schema_for_intent(intent_class: str) -> dict[str, Any]:
+    return dict(_BYTE_DEFAULT_SCHEMAS.get(intent_class, _BYTE_DEFAULT_OBJECT_SCHEMA))
+
+
+def select_enforcement(capability: dict[str, Any], schema: dict[str, Any] | None) -> str:
+    """Choose the best available structured-output enforcement channel for the target
+    provider family. Returns one of: ``openai_strict``, ``anthropic_tool``,
+    ``gemini_schema``, ``json_object``, ``prompt``.
+
+    Never-worse: with no schema OR no usable capability dict, returns ``prompt`` --
+    exactly today's instruction-only behavior. We only escalate to a hard channel
+    when both a schema and a capability flag attest support."""
+    if not schema or not isinstance(capability, dict):
+        return "prompt"
+    family = str(capability.get("family") or "")
+    if family == "compatible":
+        if capability.get("supports_json_schema_strict"):
+            return "openai_strict"
+        if capability.get("supports_json_object"):
+            return "json_object"
+        return "prompt"
+    if family == "messages":
+        # Anthropic has no response_format; a forced single-tool whose input_schema is
+        # the contract schema is the strict channel.
+        return "anthropic_tool"
+    if family == "generative":
+        # Gemini enforces via generationConfig.responseSchema (+ responseMimeType).
+        if capability.get("supports_structured_output"):
+            return "gemini_schema"
+        return "prompt"
+    return "prompt"
+
+
+# ---------------------------------------------------------------------------
+# B2: compliance verification + repair (delegated to byte_verifier).
+# ---------------------------------------------------------------------------
+def verify_contract_compliance(content: str, contract: ByteOutputContract) -> dict[str, Any]:
+    """Verify ``content`` against the contract's schema using byte_verifier's
+    Draft-2020-12 validator. Returns ``{valid_json, contract_compliant, failures}``.
+
+    When the contract carries no schema there is nothing to enforce, so the result is
+    a vacuous pass (``contract_compliant=True``, ``failures=[]``). When a schema is
+    present we (1) extract a JSON payload (unwrapping a single ```json fence), (2)
+    parse it, and (3) validate. A non-parsing body is ``valid_json=False`` with a
+    typed ``parse`` failure; a parsing-but-non-conforming body carries the verifier's
+    typed schema failures so a downstream repair can act on the WHY."""
+    schema = contract.schema
+    if not isinstance(schema, dict) or not schema:
+        return {"valid_json": True, "contract_compliant": True, "failures": []}
+
+    json_text = _extract_json_text(content)
+    try:
+        data = json.loads(json_text)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {
+            "valid_json": False,
+            "contract_compliant": False,
+            "failures": [{"keyword": "parse", "path": "#", "message": "content is not valid JSON"}],
+        }
+    failures = [failure.as_dict() for failure in validate_schema(data, schema)]
+    return {
+        "valid_json": True,
+        "contract_compliant": not failures,
+        "failures": failures,
+    }
+
+
+def repair(content: str, contract: ByteOutputContract) -> tuple[str, dict[str, Any]]:
+    """Attempt a value-preserving repair of a schema-non-compliant ``content`` by
+    delegating to byte_verifier's ``repair_deterministic`` (unwrap a fence, brace-match
+    the first complete document, drop trailing commas, balance code fences). The
+    repaired text is RETURNED ONLY IF it then parses AND validates against the
+    contract schema; otherwise the ORIGINAL content is returned unchanged.
+
+    This is strictly never-worse: a repair can only be kept when it produces a valid,
+    compliant document, so a valid answer is never degraded and a malformed answer is
+    never replaced by a differently-broken one. Returns ``(text, info)``."""
+    schema = contract.schema
+    pre = verify_contract_compliance(content, contract)
+    if not isinstance(schema, dict) or not schema:
+        return content, {"status": "skipped_no_schema", "repaired": False, "applied": []}
+    if pre.get("contract_compliant"):
+        return content, {"status": "already_compliant", "repaired": False, "applied": []}
+
+    failures = list(pre.get("failures") or [])
+    repaired_text, applied = repair_deterministic(content, failures)
+    if not applied or repaired_text == content:
+        return content, {"status": "no_safe_repair", "repaired": False, "applied": []}
+
+    post = verify_contract_compliance(repaired_text, contract)
+    if post.get("valid_json") and post.get("contract_compliant"):
+        return repaired_text, {"status": "repaired", "repaired": True, "applied": applied}
+    # The mechanical fix did not yield a compliant document -> discard it (never-worse).
+    return content, {"status": "repair_rejected", "repaired": False, "applied": applied}
+
+
+def _extract_json_text(content: str) -> str:
+    """Pull a JSON payload out of ``content``: if it is wrapped in a single ```json
+    (or bare ```) fence, return the fenced body; otherwise the stripped whole. Mirrors
+    byte_verifier's payload extraction so compliance verification reads the same bytes
+    the verifier would."""
+    text = str(content or "")
+    fence = re.search(r"```(?:json)?\s*\n?(.*?)```", text, re.DOTALL)
+    if fence:
+        body = fence.group(1).strip()
+        if body:
+            return body
+    return text.strip()
 
 
 def _strip_preamble(text: str) -> str:
