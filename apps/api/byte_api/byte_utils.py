@@ -61,6 +61,12 @@ OPTIMIZATION_FIELDS = {
     "reasoning_learned": "reasoning_learned_enabled",
     "verifier_confidence_learned": "verifier_confidence_learned_enabled",
     "answer_change_learned": "answer_change_learned_enabled",
+    # Learned triad-value / adaptive-temperature / self-consistency layers — per-org opt-out toggles
+    # (default on); customer-controlled. The env mode is the operator ceiling; a layer is active only
+    # when BOTH the env permits it AND the org keeps the toggle enabled.
+    "triad_learned": "triad_learned_enabled",
+    "adaptive_temperature": "adaptive_temperature_enabled",
+    "self_consistency": "self_consistency_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {

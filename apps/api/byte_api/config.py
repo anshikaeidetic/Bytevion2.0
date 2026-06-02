@@ -89,6 +89,16 @@ class Settings:
         self.verifier_confidence_learned_min_auc = float(os.getenv("BYTE_VERIFIER_CONFIDENCE_LEARNED_MIN_AUC", "0.60"))
         self.answer_change_learned_mode = os.getenv("BYTE_ANSWER_CHANGE_LEARNED_MODE", "shadow").strip().lower() or "shadow"
         self.answer_change_learned_min_auc = float(os.getenv("BYTE_ANSWER_CHANGE_LEARNED_MIN_AUC", "0.60"))
+        # Learned triad-value / adaptive-temperature / self-consistency-fanout models. Default SHADOW
+        # (compute + log the prediction, the heuristic still decides) so a fresh prod rollout is
+        # byte-for-byte identical until a model is promoted to "active" after the held-out +
+        # measurement review. Each min-auc is the held-out promotion floor (== the other phases).
+        self.triad_learned_mode = os.getenv("BYTE_TRIAD_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.triad_learned_min_auc = float(os.getenv("BYTE_TRIAD_LEARNED_MIN_AUC", "0.60"))
+        self.adaptive_temperature_mode = os.getenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "shadow").strip().lower() or "shadow"
+        self.adaptive_temperature_min_auc = float(os.getenv("BYTE_ADAPTIVE_TEMPERATURE_MIN_AUC", "0.60"))
+        self.self_consistency_learned_mode = os.getenv("BYTE_SELF_CONSISTENCY_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.self_consistency_learned_min_auc = float(os.getenv("BYTE_SELF_CONSISTENCY_LEARNED_MIN_AUC", "0.60"))
         # Phase 5 measured latency/capability features. Default OFF: production behaviour is
         # byte-for-byte identical until enabled per-org. When on, the router augments the prompt
         # features with each candidate alias's MEASURED behaviour (avg latency / verifier pass rate
@@ -241,6 +251,12 @@ class Settings:
         self.self_consistency_enabled = os.getenv("BYTE_SELF_CONSISTENCY_ENABLED", "0") == "1"
         self.self_consistency_samples = max(2, min(int(os.getenv("BYTE_SELF_CONSISTENCY_SAMPLES", "3")), 7))
         self.self_consistency_confidence_threshold = max(0.0, min(1.0, float(os.getenv("BYTE_SELF_CONSISTENCY_CONFIDENCE_THRESHOLD", "0.7"))))
+        # Difficulty floor below which the high-stakes tail is too cheap-to-resolve to fan out. Default
+        # 0.0 == NEVER-WORSE: difficulty is not consulted (today's two-gate fire decision stands) until
+        # an operator raises the floor. ``min_samples`` is the early-stop draw floor for the adaptive
+        # mini-batch sampler (a single early sample can never short-circuit the vote).
+        self.self_consistency_difficulty_floor = max(0.0, min(1.0, float(os.getenv("BYTE_SELF_CONSISTENCY_DIFFICULTY_FLOOR", "0.0"))))
+        self.self_consistency_min_samples = max(2, int(os.getenv("BYTE_SELF_CONSISTENCY_MIN_SAMPLES", "2")))
         self.parallel_hedging_enabled = os.getenv("BYTE_PARALLEL_HEDGING_ENABLED", "0") == "1"
         self.semantic_cache_enabled = os.getenv("BYTE_SEMANTIC_CACHE_ENABLED", "1") == "1"
         self.semantic_cache_similarity_floor = max(0.5, min(1.0, float(os.getenv("BYTE_SEMANTIC_CACHE_SIMILARITY_FLOOR", "0.93"))))

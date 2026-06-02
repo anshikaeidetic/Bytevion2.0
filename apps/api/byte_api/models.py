@@ -138,6 +138,11 @@ class ByteOptimizationSettings(Base):
     reasoning_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     verifier_confidence_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     answer_change_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Learned triad-value / adaptive-temperature / self-consistency layers — per-org opt-OUT, default
+    # ON; each rides its parent phase + the env mode (shadow|active) ceiling.
+    triad_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    adaptive_temperature_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    self_consistency_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -1064,6 +1069,94 @@ class ByteReuseValidityModel(Base):
     __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_reuse_validity_models_org_kind_version"),)
 
 
+class ByteTriadValueModel(Base):
+    """Per-org learned triad value model (calibrated savings + P90 output head). Same shadow->active
+    promotion contract as ByteRouterModel; inert until BYTE_TRIAD_LEARNED_MODE promotes a row to
+    active and a model beats the coefficient blocks on held-out saving MAE (cold-start ==
+    estimate_triad_decision's coefficient path, so a new org is never worse)."""
+
+    __tablename__ = "byte_triad_value_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_triad")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_triad_value_models_org_kind_version"),)
+
+
+class ByteAdaptiveTempModel(Base):
+    """Per-org learned adaptive-temperature policy. Same shadow->active promotion contract as
+    ByteRouterModel; inert until BYTE_ADAPTIVE_TEMPERATURE_MODE promotes a row to active and a model
+    beats the band heuristic on the held-out split (cold-start == adaptive_temperature's band policy,
+    so a new org is never worse and the P0 provider clamp is inherited)."""
+
+    __tablename__ = "byte_adaptive_temp_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_adaptive_temp")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_adaptive_temp_models_org_kind_version"),)
+
+
+class ByteSelfConsistencyModel(Base):
+    """Per-org learned self-consistency fan-out gate (P(fan-out changes the final answer)). Same
+    shadow->active promotion contract as ByteRouterModel; inert until BYTE_SELF_CONSISTENCY_LEARNED_MODE
+    promotes a row to active and a model beats the always-fire baseline on held-out AUC (cold-start ==
+    today's fire decision, so a new org is never worse)."""
+
+    __tablename__ = "byte_self_consistency_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_self_consistency")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_self_consistency_models_org_kind_version"),)
+
+
+class ByteReuseCalibratorState(Base):
+    """Per-(org, intent_class, risk_state) serialized vCache-class ReuseCalibrator (the Byte Semantic
+    Cache reuse boundary). Mirrors ByteCacheThreshold's scoping; ``calibrator_json`` holds the
+    serialized ReuseCalibrator. Absent == cold_start_calibrator(0.88), so a new org reuses exactly at
+    today's incumbent threshold (never worse)."""
+
+    __tablename__ = "byte_reuse_calibrator_state"
+    __table_args__ = (UniqueConstraint("org_id", "intent_class", "risk_state", name="uq_byte_reuse_calibrator_state"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    intent_class: Mapped[str] = mapped_column(String(40), default="default")
+    risk_state: Mapped[str] = mapped_column(String(40), default="eligible")
+    calibrator_json: Mapped[str] = mapped_column(Text, default="{}")
+    observe_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ByteRouterPolicy(Base):
     """Per-(intent_class, risk_state, preset) online router policy (Phase 3). Stores the
     Beta-Bernoulli posteriors for the two arms (route-strong vs route-efficiency) and a small
@@ -1341,6 +1434,10 @@ class ByteAnswerMacro(Base):
     section_order_json: Mapped[str] = mapped_column(Text, default="[]")
     determinant_variables_json: Mapped[str] = mapped_column(Text, default="[]")
     last_work_class: Mapped[str] = mapped_column(String(40), default="")
+    # The prompt text that produced this macro's verified answer, for the Work-Graph answer-change
+    # veto (detect_answer_changes compares it to the new prompt to catch a meaning flip the claim
+    # graph alone misses). Nullable; an empty value skips the veto (full back-compat / never-worse).
+    source_prompt_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     reuse_count: Mapped[int] = mapped_column(Integer, default=0)
     last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

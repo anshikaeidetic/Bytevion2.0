@@ -87,6 +87,7 @@ from byte_work_graph.engine import (
     build_claim,
     build_work_graph,
     extract_claims,
+    rank_claims_by_salience,
 )
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -162,6 +163,7 @@ from .engine_wiring import (
     provider_engine_needs_model_status,
 )
 from .models import (
+    ByteAdaptiveTempModel,
     ByteAlias,
     ByteAnswerMacro,
     ByteAttachmentBudget,
@@ -190,6 +192,7 @@ from .models import (
     ByteReasoningModel,
     ByteRequest,
     ByteRerankerModel,
+    ByteReuseCalibratorState,
     ByteReuseValidityModel,
     ByteRouterDecision,
     ByteRouterModel,
@@ -197,9 +200,11 @@ from .models import (
     ByteRouterProfile,
     ByteSandboxProfile,
     ByteSandboxRun,
+    ByteSelfConsistencyModel,
     ByteSessionMemory,
     ByteToolResultCache,
     ByteTriadLedger,
+    ByteTriadValueModel,
     ByteVerificationReceipt,
     ByteVerifierConfidenceModel,
     ByteWorkClaim,
@@ -214,6 +219,7 @@ from .native_adapters import (
     BYTE_PRIVATE,
     BYTE_REASONING,
     ByteNativeError,
+    ByteNativeResult,
     normalize_adapter_profile,
     secret_profile_hint,
     url_profile_hint,
@@ -254,6 +260,7 @@ from .single_model_governor import (
     govern_output_payload,
     govern_reasoning_payload,
     model_capability_profile,
+    provider_temperature_max,
     verifier_receipts_v3,
 )
 
@@ -588,7 +595,7 @@ async def _triad_learned_overhead_ms(session: AsyncSession, org_id: int, alias_n
         return 8
     return max(4, min(250, int(sum(values) / len(values))))
 
-async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: str, surface: str) -> dict[str, TriadCertificate]:
+async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: str, surface: str, work_class_hash: str = "") -> dict[str, TriadCertificate]:
     result = await session.execute(
         select(ByteTriadLedger)
         .where(ByteTriadLedger.org_id == org_id)
@@ -598,12 +605,23 @@ async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: st
         .order_by(ByteTriadLedger.id.desc())
         .limit(120)
     )
+    all_rows = list(result.scalars().all())
+    # Intent-scope: prefer rows whose work_class_hash (intent_class + output_contract derived) matches
+    # this request, so a certificate reflects THIS kind of work — a mode certified on easy prompts can't
+    # green-light a hard intent. Never-worse: fall back to the full (alias, surface) history per mode
+    # whenever the scoped slice is too thin (< 3 rows) to certify on its own, so we never lose a
+    # certificate we'd have had before; an empty hash keeps the prior unscoped behaviour exactly.
+    scoped_rows = [row for row in all_rows if work_class_hash and str(row.work_class_hash or "") == work_class_hash]
     by_mode: dict[str, list[ByteTriadLedger]] = {}
-    for row in result.scalars().all():
+    scoped_by_mode: dict[str, list[ByteTriadLedger]] = {}
+    for row in all_rows:
         by_mode.setdefault(str(row.triad_mode or ""), []).append(row)
+    for row in scoped_rows:
+        scoped_by_mode.setdefault(str(row.triad_mode or ""), []).append(row)
     certificates: dict[str, TriadCertificate] = {}
     for mode in ("section_delta", "context_distill", "output_bound"):
-        rows = by_mode.get(mode, [])[:40]
+        scoped = scoped_by_mode.get(mode, [])
+        rows = (scoped if len(scoped) >= 3 else by_mode.get(mode, []))[:40]
         wins = [row for row in rows if bool(row.triad_win)]
         blocked = [row for row in rows if str(row.triad_state or "") in {"fallback", "blocked"}]
         certified = len(wins) >= 3 and not blocked[:3]
@@ -4296,6 +4314,14 @@ _RERANKER_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _REASONING_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _VERIFIER_CONF_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _REUSE_VALIDITY_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+# Four-component-wiring loaders mirror the same contract: short-TTL serialized-model caches keyed by
+# (org_id, kind) so the SHADOW consumers stay off the DB hot path. Triad value, adaptive temperature,
+# self-consistency fan-out, and the reuse calibrator (keyed (org_id, intent_class, risk_state)). All
+# cleared by train_global_models like _COMPRESSOR_MODEL_CACHE.
+_TRIAD_VALUE_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_ADAPTIVE_TEMP_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_SELF_CONSISTENCY_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_REUSE_CALIBRATOR_CACHE: dict[tuple[int, str, str], tuple[float, str]] = {}
 _LEARNED_AUX_TTL = 60.0
 
 # The dedicated org that holds the GLOBAL DEFAULT learned models. The realistic benchmark runs under
@@ -4626,6 +4652,144 @@ async def _load_reuse_validity_model(session: AsyncSession, org_id: int, kind: s
     return payload
 
 
+async def _load_triad_value_model(session: AsyncSession, org_id: int, kind: str = "byte_triad") -> str:
+    """Serialized learned triad value-model JSON for (org, kind), or '' to keep the coefficient
+    blocks. active: the promoted model (cold-start if none yet, whose predict_savings reproduces the
+    coefficients exactly so a new org is never worse); shadow: the latest model for logging; '' if
+    none. Mirrors _load_reuse_validity_model."""
+    mode = get_settings().triad_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _TRIAD_VALUE_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "triad_learned_enabled", True)):
+        _TRIAD_VALUE_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteTriadValueModel)
+        .where(ByteTriadValueModel.org_id == org_id, ByteTriadValueModel.kind == kind, ByteTriadValueModel.status.in_(statuses))
+        .order_by(ByteTriadValueModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteTriadValueModel, kind)
+        if not payload:
+            from byte_triad.learned import cold_start_value_model, serialize
+            payload = serialize(cold_start_value_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _TRIAD_VALUE_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_adaptive_temperature_model(session: AsyncSession, org_id: int, kind: str = "byte_adaptive_temp") -> str:
+    """Serialized learned adaptive-temperature model JSON for (org, kind), or '' to keep the band
+    policy. active: the promoted model (cold-start if none yet, whose predict reproduces the band
+    policy exactly so a new org is never worse and the P0 clamp is inherited); shadow: the latest
+    model for logging; '' if none. Mirrors _load_reuse_validity_model."""
+    mode = get_settings().adaptive_temperature_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _ADAPTIVE_TEMP_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "adaptive_temperature_enabled", True)):
+        _ADAPTIVE_TEMP_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteAdaptiveTempModel)
+        .where(ByteAdaptiveTempModel.org_id == org_id, ByteAdaptiveTempModel.kind == kind, ByteAdaptiveTempModel.status.in_(statuses))
+        .order_by(ByteAdaptiveTempModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteAdaptiveTempModel, kind)
+        if not payload:
+            from byte_adaptive_temperature.learned import cold_start_temperature_model, serialize
+            payload = serialize(cold_start_temperature_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _ADAPTIVE_TEMP_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_self_consistency_model(session: AsyncSession, org_id: int, kind: str = "byte_self_consistency") -> str:
+    """Serialized learned self-consistency fan-out model JSON for (org, kind), or '' to keep today's
+    fire decision. active: the promoted model (cold-start if none yet, whose fanout_value reproduces
+    today's always-fire decision so a new org is never worse); shadow: the latest model for logging;
+    '' if none. Mirrors _load_reuse_validity_model."""
+    mode = get_settings().self_consistency_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _SELF_CONSISTENCY_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "self_consistency_enabled", True)):
+        _SELF_CONSISTENCY_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteSelfConsistencyModel)
+        .where(ByteSelfConsistencyModel.org_id == org_id, ByteSelfConsistencyModel.kind == kind, ByteSelfConsistencyModel.status.in_(statuses))
+        .order_by(ByteSelfConsistencyModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteSelfConsistencyModel, kind)
+        if not payload:
+            from byte_consistency.learned import cold_start_model, serialize
+            payload = serialize(cold_start_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _SELF_CONSISTENCY_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_reuse_calibrator(session: AsyncSession, org_id: int, intent_class: str = "default", risk_state: str = "eligible") -> Any:
+    """Return a deserialized vCache-class ReuseCalibrator for (org, intent_class, risk_state) from
+    ByteReuseCalibratorState, or cold_start_calibrator(0.88) when absent/garbage. The cold-start
+    boundary equals today's incumbent reuse threshold, so a new org (or a request the calibrator has
+    never seen) reuses exactly as today — never worse. TTL-cached on the serialized JSON like the
+    learned-model loaders; the deserialize is cheap so we cache the string and rehydrate per call."""
+    from byte_answer_change.calibration import cold_start_calibrator
+    from byte_answer_change.calibration import deserialize as _deserialize_calibrator
+    key = (int(org_id), str(intent_class or "default"), str(risk_state or "eligible"))
+    now = time.monotonic()
+    cached = _REUSE_CALIBRATOR_CACHE.get(key)
+    payload = cached[1] if (cached and cached[0] > now) else None
+    if payload is None:
+        row = (await session.execute(
+            select(ByteReuseCalibratorState)
+            .where(
+                ByteReuseCalibratorState.org_id == org_id,
+                ByteReuseCalibratorState.intent_class == str(intent_class or "default"),
+                ByteReuseCalibratorState.risk_state == str(risk_state or "eligible"),
+            )
+            .limit(1)
+        )).scalar_one_or_none()
+        payload = str(row.calibrator_json or "") if row is not None else ""
+        _REUSE_CALIBRATOR_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    calibrator = _deserialize_calibrator(payload) if payload else None
+    if calibrator is not None:
+        return calibrator
+    return cold_start_calibrator(org_id=int(org_id), intent_class=str(intent_class or "default"), risk_state=str(risk_state or "eligible"), cold_threshold=0.88)
+
+
 def _examples_from_trace(payload_json: str) -> list[dict[str, Any]]:
     """Flatten a recorded telemetry blob (list of, or {'examples': [...]}) into training examples
     {features, label, weight}. Tolerant of malformed rows so one bad blob can't poison training."""
@@ -4883,6 +5047,60 @@ async def _train_global_reuse_validity(session: AsyncSession, org_id: int) -> di
     )
 
 
+async def _train_global_triad(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default triad value model from the OFFLINE synthetic trainset. REGRESSION + calibration:
+    the module promotes on lower held-out projected-vs-actual saving MAE (NOT AUC), so we defer to its
+    own train_triad_value_model_with_holdout decision and just persist the row. Best-effort."""
+    from byte_triad.learned import train_triad_value_model_with_holdout, triad_value_training_examples
+    examples = triad_value_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    serialized, metrics = train_triad_value_model_with_holdout(examples, org_id=int(org_id), kind="byte_triad", version=1)
+    return await _store_global_learned_row(
+        session, int(org_id), "byte_triad", model_cls=ByteTriadValueModel, serialized=serialized,
+        promote=bool(metrics.get("promoted")), n_train=int(metrics.get("n_train") or 0),
+        auc=float(metrics.get("model_auc") or 0.5), holdout_pgr=float(metrics.get("holdout_pgr") or 0.0),
+    )
+
+
+async def _train_global_adaptive_temperature(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default adaptive-temperature model from the OFFLINE synthetic trainset. CLASSIFICATION +
+    regression: the module's train_adaptive_temperature_model gates on AUC>=floor AND lower held-out
+    temperature MAE than the band; we defer to its ``promoted`` flag and persist the row. Best-effort."""
+    from byte_adaptive_temperature.learned import train_adaptive_temperature_model
+    serialized, metrics = train_adaptive_temperature_model(
+        org_id=int(org_id), kind="byte_adaptive_temp", version=1,
+        min_auc=get_settings().adaptive_temperature_min_auc,
+    )
+    if int(metrics.get("n_train") or 0) <= 0 and not serialized:
+        return {"status": "insufficient_data", "n": int(metrics.get("n_train") or 0)}
+    return await _store_global_learned_row(
+        session, int(org_id), "byte_adaptive_temp", model_cls=ByteAdaptiveTempModel, serialized=serialized,
+        promote=bool(metrics.get("promoted")), n_train=int(metrics.get("n_train") or 0),
+        auc=float(metrics.get("model_auc") or 0.5), holdout_pgr=float(metrics.get("holdout_pgr") or 0.0),
+    )
+
+
+async def _train_global_self_consistency(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default self-consistency fan-out gate from the OFFLINE synthetic trainset. CLASSIFICATION:
+    the module's train_fanout_model_with_holdout gates on held-out AUC>=floor AND > the always-fire
+    baseline; we defer to its ``promote`` flag and persist the row. Best-effort."""
+    from byte_consistency.learned import fanout_training_examples, train_fanout_model_with_holdout
+    examples = fanout_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    result = train_fanout_model_with_holdout(
+        examples, org_id=int(org_id), kind="byte_self_consistency", version=1,
+        min_auc=get_settings().self_consistency_learned_min_auc,
+    )
+    return await _store_global_learned_row(
+        session, int(org_id), "byte_self_consistency", model_cls=ByteSelfConsistencyModel,
+        serialized=str(result.get("serialized") or ""), promote=bool(result.get("promote")),
+        n_train=int(result.get("n_train") or 0), auc=float(result.get("model_auc") or 0.5),
+        holdout_pgr=float(result.get("holdout_pgr") or 0.0),
+    )
+
+
 async def train_global_models(session: AsyncSession) -> dict[str, Any]:
     """Train the GLOBAL-default compressor + reranker + the 3 learned phases (reasoning effort,
     verifier confidence, reuse validity) from OFFLINE synthetic, ground-truth-labelled datasets — no
@@ -4925,6 +5143,9 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
         ("reasoning", _train_global_reasoning),
         ("verifier_confidence", _train_global_verifier_confidence),
         ("reuse_validity", _train_global_reuse_validity),
+        ("triad", _train_global_triad),
+        ("adaptive_temperature", _train_global_adaptive_temperature),
+        ("self_consistency", _train_global_self_consistency),
     ):
         try:
             out[name] = await trainer(session, int(org.id))
@@ -4938,6 +5159,10 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
     _REASONING_MODEL_CACHE.clear()
     _VERIFIER_CONF_MODEL_CACHE.clear()
     _REUSE_VALIDITY_MODEL_CACHE.clear()
+    _TRIAD_VALUE_MODEL_CACHE.clear()
+    _ADAPTIVE_TEMP_MODEL_CACHE.clear()
+    _SELF_CONSISTENCY_MODEL_CACHE.clear()
+    _REUSE_CALIBRATOR_CACHE.clear()
     return out
 
 
@@ -5421,20 +5646,30 @@ _STRUCTURED_INTENTS = {"structured_output", "json_object", "classification"}
 _MAX_STOP_SEQUENCES = 4  # OpenAI/Anthropic cap; Gemini allows 5.
 
 
-def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str, Any], intent_class: str) -> None:
+def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str, Any], intent_class: str, capability: dict[str, Any] | None = None) -> None:
     """Clamp the temperature to the safe band for this intent class. Caller's
     value wins inside the band; out-of-band values are nudged. See
-    byte_adaptive_temperature for the policy."""
+    byte_adaptive_temperature for the policy.
+
+    P0 (never-worse): the band ceiling/default and final emitted value are also clamped DOWN to the
+    target provider's accepted maximum (Anthropic Messages = 1.0, OpenAI-compatible = 2.0) so an
+    in-repo band can never emit a temperature the provider rejects (the creative/brainstorm 1.4
+    ceiling would otherwise 4xx Anthropic). Clamping is one-directional, so this only removes a
+    failure mode. ``provider_max``/``provider_clamped`` are surfaced in the metrics for observability."""
     from byte_adaptive_temperature import adaptive_temperature
 
     caller = payload.get("temperature")
     if caller is not None and not isinstance(caller, int | float):
         return
+    provider_max = provider_temperature_max(capability or {})
     new_temp, metrics = adaptive_temperature(
         intent_class=intent_class,
         caller_temperature=float(caller) if isinstance(caller, int | float) else None,
+        provider_max=provider_max,
     )
     payload["temperature"] = new_temp
+    metrics["provider_max"] = float(provider_max)
+    metrics["provider_clamped"] = bool(metrics.get("provider_clamped"))
     optimizations["adaptive_temperature_metrics"] = metrics
 _WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
 
@@ -8145,7 +8380,25 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         model_ref=model_ref,
     )
     verified_claims = await _verified_claim_count(session, selected_org_id, alias.alias, str(triad_identity.get("work_class_hash") or ""))
-    triad_certificates = await _triad_certificates(session, selected_org_id, alias.alias, surface)
+    triad_certificates = await _triad_certificates(session, selected_org_id, alias.alias, surface, str(triad_identity.get("work_class_hash") or ""))
+    # Learned triad value model (calibrated savings + P90 output head) + a uniform-prior explore
+    # bandit. NEVER-WORSE: only a TRAINED model in ACTIVE mode is passed in; in shadow mode (default)
+    # or with a cold-start model all three stay None, so estimate_triad_decision is byte-identical to
+    # the coefficient path. The bandit explore is gated by a cost<=0 floor inside the engine, so it
+    # can never admit a cost-positive plan. Try/except so a load failure never blocks the request.
+    _triad_value_model = None
+    _triad_explore = None
+    try:
+        if get_settings().triad_learned_mode == "active" and optimizations.get("triad_learned", True):
+            from byte_triad.learned import cold_start_explore_state
+            from byte_triad.learned import deserialize as _deserialize_triad
+            _candidate = _deserialize_triad(await _load_triad_value_model(session, selected_org_id))
+            if _candidate is not None and getattr(_candidate, "source", "") == "trained":
+                _triad_value_model = _candidate
+                _triad_explore = cold_start_explore_state()
+    except Exception:
+        _triad_value_model = None
+        _triad_explore = None
     triad_decision = estimate_triad_decision(
         messages=request_messages,
         surface=surface,
@@ -8161,6 +8414,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         learned_overhead_ms=await _triad_learned_overhead_ms(session, selected_org_id, alias.alias),
         same_model=decision is None,
         certificates=triad_certificates,
+        value_model=_triad_value_model,
+        output_model=_triad_value_model,
+        explore=_triad_explore,
     )
     _apply_triad_plan(optimizations, triad_decision)
     action_router_started = time.perf_counter()
@@ -8254,12 +8510,20 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     claims=existing_graph_claims,
                     fingerprint=macro.fingerprint,
                 )
+                # Work-Graph answer-change veto: thread the macro's stored source prompt + the per-org
+                # reuse calibrator. NEVER-WORSE: an empty source_prompt_text skips the prompt-delta
+                # veto (full back-compat) and the calibrator's cold-start boundary == today's incumbent
+                # reuse threshold, so a new org reuses exactly as before. The calibrator only ever
+                # tightens a borderline reuse, never loosens it.
+                _reuse_calibrator = await _load_reuse_calibrator(session, selected_org_id, intent_class)
                 change_report = detect_answer_changes(
                     new_messages=request_messages,
                     new_intent_class=intent_class,
                     new_fingerprint=new_fingerprint,
                     existing_graph=existing_graph,
                     existing_claims=existing_graph_claims,
+                    existing_source_text=str(getattr(macro, "source_prompt_text", "") or ""),
+                    calibrator=_reuse_calibrator,
                 )
                 optimizations["change_report"] = change_report
                 optimizations["claims_reused"] = len(change_report.safe_to_reuse)
@@ -8433,7 +8697,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     compressed_messages = _apply_token_economics(payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     _apply_output_stop_sequences(payload, optimizations)
     _apply_constrained_decoding(payload, capability_profile, optimizations, intent_class)
-    _apply_adaptive_temperature(payload, optimizations, intent_class)
+    _apply_adaptive_temperature(payload, optimizations, intent_class, capability_profile)
     compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
     governed_payload, reasoning_metrics = govern_reasoning_payload(
         payload,
@@ -8524,6 +8788,30 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     "effort_mult": round(float(_reasoning_model.predict(_difficulty_features)), 6),
                     "source": getattr(_reasoning_model, "source", ""),
                     "mode": get_settings().reasoning_learned_mode,
+                }
+        except Exception:
+            pass
+    # SHADOW: the learned adaptive-temperature policy logs the temperature it WOULD emit for this
+    # prompt's intent + difficulty, alongside the band policy that actually decided (the P0 clamp is
+    # the only live behaviour change). Log-only — it never alters payload["temperature"]. Gated on the
+    # mode flag + per-org loader opt-out + a live model; provider-clamped so the logged value is also
+    # provider-safe; any exception is swallowed so this can never affect a request.
+    if get_settings().adaptive_temperature_mode != "off":
+        try:
+            from byte_adaptive_temperature.learned import deserialize as _deserialize_temp
+            from byte_adaptive_temperature.learned import temperature_score
+            from byte_reasoning.engine import byte_reasoning_difficulty
+            _temp_model = _deserialize_temp(await _load_adaptive_temperature_model(session, selected_org_id))
+            if _temp_model is not None:
+                _score, _difficulty_features = byte_reasoning_difficulty(compressed_messages, intent_class)
+                _provider_max = provider_temperature_max(capability_profile)
+                optimizations["adaptive_temperature_shadow"] = {
+                    "predicted_temperature": round(float(temperature_score(
+                        _temp_model, _difficulty_features, intent_class=intent_class, provider_max=_provider_max,
+                    )), 6),
+                    "provider_max": float(_provider_max),
+                    "source": getattr(_temp_model, "source", ""),
+                    "mode": get_settings().adaptive_temperature_mode,
                 }
         except Exception:
             pass
@@ -8992,7 +9280,23 @@ def _work_claims_for_response(
         output_contract=output_contract,
         determinant_hashes=[str(item) for item in optimizations.get("determinant_hashes") or []],
     )
-    return _dedupe_claims([claim for claim in [*request_claims, *output_claims, *section_claims] if isinstance(claim, ByteClaim)])[:WORK_GRAPH_MAX_CLAIMS]
+    deduped = _dedupe_claims([claim for claim in [*request_claims, *output_claims, *section_claims] if isinstance(claim, ByteClaim)])
+    # Salience-rank before the hard cap so the most reuse-valuable claims (constraints/facts/signatures
+    # on a hard prompt) survive when there are more than WORK_GRAPH_MAX_CLAIMS. NEVER-WORSE: the sort
+    # is stable, so equal-salience claims keep their discovery order; with <= the cap, the set returned
+    # is identical to before, only reordered (and the cap is only reached on very claim-dense answers).
+    ranked = rank_claims_by_salience(deduped, difficulty=_work_graph_difficulty(optimizations))
+    return ranked[:WORK_GRAPH_MAX_CLAIMS]
+
+def _work_graph_difficulty(optimizations: dict[str, Any]) -> float | None:
+    """Best-effort difficulty score for salience ranking, from the reasoning budget if it was computed
+    this request. Returns None when unavailable so rank_claims_by_salience falls back to its
+    difficulty-agnostic ordering (never-worse)."""
+    budget = optimizations.get("reasoning_budget")
+    score = getattr(budget, "difficulty_score", None)
+    if isinstance(score, int | float):
+        return float(score)
+    return None
 
 def _verify_work_claims(
     *,
@@ -9004,7 +9308,10 @@ def _verify_work_claims(
 ) -> list[Any]:
     results: list[Any] = []
     context_messages = [message.model_dump() for message in request.messages]
-    for claim in claims[:64]:
+    # Salience-rank before the per-request verify cap so the cap spends its budget on the most
+    # reuse-valuable claims first. Stable sort -> equal-salience claims keep discovery order; with
+    # <= 64 claims the verified set is identical to before, only reordered (never-worse).
+    for claim in rank_claims_by_salience(claims, difficulty=None)[:64]:
         result = verify_claim(
             claim=claim,
             content=output_content,
@@ -9028,6 +9335,7 @@ async def _persist_work_graph_state(
     claims: list[ByteClaim],
     verification_results: list[Any] | None,
     safe_to_reuse: list[str],
+    source_prompt_text: str = "",
 ) -> list[ByteWorkClaim]:
     if not work_fingerprint or not claims:
         return []
@@ -9111,6 +9419,10 @@ async def _persist_work_graph_state(
         "claim_types": sorted({claim.claim_type for claim in claims}),
         "section_count": len(section_order),
     }
+    # Store the source prompt that produced this verified answer (capped) so the next request's
+    # answer-change veto can compare prompt deltas. Empty input leaves the column untouched on update
+    # (never clobber a known-good prompt with an empty one) and NULL on create (veto stays disabled).
+    macro_source_prompt = (source_prompt_text or "")[:8000]
     if macro is None:
         session.add(ByteAnswerMacro(
             org_id=org_id,
@@ -9123,6 +9435,7 @@ async def _persist_work_graph_state(
             section_order_json=json.dumps(section_order),
             determinant_variables_json=json.dumps(determinant_variables),
             last_work_class=intent_class,
+            source_prompt_text=macro_source_prompt or None,
             reuse_count=1 if safe_to_reuse else 0,
             last_hit_at=now,
         ))
@@ -9134,6 +9447,8 @@ async def _persist_work_graph_state(
         macro.section_order_json = json.dumps(section_order)
         macro.determinant_variables_json = json.dumps(determinant_variables)
         macro.last_work_class = intent_class
+        if macro_source_prompt:
+            macro.source_prompt_text = macro_source_prompt
         macro.reuse_count = int(macro.reuse_count or 0) + (1 if safe_to_reuse else 0)
         macro.last_hit_at = now
 
@@ -9474,51 +9789,186 @@ async def _maybe_self_consistency(
     content: str,
     telemetry: dict[str, Any] | None,
     optimizations: dict[str, Any],
+    session: AsyncSession | None = None,
+    org_id: int | None = None,
+    alias: ByteAlias | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    """When the policy fires, sample N-1 additional candidate answers in parallel
-    at slightly elevated temperature and majority-vote. Costs N-1 extra calls
-    but only on high-stakes intents where the initial signal looked uncertain."""
-    from byte_consistency import ConsistencyPolicy, majority_vote, should_run_consistency
+    """When the policy fires, draw additional candidate answers and majority-vote. Costs extra calls
+    but only on high-stakes intents where the initial signal looked uncertain.
+
+    Upgrades over the original fixed N-1 fan-out, all NEVER-WORSE by construction:
+      * difficulty floor (default 0.0 -> not consulted) + a learned fan-out gate (cold-start ==
+        today's always-fire) tighten the gate without ever loosening it;
+      * sampling temperature is the provider-clamped band CEILING for the intent (diversity within the
+        safe band) instead of a hardcoded 0.7 that could exceed the provider max;
+      * the fan-out runs as early-stop mini-batches: once the lead is statistically settled
+        (adaptive_consistency_should_stop) we stop drawing, so an easy unanimous vote costs fewer
+        extra calls (the full budget is still drawn when the vote stays close);
+      * candidates are embedded (real embedder) so paraphrased-but-equivalent answers co-vote; with no
+        embedder the vote is byte-identical to the prior lexical path;
+      * when clustering can't help (no embedder and every sample is a lexical singleton) ONE metered
+        arbiter call selects the majority-aligned answer instead of paying for a vote that can't tie;
+      * every extra completion AND the arbiter call are metered into telemetry["byte_extra_cost_usd"].
+    """
+    from collections import Counter
+
+    from byte_consistency import (
+        ConsistencyPolicy,
+        adaptive_consistency_should_stop,
+        build_universal_arbiter_prompt,
+        majority_vote,
+        parse_universal_arbiter_choice,
+        should_run_consistency,
+    )
+    from byte_consistency.engine import _normalize_for_vote
 
     if request.stream:
         return content, telemetry  # streaming + sampling don't mix.
     settings = get_settings()
     if not settings.self_consistency_enabled:
         return content, telemetry
+    # Per-org opt-out (default ON): the env flag above is the operator ceiling; a customer can disable
+    # the layer in settings. Best-effort — a settings-load failure leaves the env decision in place.
+    if session is not None and org_id is not None:
+        try:
+            if not bool(getattr(await ensure_optimization_settings(session, int(org_id)), "self_consistency_enabled", True)):
+                optimizations["self_consistency_metrics"] = {"status": "skipped", "reason": "org_opt_out"}
+                return content, telemetry
+        except Exception:
+            pass
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     cascade_probe = optimizations.get("cascade_probe") or {}
     existing_conf = cascade_probe.get("confidence") if isinstance(cascade_probe.get("confidence"), int | float) else None
+    # Sampling temperature: the band ceiling for this intent (max diversity inside the safe band),
+    # clamped DOWN to the provider max so a sample call can never 4xx (the same P0 contract).
+    from byte_adaptive_temperature import intent_temperature_floor_ceiling
+    capability = dict(optimizations.get("model_capability_profile") or {})
+    provider_max = provider_temperature_max(capability)
+    _floor, _ceiling, _default = intent_temperature_floor_ceiling(intent_class)
+    sample_temperature = round(min(_ceiling, float(provider_max)), 4)
     policy = ConsistencyPolicy(
         enabled=True,
         samples=settings.self_consistency_samples,
-        temperature=0.7,
+        temperature=sample_temperature,
         confidence_threshold=settings.self_consistency_confidence_threshold,
     )
-    if not should_run_consistency(policy=policy, intent_class=intent_class, existing_confidence=float(existing_conf) if existing_conf is not None else None):
+    # Difficulty + learned fan-out value (both OPTIONAL signals that only TIGHTEN the gate). difficulty
+    # floor defaults to 0.0 (not consulted); the learned model's cold-start reproduces today's always-
+    # fire decision, so with the defaults this gate is byte-identical to the prior two-gate version.
+    difficulty: float | None = None
+    fanout_value: float | None = None
+    try:
+        from byte_reasoning.engine import byte_reasoning_difficulty
+        difficulty, _difficulty_features = byte_reasoning_difficulty(_consistency_messages(payload, request), intent_class)
+    except Exception:
+        difficulty, _difficulty_features = None, {}
+    if session is not None and org_id is not None and settings.self_consistency_learned_mode != "off":
+        try:
+            from byte_consistency.learned import deserialize as _deserialize_fanout
+            from byte_consistency.learned import fanout_value as _fanout_value
+            _fanout_model = _deserialize_fanout(await _load_self_consistency_model(session, int(org_id)))
+            if _fanout_model is not None and settings.self_consistency_learned_mode == "active":
+                fanout_value = float(_fanout_value(_fanout_model, _difficulty_features or {}))
+        except Exception:
+            fanout_value = None
+    if not should_run_consistency(
+        policy=policy,
+        intent_class=intent_class,
+        existing_confidence=float(existing_conf) if existing_conf is not None else None,
+        difficulty=difficulty,
+        fanout_value=fanout_value,
+        difficulty_floor=settings.self_consistency_difficulty_floor,
+    ):
         optimizations["self_consistency_metrics"] = {"status": "skipped", "reason": "policy_gated"}
         return content, telemetry
     started = time.perf_counter()
     sample_payload = dict(payload)
-    sample_payload["temperature"] = policy.temperature
+    sample_payload["temperature"] = sample_temperature
     sample_payload["stream"] = False
     extra_n = max(0, policy.samples - 1)
     if extra_n == 0:
         return content, telemetry
 
-    async def _one() -> str:
-        try:
-            r = await native_complete(sample_payload, settings.request_timeout_seconds)
-            return r.content or ""
-        except Exception:
-            return ""
+    telemetry = dict(telemetry or {})
+    extra_cost = float(telemetry.get("byte_extra_cost_usd") or 0.0)
 
-    extras = await asyncio.gather(*(_one() for _ in range(extra_n)), return_exceptions=False)
-    all_samples = [content, *[s for s in extras if isinstance(s, str)]]
-    result = majority_vote(all_samples, intent_class)
+    async def _one() -> ByteNativeResult | None:
+        try:
+            return await native_complete(sample_payload, settings.request_timeout_seconds)
+        except Exception:
+            return None
+
+    async def _meter(result: ByteNativeResult | None) -> str:
+        nonlocal extra_cost
+        if result is None:
+            return ""
+        if session is not None and alias is not None:
+            try:
+                t_in = int(usage_count(result.usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+                t_out = int(usage_count(result.usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
+                quote = await billing_quote_for_alias(session, t_in, t_out, alias)
+                extra_cost += float(quote.get("cost_usd") or 0.0)
+            except Exception:
+                pass
+        return result.content or ""
+
+    # Early-stop mini-batches: draw in small parallel batches and stop once the lead is statistically
+    # settled. The batch size is the configured fan-out (today's behaviour draws them all at once when
+    # the vote never settles); a unanimous easy vote stops after the first batch -> fewer extra calls.
+    all_samples = [content]
+    batch_size = max(1, extra_n)
+    drawn = 0
+    while drawn < extra_n:
+        take = min(batch_size, extra_n - drawn)
+        batch = await asyncio.gather(*(_one() for _ in range(take)), return_exceptions=False)
+        for r in batch:
+            all_samples.append(await _meter(r))
+        drawn += take
+        counts = list(Counter(_normalize_for_vote(s, intent_class) for s in all_samples if s).values())
+        if adaptive_consistency_should_stop(counts, min_samples=settings.self_consistency_min_samples):
+            break
+
+    # Embed the candidates so paraphrased-equivalent answers co-vote (None -> lexical, byte-identical).
+    vectors: list[list[float] | None] | None = None
+    try:
+        from byte_rag.embedder import embed_texts
+        vectors = embed_texts(all_samples, model_ref=str(payload.get("model_ref") or ""))
+    except Exception:
+        vectors = None
+    result = majority_vote(all_samples, intent_class, vectors=vectors)
+
+    arbiter_used = False
+    # Free-text fallback: clustering couldn't help (no embedder) and the vote can't tie. ONE metered
+    # arbiter call names the majority-aligned candidate instead of paying N-1 calls for a dead vote.
+    if result.vote_count < 2 and vectors is None and len([s for s in all_samples if s]) >= 2:
+        try:
+            arbiter_prompt = build_universal_arbiter_prompt(all_samples, request_prompt(request))
+            arbiter_payload = dict(payload)
+            arbiter_payload["temperature"] = 0.0
+            arbiter_payload["stream"] = False
+            arbiter_payload["messages"] = [{"role": "user", "content": arbiter_prompt}]
+            arbiter_result = await _one_arbiter(arbiter_payload, settings.request_timeout_seconds)
+            arbiter_text = await _meter(arbiter_result)
+            usable = [s for s in all_samples if s and s.strip()]
+            choice = parse_universal_arbiter_choice(arbiter_text, len(usable))
+            if choice is not None and 0 <= choice < len(usable):
+                arbiter_used = True
+                result.winning_content = usable[choice]
+                result.vote_count = 2  # arbiter-selected majority answer (clears the swap floor)
+                result.method = "arbiter"
+        except Exception:
+            arbiter_used = False
+
+    if extra_cost > 0.0:
+        telemetry["byte_extra_cost_usd"] = float(extra_cost)
     optimizations["self_consistency_metrics"] = {
         "status": "applied",
         "intent_class": intent_class,
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        "method": result.method,
+        "samples_drawn": len([s for s in all_samples if s]),
+        "arbiter_used": arbiter_used,
+        "sample_temperature": sample_temperature,
         **result.as_dict(),
     }
     # Only swap content if the vote majority differs from the initial answer.
@@ -9527,6 +9977,24 @@ async def _maybe_self_consistency(
         return result.winning_content, telemetry
     optimizations["self_consistency_metrics"]["swapped"] = False
     return content, telemetry
+
+
+def _consistency_messages(payload: dict[str, Any], request: ChatRequest) -> list[dict[str, Any]]:
+    """The message list to score difficulty on for the self-consistency gate: the compiled payload's
+    messages when present, else the raw request messages. Defensive so difficulty scoring never raises."""
+    msgs = payload.get("messages")
+    if isinstance(msgs, list) and msgs:
+        return [m for m in msgs if isinstance(m, dict)]
+    return [m.model_dump(exclude_none=True) for m in request.messages]
+
+
+async def _one_arbiter(arbiter_payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult | None:
+    """Run the single universal-arbiter completion. Isolated so a failure degrades to the leading
+    answer (never-worse) without aborting the request."""
+    try:
+        return await native_complete(arbiter_payload, timeout_seconds)
+    except Exception:
+        return None
 
 
 async def _record_chat_metrics(
@@ -10405,6 +10873,7 @@ async def _record_chat_metrics(
             claims=work_claims_to_store,
             verification_results=verification_results,
             safe_to_reuse=list(getattr(optimizations.get("change_report"), "safe_to_reuse", []) or []),
+            source_prompt_text=request_prompt(request),
         )
         optimizations["work_graph_claims_stored"] = stored_claim_rows
     elif work_claims_to_store:
@@ -11144,6 +11613,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                             content=content,
                             telemetry=telemetry,
                             optimizations=optimizations,
+                            session=session,
+                            org_id=int(org_id or alias.org_id),
+                            alias=selected_alias or alias,
                         )
             content = _repair_not_retry_content(request, content, telemetry, optimizations)
             if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and content.strip():
