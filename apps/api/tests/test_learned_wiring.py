@@ -187,9 +187,11 @@ def test_detector_shadow_consumer_stashes_without_changing_decision() -> None:
             cached_prompt = "explain how the deploy pipeline rolls back the release"
             new_prompt = "explain how a deploy pipeline rolls back a release"
             answer = "It promotes the previous known-good build and drains the failed one."
-            # The in-memory semantic cache the consumer reads is keyed by (org_id, "__org__").
+            # The in-memory semantic cache is keyed by (org_id, alias) and the consumer reads it under
+            # the request's own alias, so seed it under that same alias. (The earlier "__org__" sentinel
+            # shared one bucket across every alias in an org -- the cross-contamination bug now fixed.)
             record_semantic_response(
-                org_id=int(org.id), alias="__org__", prompt=cached_prompt,
+                org_id=int(org.id), alias="byte-alias", prompt=cached_prompt,
                 content=answer, prompt_tokens=12, completion_tokens=14,
             )
 

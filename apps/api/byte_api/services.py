@@ -10593,10 +10593,20 @@ async def _record_chat_metrics(
         cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
     )
     if not provider_call_skipped and (provider_cache_write_tokens or provider_cache_net_savings_usd):
-        # Surface the NET provider-cache benefit (read savings minus the 1.25x write premium) into the
-        # previously-unused runtime_savings_usd slot (plan B / C5). request_billing_summary returns 0.0
-        # here; the unattributed bucket already nets out because cache_savings_usd carried the premium.
+        # Surface the NET provider-cache benefit (read savings minus the 1.25x write premium) in the
+        # previously-unused runtime_savings_usd slot (plan B / C5). request_billing_summary computed the
+        # unattributed residual with runtime at 0, so re-derive it here after the overwrite: unattributed
+        # is by definition savings_usd minus the four attributed channels, which keeps the breakdown
+        # summing to savings_usd exactly (without this the decomposition over-counts by the net).
         billing_summary["runtime_savings_usd"] = round(provider_cache_net_savings_usd, 10)
+        billing_summary["unattributed_savings_usd"] = round(
+            float(billing_summary["savings_usd"])
+            - float(billing_summary["routing_savings_usd"])
+            - float(billing_summary["compression_savings_usd"])
+            - float(billing_summary["cache_savings_usd"])
+            - float(billing_summary["runtime_savings_usd"]),
+            10,
+        )
     if provider_call_skipped:
         raw_cost = float(billing_summary["raw_cost_usd"])
         billing_summary["byte_cost_usd"] = 0.0
