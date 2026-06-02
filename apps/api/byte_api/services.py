@@ -79,7 +79,7 @@ from byte_triad.engine import (
     build_work_identity,
     estimate_triad_decision,
 )
-from byte_verifier.engine import verify_claim
+from byte_verifier.engine import repair_deterministic, verify_claim
 from byte_work_graph.engine import (
     ByteClaim,
     ByteWorkFingerprint,
@@ -11163,6 +11163,31 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     )
                     optimizations["pre_work_claims"] = pre_claims
                     optimizations["pre_verification_results"] = pre_results
+                    if bool(optimizations.get("repair_not_retry", True)) and any(not bool(getattr(item, "passed", False)) for item in pre_results):
+                        # Deterministic repair ladder (non-streaming only — the answer is not yet sent):
+                        # SAFE mechanical fixes (close fences, extract/coerce JSON) selected by the typed
+                        # failures, then RE-VERIFY — kept ONLY if the answer now fully passes AND required
+                        # terms are preserved. No model call; only ever improves an already-failing
+                        # response, so it is strictly never-worse.
+                        try:
+                            _rintent = str(optimizations.get("intent_class") or _intent_class(request))
+                            _rcontract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+                            _rfailures = [f for r in pre_results if not bool(getattr(r, "passed", False)) for f in (getattr(r, "failures", None) or [])]
+                            _repaired, _applied = repair_deterministic(content, _rfailures)
+                            if _applied and _repaired != content and _required_terms_preserved(request, _repaired, _rintent):
+                                _rclaims = _work_claims_for_response(request=request, optimizations=optimizations, output_content=_repaired, intent_class=_rintent)
+                                _rresults = _verify_work_claims(request=request, claims=_rclaims, output_content=_repaired, intent_class=_rintent, output_contract=_rcontract)
+                                if _rresults and all(bool(getattr(item, "passed", False)) for item in _rresults):
+                                    content = _repaired
+                                    pre_claims = _rclaims
+                                    pre_results = _rresults
+                                    optimizations["pre_work_claims"] = pre_claims
+                                    optimizations["pre_verification_results"] = pre_results
+                                    optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                                    optimizations["repair_status"] = "repaired_deterministic"
+                                    optimizations["repair_cost_usd"] = 0.0
+                        except Exception:
+                            pass  # repair is best-effort; a failure leaves the original verdict intact
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
                 except Exception:
                     optimizations["verification_status"] = "error"

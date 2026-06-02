@@ -985,3 +985,90 @@ def _security_verifier(
         passed=True,
         score=1.0,
     )
+
+
+# --- deterministic repair ladder -----------------------------------------------------------------
+# Safe, value-preserving mechanical fixes for a verification-FAILED answer. No model call, no value
+# fabrication (we never "fix" wrong arithmetic, invent a citation, or scrub a leaked secret — those
+# are not deterministically repairable). The caller re-verifies and keeps a repair ONLY if it then
+# passes AND required terms are preserved, so this layer is strictly never-worse.
+
+_JSON_REPAIR_KEYWORDS = frozenset({
+    "parse", "json", "type", "enum", "const", "required", "additionalproperties", "properties",
+    "items", "minimum", "maximum", "exclusiveminimum", "exclusivemaximum", "minlength", "maxlength",
+    "minitems", "maxitems", "pattern", "format", "oneof", "anyof", "allof", "not", "multipleof",
+    "uniqueitems",
+})
+
+
+def _balance_code_fences(content: str) -> str:
+    """Close a single unclosed Markdown code fence (odd count of ``` means the last block was never
+    closed, which makes language/JSON verifiers read a truncated body). Unchanged when balanced."""
+    if content.count("```") % 2 == 0:
+        return content
+    return content + ("" if content.endswith("\n") else "\n") + "```"
+
+
+def _repair_json_structure(content: str) -> str | None:
+    """Value-preserving structural repair of a JSON answer: unwrap a ```json fence, pull out the first
+    complete top-level object/array by string-aware brace matching, and drop trailing commas before a
+    closing brace/bracket. Returns the result ONLY if it then parses as JSON (so the caller never gets
+    a worse, still-invalid blob); else None. Never adds or drops fields beyond trailing-comma cleanup."""
+    text = str(content or "").strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    start = next((i for i, ch in enumerate(text) if ch in "{["), -1)
+    if start < 0:
+        return None
+    open_ch = text[start]
+    close_ch = "}" if open_ch == "{" else "]"
+    depth = 0
+    end = -1
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    candidate = text[start : end + 1] if end >= 0 else text[start:]
+    candidate = re.sub(r",(\s*[}\]])", r"\1", candidate)
+    try:
+        json.loads(candidate)
+    except (ValueError, TypeError):
+        return None
+    return candidate
+
+
+def repair_deterministic(content: str, failures: list[dict[str, Any]] | None = None) -> tuple[str, list[str]]:
+    """Apply only safe mechanical fixes selected by the typed ``failures``; return
+    ``(repaired_content, applied)`` (``applied`` empty + content unchanged when nothing safe fits)."""
+    repaired = str(content or "")
+    applied: list[str] = []
+    keywords = {str(f.get("keyword") or "").lower() for f in (failures or []) if isinstance(f, dict)}
+    if keywords & _JSON_REPAIR_KEYWORDS:
+        fixed = _repair_json_structure(repaired)
+        if fixed is not None and fixed != repaired:
+            repaired = fixed
+            applied.append("json_structure")
+    if (keywords & {"syntax", "ast", "js_syntax", "fence"}) or repaired.count("```") % 2 == 1:
+        fixed = _balance_code_fences(repaired)
+        if fixed != repaired:
+            repaired = fixed
+            applied.append("fence_balance")
+    return repaired, applied
