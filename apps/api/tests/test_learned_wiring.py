@@ -64,6 +64,10 @@ def test_loaders_cold_start_in_active_mode() -> None:
             async with SessionLocal() as session:
                 org = await _fresh_org(session, "learned-active-coldstart")
                 await session.commit()
+                # A prior suite test may have trained a GLOBAL learned row (train_global_models now
+                # covers all 3 phases); active-mode loaders fall back to the global default before
+                # cold-start, so retire any leaked global rows to assert the true new-org cold-start.
+                await _retire_global_learned(session)
 
                 reasoning = deserialize_reasoning(await svc._load_reasoning_model(session, org.id))
                 confidence = deserialize_confidence(await svc._load_verifier_confidence_model(session, org.id))
@@ -175,6 +179,7 @@ def test_detector_shadow_consumer_stashes_without_changing_decision() -> None:
         async with SessionLocal() as session:
             org = await _fresh_org(session, org_slug)
             await session.commit()
+            await _retire_global_learned(session)  # a leaked global row would override the cold-start source
 
             # Same content tokens (the differing words are stopwords dropped by both the semantic-cache
             # embedder and the lexical term extractor), so cosine ~= 1.0 clears the floor and lexical
