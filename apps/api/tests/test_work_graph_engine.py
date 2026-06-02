@@ -5,10 +5,12 @@ from byte_work_graph.engine import (
     ByteWorkFingerprint,
     build_claim,
     build_work_graph,
+    claim_salience,
     compute_fingerprint,
     extract_claims,
     find_invalidated_claims,
     find_reusable_claims,
+    rank_claims_by_salience,
 )
 
 
@@ -110,3 +112,114 @@ def test_find_reusable_claims_partial() -> None:
 
     reusable = find_reusable_claims(graph_b, graph_a)
     assert len(reusable) >= 1
+
+
+# =====================================================================================
+# claim_salience / rank_claims_by_salience
+# =====================================================================================
+
+
+def test_claim_salience_is_positive() -> None:
+    assert claim_salience(_make_claim("fact", "42")) > 0.0
+
+
+def test_claim_salience_decision_outranks_fact() -> None:
+    # A decision (the imperative the answer must satisfy) is more load-bearing than a bare fact of the
+    # same length, so its type prior dominates.
+    decision = _make_claim("decision", "implement the payment pipeline")
+    fact = _make_claim("fact", "implement the payment pipeline")
+    assert claim_salience(decision) > claim_salience(fact)
+
+
+def test_claim_salience_output_and_signature_outrank_evidence() -> None:
+    text = "the deliverable body"
+    assert claim_salience(_make_claim("output_section", text)) > claim_salience(
+        _make_claim("evidence", text)
+    )
+    assert claim_salience(_make_claim("signature", text)) > claim_salience(
+        _make_claim("evidence", text)
+    )
+
+
+def test_claim_salience_determinant_coverage_raises_score() -> None:
+    # Two identical claims; the one that depends on (is downstream of) more determinants is more
+    # load-bearing. Adding determinants can only ever raise salience (never-worse on ordering).
+    base = _make_claim("constraint", "shared body text")
+    with_dets = _make_claim("constraint", "shared body text")
+    with_dets.determinants = ["d1", "d2", "d3"]
+    assert claim_salience(with_dets) > claim_salience(base)
+
+
+def test_claim_salience_length_raises_score_bounded() -> None:
+    short = _make_claim("fact", "x")
+    long = _make_claim("fact", "y" * 400)
+    s_short = claim_salience(short)
+    s_long = claim_salience(long)
+    assert s_long > s_short
+    # Length is log-scaled + capped, so even a huge claim can't blow past a small multiple of the
+    # short one (it must not crowd everything else out of the cap).
+    assert s_long < s_short * 5.0
+
+
+def test_claim_salience_difficulty_scales_in_band() -> None:
+    claim = _make_claim("constraint", "some constraint")
+    base = claim_salience(claim, difficulty=None)
+    easy = claim_salience(claim, difficulty=0.0)
+    hard = claim_salience(claim, difficulty=1.0)
+    # difficulty=None and difficulty=0.0 are both neutral (factor 1.0); difficulty=1.0 doubles.
+    assert easy == base
+    assert abs(hard - 2.0 * base) < 1e-9
+
+
+def test_claim_salience_difficulty_out_of_range_is_clamped() -> None:
+    claim = _make_claim("fact", "n")
+    # Out-of-range / garbage difficulty must not raise and must clamp into [0, 1] -> factor [1, 2].
+    assert claim_salience(claim, difficulty=5.0) == claim_salience(claim, difficulty=1.0)
+    assert claim_salience(claim, difficulty=-3.0) == claim_salience(claim, difficulty=0.0)
+    assert claim_salience(claim, difficulty="bad") == claim_salience(claim, difficulty=0.0)  # type: ignore[arg-type]
+
+
+def test_claim_salience_unknown_type_is_neutral_midpoint() -> None:
+    # An unknown claim type must not crash and must not collapse to the bottom (so a future type is
+    # never silently truncated away). It lands between evidence and constraint.
+    unknown = _make_claim("brand_new_type", "body text body text")
+    evidence = _make_claim("evidence", "body text body text")
+    constraint = _make_claim("constraint", "body text body text")
+    assert claim_salience(evidence) <= claim_salience(unknown) <= claim_salience(constraint)
+
+
+def test_rank_is_stable_for_equal_salience() -> None:
+    # NEVER-WORSE: when every claim has identical salience, ranking preserves discovery order, so the
+    # pre-cap reorder is byte-identical to today's positional slice.
+    claims = [_make_claim("fact", "42") for _ in range(10)]
+    for i, c in enumerate(claims):
+        c.claim_id = f"id-{i:02d}"  # make order observable while salience stays equal
+    ranked = rank_claims_by_salience(claims)
+    assert [c.claim_id for c in ranked] == [c.claim_id for c in claims]
+
+
+def test_rank_does_not_mutate_input() -> None:
+    claims = [_make_claim("fact", "a"), _make_claim("decision", "implement the thing")]
+    original = list(claims)
+    rank_claims_by_salience(claims)
+    assert claims == original  # input list order untouched (pure)
+
+
+def test_salience_load_bearing_late_claim_survives_cap() -> None:
+    # THE headline never-worse win for truncation. Build 96 claims where the FIRST 95 are tiny
+    # low-salience facts and the LAST is a long, determinant-rich decision (the load-bearing claim).
+    # Positional truncation at [:64] would silently drop it; salience ranking keeps it.
+    facts = [_make_claim("fact", "x") for _ in range(95)]
+    for i, c in enumerate(facts):
+        c.claim_id = f"fact-{i:02d}"
+    late = _make_claim("decision", "implement the critical authorization gate for every request")
+    late.determinants = ["a", "b", "c"]
+    late.claim_id = "load-bearing-late"
+    claims = [*facts, late]
+
+    positional_64 = claims[:64]
+    assert late not in positional_64  # proves the drop the old code would have made
+
+    ranked = rank_claims_by_salience(claims)
+    assert ranked[0].claim_id == "load-bearing-late"
+    assert late in ranked[:64]  # the cap now keeps the most load-bearing claim

@@ -102,6 +102,29 @@ def _unsupported_params(profile: str, lowered_model: str) -> list[str]:
     return sorted(set(unsupported))
 
 
+# Highest sampling temperature each provider family's API will accept. The
+# Anthropic Messages API validates temperature in [0, 1] and 4xxes above 1.0;
+# the OpenAI-compatible Chat Completions API, Google's generative API, and the
+# reasoning family accept up to 2.0. Used as the hard emission ceiling for
+# adaptive_temperature so an in-repo intent band (e.g. the creative/brainstorm
+# 1.4) can never be sent out of range — the P0 never-worse fix.
+_ANTHROPIC_MESSAGES_TEMPERATURE_MAX = 1.0
+_OPENAI_COMPATIBLE_TEMPERATURE_MAX = 2.0
+
+
+def provider_temperature_max(capability: dict[str, Any]) -> float:
+    """Return the maximum sampling temperature the target provider accepts, from
+    a ``model_capability_profile`` dict. 1.0 for the Anthropic Messages family
+    (its API rejects temperature > 1.0); 2.0 for the OpenAI-compatible /
+    generative / reasoning families. Defaults to the permissive 2.0 for an
+    unrecognized/missing profile so this never narrows behaviour beyond the
+    known-restrictive Anthropic case."""
+    profile = str((capability or {}).get("adapter_profile") or "")
+    if profile == BYTE_MESSAGES:
+        return _ANTHROPIC_MESSAGES_TEMPERATURE_MAX
+    return _OPENAI_COMPATIBLE_TEMPERATURE_MAX
+
+
 def compile_prompt_module(
     messages: list[dict[str, Any]],
     *,

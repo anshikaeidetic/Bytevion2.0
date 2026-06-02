@@ -139,7 +139,11 @@ def test_same_work_class_safe_reuse() -> None:
     )
     assert report.same_work_class is True
     assert existing[0].claim_id in report.safe_to_reuse
-    assert report.reuse_savings_estimate == 50.0
+    # Content-aware savings: the sum of approx tokens of the reused claim's content, not the legacy
+    # flat per-claim constant. "alpha constraint" -> approx_tokens == 4.
+    from byte_answer_change.engine import approx_tokens
+
+    assert report.reuse_savings_estimate == float(approx_tokens("alpha constraint"))
     assert report.fingerprint_match_score == 1.0
 
 

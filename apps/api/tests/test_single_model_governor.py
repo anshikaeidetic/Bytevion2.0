@@ -10,6 +10,7 @@ from byte_api.single_model_governor import (
     govern_output_payload,
     govern_reasoning_payload,
     model_capability_profile,
+    provider_temperature_max,
     verifier_receipts_v3,
 )
 from byte_reasoning.engine import byte_reasoning_difficulty
@@ -169,3 +170,14 @@ def test_govern_reasoning_payload_contract_unchanged_after_unification() -> None
     assert reasoning["status"] == "applied"
     assert reasoning["applied"] == "reasoning_effort:minimal"
     assert 1 <= reasoning["difficulty_level"] <= 10
+
+
+def test_provider_temperature_max_anthropic_vs_openai_compatible() -> None:
+    # P0 emission-safety ceiling source: Anthropic Messages caps at 1.0; the
+    # OpenAI-compatible, generative, and reasoning families accept up to 2.0.
+    assert provider_temperature_max(model_capability_profile("byte_messages", "claude-sonnet-4-6")) == 1.0
+    assert provider_temperature_max(model_capability_profile("byte_compatible", "gpt-5-mini")) == 2.0
+    assert provider_temperature_max(model_capability_profile("byte_generative", "models/gemini-2.5-pro")) == 2.0
+    assert provider_temperature_max(model_capability_profile("byte_reasoning", "o3")) == 2.0
+    # A missing/unknown profile defaults to the permissive 2.0 (only Anthropic is restrictive).
+    assert provider_temperature_max({}) == 2.0

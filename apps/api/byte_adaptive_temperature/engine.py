@@ -44,11 +44,37 @@ def adaptive_temperature(
     caller_temperature: float | None,
     cascade_confidence: float | None = None,
     is_retry: bool = False,
+    provider_max: float | None = None,
 ) -> tuple[float, dict[str, str | float | bool]]:
     """Return the temperature to actually send to the provider, plus a metrics
     dict explaining the choice. Honors caller-supplied values inside the band;
-    clamps out-of-band; lowers further on a low-confidence retry."""
+    clamps out-of-band; lowers further on a low-confidence retry.
+
+    ``provider_max`` is the highest temperature the target provider's API
+    accepts (Anthropic Messages = 1.0, OpenAI-compatible / generative /
+    reasoning = 2.0; see ``single_model_governor.provider_temperature_max``).
+    The intent band's ceiling/default and the final emitted value are
+    range-clamped DOWN to ``min(ceiling, provider_max)`` so an in-repo band
+    can never emit a value the provider rejects (the P0 never-worse fix: the
+    creative/brainstorm 1.4 ceiling exceeds Anthropic's 0..1 range and would
+    otherwise 4xx). Clamping is one-directional — the floor and caller-wins-
+    in-band semantics are unchanged — so this only ever removes a failure mode.
+    """
     floor, ceiling, default = intent_temperature_floor_ceiling(intent_class)
+    # Range-clamp the band ceiling (and, defensively, the default) DOWN to the
+    # provider's accepted maximum before any band logic runs, so every emission
+    # path below — caller-above-ceiling, intent default, retry-toward-floor —
+    # inherits a provider-safe upper bound. The floor stays put (clamp DOWN
+    # only); if a provider_max were ever below the floor we keep the floor as
+    # the single emitted value rather than invert the band.
+    provider_clamped = False
+    if provider_max is not None:
+        capped_ceiling = min(ceiling, float(provider_max))
+        if capped_ceiling < ceiling:
+            provider_clamped = True
+        ceiling = capped_ceiling
+        if default > ceiling:
+            default = ceiling
     metrics: dict[str, str | float | bool] = {
         "intent_class": intent_class,
         "floor": floor,
@@ -56,6 +82,8 @@ def adaptive_temperature(
         "default": default,
         "caller_value": float(caller_temperature) if caller_temperature is not None else -1.0,
         "is_retry": is_retry,
+        "provider_max": float(provider_max) if provider_max is not None else -1.0,
+        "provider_clamped": provider_clamped,
         "reason": "",
     }
     base = float(caller_temperature) if caller_temperature is not None else default
@@ -73,6 +101,10 @@ def adaptive_temperature(
         if retry_value < base:
             base = max(floor, retry_value)
             metrics["reason"] = "retry_lower_temp"
+    # Final hard guard: never emit above the provider ceiling regardless of the
+    # path taken above (belt-and-suspenders for the P0 emission-safety contract).
+    if provider_max is not None and base > ceiling:
+        base = ceiling
     metrics["applied"] = round(base, 4)
     return round(base, 4), metrics
 

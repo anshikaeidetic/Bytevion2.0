@@ -1,11 +1,40 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+
+# Per-type priors for claim salience: how load-bearing a claim of each type is for the *answer*.
+# Decisions (the imperative the answer must satisfy) and the output sections / signatures that carry
+# the deliverable itself rank highest; constraints that pin the answer rank next; raw facts / evidence
+# / urls are supporting material and rank lowest. The values are a fixed, auditable ordering — they
+# are RELATIVE weights only (a tiebreak input), never a gate. An unknown type falls to a neutral
+# midpoint so a future claim type is never silently dropped to the bottom.
+_SALIENCE_TYPE_PRIOR: dict[str, float] = {
+    "decision": 1.0,
+    "output_section": 0.95,
+    "signature": 0.85,
+    "constraint": 0.8,
+    "fact": 0.55,
+    "evidence": 0.5,
+}
+_SALIENCE_DEFAULT_TYPE_PRIOR = 0.6
+
+# Each resolved determinant a claim depends on makes it more load-bearing (it sits downstream of more
+# of the prompt), but with diminishing returns so a claim that happens to reference many earlier
+# claims can't dominate purely on edge count. Coverage = 1 + ln(1 + n_determinants).
+# A claim with no determinants keeps coverage 1.0 (neutral), so adding determinants only ever raises
+# salience — it can never push a determinant-free claim below where it sits today.
+_SALIENCE_DET_WEIGHT = 1.0
+
+# Length contributes on a log scale (substance, not raw size) and is bounded so a single very long
+# claim can't crowd out everything shorter. ~`_SALIENCE_LEN_DIVISOR` chars ≈ one length-unit.
+_SALIENCE_LEN_DIVISOR = 48.0
+_SALIENCE_LEN_CAP = 3.0
 
 
 @dataclass
@@ -261,6 +290,62 @@ def find_invalidated_claims(
                 invalidated.append(claim.claim_id)
                 break
     return invalidated
+
+
+def claim_salience(claim: ByteClaim, *, difficulty: float | None = None) -> float:
+    """How load-bearing a claim is, in (0, ∞) — higher means "verify / keep this first".
+
+    Salience is a product of independent, interpretable factors:
+
+      * **type prior** — decisions and the deliverable's own sections/signatures matter more than raw
+        facts or evidence (see :data:`_SALIENCE_TYPE_PRIOR`).
+      * **determinant coverage** — ``1 + ln(1 + n_determinants)``: a claim that sits downstream of more
+        of the prompt is more consequential, with diminishing returns. A determinant-free claim keeps
+        coverage ``1.0`` so adding determinants can only ever raise its score.
+      * **length** — a bounded log of the claim's content size (substance, not raw bulk).
+      * **difficulty** (optional) — when the caller passes a difficulty signal in ``[0, 1]``
+        (e.g. ``byte_reasoning_difficulty``) it scales salience in ``[1, 2]`` so harder work is
+        verified earlier; ``None`` leaves it neutral (``1.0``).
+
+    This function is **pure** and side-effect-free: the caller sorts claims by ``claim_salience``
+    DESCENDING with a *stable* sort before applying the ``[:96]`` / ``[:64]`` caps, so the most
+    load-bearing claims survive truncation instead of whichever happened to be discovered first. Equal
+    salience preserves the incumbent discovery order (Python's stable sort), so when every claim scores
+    the same the slice is byte-identical to today — never-worse by construction.
+    """
+    type_prior = _SALIENCE_TYPE_PRIOR.get(claim.claim_type, _SALIENCE_DEFAULT_TYPE_PRIOR)
+
+    n_determinants = len(claim.determinants or [])
+    determinant_coverage = 1.0 + _SALIENCE_DET_WEIGHT * math.log1p(max(0, n_determinants))
+
+    content = claim.content or ""
+    length_factor = 1.0 + min(_SALIENCE_LEN_CAP, math.log1p(len(content) / _SALIENCE_LEN_DIVISOR))
+
+    difficulty_factor = 1.0
+    if difficulty is not None:
+        try:
+            d = float(difficulty)
+        except (TypeError, ValueError):
+            d = 0.0
+        if d < 0.0:
+            d = 0.0
+        elif d > 1.0:
+            d = 1.0
+        difficulty_factor = 1.0 + d
+
+    return type_prior * determinant_coverage * length_factor * difficulty_factor
+
+
+def rank_claims_by_salience(
+    claims: list[ByteClaim], *, difficulty: float | None = None
+) -> list[ByteClaim]:
+    """Return ``claims`` ordered by :func:`claim_salience` descending, stably.
+
+    Convenience for the caller's pre-cap reorder. Python's ``sorted`` is stable, so claims of equal
+    salience keep their original relative (discovery) order — the never-worse guarantee. Pure: returns
+    a new list and never mutates the input.
+    """
+    return sorted(claims, key=lambda c: claim_salience(c, difficulty=difficulty), reverse=True)
 
 
 def set_claim_extractor(

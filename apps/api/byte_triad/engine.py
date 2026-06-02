@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -251,6 +252,71 @@ def _certificate_for(mode: str, certificates: dict[str, Any] | None) -> TriadCer
     return TriadCertificate(mode=mode, certified=False, reason="needs calibration")
 
 
+# Model-agnostic triad modes — modes whose saving comes from input/output shaping (not from holding
+# a specific model's selection controls), so they remain valid even on a routed request where Byte
+# picked the model. ``same_model`` is relaxed for these when a learned value model is in play (the
+# learned path scores them honestly; the cold path keeps today's conservative full zero-out).
+_MODEL_AGNOSTIC_MODES = {"context_distill", "output_bound"}
+
+# How wide an expected-utility margin the softened gate requires before admitting a candidate that
+# is NOT both strictly cost- and latency-negative. The margin is a fraction of the candidate's own
+# projected cost magnitude (uncertainty band from the regression), so a larger projected saving can
+# clear the bar on a slightly-positive latency, while a marginal saving still needs the strict
+# double-negative. Cold path never reaches this (it uses the original hard AND-gate).
+_GATE_UTILITY_MARGIN = 0.25
+
+
+def _expected_utility(cost_delta: float, latency_delta: int, avg_price: float) -> float:
+    """A single scalar trading projected cost saving against projected latency saving, on a common
+    cost scale (latency monetized at ``avg_price`` per million-token-equivalent ms). Lower (more
+    negative) is better; admitted when below the never-worse margin. Used ONLY on the learned path."""
+    # Cost delta is already in USD (negative == saving). Convert latency ms to the same scale at the
+    # token price so the two are comparable; latency is the secondary axis (0.001 weight keeps cost
+    # dominant, matching the engine's cost-first intent).
+    return float(cost_delta) + (float(latency_delta) * max(0.0, avg_price) / 1_000_000.0) * 0.001
+
+
+def _triad_feature_dict(
+    *,
+    prompt_tokens: int,
+    expected_output_tokens: int,
+    approx_output_tokens: int,
+    existing_verified_claims: int,
+    overhead_ms: int,
+    avg_price: float,
+    messages: list[dict[str, Any]],
+    intent_class: str,
+    cache_hit_probability: float = 0.0,
+    verifier_coverage: float = 0.0,
+) -> dict[str, Any]:
+    """Build the feature dict the learned value/output models consume: the triad-evidence numerics
+    plus the canonical difficulty primitives (from byte_reasoning, lazily imported so the cold path
+    never pays for it). Mirrors byte_triad.learned.FEATURE_ORDER's keys; a missing key pads to 0.0 in
+    the model, so this stays robust if the featurizer is unavailable."""
+    features: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "expected_output_tokens": expected_output_tokens,
+        "approx_output_tokens": approx_output_tokens,
+        "existing_verified_claims": existing_verified_claims,
+        "cache_hit_probability": cache_hit_probability,
+        "verifier_coverage": verifier_coverage,
+        "context_pressure_score": min(1.0, prompt_tokens / 4096.0),
+        "learned_overhead_ms": overhead_ms,
+        "avg_price_per_million": avg_price,
+    }
+    try:
+        from byte_reasoning.engine import byte_reasoning_difficulty
+
+        _score, diff = byte_reasoning_difficulty(messages, intent_class)
+        for key, value in diff.items():
+            if key in {"intent_class", "score"}:
+                continue
+            features[key] = value
+    except Exception:
+        pass
+    return features
+
+
 def estimate_triad_decision(
     *,
     messages: list[dict[str, Any]],
@@ -267,7 +333,17 @@ def estimate_triad_decision(
     learned_overhead_ms: int = 0,
     same_model: bool = True,
     certificates: dict[str, Any] | None = None,
+    value_model: Any | None = None,
+    output_model: Any | None = None,
+    explore: Any | None = None,
 ) -> ByteTriadDecision:
+    # NEVER-WORSE CONTRACT: when value_model AND output_model AND explore are ALL None this function
+    # is byte-identical to the pre-learned coefficient path (cold path). The learned path activates
+    # only when at least one is supplied; it swaps the per-candidate savings to the value model's
+    # predictions, the expected-output guess to the P90 head, adds composite candidates, relaxes the
+    # same_model zero-out for model-agnostic modes, and replaces the hard cost<0 AND latency<0 gate
+    # with an expected-utility-minus-margin threshold that can also admit a bandit-explore candidate.
+    learned = value_model is not None or output_model is not None or explore is not None
     identity = build_work_identity(
         messages=messages,
         intent_class=intent_class,
@@ -277,14 +353,28 @@ def estimate_triad_decision(
     )
     prompt_tokens = sum(approx_tokens(_content_from_message(message)) for message in messages)
     expected_output_tokens = 0
+    approx_output_tokens = 0
     for message in reversed(messages):
         content = _content_from_message(message)
         if content:
-            expected_output_tokens = max(96, min(2048, int(approx_tokens(content) * 0.65)))
+            approx_output_tokens = approx_tokens(content)
+            expected_output_tokens = max(96, min(2048, int(approx_output_tokens * 0.65)))
             break
-    byte_added_tokens = 0
+    # Difficulty + triad-evidence feature dict shared by the value model and the P90 output head.
     avg_price = max(0.0, (float(input_price_per_million or 0.0) + float(output_price_per_million or 0.0)) / 2.0)
     overhead_ms = max(0, int(learned_overhead_ms or 0))
+    if learned and output_model is not None:
+        # P90 expected-output ceiling replaces the 0.65 point guess (still clamped to [96, 2048] by
+        # the head). Falls back to the point estimate when the model is cold-start.
+        with contextlib.suppress(Exception):
+            expected_output_tokens = int(output_model.predict_output_p90(
+                _triad_feature_dict(
+                    prompt_tokens=prompt_tokens, expected_output_tokens=expected_output_tokens,
+                    approx_output_tokens=approx_output_tokens, existing_verified_claims=existing_verified_claims,
+                    overhead_ms=overhead_ms, avg_price=avg_price, messages=messages, intent_class=intent_class,
+                )
+            ))
+    byte_added_tokens = 0
 
     if "direct" in surface:
         return _decision(
@@ -327,7 +417,11 @@ def estimate_triad_decision(
             layer_plan={"response_cache": True, "verified_reuse": True, "quality_guard": True},
         )
 
-    if not same_model:
+    # On a routed (model-agnostic) request the cold path zeroes ALL triad savings. The learned path
+    # relaxes this for input/output-shaping modes (context_distill / output_bound) whose saving does
+    # not depend on holding the caller's model — model-selecting modes (section_delta full reuse)
+    # still hard-stop. With no learned model in play this stays byte-identical to today.
+    if not same_model and not learned:
         return _decision(
             state="candidate",
             mode="passthrough",
@@ -349,12 +443,38 @@ def estimate_triad_decision(
     context_pressure = min(1.0, prompt_tokens / 4096.0)
     verifier_enabled = bool(enabled_layers.get("deterministic_verifier") or enabled_layers.get("quality_guard"))
     work_enabled = bool(enabled_layers.get("work_graph") and enabled_layers.get("answer_change_detector"))
+    # On the learned routed path, only the model-agnostic modes may be considered (section reuse
+    # requires the same model). This filter is applied to candidate eligibility below.
+    routed_learned = learned and not same_model
+
+    # Feature dict + a per-mode savings selector. On the cold path ``_learned_saved`` returns the
+    # heuristic numbers unchanged (it is never called); on the learned path it lets the value model
+    # override the coefficient saving while keeping the structural byte_added. The model's own
+    # cold-start short-circuits to the coefficient, so a freshly-bootstrapped model is never worse.
+    _features = _triad_feature_dict(
+        prompt_tokens=prompt_tokens, expected_output_tokens=expected_output_tokens,
+        approx_output_tokens=approx_output_tokens, existing_verified_claims=existing_verified_claims,
+        overhead_ms=overhead_ms, avg_price=avg_price, messages=messages, intent_class=intent_class,
+    ) if learned and value_model is not None else {}
+
+    def _learned_saved(mode: str, heuristic_byte_added: int, heuristic_saved: int) -> tuple[int, int]:
+        """``(byte_added, saved)`` for a mode: the value model's prediction when present, else the
+        heuristic pair passed in. The value model returns byte_added byte-identical to the coefficient
+        (structural), so only the saving moves."""
+        if not (learned and value_model is not None):
+            return heuristic_byte_added, heuristic_saved
+        try:
+            ba, saved, _latency = value_model.predict_savings(mode, _features)
+            return int(ba), max(0, int(saved))
+        except Exception:
+            return heuristic_byte_added, heuristic_saved
 
     candidates: list[tuple[str, int, int, float, str, dict[str, bool], TriadCertificate | None]] = []
     section_cert = _certificate_for("section_delta", certificates)
-    if work_enabled and existing_verified_claims > 0 and prompt_tokens >= 96 and section_cert.certified:
+    if work_enabled and existing_verified_claims > 0 and prompt_tokens >= 96 and section_cert.certified and not routed_learned:
         byte_added = min(320, 48 + existing_verified_claims * 8)
         saved = min(int(prompt_tokens * 0.45), max(section_cert.avg_tokens_saved, min(int(prompt_tokens * 0.45), existing_verified_claims * 72) - byte_added))
+        byte_added, saved = _learned_saved("section_delta", byte_added, max(0, saved))
         candidates.append((
             "section_delta",
             byte_added,
@@ -393,6 +513,7 @@ def estimate_triad_decision(
             )
         byte_added = 0
         saved = max(context_cert.avg_tokens_saved, int(prompt_tokens * (0.20 if prompt_tokens < 4096 else 0.32)))
+        byte_added, saved = _learned_saved("context_distill", byte_added, max(0, saved))
         candidates.append((
             "context_distill",
             byte_added,
@@ -412,6 +533,7 @@ def estimate_triad_decision(
     if bool(enabled_layers.get("output_bound")) and intent_class in {"short_answer", "explanation", "structured_output"} and expected_output_tokens >= 160 and output_cert.certified:
         byte_added = 0
         saved = max(output_cert.avg_tokens_saved, int(expected_output_tokens * 0.22))
+        byte_added, saved = _learned_saved("output_bound", byte_added, max(0, saved))
         candidates.append((
             "output_bound",
             byte_added,
@@ -421,6 +543,29 @@ def estimate_triad_decision(
             {"output_bound": True, "quality_guard": True, "deterministic_verifier": verifier_enabled},
             output_cert,
         ))
+
+    # Composite plan (R4): distill∘output_bound — apply BOTH input-distillation and output-bounding
+    # in one plan, scored by the SUMMED predicted saving of its constituents. Only on the learned
+    # path, only when both constituents are independently eligible (already in ``candidates``). The
+    # composite's saving is additive (input + output savings are on disjoint token streams), its
+    # byte_added is the max of the two (they share the same preflight), and it inherits the weaker
+    # cache probability + a verified certificate. ≤3 search: at most this one composite is added.
+    if learned and value_model is not None:
+        present = {c[0]: c for c in candidates}
+        if "context_distill" in present and "output_bound" in present:
+            dist, outc = present["context_distill"], present["output_bound"]
+            composite_saved = max(0, int(dist[2]) + int(outc[2]))
+            composite_byte = max(int(dist[1]), int(outc[1]))
+            composite_plan = {**dist[5], **outc[5]}
+            candidates.append((
+                "context_distill",  # the applied lead mode is distillation; output bound layers on
+                composite_byte,
+                composite_saved,
+                min(float(dist[3]), float(outc[3])),
+                "composite distill and output bound can stack input and output savings",
+                composite_plan,
+                dist[6] if dist[6] and getattr(dist[6], "certified", False) else outc[6],
+            ))
 
     if not candidates or prompt_tokens < 128:
         return _decision(
@@ -457,7 +602,29 @@ def estimate_triad_decision(
         cost_delta = min(cost_delta, float(certificate.avg_cost_delta_usd))
     if certificate and certificate.avg_latency_delta_ms < 0:
         latency_delta = min(latency_delta, int(certificate.avg_latency_delta_ms))
-    if cost_delta < 0 and latency_delta < 0 and verifier_enabled:
+
+    # GATE. Cold path: today's hard AND-gate (cost<0 AND latency<0 AND verifier) — byte-identical.
+    # Learned path: an expected-utility-minus-margin threshold (R5) — a large enough projected saving
+    # clears the bar even on a slightly-positive latency, while a marginal saving still needs the
+    # strict double-negative. The bandit (R2) can ALSO admit an unproven mode, but only above the
+    # never-worse explore floor (projected_cost_delta <= 0), so an explore can never cost more.
+    if not learned:
+        admit = cost_delta < 0 and latency_delta < 0 and verifier_enabled
+    else:
+        margin = _GATE_UTILITY_MARGIN * abs(cost_delta)
+        utility_ok = verifier_enabled and _expected_utility(cost_delta, latency_delta, avg_price) < -margin
+        explore_ok = False
+        if explore is not None and not utility_ok and cost_delta <= 0.0:
+            try:
+                from byte_triad.learned import thompson_should_explore
+
+                explore_ok = bool(thompson_should_explore(explore, intent_class, mode, cost_delta))
+            except Exception:
+                explore_ok = False
+        admit = bool(utility_ok or explore_ok)
+        if explore_ok and not utility_ok:
+            reason = f"{reason} (bandit explore above cost floor)"
+    if admit:
         return _decision(
             state="candidate",
             mode=mode,

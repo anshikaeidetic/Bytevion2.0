@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from byte_answer_change.engine import ByteChangeReport, detect_answer_changes
+import math
+
+from byte_answer_change import calibration as calib
+from byte_answer_change.engine import (
+    ByteChangeReport,
+    approx_tokens,
+    detect_answer_changes,
+)
 from byte_work_graph.engine import (
     ByteClaim,
     ByteWorkFingerprint,
@@ -265,3 +272,248 @@ def test_veto_never_enables_new_reuse() -> None:
         existing_source_text="Do NOT keep the alpha constraint",
     )
     assert set(with_source.safe_to_reuse).issubset(set(baseline.safe_to_reuse))
+
+
+# =====================================================================================
+# Embedding second-chance reuse (paraphrase the digest-exact path misses)
+# =====================================================================================
+
+
+def _paraphrase_inputs() -> tuple[list[ByteClaim], ByteWorkFingerprint, list[dict[str, str]]]:
+    """A same-work-class fixture whose cached constraint ("alpha guard rules") is a DIGEST-MISS
+    against the new prompt (which pins a differently-worded constraint, "beta guard policy"), so the
+    digest-exact path invalidates it. A paraphrase rescue can recover it when the embedder agrees."""
+    existing = [_make_claim("constraint", "alpha guard rules")]
+    graph = build_work_graph(existing, org_id=1, alias="t")
+    # constraint_hashes match the existing constraint so changed_digests stays empty (no determinant
+    # invalidation noise); the cached claim is invalidated purely on the missing-digest branch.
+    fp = _fp_for(graph.fingerprint, [existing[0].content_digest])
+    messages = [{"role": "user", "content": 'Enforce "beta guard policy" strictly'}]
+    return existing, fp, messages, graph  # type: ignore[return-value]
+
+
+def test_embedding_second_chance_reuses_paraphrase(monkeypatch) -> None:
+    # The cached constraint and the new constraint are paraphrases. embed_texts returns identical
+    # vectors -> cosine 1.0 -> the cold-start calibrator (boundary 0.88) clears it -> the digest-miss
+    # claim is PROMOTED back to safe_to_reuse. This is recall the digest-exact path cannot get.
+    import byte_rag.embedder as emb
+
+    existing, fp, messages, graph = _paraphrase_inputs()
+
+    # Baseline with NO embedder + a disjoint paraphrase: the digest-exact path alone cannot reuse the
+    # differently-worded cached claim (lexical overlap is ~0, well below the 0.88 boundary).
+    monkeypatch.setattr(emb, "embed_texts", lambda *a, **k: None)
+    baseline = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert existing[0].claim_id not in baseline.safe_to_reuse
+    assert existing[0].claim_id in baseline.invalidated_claims
+
+    # Now a high-cosine embedder is available -> the SAME inputs rescue the claim (cosine 1.0 >= 0.88).
+    monkeypatch.setattr(emb, "embed_texts", lambda texts, **k: [[1.0, 0.0] for _ in texts])
+    rescued = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert existing[0].claim_id in rescued.safe_to_reuse
+    assert existing[0].claim_id not in rescued.invalidated_claims
+    # Savings reflect the now-reused claim's content tokens (content-aware).
+    assert rescued.reuse_savings_estimate == float(approx_tokens("alpha guard rules"))
+
+
+def test_second_chance_blocked_when_similarity_below_boundary(monkeypatch) -> None:
+    # Orthogonal vectors -> cosine 0.0 -> below the 0.88 cold-start boundary -> NO rescue. The
+    # digest-miss claim stays invalidated (never-worse: low-similarity claims are not reused).
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(
+        emb, "embed_texts", lambda texts, **k: [[1.0, 0.0], [0.0, 1.0]]
+    )
+    existing, fp, messages, graph = _paraphrase_inputs()
+    report = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert existing[0].claim_id not in report.safe_to_reuse
+    assert existing[0].claim_id in report.invalidated_claims
+
+
+def test_second_chance_degrades_to_lexical_without_embedder(monkeypatch) -> None:
+    # No embedder (embed_texts -> None). The pass degrades to lexical Jaccard. Here the cached and new
+    # constraints share NO words, so lexical similarity is ~0 -> below 0.88 -> no rescue (and, crucially,
+    # NO crash on a model-less box).
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(emb, "embed_texts", lambda *a, **k: None)
+    existing, fp, messages, graph = _paraphrase_inputs()
+    report = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert existing[0].claim_id not in report.safe_to_reuse
+
+
+def test_second_chance_lexical_rescue_on_high_word_overlap(monkeypatch) -> None:
+    # With no embedder, a HIGH lexical overlap still rescues. Build a cached/new constraint pair that
+    # shares most words (Jaccard >= 0.88) so the lexical degrade path clears the cold-start boundary.
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(emb, "embed_texts", lambda *a, **k: None)
+
+    shared = "validate every inbound api request payload before routing"
+    existing = [_make_claim("constraint", shared)]
+    graph = build_work_graph(existing, org_id=1, alias="t")
+    fp = _fp_for(graph.fingerprint, [existing[0].content_digest])
+    # The new constraint repeats the shared words verbatim plus one extra token -> word-set Jaccard is
+    # 8/9 ~= 0.889 >= 0.88. Quoted so extract_claims emits it as a constraint with a NEW digest.
+    messages = [{"role": "user", "content": f'Enforce "{shared} now" strictly'}]
+    report = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert existing[0].claim_id in report.safe_to_reuse
+
+
+def test_second_chance_never_rescues_decision_or_output(monkeypatch) -> None:
+    # Precision guard: a paraphrased DECISION must never be rescued (its wording is the deliverable).
+    # Even with a perfect-cosine embedder, a digest-miss decision stays invalidated.
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(emb, "embed_texts", lambda texts, **k: [[1.0, 0.0] for _ in texts])
+
+    existing = [_make_claim("decision", "Implement the alpha pipeline now")]
+    graph = build_work_graph(existing, org_id=1, alias="t")
+    fp = _fp_for(graph.fingerprint, [])
+    messages = [{"role": "user", "content": "Implement the beta pipeline now please"}]
+    report = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert existing[0].claim_id not in report.safe_to_reuse
+
+
+def test_calibrator_cold_start_reproduces_088_boundary() -> None:
+    # The exact never-worse floor the second-chance pass rides on: a sample-less calibrator reuses iff
+    # similarity clears the incumbent 0.88 at the default delta (deterministic, no exploration).
+    cal = calib.cold_start_calibrator(cold_threshold=0.88)
+    assert cal.should_reuse(0.87, explore=0.0) is False
+    assert cal.should_reuse(0.89, explore=0.0) is True
+    assert math.isclose(cal.calibrated_threshold(delta=calib._DEFAULT_DELTA), 0.88, abs_tol=1e-6)
+
+
+def test_supplied_calibrator_with_tighter_delta_blocks_borderline(monkeypatch) -> None:
+    # Threading a calibrator + a tighter delta RAISES the effective boundary, so a borderline cosine
+    # that would clear 0.88 no longer reuses. Proves the calibrator/delta actually gate the pass.
+    import byte_rag.embedder as emb
+
+    # cosine ~= 0.90 (just above the default boundary, below a tight-delta boundary).
+    monkeypatch.setattr(
+        emb, "embed_texts", lambda texts, **k: [[0.9, math.sqrt(1 - 0.81)], [1.0, 0.0]]
+    )
+    existing, fp, messages, graph = _paraphrase_inputs()
+
+    loose = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+        calibrator=calib.cold_start_calibrator(cold_threshold=0.88),
+        reuse_delta=0.05,
+    )
+    assert existing[0].claim_id in loose.safe_to_reuse
+
+    tight = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+        calibrator=calib.cold_start_calibrator(cold_threshold=0.88),
+        reuse_delta=0.0001,
+    )
+    assert existing[0].claim_id not in tight.safe_to_reuse
+
+
+def test_second_chance_does_not_override_veto(monkeypatch) -> None:
+    # A critical change (number flip) must veto regardless of a perfect-cosine embedder: the veto path
+    # returns before the second-chance pass, so nothing is reused.
+    import byte_rag.embedder as emb
+
+    monkeypatch.setattr(emb, "embed_texts", lambda texts, **k: [[1.0, 0.0] for _ in texts])
+    existing, fp, messages, graph = _paraphrase_inputs()
+    report = detect_answer_changes(
+        new_messages=[{"role": "user", "content": "Scale the cluster to 5 nodes"}],
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+        existing_source_text="Scale the cluster to 9 nodes",
+    )
+    assert report.semantic_veto is True
+    assert report.safe_to_reuse == []
+
+
+# =====================================================================================
+# Content-aware reuse-savings estimate
+# =====================================================================================
+
+
+def test_content_aware_savings_weights_longer_claims() -> None:
+    # Two safe reusable claims of very different sizes: the savings must equal the SUM of their token
+    # counts, so a long verified section is valued above a one-word fact (not a flat per-claim 50).
+    long_body = "a fairly long constraint body that carries real substance " * 20
+    existing = [
+        _make_claim("constraint", "short one"),
+        _make_claim("constraint", long_body),
+    ]
+    graph = build_work_graph(existing, org_id=1, alias="t")
+    fp = _fp_for(graph.fingerprint, [c.content_digest for c in existing])
+    # Embed both cached constraints verbatim in the new prompt so the digest-exact path marks BOTH
+    # safe to reuse (no rescue needed; this isolates the savings math).
+    messages = [{"role": "user", "content": f'Keep "short one" and "{long_body}" intact'}]
+    report = detect_answer_changes(
+        new_messages=messages,
+        new_intent_class="full_generation",
+        new_fingerprint=fp,
+        existing_graph=graph,
+        existing_claims=existing,
+    )
+    assert set(report.safe_to_reuse) == {existing[0].claim_id, existing[1].claim_id}
+    expected = float(approx_tokens("short one") + approx_tokens(long_body))
+    assert report.reuse_savings_estimate == expected
+    # The long claim dominates the estimate (token-weighted), unlike a flat per-claim constant where
+    # both would contribute equally.
+    assert approx_tokens(long_body) > 10 * approx_tokens("short one")
+
+
+def test_content_aware_savings_flat_fallback_when_no_content() -> None:
+    # When safe claims carry NO content text (bodiless digests), the estimate falls back to the legacy
+    # flat count * 50 so the bodiless path is never-worse.
+    from byte_answer_change.engine import _content_aware_savings
+
+    bodiless = [
+        build_claim(content="", claim_type="constraint", source_hashes=["h"], output_contract=None, created_at="t"),
+        build_claim(content="", claim_type="fact", source_hashes=["h"], output_contract=None, created_at="t"),
+    ]
+    assert _content_aware_savings(bodiless) == 100.0
+    assert _content_aware_savings([]) == 0.0
