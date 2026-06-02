@@ -133,6 +133,11 @@ class ByteOptimizationSettings(Base):
     rag_reranker_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     compressor_pruner_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     rag_cross_encoder_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Learned reasoning-effort / verifier-confidence / detector-reuse models — per-org opt-OUT,
+    # default ON; each rides its parent phase + the env mode (shadow|active) ceiling.
+    reasoning_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    verifier_confidence_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    answer_change_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -989,6 +994,74 @@ class ByteRerankerModel(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_reranker_models_org_kind_version"),)
+
+
+class ByteReasoningModel(Base):
+    """Per-org learned reasoning effort-budget model. Same shadow→active promotion contract as
+    ByteRouterModel; inert until BYTE_REASONING_LEARNED_MODE promotes a row to active and a model
+    beats the heuristic tier map on a held-out split (cold-start == compute_reasoning_budget)."""
+
+    __tablename__ = "byte_reasoning_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_reasoning")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_reasoning_models_org_kind_version"),)
+
+
+class ByteVerifierConfidenceModel(Base):
+    """Per-org learned verifier-confidence model (calibrated P(correct)). Same shadow→active
+    promotion contract as ByteRouterModel; inert until BYTE_VERIFIER_CONFIDENCE_LEARNED_MODE promotes
+    a row to active and a model beats today's confidence bands on a held-out split."""
+
+    __tablename__ = "byte_verifier_confidence_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_verifier_conf")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_verifier_confidence_models_org_kind_version"),)
+
+
+class ByteReuseValidityModel(Base):
+    """Per-org learned answer-change reuse-validity model (P(reuse valid)). Same shadow→active
+    contract as ByteRouterModel; inert until BYTE_ANSWER_CHANGE_LEARNED_MODE promotes a row to active
+    and a model beats the heuristic on held-out AUC AND keeps held-out false-reuse <= delta
+    (cold-start honors the hard veto, so a new org is never-worse)."""
+
+    __tablename__ = "byte_reuse_validity_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_answer_change")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    auc: Mapped[float] = mapped_column(Float, default=0.0)
+    false_reuse: Mapped[float] = mapped_column(Float, default=0.0)
+    holdout_pgr: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_reuse_validity_models_org_kind_version"),)
 
 
 class ByteRouterPolicy(Base):

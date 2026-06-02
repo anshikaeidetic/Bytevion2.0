@@ -58,6 +58,9 @@ OPTIMIZATION_FIELDS = {
     "rag_reranker_learned": "rag_reranker_learned_enabled",
     "compressor_pruner": "compressor_pruner_enabled",
     "rag_cross_encoder": "rag_cross_encoder_enabled",
+    "reasoning_learned": "reasoning_learned_enabled",
+    "verifier_confidence_learned": "verifier_confidence_learned_enabled",
+    "answer_change_learned": "answer_change_learned_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {

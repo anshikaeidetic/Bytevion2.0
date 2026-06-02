@@ -80,6 +80,15 @@ class Settings:
         self.router_learned_mode = os.getenv("BYTE_ROUTER_LEARNED_MODE", "shadow").strip().lower() or "shadow"
         self.router_learned_min_train = int(os.getenv("BYTE_ROUTER_LEARNED_MIN_TRAIN", "200"))
         self.router_learned_min_auc = float(os.getenv("BYTE_ROUTER_LEARNED_MIN_AUC", "0.60"))
+        # Learned reasoning-effort / verifier-confidence / detector-reuse models. Default SHADOW
+        # (compute + log the prediction, heuristic still decides) so a fresh prod rollout is
+        # byte-for-byte identical until promoted to "active" after the held-out + measurement review.
+        self.reasoning_learned_mode = os.getenv("BYTE_REASONING_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.reasoning_learned_min_auc = float(os.getenv("BYTE_REASONING_LEARNED_MIN_AUC", "0.60"))
+        self.verifier_confidence_learned_mode = os.getenv("BYTE_VERIFIER_CONFIDENCE_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.verifier_confidence_learned_min_auc = float(os.getenv("BYTE_VERIFIER_CONFIDENCE_LEARNED_MIN_AUC", "0.60"))
+        self.answer_change_learned_mode = os.getenv("BYTE_ANSWER_CHANGE_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.answer_change_learned_min_auc = float(os.getenv("BYTE_ANSWER_CHANGE_LEARNED_MIN_AUC", "0.60"))
         # Phase 5 measured latency/capability features. Default OFF: production behaviour is
         # byte-for-byte identical until enabled per-org. When on, the router augments the prompt
         # features with each candidate alias's MEASURED behaviour (avg latency / verifier pass rate
