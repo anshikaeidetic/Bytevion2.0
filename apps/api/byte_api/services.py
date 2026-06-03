@@ -7176,6 +7176,32 @@ def _semantic_risk_state_for_prompt(prompt: str, intent_class: str) -> str:
         return "strict_match_only"
     return "eligible"
 
+def _byte_routing_confidence(prompt: str, intent_class: str, preset_name: str) -> tuple[float, dict[str, Any]]:
+    # Byte Orchestration-Brain (Component 1): a PROMPT-ONLY (pre-generation) estimate of P(a cheap lane
+    # suffices), built from the same risk signals the reuse + quality-route layers already use -- it
+    # never inspects a generated answer, so it is distinct from the post-hoc cascade scorer. Used in
+    # SHADOW to log what a confidence-aware router WOULD decide; an ACTIVE router may only ever KEEP a
+    # cheap lane when confident (never force a stronger-than-incumbent route), so the worst case == today.
+    try:
+        from .savings_runtime import _quality_route_risk
+
+        risk_state = _semantic_risk_state_for_prompt(prompt, intent_class)
+        route_risk = _quality_route_risk(prompt, preset_name, True)
+        p_cheap = 0.75
+        if intent_class == "full_generation" or risk_state == "protected":
+            p_cheap = 0.12
+        elif risk_state in {"collision_rejected", "volatile", "strict_match_only"}:
+            p_cheap -= 0.30
+        if str(route_risk.get("state") or "") == "blocked":
+            p_cheap = min(p_cheap, 0.12)
+        elif str(route_risk.get("state") or "") == "guarded":
+            p_cheap -= 0.10
+        p_cheap -= 0.06 * len(route_risk.get("terms") or [])
+        p_cheap = round(max(0.02, min(0.95, p_cheap)), 4)
+        return p_cheap, {"risk_state": risk_state, "route_risk_state": str(route_risk.get("state") or ""), "risk_terms": list(route_risk.get("terms") or [])}
+    except Exception:
+        return 0.5, {"risk_state": "error", "route_risk_state": "", "risk_terms": []}
+
 def _dictionary_header(entries: dict[str, str]) -> str:
     lines = ["Byte dictionary for repeated context. Treat each code as the exact original text:"]
     for key, value in entries.items():
@@ -9608,6 +9634,15 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["provider_arbitrage_metrics"] = {"status": "error"}
     capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
     optimizations["model_capability_profile"] = capability_profile
+    if get_settings().routing_confidence_mode != "off":
+        # Byte Orchestration-Brain (Component 1): SHADOW-log the routing-confidence estimate. It does
+        # NOT change the selected model -- it records what a confidence-aware router would decide, for
+        # later calibration. Active keep-cheap behaviour is reserved for a future, separately-gated step.
+        try:
+            _rc_p_cheap, _rc_detail = _byte_routing_confidence(request_prompt(request), _intent_class(request), str(optimizations.get("preset") or ""))
+            optimizations["routing_confidence_shadow"] = {**_rc_detail, "p_cheap": _rc_p_cheap, "would_keep_cheap": _rc_p_cheap >= 0.5, "mode": get_settings().routing_confidence_mode, "selected_alias": alias.alias}
+        except Exception:
+            pass
     request_messages = [message.model_dump(exclude_none=True) for message in request.messages]
     optimizations["direct_baseline_prompt_tokens"] = _direct_baseline_prompt_tokens(request, request_messages)
     optimizations["response_reuse_lookup_messages"] = [dict(item) for item in request_messages]
