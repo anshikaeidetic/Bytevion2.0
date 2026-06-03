@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 
 import { ByteApi } from './api'
 import { DEFAULT_DASHBOARD_URL, getProfile, setProfile } from './config'
-import { setToken } from './credentials'
+import { getToken, setToken } from './credentials'
 import { ByteError } from './errors'
 import * as ui from './ui'
 import { openBrowser, sleep } from './util'
@@ -10,14 +11,42 @@ import { openBrowser, sleep } from './util'
 export interface LoginResult {
   email?: string
   org?: string
+  expiresAt?: number
+}
+
+// Read an expiry (epoch ms) out of an approved/refresh payload. Accepts an explicit
+// token_expires_at (ISO string or epoch ms/seconds) or a relative expires_in (seconds),
+// and returns undefined when the server reports none, never inventing a lifetime.
+export function expiryFromPayload(payload: any, now: number = Date.now()): number | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const raw = payload.token_expires_at
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // Heuristic: 10-digit values are epoch seconds; larger are already ms.
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw === 'string' && raw) {
+    const parsed = Date.parse(raw)
+    if (!Number.isNaN(parsed)) return parsed
+  }
+  const expiresIn = Number(payload.expires_in)
+  if (Number.isFinite(expiresIn) && expiresIn > 0) return now + expiresIn * 1000
+  return undefined
 }
 
 // Device-code login loop shared by `byte login` and the setup wizard. Prints the
-// user code, opens the browser, and polls with backoff until approved/denied/expired.
+// user code, opens the browser, and polls until approved/denied/expired.
+//
+// The poll fires immediately and then sleeps the server-provided interval before each
+// subsequent attempt. We do not add our own slow-down on a `slow_down` reply: the server
+// already widens its interval and re-reports it, so an extra client bump would double the
+// wait. A single stable Idempotency-Key is sent on every poll so that, if the approved
+// response is lost to a network drop, the next poll replays the same token instead of
+// racing into an `expired_token`/consumed state.
 export async function deviceLogin(opts: { baseUrl: string; profile: string; noBrowser?: boolean }): Promise<LoginResult> {
   const api = new ByteApi(opts.baseUrl)
   const start: any = await api.deviceStart(`byte-cli@${hostname()}`)
   const verifyUrl: string = start.verification_uri_complete || start.verification_uri
+  const pollKey = randomUUID()
 
   await ui.note(`${ui.theme.bold(start.user_code)}\n\n${verifyUrl}`, 'Approve this device in your browser')
   if (!opts.noBrowser) {
@@ -34,10 +63,10 @@ export async function deviceLogin(opts: { baseUrl: string; profile: string; noBr
   const deadline = Date.now() + (Number(start.expires_in) || 600) * 1000
 
   while (Date.now() < deadline) {
-    await sleep(interval)
     try {
-      const tok: any = await api.deviceToken(start.device_code)
-      setToken(opts.profile, tok.access_token)
+      const tok: any = await api.deviceToken(start.device_code, pollKey)
+      const expiresAt = expiryFromPayload(tok)
+      setToken(opts.profile, tok.access_token, expiresAt)
       setProfile(opts.profile, {
         base_url: opts.baseUrl,
         dashboard_url: getProfile(opts.profile).dashboard_url || DEFAULT_DASHBOARD_URL,
@@ -46,26 +75,41 @@ export async function deviceLogin(opts: { baseUrl: string; profile: string; noBr
         email: tok.user?.email,
       })
       spin.stop('Signed in.')
-      return { email: tok.user?.email, org: tok.org?.name }
+      return { email: tok.user?.email, org: tok.org?.name, expiresAt }
     } catch (err) {
       const code = err instanceof ByteError ? err.code : ''
-      if (code === 'authorization_pending') continue
-      if (code === 'slow_down') {
-        interval += 5000
-        continue
-      }
-      if (code === 'access_denied') {
+      if (code === 'authorization_pending' || code === 'slow_down') {
+        // Defer entirely to the server cadence; slow_down just means "keep waiting".
+      } else if (code === 'access_denied') {
         spin.stop('Authorization denied.')
         throw new ByteError('Authorization was denied in the dashboard.', 'BYTE_AUTH_DENIED', 3)
-      }
-      if (code === 'expired_token') {
+      } else if (code === 'expired_token') {
         spin.stop('Code expired.')
         throw new ByteError('The verification code expired. Run `byte login` again.', 'BYTE_AUTH_EXPIRED', 3)
+      } else {
+        spin.stop('Login failed.')
+        throw err
       }
-      spin.stop('Login failed.')
-      throw err
     }
+    if (Date.now() >= deadline) break
+    await sleep(interval)
   }
   spin.stop('Timed out.')
   throw new ByteError('Login timed out. Run `byte login` again.', 'BYTE_AUTH_TIMEOUT', 3)
+}
+
+// Renew the current session in place by exchanging the stored token for a fresh one,
+// then persisting the new token and its expiry. Requires an existing signed-in token.
+export async function renewLogin(opts: { baseUrl: string; profile: string }): Promise<LoginResult> {
+  const token = getToken(opts.profile)
+  if (!token) {
+    throw new ByteError('Not signed in. Run `byte login` first.', 'BYTE_AUTH_REQUIRED', 3)
+  }
+  const api = new ByteApi(opts.baseUrl, token)
+  const res: any = await api.cliRefresh()
+  const newToken: string = res.access_token || token
+  const expiresAt = expiryFromPayload(res)
+  setToken(opts.profile, newToken, expiresAt)
+  const profile = getProfile(opts.profile)
+  return { email: res.user?.email ?? profile.email, org: res.org?.name ?? profile.org_name, expiresAt }
 }

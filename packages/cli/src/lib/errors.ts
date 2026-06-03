@@ -1,16 +1,22 @@
 // Exit codes (mirrors the dashboard error vocabulary):
 //   0 ok, 2 usage (oclif default), 3 auth, 4 not-configured, 5 offline, 6 upstream
+//   BYTE_API_TIMEOUT also exits 5: the request never reached a server answer, so it
+//   sits alongside offline as a "could not complete the round-trip" failure.
 export class ByteError extends Error {
   readonly code: string
   readonly exit: number
   readonly status?: number
+  // Server-issued correlation id (X-Request-ID echoed back), when the failure carried a
+  // response. Surfaced in the error panel so a user can quote it in a bug report.
+  requestId?: string
 
-  constructor(message: string, code = 'BYTE_ERROR', exit = 1, status?: number) {
+  constructor(message: string, code = 'BYTE_ERROR', exit = 1, status?: number, requestId?: string) {
     super(message)
     this.name = 'ByteError'
     this.code = code
     this.exit = exit
     this.status = status
+    this.requestId = requestId
   }
 }
 

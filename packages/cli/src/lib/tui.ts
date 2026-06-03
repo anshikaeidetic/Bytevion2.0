@@ -186,6 +186,26 @@ export interface DashIslandProps {
 
 export type DashResult = { status: 'fallback' } | { status: 'exit' }
 
+// --- dash cost burn-down helpers -------------------------------------------------------
+// Running total of a per-bucket savings series → a cumulative "burn-down" curve. The dash
+// sparkline renders this so it climbs as dollars are saved across the window. Non-finite
+// entries read as 0 so a sparse bucket never breaks the curve. Empty in → empty out.
+export function cumulative(series: number[]): number[] {
+  let acc = 0
+  return series.map((v) => {
+    acc += Number.isFinite(v) ? v : 0
+    return acc
+  })
+}
+
+// Average dollars saved per request over the window. Guards a zero/absent request count so
+// the rate is 0 rather than NaN/Infinity when nothing has run yet.
+export function savingsRatePerReq(savedTotal: number, requests: number): number {
+  if (!requests || !Number.isFinite(requests) || requests <= 0) return 0
+  const saved = Number.isFinite(savedTotal) ? savedTotal : 0
+  return saved / requests
+}
+
 export async function renderDashIsland(props: DashIslandProps): Promise<DashResult> {
   try {
     const mod = await importESM(islandUrl())

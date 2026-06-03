@@ -13,7 +13,9 @@ export interface IntegrationContext {
 
 export interface SettingsFile {
   path: string
-  // Native format of the target config. Defaults to JSON; Codex uses TOML.
+  // Native format of the target config. Defaults to JSON; Codex/gptme use TOML.
+  // Only json and toml round-trip through the writer today; entries whose config is
+  // YAML/dotenv/other surface manual instructions instead of a settingsFile.
   format?: 'json' | 'toml'
   apply: (existing: any) => any
 }
@@ -30,6 +32,14 @@ export interface Integration {
   title: string
   compat: Compat
   build: (ctx: IntegrationContext) => IntegrationResult
+  // --- contract metadata for the integrator/verifier (purely additive) ---
+  // Dotted path of the key the writer sets in the target config, so a verifier can
+  // confirm the wire landed without re-parsing the build() output (e.g. for codex:
+  // ['model_providers', 'byte', 'base_url']).
+  verifyPath?: string[]
+  // Extracts the effective Byte endpoint this tool will call from a parsed config object,
+  // so `integrate --status`/health can confirm the config points at the right gateway.
+  endpointFrom?: (cfg: any) => string | undefined
 }
 
 const openaiEnv = (ctx: IntegrationContext): Array<[string, string]> => [
@@ -41,12 +51,18 @@ const anthropicEnv = (ctx: IntegrationContext): Array<[string, string]> => [
   ['ANTHROPIC_AUTH_TOKEN', ctx.byteKey],
 ]
 
+// Shared config-dir helpers so new entries and detect.ts agree on locations.
+const xdg = (): string => process.env.XDG_CONFIG_HOME || join(homedir(), '.config')
+const xdgJoin = (...parts: string[]): string => join(xdg(), ...parts)
+
 const INTEGRATIONS: Integration[] = [
   {
     key: 'claude-code',
     aliases: ['claudecode', 'claude'],
     title: 'Claude Code',
     compat: 'anthropic',
+    verifyPath: ['env', 'ANTHROPIC_BASE_URL'],
+    endpointFrom: (cfg) => cfg?.env?.ANTHROPIC_BASE_URL,
     build: (ctx) => ({
       env: anthropicEnv(ctx),
       instructions: [
@@ -67,6 +83,8 @@ const INTEGRATIONS: Integration[] = [
     aliases: ['codex-cli', 'openai-codex'],
     title: 'Codex CLI',
     compat: 'openai',
+    verifyPath: ['model_providers', 'byte', 'base_url'],
+    endpointFrom: (cfg) => cfg?.model_providers?.byte?.base_url,
     build: (ctx) => ({
       env: [['BYTE_API_KEY', ctx.byteKey]],
       instructions: [
@@ -90,6 +108,8 @@ const INTEGRATIONS: Integration[] = [
     aliases: ['oc'],
     title: 'opencode',
     compat: 'openai',
+    verifyPath: ['provider', 'byte', 'options', 'baseURL'],
+    endpointFrom: (cfg) => cfg?.provider?.byte?.options?.baseURL,
     build: (ctx) => ({
       env: [['BYTE_API_KEY', ctx.byteKey]],
       instructions: [
@@ -179,6 +199,8 @@ const INTEGRATIONS: Integration[] = [
     aliases: [],
     title: 'Zed',
     compat: 'openai',
+    verifyPath: ['language_models', 'openai_compatible', 'byte', 'api_url'],
+    endpointFrom: (cfg) => cfg?.language_models?.openai_compatible?.byte?.api_url,
     build: (ctx) => ({
       env: [['BYTE_API_KEY', ctx.byteKey]],
       instructions: [
@@ -326,6 +348,446 @@ const INTEGRATIONS: Integration[] = [
         `  client = Anthropic(base_url="${ctx.baseUrl}", auth_token="${ctx.byteKey}")`,
         'JavaScript:',
         `  new Anthropic({ baseURL: "${ctx.baseUrl}", authToken: "${ctx.byteKey}" })`,
+      ],
+    }),
+  },
+
+  // ===================== additional coding agents / CLIs =====================
+  {
+    key: 'plandex',
+    aliases: ['pdx'],
+    title: 'Plandex',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: [
+        'Plandex honors OPENAI_API_BASE + OPENAI_API_KEY for custom OpenAI-compatible endpoints.',
+        'Set the env vars below, then `plandex new` and pick an OpenAI-compatible model.',
+      ],
+    }),
+  },
+  {
+    key: 'gptme',
+    aliases: [],
+    title: 'gptme',
+    compat: 'openai',
+    verifyPath: ['env', 'OPENAI_BASE_URL'],
+    endpointFrom: (cfg) => cfg?.env?.OPENAI_BASE_URL,
+    build: (ctx) => ({
+      env: openaiEnv(ctx),
+      instructions: [
+        `Wires the [env] block in ${xdgJoin('gptme', 'config.toml')} (OPENAI_BASE_URL + OPENAI_API_KEY).`,
+        `Run e.g. gptme --model openai/${ctx.modelAlias}`,
+      ],
+      settingsFile: {
+        path: xdgJoin('gptme', 'config.toml'),
+        format: 'toml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const env = { ...(cfg.env ?? {}), OPENAI_BASE_URL: `${ctx.baseUrl}/v1`, OPENAI_API_KEY: ctx.byteKey }
+          return { ...cfg, env }
+        },
+      },
+    }),
+  },
+  {
+    key: 'shell-gpt',
+    aliases: ['sgpt', 'shellgpt'],
+    title: 'Shell GPT (sgpt)',
+    compat: 'openai',
+    verifyPath: ['API_BASE_URL'],
+    endpointFrom: (cfg) => cfg?.API_BASE_URL,
+    build: (ctx) => ({
+      env: [['OPENAI_API_KEY', ctx.byteKey], ['API_BASE_URL', `${ctx.baseUrl}/v1`]],
+      instructions: [
+        `Shell GPT reads ${xdgJoin('shell_gpt', '.sgptrc')}. Set:`,
+        `  API_BASE_URL=${ctx.baseUrl}/v1`,
+        `  OPENAI_API_KEY=${ctx.byteKey}`,
+        `  DEFAULT_MODEL=${ctx.modelAlias}`,
+        'or export the env vars below before running sgpt.',
+      ],
+    }),
+  },
+  {
+    key: 'llm',
+    aliases: ['llm-simonw', 'datasette-llm'],
+    title: 'LLM (Simon Willison)',
+    compat: 'openai',
+    verifyPath: ['api_base'],
+    endpointFrom: (cfg) => (Array.isArray(cfg) ? cfg[0]?.api_base : cfg?.api_base),
+    build: (ctx) => ({
+      env: [['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: [
+        `Add a model to ${xdgJoin('io.datasette.llm', 'extra-openai-models.yaml')}:`,
+        `  - model_id: byte-${ctx.modelAlias}`,
+        `    model_name: ${ctx.modelAlias}`,
+        `    api_base: "${ctx.baseUrl}/v1"`,
+        `    api_key_name: byte`,
+        'Then: llm keys set byte   (paste the Byte key) and run with -m byte-' + ctx.modelAlias,
+      ],
+    }),
+  },
+  {
+    key: 'mods',
+    aliases: [],
+    title: 'mods (Charm)',
+    compat: 'openai',
+    verifyPath: ['apis', 'byte', 'base-url'],
+    endpointFrom: (cfg) => cfg?.apis?.byte?.['base-url'],
+    build: (ctx) => ({
+      env: [['BYTE_API_KEY', ctx.byteKey]],
+      instructions: [
+        `Add a "byte" API to ${xdgJoin('mods', 'mods.yml')}:`,
+        '  apis:',
+        '    byte:',
+        `      base-url: ${ctx.baseUrl}/v1`,
+        '      api-key-env: BYTE_API_KEY',
+        '      models:',
+        `        ${ctx.modelAlias}:`,
+        '          aliases: ["byte"]',
+        'Export BYTE_API_KEY (below) and run: mods -a byte -m ' + ctx.modelAlias,
+      ],
+    }),
+  },
+  {
+    key: 'fabric',
+    aliases: [],
+    title: 'Fabric',
+    compat: 'openai',
+    verifyPath: ['OPENAI_BASE_URL'],
+    endpointFrom: (cfg) => cfg?.OPENAI_BASE_URL,
+    build: (ctx) => ({
+      env: openaiEnv(ctx),
+      instructions: [
+        `Fabric reads ${xdgJoin('fabric', '.env')}. Set OPENAI_API_KEY and OPENAI_BASE_URL there,`,
+        `  OPENAI_BASE_URL=${ctx.baseUrl}/v1`,
+        `  OPENAI_API_KEY=${ctx.byteKey}`,
+        'or export the env vars below, then run e.g. fabric -m ' + ctx.modelAlias,
+      ],
+    }),
+  },
+  {
+    key: 'chatblade',
+    aliases: [],
+    title: 'Chatblade',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: ['Chatblade honors OPENAI_API_BASE + OPENAI_API_KEY. Set the env vars below, then run chatblade.'],
+    }),
+  },
+  {
+    key: 'cody-cli',
+    aliases: ['sourcegraph-cody', 'sourcegraph-cody-cli'],
+    title: 'Cody CLI (Sourcegraph)',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Cody CLI (enterprise) → site config modelConfiguration with an openaicompatible provider:',
+        `  serverSideConfig endpoint: ${ctx.baseUrl}/v1, accessToken: ${ctx.byteKey}`,
+      ],
+    }),
+  },
+  {
+    key: 'tabnine',
+    aliases: [],
+    title: 'Tabnine',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Tabnine (Enterprise BYOM) → Settings → Models → OpenAI-compatible endpoint:',
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'refact',
+    aliases: ['refact-ai'],
+    title: 'Refact.ai',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Refact → Settings → add a custom OpenAI-compatible provider:',
+        `  endpoint: ${ctx.baseUrl}/v1, api key: ${ctx.byteKey}, model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'pieces',
+    aliases: ['pieces-cli'],
+    title: 'Pieces',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Pieces → Copilot → Custom model (OpenAI-compatible):',
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'mentat',
+    aliases: [],
+    title: 'Mentat',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: ['Mentat honors OPENAI_API_BASE + OPENAI_API_KEY (or ~/.mentat/.env). Set the env vars below, then run mentat.'],
+    }),
+  },
+  {
+    key: 'sweep',
+    aliases: [],
+    title: 'Sweep',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: ['Sweep (self-hosted) → set OPENAI_API_BASE + OPENAI_API_KEY for its OpenAI-compatible backend (env vars below).'],
+    }),
+  },
+  {
+    key: 'amazon-q',
+    aliases: ['q-cli', 'amazonq'],
+    title: 'Amazon Q Developer CLI',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Amazon Q CLI custom-model support is limited; where a BYOM/OpenAI-compatible endpoint is offered use:',
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'jetbrains-ai',
+    aliases: ['jetbrains', 'jetbrains-ai-assistant'],
+    title: 'JetBrains AI Assistant',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'JetBrains AI Assistant → Settings → Models → add a custom OpenAI-compatible connection:',
+        `  URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'void',
+    aliases: ['void-editor'],
+    title: 'Void',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Void → Settings → Providers → "OpenAI Compatible":',
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'pearai',
+    aliases: ['pear-ai'],
+    title: 'PearAI',
+    compat: 'openai',
+    verifyPath: ['models'],
+    endpointFrom: (cfg) => (Array.isArray(cfg?.models) ? cfg.models.find((m: any) => m?.provider === 'openai')?.apiBase : undefined),
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        `Adds an OpenAI-compatible model to ${join(homedir(), '.pearai', 'config.json')} (model "byte/${ctx.modelAlias}").`,
+        'Open PearAI afterwards and select the Byte model.',
+      ],
+      settingsFile: {
+        path: join(homedir(), '.pearai', 'config.json'),
+        format: 'json',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const models = Array.isArray(cfg.models) ? cfg.models.slice() : []
+          const entry = { title: `byte/${ctx.modelAlias}`, provider: 'openai', model: ctx.modelAlias, apiBase: `${ctx.baseUrl}/v1`, apiKey: ctx.byteKey }
+          const idx = models.findIndex((m: any) => m?.title === entry.title)
+          if (idx >= 0) models[idx] = { ...models[idx], ...entry }
+          else models.push(entry)
+          return { ...cfg, models }
+        },
+      },
+    }),
+  },
+  {
+    key: 'melty',
+    aliases: [],
+    title: 'Melty',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'Melty → Settings → custom OpenAI-compatible provider:',
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'bolt-diy',
+    aliases: ['bolt.diy', 'boltdiy'],
+    title: 'bolt.diy',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_LIKE_API_BASE_URL', `${ctx.baseUrl}/v1`], ['OPENAI_LIKE_API_KEY', ctx.byteKey]],
+      instructions: [
+        'bolt.diy → use the "OpenAI Like" provider; set OPENAI_LIKE_API_BASE_URL + OPENAI_LIKE_API_KEY (.env.local or env below).',
+        `  Then pick model ${ctx.modelAlias}.`,
+      ],
+    }),
+  },
+  {
+    key: 'gpt-engineer',
+    aliases: ['gpte'],
+    title: 'GPT Engineer',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey], ['MODEL_NAME', ctx.modelAlias]],
+      instructions: ['GPT Engineer honors OPENAI_API_BASE + OPENAI_API_KEY (+ MODEL_NAME). Set the env vars below, then run gpte.'],
+    }),
+  },
+  {
+    key: 'smol-developer',
+    aliases: ['smol-dev', 'smol'],
+    title: 'smol developer',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: ['smol developer honors OPENAI_API_BASE + OPENAI_API_KEY. Set the env vars below, then run the generator.'],
+    }),
+  },
+  {
+    key: 'librechat',
+    aliases: [],
+    title: 'LibreChat',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'LibreChat → add a custom endpoint in librechat.yaml under endpoints.custom:',
+        '  - name: "Byte"',
+        `    apiKey: "${ctx.byteKey}"`,
+        `    baseURL: "${ctx.baseUrl}/v1"`,
+        '    models:',
+        '      default: ["' + ctx.modelAlias + '"]',
+        '      fetch: true',
+      ],
+    }),
+  },
+  {
+    key: 'litellm-proxy',
+    aliases: ['litellm'],
+    title: 'LiteLLM Proxy',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'LiteLLM proxy → add to config.yaml model_list:',
+        '  - model_name: byte/' + ctx.modelAlias,
+        '    litellm_params:',
+        `      model: openai/${ctx.modelAlias}`,
+        `      api_base: ${ctx.baseUrl}/v1`,
+        `      api_key: ${ctx.byteKey}`,
+      ],
+    }),
+  },
+
+  // --- Neovim plugins (manual Lua config) ---
+  {
+    key: 'avante-nvim',
+    aliases: ['avante', 'avante.nvim'],
+    title: 'avante.nvim',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: [
+        'avante.nvim → configure an openai-compatible vendor in your Lua setup:',
+        '  provider = "byte",',
+        '  vendors = { byte = {',
+        `    __inherited_from = "openai", endpoint = "${ctx.baseUrl}/v1",`,
+        `    model = "${ctx.modelAlias}", api_key_name = "OPENAI_API_KEY" } }`,
+        'Export OPENAI_API_KEY (below) with your Byte key.',
+      ],
+    }),
+  },
+  {
+    key: 'codecompanion-nvim',
+    aliases: ['codecompanion', 'codecompanion.nvim'],
+    title: 'codecompanion.nvim',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: [
+        'codecompanion.nvim → add an openai_compatible adapter in your Lua setup:',
+        '  adapters = { byte = function() return require("codecompanion.adapters").extend("openai_compatible", {',
+        `    env = { url = "${ctx.baseUrl}", api_key = "OPENAI_API_KEY", chat_url = "/v1/chat/completions" },`,
+        `    schema = { model = { default = "${ctx.modelAlias}" } } }) end }`,
+        'Export OPENAI_API_KEY (below) with your Byte key.',
+      ],
+    }),
+  },
+  {
+    key: 'gen-nvim',
+    aliases: ['gen', 'gen.nvim'],
+    title: 'gen.nvim',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: [
+        'gen.nvim targets an Ollama-style host; point it at a local proxy or use an OpenAI-compatible fork:',
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'aichat',
+    aliases: ['sigoden-aichat'],
+    title: 'AIChat',
+    compat: 'openai',
+    verifyPath: ['clients'],
+    endpointFrom: (cfg) => (Array.isArray(cfg?.clients) ? cfg.clients.find((c: any) => c?.type === 'openai-compatible')?.api_base : undefined),
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        `AIChat → add a client to ${xdgJoin('aichat', 'config.yaml')}:`,
+        '  clients:',
+        '    - type: openai-compatible',
+        '      name: byte',
+        `      api_base: ${ctx.baseUrl}/v1`,
+        `      api_key: ${ctx.byteKey}`,
+        '      models:',
+        `        - name: ${ctx.modelAlias}`,
+      ],
+    }),
+  },
+  {
+    key: 'tgpt',
+    aliases: [],
+    title: 'tgpt',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [],
+      instructions: [
+        'tgpt → use the openai provider with a custom URL:',
+        `  tgpt --provider openai --url ${ctx.baseUrl}/v1/chat/completions --key ${ctx.byteKey} --model ${ctx.modelAlias} "..."`,
+      ],
+    }),
+  },
+  {
+    key: 'chatgpt-cli',
+    aliases: ['kardolus-chatgpt-cli'],
+    title: 'ChatGPT CLI (kardolus)',
+    compat: 'openai',
+    build: (ctx) => ({
+      env: [['OPENAI_API_KEY', ctx.byteKey], ['OPENAI_URL', ctx.baseUrl]],
+      instructions: [
+        'ChatGPT CLI honors OPENAI_API_KEY + OPENAI_URL (or ~/.chatgpt-cli/config.yaml).',
+        `  Set the env vars below, then: chatgpt --set-model ${ctx.modelAlias}`,
       ],
     }),
   },

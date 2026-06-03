@@ -1,51 +1,215 @@
+import { randomUUID } from 'node:crypto'
+
 import { ByteError, byteErrorFromResponse } from './errors'
 
-interface RequestOptions {
+// CLI version stamped onto every request via X-Byte-Client. Read lazily from the
+// package manifest so the header always matches the installed build, with a safe
+// fallback when the manifest is not resolvable (e.g. a bundled binary).
+function clientVersion(): string {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return String(require('../../package.json').version || '0')
+  } catch {
+    return '0'
+  }
+}
+const CLIENT_TAG = `byte-cli/${clientVersion()}`
+
+const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_MAX_RETRIES = 3
+const RETRY_BASE_MS = 300
+const RETRY_CAP_MS = 4_000
+
+// Status codes that are safe to retry: request timeouts, too-early, rate limits, and
+// the transient 5xx family. 4xx other than these are deterministic and never retried.
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504])
+
+// Per-call knobs. All optional so existing call sites keep today's behavior:
+//   timeoutMs    abort the request after this many ms (default 30000)
+//   maxRetries   total attempts cap for retryable calls (default 3)
+//   idempotencyKey  makes a non-idempotent method (POST/PATCH) retry-safe and is
+//                   forwarded as the Idempotency-Key header so the server dedupes
+export interface ByteApiOptions {
+  timeoutMs?: number
+  maxRetries?: number
+  idempotencyKey?: boolean
+}
+
+interface RequestOptions extends ByteApiOptions {
   body?: unknown
   auth?: string
+  // Explicit Idempotency-Key value. When set the request is retry-safe regardless of
+  // method, and the value is sent so the server can dedupe replays of the same write.
+  idempotencyKeyValue?: string
+  // Override the Accept header. Defaults to application/json; SSE connects pass
+  // text/event-stream so the same transport path can open a stream.
+  accept?: string
+}
+
+// A method is inherently safe to replay when it has no side effects on the server.
+function idempotent(method: string): boolean {
+  const m = method.toUpperCase()
+  return m === 'GET' || m === 'HEAD' || m === 'OPTIONS' || m === 'PUT' || m === 'DELETE'
+}
+
+// Full-jitter backoff (AWS-style): a uniform sample in [0, min(cap, base * 2^attempt)].
+// Spreading retries avoids a thundering herd when many clients fail at once.
+function jitterDelay(attempt: number): number {
+  const ceiling = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** attempt)
+  return Math.floor(Math.random() * ceiling)
+}
+
+// Honor a server Retry-After header (seconds, or an HTTP-date) when present; otherwise
+// fall back to jittered backoff. Negative/garbage values fall through to the backoff.
+function retryAfterMs(res: Response | undefined, attempt: number): number {
+  const header = res?.headers.get('retry-after')
+  if (header) {
+    const secs = Number(header)
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, RETRY_CAP_MS)
+    const when = Date.parse(header)
+    if (!Number.isNaN(when)) {
+      const delta = when - Date.now()
+      if (delta > 0) return Math.min(delta, RETRY_CAP_MS)
+    }
+  }
+  return jitterDelay(attempt)
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// Outcome of a single transport attempt: either a Response (any status) or the raw
+// network/abort error. The retry loop inspects both to decide whether to try again.
+interface SendResult {
+  res?: Response
+  error?: unknown
 }
 
 export class ByteApi {
   private readonly baseUrl: string
   private readonly token?: string
+  private readonly defaults: Required<Pick<ByteApiOptions, 'timeoutMs' | 'maxRetries'>>
+  // Date header from the most recent successful response, for clock-skew checks.
+  private lastServerDate?: number
 
-  constructor(baseUrl: string, token?: string) {
+  constructor(baseUrl: string, token?: string, opts: ByteApiOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, '')
     this.token = token
+    this.defaults = {
+      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      maxRetries: opts.maxRetries ?? DEFAULT_MAX_RETRIES,
+    }
   }
 
-  async request<T = any>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' }
+  // Single transport attempt. Builds the standard header set, applies an abort timeout,
+  // and returns the Response or the thrown transport error without interpreting status.
+  private async _send(method: string, path: string, opts: RequestOptions): Promise<SendResult> {
+    const headers: Record<string, string> = {
+      Accept: opts.accept ?? 'application/json',
+      'X-Request-ID': randomUUID(),
+      'X-Byte-Client': CLIENT_TAG,
+    }
     const auth = opts.auth ?? this.token
     if (auth) headers.Authorization = `Bearer ${auth}`
     if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
+    if (opts.idempotencyKeyValue) headers['Idempotency-Key'] = opts.idempotencyKeyValue
 
-    let res: Response
+    const timeoutMs = opts.timeoutMs ?? this.defaults.timeoutMs
     try {
-      res = await fetch(`${this.baseUrl}${path}`, {
+      const res = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers,
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+        signal: AbortSignal.timeout(timeoutMs),
       })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'network error'
-      throw new ByteError(`Cannot reach ${this.baseUrl} (${message})`, 'BYTE_API_OFFLINE', 5, 0)
+      return { res }
+    } catch (error) {
+      return { error }
     }
+  }
 
-    const text = await res.text()
-    let data: any
-    if (text) {
-      try {
-        data = JSON.parse(text)
-      } catch {
-        data = text
+  // Map a transport-layer throw to a ByteError. An AbortError (the timeout firing) is a
+  // distinct, retryable timeout condition; anything else is treated as offline.
+  private transportError(error: unknown, requestId?: string): ByteError {
+    const name = (error as { name?: string } | undefined)?.name
+    if (name === 'AbortError' || name === 'TimeoutError') {
+      return new ByteError(
+        `Request to ${this.baseUrl} timed out`,
+        'BYTE_API_TIMEOUT',
+        5,
+        0,
+        requestId,
+      )
+    }
+    const message = error instanceof Error ? error.message : 'network error'
+    return new ByteError(`Cannot reach ${this.baseUrl} (${message})`, 'BYTE_API_OFFLINE', 5, 0, requestId)
+  }
+
+  async request<T = any>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+    const canRetry = idempotent(method) || Boolean(opts.idempotencyKey) || Boolean(opts.idempotencyKeyValue)
+    // A retry-safe write needs a stable Idempotency-Key so the server can dedupe replays.
+    // Caller-supplied value wins; otherwise mint one when the call opts into idempotency.
+    const idemValue =
+      opts.idempotencyKeyValue ?? (opts.idempotencyKey && !idempotent(method) ? randomUUID() : undefined)
+    const maxAttempts = Math.max(1, opts.maxRetries ?? this.defaults.maxRetries)
+    const sendOpts: RequestOptions = { ...opts, idempotencyKeyValue: idemValue }
+
+    let lastError: ByteError | undefined
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const { res, error } = await this._send(method, path, sendOpts)
+
+      if (error) {
+        // No response means no server request id to carry.
+        lastError = this.transportError(error)
+        // Network/timeout failures are retryable only for safe calls.
+        if (canRetry && attempt < maxAttempts - 1) {
+          await delay(jitterDelay(attempt))
+          continue
+        }
+        throw lastError
       }
-    }
 
-    if (!res.ok) {
-      throw byteErrorFromResponse(data, res.status, res.statusText)
+      const response = res as Response
+      const requestId = response.headers.get('x-request-id') || undefined
+      const dateHeader = response.headers.get('date')
+      if (dateHeader) {
+        const parsed = Date.parse(dateHeader)
+        if (!Number.isNaN(parsed)) this.lastServerDate = parsed
+      }
+
+      const text = await response.text()
+      let data: any
+      if (text) {
+        try {
+          data = JSON.parse(text)
+        } catch {
+          data = text
+        }
+      }
+
+      if (!response.ok) {
+        const err = byteErrorFromResponse(data, response.status, response.statusText)
+        if (requestId) (err as { requestId?: string }).requestId = requestId
+        // Retry transient statuses for safe calls; honor Retry-After when offered.
+        if (canRetry && RETRYABLE_STATUS.has(response.status) && attempt < maxAttempts - 1) {
+          lastError = err
+          await delay(retryAfterMs(response, attempt))
+          continue
+        }
+        throw err
+      }
+      return data as T
     }
-    return data as T
+    // Loop only falls through after exhausting attempts on a retryable failure: surface the
+    // real last error (network/timeout or HTTP), never a synthetic one.
+    throw lastError ?? new ByteError(`Request to ${this.baseUrl} failed`, 'BYTE_HTTP_ERROR', 1, 0)
+  }
+
+  // Last observed server Date header, in epoch ms, or undefined if no successful response
+  // has been seen yet. Used by `byte doctor` style clock-skew checks.
+  serverTime(): number | undefined {
+    return this.lastServerDate
   }
 
   // --- device auth ---
@@ -53,12 +217,25 @@ export class ByteApi {
     return this.request('POST', '/api/v1/auth/device/start', { body: { client_name: clientName } })
   }
 
-  deviceToken(deviceCode: string) {
-    return this.request('POST', '/api/v1/auth/device/token', { body: { device_code: deviceCode } })
+  // Device-code poll. When the caller passes the per-flow idempotencyKey, that value is sent
+  // as the Idempotency-Key header AND makes this POST retry-safe, so a transient drop of the
+  // approved response is retried in place and the server replays the same token instead of
+  // letting it slip into an expired/consumed state.
+  deviceToken(deviceCode: string, idempotencyKey?: string) {
+    return this.request('POST', '/api/v1/auth/device/token', {
+      body: { device_code: deviceCode },
+      idempotencyKeyValue: idempotencyKey,
+    })
   }
 
   me() {
     return this.request('GET', '/api/v1/auth/me')
+  }
+
+  // Exchange the current CLI token for a fresh one before it expires. GET-like in effect
+  // but a POST by contract; idempotent on the server, so it is safe to retry.
+  cliRefresh() {
+    return this.request('POST', '/api/v1/auth/cli/refresh', { body: {}, idempotencyKey: true })
   }
 
   cliLogout() {
@@ -82,8 +259,8 @@ export class ByteApi {
     return this.request('GET', '/api/v1/keys')
   }
 
-  keysCreate(body: Record<string, unknown>) {
-    return this.request('POST', '/api/v1/keys', { body })
+  keysCreate(body: Record<string, unknown>, idempotencyKey?: string) {
+    return this.request('POST', '/api/v1/keys', { body, idempotencyKeyValue: idempotencyKey })
   }
 
   keysRevoke(id: number) {
@@ -99,8 +276,8 @@ export class ByteApi {
     return this.request('GET', '/api/v1/model-connections')
   }
 
-  providersAdd(body: Record<string, unknown>) {
-    return this.request('POST', '/api/v1/model-connections', { body })
+  providersAdd(body: Record<string, unknown>, idempotencyKey?: string) {
+    return this.request('POST', '/api/v1/model-connections', { body, idempotencyKeyValue: idempotencyKey })
   }
 
   providersRotate(id: number, apiKey: string) {
@@ -133,8 +310,8 @@ export class ByteApi {
     return this.request('GET', '/api/v1/mcp/servers')
   }
 
-  mcpAdd(body: Record<string, unknown>) {
-    return this.request('POST', '/api/v1/mcp/servers', { body })
+  mcpAdd(body: Record<string, unknown>, idempotencyKey?: string) {
+    return this.request('POST', '/api/v1/mcp/servers', { body, idempotencyKeyValue: idempotencyKey })
   }
 
   mcpRemove(id: number) {
@@ -188,8 +365,8 @@ export class ByteApi {
     return this.request('GET', '/api/v1/batch/jobs')
   }
 
-  batchSubmit(body: Record<string, unknown>) {
-    return this.request('POST', '/api/v1/batch/jobs', { body })
+  batchSubmit(body: Record<string, unknown>, idempotencyKey?: string) {
+    return this.request('POST', '/api/v1/batch/jobs', { body, idempotencyKeyValue: idempotencyKey })
   }
 
   batchGet(id: string) {
@@ -205,6 +382,12 @@ export class ByteApi {
     return this.request('POST', '/v1/chat/completions', { body, auth: byteKey })
   }
 
+  // Embeddings via the gateway, authenticated with a Byte key. Embeddings are pure
+  // functions of their input, so the call opts into idempotent retry by default.
+  embeddings(byteKey: string, body: Record<string, unknown>) {
+    return this.request('POST', '/v1/embeddings', { body, auth: byteKey, idempotencyKey: true })
+  }
+
   models(byteKey: string) {
     return this.request('GET', '/v1/models', { auth: byteKey })
   }
@@ -216,33 +399,57 @@ export class ByteApi {
     })
   }
 
-  // --- compare (direct vs Byte) — Server-Sent Events ---
-  async *compareStream(body: Record<string, unknown>): AsyncGenerator<any> {
-    let res: Response
-    try {
-      res = await fetch(`${this.baseUrl}/api/v1/compare/chat`, {
-        method: 'POST',
-        headers: {
-          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        body: JSON.stringify(body),
+  // --- compare (direct vs Byte): Server-Sent Events ---
+  // The connect phase goes through _send so it inherits the standard headers, abort
+  // timeout, and a bounded retry on connect-only failures. Once the body starts
+  // streaming we never replay: a partial stream cannot be safely re-requested, so any
+  // mid-stream drop surfaces to the caller as-is.
+  async *compareStream(body: Record<string, unknown>, opts: ByteApiOptions = {}): AsyncGenerator<any> {
+    const maxAttempts = Math.max(1, opts.maxRetries ?? this.defaults.maxRetries)
+
+    // Connect phase: retry the open only. The POST has no idempotency key because a
+    // partial stream must never be replayed, but a failed connect (no body yet) is safe
+    // to re-open, so we retry network/timeout and transient statuses with the same backoff.
+    let res: Response | undefined
+    let lastError: ByteError | undefined
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const { res: got, error } = await this._send('POST', '/api/v1/compare/chat', {
+        body,
+        timeoutMs: opts.timeoutMs,
+        accept: 'text/event-stream',
       })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'network error'
-      throw new ByteError(`Cannot reach ${this.baseUrl} (${message})`, 'BYTE_API_OFFLINE', 5, 0)
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      let parsed: unknown = text
-      try {
-        parsed = JSON.parse(text)
-      } catch {
-        /* keep raw text */
+      if (error) {
+        lastError = this.transportError(error)
+        if (attempt < maxAttempts - 1) {
+          await delay(jitterDelay(attempt))
+          continue
+        }
+        throw lastError
       }
-      throw byteErrorFromResponse(parsed, res.status, res.statusText)
+      const response = got as Response
+      if (!response.ok) {
+        const t = await response.text().catch(() => '')
+        let parsed: unknown = t
+        try {
+          parsed = JSON.parse(t)
+        } catch {
+          /* keep raw text */
+        }
+        const err = byteErrorFromResponse(parsed, response.status, response.statusText)
+        const reqId = response.headers.get('x-request-id') || undefined
+        if (reqId) (err as { requestId?: string }).requestId = reqId
+        if (RETRYABLE_STATUS.has(response.status) && attempt < maxAttempts - 1) {
+          lastError = err
+          await delay(retryAfterMs(response, attempt))
+          continue
+        }
+        throw err
+      }
+      res = response
+      break
     }
+    if (!res) throw lastError ?? new ByteError(`Cannot reach ${this.baseUrl}`, 'BYTE_API_OFFLINE', 5, 0)
+
     const reader = res.body?.getReader()
     if (!reader) return
     const decoder = new TextDecoder()

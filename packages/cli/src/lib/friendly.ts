@@ -35,6 +35,11 @@ export function friendlyError(err: ByteError): Friendly {
       why: 'You may be offline, or the base URL is pointed somewhere unexpected.',
       next: 'byte doctor',
     },
+    BYTE_API_TIMEOUT: {
+      issue: 'The request to Byte timed out.',
+      why: 'The service did not answer within the time limit. It may be slow, or the network is unreliable.',
+      next: 'retry, or raise the limit with --timeout-ms (e.g. --timeout-ms 60000)',
+    },
     BYTE_MODEL_FETCH_FAILED: {
       issue: 'Your provider was saved, but its model list could not be loaded.',
       why: 'The provider URL or key looks unreachable right now — your connection is still saved.',
@@ -138,7 +143,8 @@ export function friendlyError(err: ByteError): Friendly {
 // A compact, left-accent error panel. picocolors auto-disables under NO_COLOR, so this
 // degrades to clean monochrome text in plain terminals. The raw BYTE_* code is shown so
 // it can be quoted in a bug report or matched against docs, without cluttering the lead.
-export function renderErrorPanel(f: Friendly, code?: string): string {
+// The server request id, when present, is shown on a `Req:` line for support correlation.
+export function renderErrorPanel(f: Friendly, code?: string, requestId?: string): string {
   const bar = pc.red('▌')
   const lines = [
     `${bar} ${pc.bold(pc.red('Byte hit a problem'))}`,
@@ -148,5 +154,6 @@ export function renderErrorPanel(f: Friendly, code?: string): string {
     `${bar} ${pc.dim('Next')}  ${pc.cyan(f.next)}`,
   ]
   if (code) lines.push(`${bar} ${pc.dim('Code')}  ${pc.dim(code)}`)
+  if (requestId) lines.push(`${bar} ${pc.dim('Req ')}  ${pc.dim(requestId)}`)
   return `\n${lines.join('\n')}\n`
 }

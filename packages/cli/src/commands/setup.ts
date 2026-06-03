@@ -3,6 +3,7 @@ import { Flags } from '@oclif/core'
 import { BaseCommand } from '../base'
 import { deviceLogin } from '../lib/auth'
 import { getByteKey, getToken, setByteKey } from '../lib/credentials'
+import { ByteError } from '../lib/errors'
 import { PRESET_CARDS } from '../lib/presets'
 import { PROVIDER_PRESETS, findPreset } from '../lib/providers'
 import { interactive } from '../lib/tty'
@@ -128,7 +129,7 @@ export default class Setup extends BaseCommand {
     }
 
     // 5) Apply the optimization mode to the org
-    await api.optPatch({ default_mode: preset }).catch(() => undefined)
+    await this.warnStep('Could not apply the optimization mode', () => api.optPatch({ default_mode: preset }))
     await ui.log.success(`Optimizations: ${preset} mode applied — every layer this mode enables now runs on each request.`)
 
     // 6) Connect a tool
@@ -161,6 +162,18 @@ export default class Setup extends BaseCommand {
     }
     await ui.outro(`${ui.theme.ok('Setup complete.')}  Next: ${tips.join(' · ')}`)
     return { status: 'setup_complete', profile, model: provider.alias, provider: provider.status, preset }
+  }
+
+  // Run a best-effort setup step that should not abort the wizard, but whose failure the
+  // user still deserves to see. Replaces silent `.catch(() => undefined)` swallowing: on
+  // failure we fold the upstream "CODE: reason" into a single warning and carry on.
+  private async warnStep(label: string, fn: () => Promise<unknown>): Promise<void> {
+    try {
+      await fn()
+    } catch (err) {
+      const detail = err instanceof ByteError ? `${err.code}: ${err.message}` : err instanceof Error ? err.message : String(err)
+      if (!this.jsonEnabled()) await ui.log.warn(`${label}: ${detail}`)
+    }
   }
 
   // Adapts the existing auth + API surface into the WizardPorts the Ink island calls. Every port
@@ -205,8 +218,11 @@ export default class Setup extends BaseCommand {
           return { models: [], error: err?.message ?? String(err) }
         }
       },
+      // The Ink island wraps these best-effort steps in its own try/catch (it cannot print
+      // a warning over the full-screen render), so the ports surface errors by throwing
+      // rather than swallowing them here.
       enableModel: async (id) => {
-        await api.modelEnable(id).catch(() => undefined)
+        await api.modelEnable(id)
       },
       createByteKey: async (name, preset) => {
         const res: any = await api.keysCreate({ name: name || 'cli', preset })
@@ -215,7 +231,7 @@ export default class Setup extends BaseCommand {
         return { key }
       },
       applyPreset: async (preset) => {
-        await api.optPatch({ default_mode: preset }).catch(() => undefined)
+        await api.optPatch({ default_mode: preset })
       },
     }
   }
@@ -290,9 +306,9 @@ export default class Setup extends BaseCommand {
         options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
       })
       // Enable the chosen model so the gateway can route to it right away. Imported models
-      // start disabled — without this the first `byte run` would hit BYTE_ALIAS_NOT_CONFIGURED.
+      // start disabled; without this the first `byte run` would hit BYTE_ALIAS_NOT_CONFIGURED.
       const picked = models.find((m: any) => m.byte_alias === alias)
-      if (picked?.id) await api.modelEnable(picked.id).catch(() => undefined)
+      if (picked?.id) await this.warnStep('Could not enable the selected model', () => api.modelEnable(picked.id))
       return { alias, status: 'connected' }
     }
     return { status: 'saved' }
@@ -306,6 +322,11 @@ export default class Setup extends BaseCommand {
     let providerError: string | undefined
     let chosenAlias: string | undefined
     const key = flags['provider-key']
+    // A named provider with no key is a usage mistake in non-interactive mode: there is no
+    // prompt to fill it, so connecting silently no-ops today. Make that explicit.
+    if (flags.provider && !key && !flags['skip-provider']) {
+      return this.error('--provider needs --provider-key (or set BYTE_PROVIDER_KEY) in non-interactive mode.', { exit: 2 })
+    }
     if (key && !flags['skip-provider']) {
       const preset = flags.provider ? findPreset(flags.provider) : undefined
       const baseUrl = flags['provider-base-url'] || preset?.base_url
@@ -319,7 +340,7 @@ export default class Setup extends BaseCommand {
       const firstModel = res.models?.[0]
       chosenAlias = firstModel?.byte_alias
       // Enable the first model so the gateway works immediately (imported models start disabled).
-      if (firstModel?.id) await api.modelEnable(firstModel.id).catch(() => undefined)
+      if (firstModel?.id) await this.warnStep('Could not enable the imported model', () => api.modelEnable(firstModel.id))
       if (fetchResult.status === 'error' || res.fetch_error) {
         providerStatus = 'saved'
         providerError = String(fetchResult.last_error || res.fetch_error)
@@ -327,7 +348,7 @@ export default class Setup extends BaseCommand {
         providerStatus = 'connected'
       }
     }
-    await api.optPatch({ default_mode: flags.preset }).catch(() => undefined)
+    await this.warnStep('Could not apply the optimization mode', () => api.optPatch({ default_mode: flags.preset }))
     const keyRes: any = await api.keysCreate({ name: flags['key-name'] || 'cli', preset: flags.preset })
     setByteKey(profile, keyRes.key)
     if (flags.connect) {

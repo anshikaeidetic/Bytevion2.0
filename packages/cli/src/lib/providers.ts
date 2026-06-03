@@ -1,6 +1,7 @@
 // Preset matrix for the top native LLM providers. Each maps to a Byte gateway mode
 // (byte_compatible = OpenAI /v1/chat/completions, byte_messages = Anthropic /v1/messages,
-// byte_generative = Gemini). Base URLs verified against provider docs (2025–2026).
+// byte_generative = Gemini, byte_embeddings = OpenAI-style /v1/embeddings). Base URLs
+// verified against provider docs (2025–2026).
 export interface ProviderPreset {
   id: string
   label: string
@@ -9,35 +10,72 @@ export interface ProviderPreset {
   keyHint: string
   advanced?: boolean
   custom?: boolean
+  local?: boolean
   note?: string
+  // Optional capability tags + a coarse pricing hint, used to seed model capabilities
+  // and the cost view when a provider is connected. Purely additive metadata.
+  caps?: string[]
+  pricingHint?: string
 }
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
-  { id: 'openai', label: 'OpenAI', base_url: 'https://api.openai.com/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-…' },
-  { id: 'anthropic', label: 'Anthropic (Claude)', base_url: 'https://api.anthropic.com/v1', gateway_mode: 'byte_messages', keyHint: 'sk-ant-…' },
-  { id: 'deepseek', label: 'DeepSeek', base_url: 'https://api.deepseek.com', gateway_mode: 'byte_compatible', keyHint: 'sk-…' },
-  { id: 'gemini', label: 'Google Gemini', base_url: 'https://generativelanguage.googleapis.com/v1beta', gateway_mode: 'byte_generative', keyHint: 'AIza…' },
-  { id: 'xai', label: 'xAI (Grok)', base_url: 'https://api.x.ai/v1', gateway_mode: 'byte_compatible', keyHint: 'xai-…' },
-  { id: 'groq', label: 'Groq', base_url: 'https://api.groq.com/openai/v1', gateway_mode: 'byte_compatible', keyHint: 'gsk_…' },
-  { id: 'mistral', label: 'Mistral', base_url: 'https://api.mistral.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'openrouter', label: 'OpenRouter', base_url: 'https://openrouter.ai/api/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-or-…' },
-  { id: 'together', label: 'Together AI', base_url: 'https://api.together.xyz/v1', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'fireworks', label: 'Fireworks AI', base_url: 'https://api.fireworks.ai/inference/v1', gateway_mode: 'byte_compatible', keyHint: 'fw_…' },
-  { id: 'perplexity', label: 'Perplexity', base_url: 'https://api.perplexity.ai', gateway_mode: 'byte_compatible', keyHint: 'pplx-…' },
-  { id: 'cerebras', label: 'Cerebras', base_url: 'https://api.cerebras.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'sambanova', label: 'SambaNova', base_url: 'https://api.sambanova.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'deepinfra', label: 'DeepInfra', base_url: 'https://api.deepinfra.com/v1/openai', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'moonshot', label: 'Moonshot (Kimi)', base_url: 'https://api.moonshot.ai/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-…' },
-  { id: 'zhipu', label: 'Zhipu (GLM)', base_url: 'https://open.bigmodel.cn/api/paas/v4', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'qwen', label: 'Alibaba Qwen (DashScope)', base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-…' },
-  { id: 'nebius', label: 'Nebius AI Studio', base_url: 'https://api.studio.nebius.com/v1', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'hyperbolic', label: 'Hyperbolic', base_url: 'https://api.hyperbolic.xyz/v1', gateway_mode: 'byte_compatible', keyHint: '…' },
-  { id: 'novita', label: 'Novita AI', base_url: 'https://api.novita.ai/openai', gateway_mode: 'byte_compatible', keyHint: '…' },
-  // Advanced: not a simple base_url + bearer key; surfaced with a clear note, not one-click.
-  { id: 'azure', label: 'Azure OpenAI', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'your key', advanced: true, note: 'Provide your deployment URL; Azure uses an api-key header.' },
-  { id: 'bedrock', label: 'AWS Bedrock', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'AWS creds', advanced: true, note: 'Requires AWS SigV4 signing — not yet one-click.' },
-  { id: 'vertex', label: 'Google Vertex AI', base_url: '', gateway_mode: 'byte_generative', keyHint: 'service account', advanced: true, note: 'Requires an OAuth2 service account — not yet one-click.' },
-  { id: 'cohere', label: 'Cohere', base_url: 'https://api.cohere.com/v2', gateway_mode: 'byte_compatible', keyHint: '…', advanced: true, note: 'Cohere v2 API shape may need a bridge.' },
+  // --- existing 24 (unchanged) ---
+  { id: 'openai', label: 'OpenAI', base_url: 'https://api.openai.com/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-…', caps: ['chat', 'tools', 'vision', 'embeddings'], pricingHint: 'standard' },
+  { id: 'anthropic', label: 'Anthropic (Claude)', base_url: 'https://api.anthropic.com/v1', gateway_mode: 'byte_messages', keyHint: 'sk-ant-…', caps: ['chat', 'tools', 'vision'], pricingHint: 'standard' },
+  { id: 'deepseek', label: 'DeepSeek', base_url: 'https://api.deepseek.com', gateway_mode: 'byte_compatible', keyHint: 'sk-…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'gemini', label: 'Google Gemini', base_url: 'https://generativelanguage.googleapis.com/v1beta', gateway_mode: 'byte_generative', keyHint: 'AIza…', caps: ['chat', 'tools', 'vision'], pricingHint: 'standard' },
+  { id: 'xai', label: 'xAI (Grok)', base_url: 'https://api.x.ai/v1', gateway_mode: 'byte_compatible', keyHint: 'xai-…', caps: ['chat', 'tools', 'vision'], pricingHint: 'standard' },
+  { id: 'groq', label: 'Groq', base_url: 'https://api.groq.com/openai/v1', gateway_mode: 'byte_compatible', keyHint: 'gsk_…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'mistral', label: 'Mistral', base_url: 'https://api.mistral.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools', 'embeddings'], pricingHint: 'low' },
+  { id: 'openrouter', label: 'OpenRouter', base_url: 'https://openrouter.ai/api/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-or-…', caps: ['chat', 'tools', 'vision'], pricingHint: 'varies' },
+  { id: 'together', label: 'Together AI', base_url: 'https://api.together.xyz/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools', 'embeddings'], pricingHint: 'low' },
+  { id: 'fireworks', label: 'Fireworks AI', base_url: 'https://api.fireworks.ai/inference/v1', gateway_mode: 'byte_compatible', keyHint: 'fw_…', caps: ['chat', 'tools', 'embeddings'], pricingHint: 'low' },
+  { id: 'perplexity', label: 'Perplexity', base_url: 'https://api.perplexity.ai', gateway_mode: 'byte_compatible', keyHint: 'pplx-…', caps: ['chat', 'search'], pricingHint: 'standard' },
+  { id: 'cerebras', label: 'Cerebras', base_url: 'https://api.cerebras.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'sambanova', label: 'SambaNova', base_url: 'https://api.sambanova.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'deepinfra', label: 'DeepInfra', base_url: 'https://api.deepinfra.com/v1/openai', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools', 'embeddings'], pricingHint: 'low' },
+  { id: 'moonshot', label: 'Moonshot (Kimi)', base_url: 'https://api.moonshot.ai/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'zhipu', label: 'Zhipu (GLM)', base_url: 'https://open.bigmodel.cn/api/paas/v4', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'qwen', label: 'Alibaba Qwen (DashScope)', base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', gateway_mode: 'byte_compatible', keyHint: 'sk-…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'nebius', label: 'Nebius AI Studio', base_url: 'https://api.studio.nebius.com/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools', 'embeddings'], pricingHint: 'low' },
+  { id: 'hyperbolic', label: 'Hyperbolic', base_url: 'https://api.hyperbolic.xyz/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'novita', label: 'Novita AI', base_url: 'https://api.novita.ai/openai', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+
+  // --- new OpenAI-compatible hosted providers ---
+  { id: 'anyscale', label: 'Anyscale Endpoints', base_url: 'https://api.endpoints.anyscale.com/v1', gateway_mode: 'byte_compatible', keyHint: 'esecret_…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'octoai', label: 'OctoAI', base_url: 'https://text.octoai.run/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'baseten', label: 'Baseten', base_url: 'https://inference.baseten.co/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'lambda', label: 'Lambda Inference', base_url: 'https://api.lambda.ai/v1', gateway_mode: 'byte_compatible', keyHint: 'secret_…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'nvidia-nim', label: 'NVIDIA NIM', base_url: 'https://integrate.api.nvidia.com/v1', gateway_mode: 'byte_compatible', keyHint: 'nvapi-…', caps: ['chat', 'tools', 'vision'], pricingHint: 'standard' },
+  { id: 'github-models', label: 'GitHub Models', base_url: 'https://models.github.ai/inference', gateway_mode: 'byte_compatible', keyHint: 'github_pat_…', caps: ['chat', 'tools'], pricingHint: 'free-tier' },
+  { id: 'writer', label: 'Writer (Palmyra)', base_url: 'https://api.writer.com/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'standard' },
+  { id: 'ai21', label: 'AI21 (Jamba)', base_url: 'https://api.ai21.com/studio/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'standard' },
+  { id: 'friendli', label: 'FriendliAI', base_url: 'https://api.friendli.ai/serverless/v1', gateway_mode: 'byte_compatible', keyHint: 'flp-…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'featherless', label: 'Featherless AI', base_url: 'https://api.featherless.ai/v1', gateway_mode: 'byte_compatible', keyHint: 'rc_…', caps: ['chat', 'tools'], pricingHint: 'flat' },
+  { id: 'targon', label: 'Targon', base_url: 'https://api.targon.com/v1', gateway_mode: 'byte_compatible', keyHint: 'sn4_…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'inference-net', label: 'Inference.net', base_url: 'https://api.inference.net/v1', gateway_mode: 'byte_compatible', keyHint: 'inference-…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'nscale', label: 'nscale', base_url: 'https://inference.api.nscale.com/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'tools'], pricingHint: 'low' },
+  { id: 'mistral-codestral', label: 'Mistral Codestral', base_url: 'https://codestral.mistral.ai/v1', gateway_mode: 'byte_compatible', keyHint: '…', caps: ['chat', 'fim', 'code'], pricingHint: 'low' },
+
+  // --- local runtimes (no key required) ---
+  { id: 'ollama', label: 'Ollama (local)', base_url: 'http://localhost:11434/v1', gateway_mode: 'byte_compatible', keyHint: 'no key', local: true, caps: ['chat', 'tools'], pricingHint: 'free', note: 'Local runtime, no API key needed. Defaults to http://localhost:11434/v1.' },
+  { id: 'lmstudio', label: 'LM Studio (local)', base_url: 'http://localhost:1234/v1', gateway_mode: 'byte_compatible', keyHint: 'no key', local: true, caps: ['chat', 'tools'], pricingHint: 'free', note: 'Local runtime, no API key needed. Start the LM Studio server (default port 1234).' },
+  { id: 'vllm', label: 'vLLM (local/self-hosted)', base_url: 'http://localhost:8000/v1', gateway_mode: 'byte_compatible', keyHint: 'no key', local: true, caps: ['chat', 'tools'], pricingHint: 'free', note: 'Self-hosted OpenAI-compatible server, no key by default. Point base_url at your vLLM host.' },
+
+  // --- embeddings-only providers (byte_embeddings gateway mode) ---
+  { id: 'voyage', label: 'Voyage AI (embeddings)', base_url: 'https://api.voyageai.com/v1', gateway_mode: 'byte_embeddings', keyHint: 'pa-…', caps: ['embeddings', 'rerank'], pricingHint: 'low' },
+  { id: 'jina', label: 'Jina AI (embeddings)', base_url: 'https://api.jina.ai/v1', gateway_mode: 'byte_embeddings', keyHint: 'jina_…', caps: ['embeddings', 'rerank'], pricingHint: 'low' },
+
+  // --- advanced: not a simple base_url + bearer key; surfaced with a clear note, not one-click ---
+  { id: 'azure', label: 'Azure OpenAI', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'your key', advanced: true, caps: ['chat', 'tools', 'vision', 'embeddings'], pricingHint: 'standard', note: 'Provide your deployment URL; Azure uses an api-key header.' },
+  { id: 'bedrock', label: 'AWS Bedrock', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'AWS creds', advanced: true, caps: ['chat', 'tools'], pricingHint: 'standard', note: 'Requires AWS SigV4 signing, not yet one-click.' },
+  { id: 'vertex', label: 'Google Vertex AI', base_url: '', gateway_mode: 'byte_generative', keyHint: 'service account', advanced: true, caps: ['chat', 'tools', 'vision'], pricingHint: 'standard', note: 'Requires an OAuth2 service account, not yet one-click.' },
+  { id: 'cohere', label: 'Cohere', base_url: 'https://api.cohere.com/v2', gateway_mode: 'byte_compatible', keyHint: '…', advanced: true, caps: ['chat', 'embeddings', 'rerank'], pricingHint: 'standard', note: 'Cohere v2 API shape may need a bridge.' },
+  { id: 'cloudflare-workers-ai', label: 'Cloudflare Workers AI', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'cf token', advanced: true, caps: ['chat', 'tools'], pricingHint: 'low', note: 'Base URL embeds your account id: https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1.' },
+  { id: 'databricks', label: 'Databricks (Foundation Models)', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'dapi…', advanced: true, caps: ['chat', 'tools', 'embeddings'], pricingHint: 'standard', note: 'Base URL is your workspace serving endpoint: https://<workspace>.cloud.databricks.com/serving-endpoints.' },
+  { id: 'lepton', label: 'Lepton AI', base_url: '', gateway_mode: 'byte_compatible', keyHint: '…', advanced: true, caps: ['chat', 'tools'], pricingHint: 'low', note: 'Base URL is per-deployment: https://<model>.lepton.run/api/v1.' },
+
+  // --- catch-all custom OpenAI-compatible endpoint ---
   { id: 'custom', label: 'Custom (OpenAI-compatible)', base_url: '', gateway_mode: 'byte_compatible', keyHint: '…', custom: true },
 ]
 
@@ -47,4 +85,10 @@ export function findPreset(id: string): ProviderPreset | undefined {
 
 export function presetIds(): string[] {
   return PROVIDER_PRESETS.map((p) => p.id)
+}
+
+// True when a provider needs no upstream API key (local runtimes). Lets `providers add`
+// skip the key prompt/requirement for ollama/lmstudio/vllm without special-casing ids.
+export function isLocalPreset(id: string): boolean {
+  return Boolean(findPreset(id)?.local)
 }

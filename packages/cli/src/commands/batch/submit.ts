@@ -1,7 +1,9 @@
 import { Args, Flags } from '@oclif/core'
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 import { BaseCommand } from '../../base'
+import { saveBatch } from '../../lib/batch-store'
 import { renderTable } from '../../lib/output'
 
 interface JobSpec {
@@ -36,7 +38,10 @@ function parseSpecs(raw: string): JobSpec[] {
 export default class BatchSubmit extends BaseCommand {
   static description = 'Submit offline batch job(s) from a JSON/JSONL file (one conversation per job).'
 
-  static examples = ['<%= config.bin %> batch submit jobs.jsonl --auto-start']
+  static examples = [
+    '<%= config.bin %> batch submit jobs.jsonl --auto-start',
+    '<%= config.bin %> batch submit jobs.jsonl --batch nightly   # then: byte batch poll nightly --resume --watch',
+  ]
 
   static args = {
     file: Args.string({ description: 'Path to a .json or .jsonl file of jobs', required: true }),
@@ -45,6 +50,7 @@ export default class BatchSubmit extends BaseCommand {
   static flags = {
     model: Flags.string({ description: 'Default model/alias for jobs that omit one' }),
     'auto-start': Flags.boolean({ description: 'Run jobs immediately after submitting' }),
+    batch: Flags.string({ description: 'Save the submitted job ids under this batch name for `byte batch poll <name> --resume`' }),
   }
 
   async run(): Promise<unknown> {
@@ -63,14 +69,22 @@ export default class BatchSubmit extends BaseCommand {
     for (const spec of specs) {
       const body: Record<string, unknown> = { messages: spec.messages, auto_start: Boolean(flags['auto-start']) }
       if (spec.model || flags.model) body.model = spec.model || flags.model
-      // sequential on purpose: keeps ordering stable and surfaces the first failure clearly
+      // sequential on purpose: keeps ordering stable and surfaces the first failure clearly.
+      // A per-job idempotency key makes a retried submit safe (no duplicate jobs).
       // eslint-disable-next-line no-await-in-loop
-      const res: any = await api.batchSubmit(body)
+      const res: any = await api.batchSubmit(body, randomUUID())
       created.push(res.job ?? res)
+    }
+
+    // Persist the ids so a dropped terminal can pick the run back up with --resume.
+    if (flags.batch) {
+      const ids = created.map((j) => j?.id).filter((id) => id != null).map(String)
+      if (ids.length) saveBatch(flags.batch, ids, flags.model)
     }
 
     if (this.jsonEnabled()) return created
     this.log(renderTable(['Job ID', 'Status', 'Model'], created.map((j) => [j.id, j.status, j.model])))
+    if (flags.batch) this.log(`Saved ${created.length} job id(s) as batch "${flags.batch}". Resume with \`byte batch poll ${flags.batch} --resume --watch\`.`)
     return created
   }
 }

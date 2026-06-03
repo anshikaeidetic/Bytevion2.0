@@ -1,6 +1,7 @@
 import { BaseCommand } from '../base'
 import { getProfile } from '../lib/config'
-import { computeAscii, renderDashIsland, useInk, type DashData, type DashLayer, type DashRequest } from '../lib/tui'
+import { sparkline } from '../lib/output'
+import { computeAscii, cumulative, renderDashIsland, savingsRatePerReq, useInk, type DashData, type DashLayer, type DashRequest } from '../lib/tui'
 
 export default class Dash extends BaseCommand {
   static description = 'Live terminal dashboard: savings, recent requests, optimizations, and gateway health.'
@@ -79,8 +80,12 @@ export default class Dash extends BaseCommand {
     const h: any = health ?? {}
     out.gateway = h.status === 'ready' || h.status === 'ok' ? 'healthy' : h.status ? 'down' : 'unknown'
 
-    const buckets: any[] = Array.isArray((usage as any)?.buckets) ? (usage as any).buckets : Array.isArray(usage) ? (usage as any[]) : []
-    out.savingsSeries = buckets.map((b) => Number(b.savings_usd ?? b.savings ?? 0))
+    const buckets: any[] = Array.isArray((usage as any)?.buckets) ? (usage as any).buckets : Array.isArray(usage) ? (usage as any[]) : Array.isArray((usage as any)?.series) ? (usage as any).series : []
+    const perBucket = buckets.map((b) => Number(b.savings_usd ?? b.savings ?? 0))
+    // Cost burn-down: the sparkline shows cumulative dollars saved over the window, so it
+    // climbs as savings accrue (an up-and-right burn-up of money kept). Falls back to the
+    // summary's running total so a single empty bucket window still shows the headline.
+    out.savingsSeries = cumulative(perBucket)
     const totalReq = buckets.reduce((n, b) => n + Number(b.requests ?? 0), 0)
     const cached = buckets.reduce((n, b) => n + Number(b.cached ?? b.cache_hits ?? 0), 0)
     let hitRate = totalReq ? cached / totalReq : Number(s.cache_hit_rate ?? s.cache_hit_rate_pct ?? 0)
@@ -102,15 +107,26 @@ export default class Dash extends BaseCommand {
       cache: r.cache_hit ? String(r.cache_hit_type ?? 'hit') : '',
     }))
     if (!out.tokensTotal) out.tokensTotal = out.recent.reduce((n, r) => n + r.tokens, 0)
+    // When the bucket window summed to nothing but the summary carries a running total, seed
+    // a flat burn-down at that total so the headline and sparkline stay consistent.
+    const bucketTotal = out.savingsSeries.length ? out.savingsSeries[out.savingsSeries.length - 1] : 0
+    if (out.savedTotal > 0 && bucketTotal === 0) out.savingsSeries = [out.savedTotal]
     return out
   }
 
   private renderText(d: DashData): string {
+    const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
+    const rate = savingsRatePerReq(d.savedTotal, d.requests)
     const lines = [
       `byte dash — gateway ${d.gateway}, mode ${d.mode ?? 'maximum'}`,
       `saved $${d.savedTotal.toFixed(4)} · requests ${d.requests} · cache ${Math.round(d.cacheHitRate * 100)}% · tokens ${d.tokensTotal}`,
       `optimizations ${d.layers.filter((l) => l.active).length}/${d.layers.length} active · providers ${d.providers} · models ${d.models}`,
     ]
+    // Cost burn-down: cumulative saved as a sparkline plus a per-request savings rate.
+    if (d.savingsSeries.some((v) => v > 0) || d.savedTotal > 0) {
+      const spark = sparkline(d.savingsSeries, plain)
+      lines.push(`burn-down ${spark}  $${d.savedTotal.toFixed(4)} saved · $${rate.toFixed(6)}/req`)
+    }
     if (d.recent.length) {
       lines.push('recent:')
       for (const r of d.recent.slice(0, 8)) lines.push(`  ${r.model}  ${r.latencyMs}ms  ${r.tokens}tok  ${r.cache ?? ''}`)
