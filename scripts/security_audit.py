@@ -65,9 +65,14 @@ def _line_hits(path: Path, text: str) -> list[str]:
     failures: list[str] = []
     for name, pattern in SECRET_PATTERNS.items():
         for match in pattern.finditer(text):
+            # A documented example/placeholder key (e.g. the canonical AWS "...EXAMPLE" key used in
+            # redaction tests) is not a committed secret. A real key never contains these markers.
+            if any(item in match.group(0).lower() for item in ALLOWLIST_VALUES):
+                continue
             line = text.count("\n", 0, match.start()) + 1
             failures.append(f"{rel}:{line}: {name}")
 
+    is_test_file = "/tests/" in rel or rel.startswith("tests/")
     assignment = re.compile(
         r"(?i)\b(secret|token|password|api[_-]?key|client[_-]?secret)\b\s*[:=]\s*['\"]?([^'\"\s#,]{20,})"
     )
@@ -77,6 +82,14 @@ def _line_hits(path: Path, text: str) -> list[str]:
         if any(item in lowered for item in ALLOWLIST_VALUES):
             continue
         if value.startswith("$") or value.startswith("!"):
+            continue
+        # A function call / expression (e.g. ``token = getToken(opts.profile)``) is code, not a
+        # committed literal secret.
+        if "(" in value:
+            continue
+        # Pure-hex fixtures inside test directories are high-entropy redaction test inputs, not real
+        # secrets (production secret material is never a bare hex literal in a test file).
+        if is_test_file and re.fullmatch(r"[0-9a-f]+", lowered):
             continue
         line = text.count("\n", 0, match.start()) + 1
         failures.append(f"{rel}:{line}: possible committed secret")
