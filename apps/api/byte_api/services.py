@@ -301,6 +301,10 @@ WORK_GRAPH_MAX_CLAIMS = 96
 WORK_GRAPH_REUSE_STATES = {"verified", "passed"}
 _SLO_LOCK = asyncio.Lock()
 _SLO_INFLIGHT: dict[str, dict[str, Any]] = {}
+# Byte Orchestration-Brain (Component 5): process-local per-org savings-ledger hash-chain head. The
+# latest signed entry_hash per org seeds the next entry's prev_hash, giving a tamper-evident chain
+# within a process run (lazily warm-started as "" -> safe). Inert unless ledger_signing_enabled.
+_LEDGER_PREV_HASH: dict[int, str] = {}
 _STREAM_INFLIGHT: dict[str, dict[str, Any]] = {}
 
 def _safe_json_list(value: str | None) -> list[str]:
@@ -7172,6 +7176,32 @@ def _semantic_risk_state_for_prompt(prompt: str, intent_class: str) -> str:
         return "strict_match_only"
     return "eligible"
 
+def _byte_routing_confidence(prompt: str, intent_class: str, preset_name: str) -> tuple[float, dict[str, Any]]:
+    # Byte Orchestration-Brain (Component 1): a PROMPT-ONLY (pre-generation) estimate of P(a cheap lane
+    # suffices), built from the same risk signals the reuse + quality-route layers already use -- it
+    # never inspects a generated answer, so it is distinct from the post-hoc cascade scorer. Used in
+    # SHADOW to log what a confidence-aware router WOULD decide; an ACTIVE router may only ever KEEP a
+    # cheap lane when confident (never force a stronger-than-incumbent route), so the worst case == today.
+    try:
+        from .savings_runtime import _quality_route_risk
+
+        risk_state = _semantic_risk_state_for_prompt(prompt, intent_class)
+        route_risk = _quality_route_risk(prompt, preset_name, True)
+        p_cheap = 0.75
+        if intent_class == "full_generation" or risk_state == "protected":
+            p_cheap = 0.12
+        elif risk_state in {"collision_rejected", "volatile", "strict_match_only"}:
+            p_cheap -= 0.30
+        if str(route_risk.get("state") or "") == "blocked":
+            p_cheap = min(p_cheap, 0.12)
+        elif str(route_risk.get("state") or "") == "guarded":
+            p_cheap -= 0.10
+        p_cheap -= 0.06 * len(route_risk.get("terms") or [])
+        p_cheap = round(max(0.02, min(0.95, p_cheap)), 4)
+        return p_cheap, {"risk_state": risk_state, "route_risk_state": str(route_risk.get("state") or ""), "risk_terms": list(route_risk.get("terms") or [])}
+    except Exception:
+        return 0.5, {"risk_state": "error", "route_risk_state": "", "risk_terms": []}
+
 def _dictionary_header(entries: dict[str, str]) -> str:
     lines = ["Byte dictionary for repeated context. Treat each code as the exact original text:"]
     for key, value in entries.items():
@@ -7724,6 +7754,18 @@ async def _lookup_response_reuse(
                     # The detector judged this unverified in-memory reuse below the false-reuse-bounded
                     # threshold: regenerate fresh instead of serving it (safe — only removes a reuse).
                     return {**base, "reason": "in-memory semantic reuse declined by learned validity gate", "semantic_risk_state": "collision_rejected"}
+                # Byte Orchestration-Brain (Component 3) Freshness Sentinel: validate this served in-mem
+                # hit against the durable DB row (the in-mem TTL can lag a DB invalidation/overwrite).
+                # Only ever DOWNGRADES a hit to a miss; flag-off or a keyless entry serves exactly as today,
+                # and a probe error degrades to serving (never blocks a hit).
+                _fresh_key = str(getattr(sem_hit, "entry_key", "") or "")
+                if get_settings().freshness_sentinel_enabled and _fresh_key:
+                    try:
+                        _fresh_row = (await session.execute(select(ByteCacheEntry.id).where(ByteCacheEntry.org_id == int(org_id), ByteCacheEntry.alias == alias.alias, ByteCacheEntry.cache_key == _fresh_key, (ByteCacheEntry.expires_at.is_(None)) | (ByteCacheEntry.expires_at > now)).limit(1))).first()
+                    except Exception:
+                        _fresh_row = (1,)
+                    if _fresh_row is None:
+                        return {**base, "reason": "in-memory hit failed DB freshness check", "semantic_risk_state": "miss"}
                 return {
                     **base,
                     "status": "hit",
@@ -7766,6 +7808,7 @@ async def _lookup_response_reuse(
                 now=now.timestamp(),
                 expires_at=best_row.expires_at.timestamp() if best_row.expires_at is not None else None,
                 vector=best_vector,
+                entry_key=str(getattr(best_row, "cache_key", "") or ""),
             )
         except Exception:
             pass
@@ -7929,6 +7972,7 @@ async def _store_response_reuse(
             alias=alias.alias,
             prompt=prompt_text or request_prompt(request),
             content=content,
+            entry_key=cache_key,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
             now=now.timestamp(),
@@ -9604,6 +9648,15 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["provider_arbitrage_metrics"] = {"status": "error"}
     capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
     optimizations["model_capability_profile"] = capability_profile
+    if get_settings().routing_confidence_mode != "off":
+        # Byte Orchestration-Brain (Component 1): SHADOW-log the routing-confidence estimate. It does
+        # NOT change the selected model -- it records what a confidence-aware router would decide, for
+        # later calibration. Active keep-cheap behaviour is reserved for a future, separately-gated step.
+        try:
+            _rc_p_cheap, _rc_detail = _byte_routing_confidence(request_prompt(request), _intent_class(request), str(optimizations.get("preset") or ""))
+            optimizations["routing_confidence_shadow"] = {**_rc_detail, "p_cheap": _rc_p_cheap, "would_keep_cheap": _rc_p_cheap >= 0.5, "mode": get_settings().routing_confidence_mode, "selected_alias": alias.alias}
+        except Exception:
+            pass
     request_messages = [message.model_dump(exclude_none=True) for message in request.messages]
     optimizations["direct_baseline_prompt_tokens"] = _direct_baseline_prompt_tokens(request, request_messages)
     optimizations["response_reuse_lookup_messages"] = [dict(item) for item in request_messages]
@@ -10322,6 +10375,36 @@ def _schema_from_response_format_payload(response_format: Any) -> dict[str, Any]
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
 
+def _byte_health_aware_fallback_order(
+    profiles: list[tuple[ByteEngineProfile, dict[str, Any]]],
+) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
+    # Byte Orchestration-Brain (Component 4): when enabled, DEMOTE channels whose host breaker is
+    # open or whose per-(canonical, channel) failure EWMA has tripped to the back of the configured
+    # fallback order, so a healthy channel is tried first and a known-dead one is only ever a last
+    # resort. This is a stable reorder over the SAME option set (nothing is dropped, nothing is ever
+    # promoted above its configured rank), so the worst case equals today. The breaker + EWMA stores
+    # are already fed by native_adapters and record_channel_outcome; this is a read-only, never-raise
+    # consultation. Flag-off returns the configured order byte-for-byte.
+    if not get_settings().slo_health_aware_fallback_enabled or len(profiles) < 2:
+        return profiles
+    try:
+        from byte_provider_arbitrage.engine import detect_provider_channel
+
+        from byte_api.arbitrage_health import channel_breaker_signal
+        from byte_api.native_adapters import breaker_is_open
+
+        scored: list[tuple[int, int, tuple[ByteEngineProfile, dict[str, Any]]]] = []
+        for idx, (profile, config) in enumerate(profiles):
+            url = str(config.get("provider_base_url") or "")
+            channel = detect_provider_channel(url, str(config.get("adapter_profile") or ""))
+            signal = channel_breaker_signal(canonical_model_name(str(config.get("model_ref") or "")), channel)
+            unhealthy = 1 if ((bool(url) and breaker_is_open(url)) or bool(signal.get("should_open"))) else 0
+            scored.append((unhealthy, idx, (profile, config)))
+        scored.sort(key=lambda item: (item[0], item[1]))  # healthy first, otherwise stable by configured rank
+        return [entry for _unhealthy, _idx, entry in scored]
+    except Exception:
+        return profiles
+
 async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected_alias: str) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
     await ensure_provider_fallback_from_enabled_alias(session, org_id, exclude_alias=selected_alias)
     result = await session.execute(
@@ -10337,7 +10420,7 @@ async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected
         if not plan["ready"] or plan["alias"] == selected_alias:
             continue
         profiles.append((profile, provider_fallback_config(profile)))
-    return profiles
+    return _byte_health_aware_fallback_order(profiles)
 
 def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     return {
@@ -10384,6 +10467,68 @@ async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, o
     except LookupError:
         return original
 
+async def _byte_fallback_fanout(
+    session: AsyncSession,
+    pair: list[tuple[ByteEngineProfile, dict[str, Any]]],
+    *,
+    payload: dict[str, Any],
+    original_alias: ByteAlias,
+    org_id: int,
+    fallback: dict[str, Any],
+    attempt_timeout: Any,
+) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias] | None:
+    # Byte Orchestration-Brain (Component 2): race the top-2 ready fallbacks; the first non-empty
+    # response wins, the slower/losing provider call is cancelled and its spend billed into
+    # byte_extra_cost_usd (honest accounting). A non-retryable error from a raced provider blocks
+    # exactly as the sequential loop would. Returns the winner tuple, None when both raced providers
+    # failed retryably (caller continues with the remaining fallbacks), or raises
+    # ByteProviderFallbackError on a blocked (non-retryable) outcome. Reuses the unit-tested byte_race
+    # primitive; never serves two answers.
+    from .byte_race import race_first_accepted
+
+    extra_cost = {"usd": 0.0}
+
+    def _make_factory(cfg: dict[str, Any]):
+        async def _call() -> tuple[dict[str, Any], Any]:
+            return cfg, await native_complete(_fallback_payload(payload, cfg), attempt_timeout())
+
+        return _call
+
+    def _accept(outcome: Any) -> bool:
+        if not (isinstance(outcome, tuple) and len(outcome) == 2):
+            return False
+        _cfg, res = outcome
+        tool_calls = list(getattr(res, "tool_calls", None) or [])
+        return bool(str(getattr(res, "content", "") or "").strip()) or bool(tool_calls and get_settings().tool_call_passthrough_enabled)
+
+    def _meter(outcome: Any) -> None:
+        if isinstance(outcome, tuple) and len(outcome) == 2:
+            _cfg, res = outcome
+            usage = dict(getattr(res, "usage", {}) or {})
+            extra_cost["usd"] += float(usage.get("cost_usd") or 0.0)
+
+    winner, losers = await race_first_accepted([_make_factory(cfg) for _profile, cfg in pair], _accept, max_concurrency=2, on_loser=_meter)
+    fallback["attempts"] = int(fallback["attempts"]) + len(pair)
+    if winner is not None:
+        config, result = winner
+        fallback["alias"] = str(config["alias"])
+        fallback["status"] = "used"
+        telemetry = dict(result.usage)
+        if result.finish_reason:
+            telemetry["finish_reason"] = result.finish_reason
+        tool_calls = list(getattr(result, "tool_calls", None) or [])
+        if tool_calls:
+            telemetry["tool_calls"] = tool_calls
+        if extra_cost["usd"] > 0:
+            telemetry["byte_extra_cost_usd"] = float(telemetry.get("byte_extra_cost_usd") or 0.0) + extra_cost["usd"]
+        selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias)
+        return result.content, telemetry, "", fallback, selected_alias
+    for outcome in losers:
+        if isinstance(outcome, ByteNativeError) and not _provider_retryable(outcome.code):
+            fallback["status"] = "blocked"
+            raise ByteProviderFallbackError(outcome, fallback) from outcome
+    return None
+
 async def _complete_with_provider_fallback(
     session: AsyncSession,
     *,
@@ -10393,10 +10538,29 @@ async def _complete_with_provider_fallback(
     request: ChatRequest | None = None,
     optimizations: dict[str, Any] | None = None,
     fallback_enabled: bool = True,
+    slo_policy: Any = None,
+    slo_started: float | None = None,
 ) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
     fallback = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
+
+    def _attempt_timeout() -> float:
+        # Byte Orchestration-Brain (Component 4): spend the REMAINING deadline budget on each
+        # attempt instead of the full flat timeout on every one, so a slow primary still leaves
+        # enough of the SLO envelope for a fallback. A 2s floor keeps the last attempt from being
+        # starved, and remaining_budget_ms is bounded by the deadline (<= full timeout), so this is
+        # never longer than today. slo_policy is None unless the v2 scheduler is enabled, so the
+        # default path stays byte-for-byte identical.
+        if slo_policy is not None and slo_started is not None:
+            try:
+                from .byte_slo_runtime import attempt_timeout_seconds, remaining_budget_ms
+
+                return attempt_timeout_seconds(remaining_budget_ms(slo_policy.deadline_ms, slo_started))
+            except Exception:
+                return float(get_settings().request_timeout_seconds)
+        return float(get_settings().request_timeout_seconds)
+
     try:
-        result = await native_complete(payload, get_settings().request_timeout_seconds)
+        result = await native_complete(payload, _attempt_timeout())
         tool_calls = list(getattr(result, "tool_calls", None) or [])
         allow_empty = bool(tool_calls) and get_settings().tool_call_passthrough_enabled
         if not str(result.content or "").strip() and not allow_empty:
@@ -10408,7 +10572,7 @@ async def _complete_with_provider_fallback(
             telemetry["tool_calls"] = tool_calls
         return result.content, telemetry, "", fallback, original_alias
     except ByteNativeError as exc:
-        routed = await complete_routing_error_fallback(session=session, org_id=org_id, request=request, original_alias=original_alias, error_code=exc.code, fallback=fallback, optimizations=optimizations or {}, resolve_alias_fn=resolve_alias, direct_payload_for_alias_fn=_direct_payload_for_alias, native_complete_fn=native_complete, timeout_seconds=get_settings().request_timeout_seconds) if request is not None else None
+        routed = await complete_routing_error_fallback(session=session, org_id=org_id, request=request, original_alias=original_alias, error_code=exc.code, fallback=fallback, optimizations=optimizations or {}, resolve_alias_fn=resolve_alias, direct_payload_for_alias_fn=_direct_payload_for_alias, native_complete_fn=native_complete, timeout_seconds=_attempt_timeout()) if request is not None else None
         if routed is not None:
             return routed
         if not fallback_enabled or not _provider_retryable(exc.code):
@@ -10416,11 +10580,25 @@ async def _complete_with_provider_fallback(
         fallback["reason"] = exc.code
         last_error = exc
 
-    for _profile, config in await _ready_provider_fallbacks(session, org_id, original_alias.alias):
+    _fanout_fallbacks = await _ready_provider_fallbacks(session, org_id, original_alias.alias)
+    _fanout_start = 0
+    if get_settings().fallback_fanout_enabled and len(_fanout_fallbacks) >= 2:
+        # Component 2: race the top-2 ready fallbacks (the rest stay sequential below); flag-off skips
+        # this block entirely so the loop is byte-for-byte today's sequential path.
+        try:
+            _fanout_winner = await _byte_fallback_fanout(session, _fanout_fallbacks[:2], payload=payload, original_alias=original_alias, org_id=org_id, fallback=fallback, attempt_timeout=_attempt_timeout)
+            if _fanout_winner is not None:
+                return _fanout_winner
+            _fanout_start = 2
+        except ByteProviderFallbackError:
+            raise
+        except Exception:
+            _fanout_start = 0
+    for _profile, config in _fanout_fallbacks[_fanout_start:]:
         fallback["attempts"] = int(fallback["attempts"]) + 1
         fallback["alias"] = str(config["alias"])
         try:
-            result = await native_complete(_fallback_payload(payload, config), get_settings().request_timeout_seconds)
+            result = await native_complete(_fallback_payload(payload, config), _attempt_timeout())
             tool_calls = list(getattr(result, "tool_calls", None) or [])
             if not str(result.content or "").strip() and not (tool_calls and get_settings().tool_call_passthrough_enabled):
                 raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
@@ -10570,6 +10748,9 @@ async def _complete_with_slo_scheduler(
         )
         return content, coalesced_telemetry, error_code, fallback, selected_alias
 
+    from .byte_slo_runtime import slo_policy_for_class
+
+    slo_policy = slo_policy_for_class(slo_class, get_settings()) if get_settings().slo_scheduler_v2_enabled else None
     try:
         result = await _complete_with_provider_fallback(
             session,
@@ -10579,6 +10760,8 @@ async def _complete_with_slo_scheduler(
             request=request,
             optimizations=optimizations,
             fallback_enabled=fallback_enabled,
+            slo_policy=slo_policy,
+            slo_started=started,
         )
         async with _SLO_LOCK:
             entry = _SLO_INFLIGHT.get(key) or {}
@@ -11456,6 +11639,70 @@ async def _one_arbiter(arbiter_payload: dict[str, Any], timeout_seconds: float) 
         return None
 
 
+_LEDGER_PROBE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _maybe_fire_savings_probe(
+    *,
+    org_id: int,
+    request_id: str,
+    request: ChatRequest,
+    alias: ByteAlias,
+    served_content: str,
+    byte_cost_usd: float,
+    byte_latency_ms: int,
+    baseline_alias_name: str,
+    savings_eligible: bool,
+) -> None:
+    # Byte Orchestration-Brain (Component 5): fire-and-forget live counterfactual probe. Inert unless
+    # ledger_probe_enabled AND a per-request sample fires (ledger_probe_rate, default 0.0 -> never). It
+    # runs the cheap baseline alias in its OWN session, scores equivalence vs the served answer, and
+    # records signed cost/latency deltas + a dominance verdict into byte_request_probe -- proof a
+    # claimed win is real. Fully isolated: never touches/blocks the served request and never raises.
+    settings = get_settings()
+    if not (savings_eligible and settings.ledger_probe_enabled and baseline_alias_name and baseline_alias_name != alias.alias):
+        return
+    try:
+        from byte_api.db import SessionLocal
+
+        from .savings_probe import record_chat_probe, should_probe_request
+
+        if not should_probe_request(settings):
+            return
+
+        async def _run_baseline() -> tuple[str, float, int]:
+            async with SessionLocal() as _bsession:
+                _balias, _ = await resolve_alias(_bsession, baseline_alias_name, org_id=org_id)
+                _bendpoint = await _bsession.get(ByteEndpoint, int(_balias.endpoint_id))
+                if _bendpoint is None:
+                    raise LookupError("BYTE_PROBE_BASELINE_ENDPOINT_MISSING")
+                _bstart = time.perf_counter()
+                _bresult = await native_complete(_direct_payload_for_alias(request, _balias, _bendpoint), settings.request_timeout_seconds)
+                _busage = dict(_bresult.usage)
+                _btin = int(usage_count(_busage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+                _btout = int(usage_count(_busage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(str(_bresult.content or "")))
+                _bquote = await billing_quote_for_alias(_bsession, _btin, _btout, _balias)
+                return str(_bresult.content or ""), float(_bquote["cost_usd"]), int((time.perf_counter() - _bstart) * 1000)
+
+        _task = asyncio.create_task(
+            record_chat_probe(
+                org_id=org_id,
+                request_id=request_id,
+                byte_cost_usd=byte_cost_usd,
+                byte_latency_ms=byte_latency_ms,
+                byte_output=served_content,
+                baseline_alias=baseline_alias_name,
+                run_baseline=_run_baseline,
+                session_factory=SessionLocal,
+                settings=settings,
+            )
+        )
+        _LEDGER_PROBE_TASKS.add(_task)
+        _task.add_done_callback(_LEDGER_PROBE_TASKS.discard)
+    except Exception:
+        return
+
+
 async def _record_chat_metrics(
     session: AsyncSession,
     *,
@@ -11845,28 +12092,52 @@ async def _record_chat_metrics(
     )
     cost_delta_usd = float(billing_summary["byte_cost_usd"]) - float(billing_summary["raw_cost_usd"])
     latency_delta_ms = int(optimizations.get("latency_delta_ms") or -(int(native_outcome.get("latency_saved_ms") or 0)))
-    token_delta = max(
-        0,
-        prompt_tokens_saved
-        + dictionary_tokens_saved
-        + context_tokens_saved
-        + retrieval_tokens_saved
-        + step_tokens_saved
-        + input_tokens_removed
-        + schema_tokens_avoided
-        + output_tokens_avoided
-        + (0 if provider_call_skipped else provider_cached_tokens)
-        + max(0, int(provider_payload_compiler.get("tokens_avoided") or 0))
-        + max(0, int(session_memory.get("tokens_saved") or 0))
-        + max(0, int(tool_result_cache.get("tokens_saved") or 0))
-        + output_contract_tokens_saved
-        + max(0, int(prompt_module.get("tokens_saved") or 0))
-    )
+    _ledger_token_sources = {
+        "prompt_tokens_saved": prompt_tokens_saved,
+        "dictionary_tokens_saved": dictionary_tokens_saved,
+        "context_tokens_saved": context_tokens_saved,
+        "retrieval_tokens_saved": retrieval_tokens_saved,
+        "step_tokens_saved": step_tokens_saved,
+        "input_tokens_removed": input_tokens_removed,
+        "schema_tokens_avoided": schema_tokens_avoided,
+        "output_tokens_avoided": output_tokens_avoided,
+        "provider_cached_tokens": (0 if provider_call_skipped else provider_cached_tokens),
+        "provider_payload_compiler": max(0, int(provider_payload_compiler.get("tokens_avoided") or 0)),
+        "session_memory": max(0, int(session_memory.get("tokens_saved") or 0)),
+        "tool_result_cache": max(0, int(tool_result_cache.get("tokens_saved") or 0)),
+        "output_contract_tokens_saved": output_contract_tokens_saved,
+        "prompt_module": max(0, int(prompt_module.get("tokens_saved") or 0)),
+    }
+    token_delta = max(0, sum(_ledger_token_sources.values()))
+    if get_settings().ledger_token_dedup_enabled:
+        # Byte Orchestration-Brain (Component 5): subtract tokens two overlapping layers would both
+        # bank (e.g. provider-cached vs input-removed) so a win is never double-counted. Dedup can
+        # only LOWER the claim; flag-off keeps today's additive total byte-for-byte.
+        try:
+            from .savings_runtime import deduped_token_delta
+
+            token_delta, _ledger_token_attribution = deduped_token_delta(_ledger_token_sources)
+            optimizations["token_attribution"] = _ledger_token_attribution
+        except Exception:
+            token_delta = max(0, sum(_ledger_token_sources.values()))
     dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, token_delta)
     dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
     if provider_call_skipped and savings_eligible:
-        projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
-        latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
+        if get_settings().ledger_projection_honesty_enabled:
+            # Byte Orchestration-Brain (Component 5): on a cache hit credit only a defensible
+            # token-floor (or a projection clamped to it), never an inflated projection; record the
+            # basis used. Flag-off keeps today's clamp byte-for-byte.
+            try:
+                from .savings_runtime import honest_cache_latency_delta
+
+                latency_delta_ms, _ledger_latency_basis = honest_cache_latency_delta(0, int(optimizations.get("projected_latency_delta_ms") or 0), response_prompt_tokens + response_output_tokens)
+                optimizations["latency_projection_basis"] = _ledger_latency_basis
+            except Exception:
+                projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
+                latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
+        else:
+            projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
+            latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
         dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, max(token_delta, response_prompt_tokens + response_output_tokens))
         dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
     triad_state = str(optimizations.get("triad_state") or ("baseline" if "direct" in surface else "no_opportunity"))
@@ -11917,6 +12188,17 @@ async def _record_chat_metrics(
         savings_ledger_state = "signed_negative"
     else:
         savings_ledger_state = "measured"
+    # Byte Orchestration-Brain (Component 5): record which axis regressed (additive telemetry,
+    # persisted to regression_axes_json) so a signed_negative is not an opaque lump.
+    optimizations["regression_axes"] = [
+        axis
+        for axis, regressed in (
+            ("cost", cost_delta_usd > 0.0000001),
+            ("latency", latency_delta_ms > 0),
+            ("quality", quality_guard_state not in QUALITY_GATE_PASS_STATES),
+        )
+        if regressed
+    ]
     no_opportunity_reason = triad_reason[:160] if triad_state == "no_opportunity" else ""
     activated_actions = [str(item) for item in optimizations.get("activated_actions", []) if str(item)]
     skipped_actions = [item for item in optimizations.get("skipped_actions", []) if isinstance(item, dict)]
@@ -12140,6 +12422,35 @@ async def _record_chat_metrics(
         }
     )
     work_class_hash = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
+    _ledger_prev_hash = ""
+    _ledger_entry_hash = ""
+    _ledger_signature = ""
+    _ledger_basis_json = "{}"
+    _regression_axes_json = json.dumps(optimizations.get("regression_axes") or [], default=str)
+    if get_settings().ledger_signing_enabled:
+        # Byte Orchestration-Brain (Component 5): per-org hash chain + HMAC over the canonical signed
+        # delta subset for tamper-evident savings auditing. Flag-off leaves every ledger_* column at
+        # its empty default (never-worse); a signing error never blocks finalize.
+        try:
+            from .savings_runtime import sign_ledger_entry
+
+            _ledger_org = int(selected_org_id or 0)
+            _ledger_prev_hash = _LEDGER_PREV_HASH.get(_ledger_org, "")
+            _ledger_fields = {
+                "org_id": _ledger_org,
+                "cost_delta_usd": round(float(cost_delta_usd), 10),
+                "latency_delta_ms": int(latency_delta_ms),
+                "token_delta": int(token_delta),
+                "dominant_savings_usd": round(float(dominant_savings_usd), 10),
+                "savings_ledger_state": savings_ledger_state,
+                "dominance_status": dominance_status,
+            }
+            _ledger_entry_hash, _ledger_signature = sign_ledger_entry(_ledger_org, _ledger_prev_hash, _ledger_fields, get_settings().ledger_signing_key)
+            _LEDGER_PREV_HASH[_ledger_org] = _ledger_entry_hash
+            _ledger_basis_json = json.dumps({"fields": _ledger_fields, "token_attribution": optimizations.get("token_attribution"), "latency_projection_basis": optimizations.get("latency_projection_basis")}, sort_keys=True, default=str)
+        except Exception:
+            _ledger_prev_hash = _ledger_entry_hash = _ledger_signature = ""
+            _ledger_basis_json = "{}"
     record = ByteRequest(
         org_id=selected_org_id,
         surface=surface,
@@ -12256,6 +12567,11 @@ async def _record_chat_metrics(
         coalesced_requests=coalesced_requests,
         batch_job_id=batch_job_id,
         savings_ledger_state=savings_ledger_state,
+        ledger_prev_hash=_ledger_prev_hash,
+        ledger_entry_hash=_ledger_entry_hash,
+        ledger_signature=_ledger_signature,
+        ledger_basis_json=_ledger_basis_json,
+        regression_axes_json=_regression_axes_json,
         no_opportunity_reason=no_opportunity_reason,
         action_router_state=action_router_state,
         activated_actions_json=json.dumps(activated_actions, sort_keys=True, default=str),
@@ -12378,6 +12694,17 @@ async def _record_chat_metrics(
     )
     session.add(record)
     await session.flush()
+    _maybe_fire_savings_probe(
+        org_id=int(selected_org_id or 0),
+        request_id=str(record.id or ""),
+        request=request,
+        alias=alias,
+        served_content=output_content,
+        byte_cost_usd=float(billing_summary["byte_cost_usd"]),
+        byte_latency_ms=int(latency_ms),
+        baseline_alias_name=str(billing_summary.get("baseline_alias") or ""),
+        savings_eligible=savings_eligible,
+    )
     session.add(
         ByteTriadLedger(
             org_id=selected_org_id,
@@ -13475,10 +13802,19 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         tool_cache_get=tool_cache_get if bind_enabled else None,
         tool_cache_put=tool_cache_put if bind_enabled else None,
         tool_policy=tool_policy,
+        # Byte Orchestration-Brain (Component 6): default-inert hardening. With the flags at
+        # their 0/off defaults every kwarg below resolves to None/False, so the loop stays
+        # byte-for-byte identical to today; each is the operator ceiling for later activation.
+        tool_timeout_s=settings.agentic_tool_timeout_s or None,
+        token_budget=settings.agentic_token_budget or None,
+        count_tokens=lambda msgs: sum(approx_tokens(str(m.get("content") or "")) for m in msgs),
+        soft_ratio=settings.agentic_token_soft_ratio,
+        plan_dag=settings.agentic_plan_dag_enabled,
+        replan_after=settings.agentic_replan_after or None,
     )
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
-    metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript, "budget_stopped": bool(getattr(result, "budget_stopped", False))}
     return result.content, metrics
 
 
@@ -13731,6 +14067,15 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             break
                         except ByteNativeError as exc:
                             if emitted or not _provider_retryable(exc.code):
+                                if emitted and _provider_retryable(exc.code) and bool(optimizations.get("provider_fallback", True)) and get_settings().stream_mend_mode != "off":
+                                    # Byte Orchestration-Brain (Component 2) Stream Mend (shadow): a retryable
+                                    # failure AFTER bytes were emitted kills the stream today. Record that a
+                                    # fallback-continuation mend was possible (so we can measure the recoverable
+                                    # mid-stream-failure rate before enabling the active splice, which dedups the
+                                    # seam via byte_race.overlap_dedup). This only LOGS and still re-raises, so the
+                                    # terminal frame is byte-for-byte today's (never-worse).
+                                    with contextlib.suppress(Exception):
+                                        optimizations["stream_mend_shadow"] = {"emitted_chars": len("".join(content_parts)), "error_code": exc.code, "mode": get_settings().stream_mend_mode}
                                 if current_fallback_alias:
                                     fallback["status"] = "blocked" if not _provider_retryable(exc.code) else "failed_after_output"
                                 raise

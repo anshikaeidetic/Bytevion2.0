@@ -7,10 +7,10 @@ or near-duplicate audio across an org, gating Tier-0 cache hits.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
 import numpy as np
+from byte_api.byte_utils import content_sha256 as content_sha256  # re-exported for byte_audio.intake
 
 _WINDOW_MS = 25
 _HOP_MS = 10
@@ -100,10 +100,6 @@ def fingerprint(samples: np.ndarray, sample_rate: int = 16_000) -> AcousticFinge
     # before computing full Hamming distance.
     bucket = int.from_bytes(bits[:4], byteorder="big", signed=False) & 0x7FFFFFFF
     return AcousticFingerprint(bits=bits, bucket=bucket)
-
-
-def content_sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def hamming_distance(left: bytes, right: bytes) -> int:

@@ -8,12 +8,11 @@ needs a vision call.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 
 import numpy as np
 
-_LOG = logging.getLogger("byte_image.ocr")
+from byte_image.ocr_shared import rapidocr_text
 
 
 @dataclass(slots=True)
@@ -25,27 +24,7 @@ class ImageOCRResult:
 
 
 def _try_run_rapidocr(frame_rgb: np.ndarray) -> str:
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-    except Exception:
-        _LOG.warning("BYTE_OCR_RAPIDOCR_IMPORT_FAILED", exc_info=True)
-        return ""
-    try:
-        engine = RapidOCR()
-        result, _elapse = engine(frame_rgb)
-    except Exception:
-        _LOG.warning("BYTE_OCR_RAPIDOCR_RUNTIME_FAILED", exc_info=True)
-        return ""
-    if not result:
-        return ""
-    lines: list[str] = []
-    for entry in result:
-        text = ""
-        if isinstance(entry, list | tuple) and len(entry) >= 2:
-            text = str(entry[1] or "")
-        if text:
-            lines.append(text)
-    return "\n".join(lines)
+    return rapidocr_text(frame_rgb, log_warnings=True)
 
 
 def ocr(rgb: np.ndarray) -> ImageOCRResult:

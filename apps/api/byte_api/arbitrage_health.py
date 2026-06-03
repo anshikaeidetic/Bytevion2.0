@@ -143,6 +143,55 @@ def channel_health_snapshot(canonical: str, channel: str) -> dict[str, Any]:
         return dict(state)
 
 
+def channel_breaker_signal(
+    canonical: str,
+    channel: str,
+    *,
+    consecutive_failure_threshold: int = 5,
+) -> dict[str, Any]:
+    """Bridge the (canonical, channel) health EWMA store to a circuit-breaker open/closed decision.
+
+    Pure read of the same (canonical, channel) entry ``channel_health_snapshot`` exposes: it never
+    mutates the store and never folds in a new outcome. The arbitrage layer consults this when ranking
+    channels so it can deprioritise (or skip) a channel whose consecutive-failure run has crossed the
+    same threshold the per-host breaker in native_adapters uses, keeping the two breakers aligned.
+
+    Returns a dict with:
+        consecutive_failures: int  -- the current unbroken failure run for the channel.
+        error_rate: float          -- the error-rate EWMA (0.0..1.0 in practice).
+        should_open: bool          -- True iff consecutive_failures >= consecutive_failure_threshold.
+
+    An unseen / cold channel (never observed in this process) reads back the cold default
+    ``{"consecutive_failures": 0, "error_rate": 0.0, "should_open": False}``. Any lookup error is
+    swallowed and the cold default returned -- like the rest of this store, a breaker read must never
+    throw into the request path.
+    """
+    try:
+        threshold = int(consecutive_failure_threshold)
+    except (TypeError, ValueError):
+        threshold = 5
+    cold: dict[str, Any] = {
+        "consecutive_failures": 0,
+        "error_rate": 0.0,
+        "should_open": False,
+    }
+    try:
+        key = _key(canonical, channel)
+        with _LOCK:
+            state = _CHANNEL_HEALTH.get(key)
+            if state is None:
+                return cold
+            consecutive = int(state.get("consecutive_failures") or 0)
+            error_rate = float(state.get("error_rate") or 0.0)
+        return {
+            "consecutive_failures": consecutive,
+            "error_rate": error_rate,
+            "should_open": consecutive >= threshold,
+        }
+    except Exception:
+        return dict(cold)
+
+
 def reset_channel_health() -> None:
     """Test helper -- drop all in-process channel health."""
     with _LOCK:

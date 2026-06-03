@@ -7,8 +7,8 @@ from collections.abc import AsyncIterator
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 
 from .config import get_settings
 
@@ -404,6 +404,11 @@ async def init_db() -> None:
                 "prefix_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
                 "adapter_profile": "VARCHAR(80) NOT NULL DEFAULT ''",
                 "message_count": "INTEGER NOT NULL DEFAULT 0",
+                "ledger_prev_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "ledger_entry_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "ledger_signature": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "ledger_basis_json": "TEXT NOT NULL DEFAULT '{}'",
+                "regression_axes_json": "TEXT NOT NULL DEFAULT '[]'",
             })
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_requests_prefix_hash ON byte_requests (prefix_hash)"))
             await add_missing_columns("byte_work_claims", {
@@ -633,6 +638,33 @@ async def init_db() -> None:
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_canonical_model ON byte_arbitrage_ledger (canonical_model)"))
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_created_at ON byte_arbitrage_ledger (created_at)"))
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_org_created ON byte_arbitrage_ledger (org_id, created_at)"))
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS byte_request_probe (
+                        id INTEGER PRIMARY KEY,
+                        org_id INTEGER NOT NULL,
+                        request_id VARCHAR(36) NOT NULL DEFAULT '',
+                        byte_cost_usd FLOAT NOT NULL DEFAULT 0,
+                        byte_latency_ms INTEGER NOT NULL DEFAULT 0,
+                        byte_output_hash VARCHAR(64) NOT NULL DEFAULT '',
+                        baseline_alias VARCHAR(120) NOT NULL DEFAULT '',
+                        baseline_cost_usd FLOAT NOT NULL DEFAULT 0,
+                        baseline_latency_ms INTEGER NOT NULL DEFAULT 0,
+                        baseline_output_hash VARCHAR(64) NOT NULL DEFAULT '',
+                        signed_cost_delta FLOAT NOT NULL DEFAULT 0,
+                        signed_latency_delta INTEGER NOT NULL DEFAULT 0,
+                        accuracy_method VARCHAR(40) NOT NULL DEFAULT '',
+                        equivalence_verdict VARCHAR(40) NOT NULL DEFAULT '',
+                        dominance_status VARCHAR(40) NOT NULL DEFAULT '',
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(org_id) REFERENCES byte_organizations (id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_request_probe_org_id ON byte_request_probe (org_id)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_request_probe_request_id ON byte_request_probe (request_id)"))
             await conn.execute(
                 text(
                     """

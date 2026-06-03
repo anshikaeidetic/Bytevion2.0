@@ -1,5 +1,7 @@
 import pc from 'picocolors'
 
+import { wordmark } from './branding'
+
 // @clack/prompts is ESM-only; this package is CommonJS. A plain `import()` would be
 // down-leveled by TS to require() and break with ERR_REQUIRE_ESM, so hide it behind
 // `new Function` — Node then runs a real dynamic import (same trick bin/run.js uses).
@@ -22,19 +24,11 @@ export const theme = {
   bold: (s: string) => pc.bold(s),
 }
 
-// The Byte signature: a `›b_` prompt glyph and a cyan→blue gradient wordmark. picocolors
-// has no true gradient, so the letters step across a cyan→blue ramp; degrades to plain
-// text under NO_COLOR/BYTE_PLAIN. Kept in sync with the home dashboard wordmark.
+// The Byte intro banner: the shared cyan→blue gradient wordmark. Kept as a named export so
+// callers read `ui.banner()`; the gradient/plain logic lives in lib/branding.ts alongside
+// the home dashboard wordmark so the two never drift.
 export function banner(): string {
-  const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
-  const mark = `${pc.dim('›')}${pc.bold(pc.cyanBright('b'))}${pc.dim('_')}`
-  if (plain) return `${mark} BYTE`
-  const ramp = [pc.cyanBright, pc.cyan, pc.blue, pc.blueBright]
-  const name = 'BYTE'
-    .split('')
-    .map((ch, i) => pc.bold(ramp[i % ramp.length](ch)))
-    .join('')
-  return `${mark}  ${name}`
+  return wordmark()
 }
 
 function guard<T>(value: T | symbol, c: Clack): T {

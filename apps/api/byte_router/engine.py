@@ -13,15 +13,11 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
+from byte_api.byte_utils import approx_tokens, prompt_hash
 
-def _approx_tokens(text: str) -> int:
-    if not text:
-        return 0
-    return max(1, (len(text) + 3) // 4)
-
-
-def _prompt_hash(text: str, *, length: int = 16) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
+# Backward-compatible aliases for the prior module-local helper names.
+_approx_tokens = approx_tokens
+_prompt_hash = prompt_hash
 
 BYTE_ROUTER_PREFIX = "byte-router/"
 
@@ -349,7 +345,7 @@ def feature_vector(prompt: str, artifact_config: str | dict[str, Any] | None = N
             best_anchor = max(best_anchor, overlap)
     return {
         "char_len": float(len(prompt)),
-        "token_count": float(_approx_tokens(prompt)),
+        "token_count": float(approx_tokens(prompt)),
         "word_count": float(word_count),
         "unique_ratio": round(len(word_set) / max(1, word_count), 5),
         "high_kw": float(len(word_set & _CLASSIFIER_HIGH_WEIGHT)),
@@ -499,8 +495,8 @@ def make_decision(
         selected_lane="precision" if use_strong else "efficiency",
         decision_score=round(_clamp(score), 5),
         threshold=round(_clamp(threshold), 5),
-        prompt_tokens=_approx_tokens(prompt),
-        prompt_hash=_prompt_hash(prompt, length=16),
+        prompt_tokens=approx_tokens(prompt),
+        prompt_hash=prompt_hash(prompt, length=16),
         feature_json=json.dumps(features, sort_keys=True),
         heuristic_score=round(heuristic_score, 5),
         learned_score=learned_score,

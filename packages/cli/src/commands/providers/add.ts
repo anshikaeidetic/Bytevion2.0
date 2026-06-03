@@ -2,6 +2,7 @@ import { Flags } from '@oclif/core'
 import { randomUUID } from 'node:crypto'
 
 import { BaseCommand } from '../../base'
+import { addProvider, enableFirstModel, enableModelByAlias } from '../../lib/connect'
 import { PROVIDER_PRESETS, findPreset, isLocalPreset } from '../../lib/providers'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
@@ -76,14 +77,14 @@ export default class ProvidersAdd extends BaseCommand {
     if (interactive() && !this.jsonEnabled()) {
       const spin = await ui.spinner()
       spin.start('Connecting provider…')
-      let res: any
+      let added: Awaited<ReturnType<typeof addProvider>>
       try {
-        res = await api.providersAdd(body, idempotencyKey)
+        added = await addProvider(api, { body, idempotencyKey, modelOrder: 'fetch-first' })
       } catch (err) {
         spin.stop('Connection failed.')
         throw err
       }
-      const models: any[] = res.fetch_result?.models ?? res.models ?? []
+      const { res, models } = added
       spin.stop(`Connected. ${models.length} model(s) imported.`)
       if (models.length) {
         const alias = await ui.select<string>({
@@ -91,21 +92,17 @@ export default class ProvidersAdd extends BaseCommand {
           options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
         })
         // Enable the chosen model so the gateway can serve it immediately.
-        const picked = models.find((m: any) => m.byte_alias === alias)
-        if (picked?.id) await api.modelEnable(picked.id).catch(() => undefined)
+        await enableModelByAlias(api, models, alias).catch(() => undefined)
         await ui.note(`${alias}\n\n${ui.theme.muted('Enabled and ready. Use this id in your tools.')}`, 'Model id')
       }
       return res
     }
 
-    const res: any = await api.providersAdd(body, idempotencyKey)
+    const { res, models, connId, imported } = await addProvider(api, { body, idempotencyKey, modelOrder: 'fetch-first' })
     // Enable the first imported model so the gateway is usable right away.
-    const firstModel = (res.fetch_result?.models ?? res.models ?? [])[0]
-    if (firstModel?.id) await api.modelEnable(firstModel.id).catch(() => undefined)
+    const firstModel = await enableFirstModel(api, models).catch(() => models[0])
     if (this.jsonEnabled()) return res
-    const id = res.id ?? res.connection?.id
-    const imported = res.fetch_result?.imported ?? res.imported ?? 0
-    this.log(`Provider connection added (id ${id}). Models imported: ${imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)
+    this.log(`Provider connection added (id ${connId}). Models imported: ${imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)
     return res
   }
 }

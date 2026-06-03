@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from byte_image.ocr_shared import rapidocr_text
+
 _BLUR_FLOOR = 80.0
 
 
@@ -23,26 +25,7 @@ class OCRResult:
 def _try_run_rapidocr(frame_rgb) -> str:
     """Best-effort RapidOCR invocation. Returns '' if the backend isn't available."""
 
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-    except Exception:
-        return ""
-    try:
-        engine = RapidOCR()
-        result, _elapse = engine(frame_rgb)
-    except Exception:
-        return ""
-    if not result:
-        return ""
-    lines: list[str] = []
-    for entry in result:
-        # rapidocr returns [box, text, confidence]
-        text = ""
-        if isinstance(entry, list | tuple) and len(entry) >= 2:
-            text = str(entry[1] or "")
-        if text:
-            lines.append(text)
-    return "\n".join(lines)
+    return rapidocr_text(frame_rgb)
 
 
 def ocr_frame(frame_rgb, *, blur_score: float) -> OCRResult:

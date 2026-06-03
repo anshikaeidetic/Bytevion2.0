@@ -1,25 +1,17 @@
 import pc from 'picocolors'
 
 import { ByteApi } from './api'
-import { fmtNum, fmtUsd, maskKey, pct, sparkline } from './output'
+import { wordmark } from './branding'
+import { fmtNum, fmtUsd, maskKey, num, pct, sparkline } from './output'
 
 const ANSI = /\x1b\[[0-9;]*m/g
 const visLen = (s: string): number => s.replace(ANSI, '').length
 
 const plainMode = (): boolean => Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
 
-// Cyan→blue gradient wordmark. picocolors has no true gradient, so we step the letters
-// across a cyan→blue ramp — a recognizable Byte signature that degrades to plain text.
-export function wordmark(): string {
-  const mark = `${pc.dim('›')}${pc.bold(pc.cyanBright('b'))}${pc.dim('_')}`
-  if (plainMode()) return `${mark} BYTE`
-  const ramp = [pc.cyanBright, pc.cyan, pc.blue, pc.blueBright]
-  const name = 'BYTE'
-    .split('')
-    .map((ch, i) => pc.bold(ramp[i % ramp.length](ch)))
-    .join('')
-  return `${mark}  ${name}`
-}
+// Re-exported from lib/branding so the home dashboard and the setup banner share one
+// definition of the Byte wordmark. Kept as a local named export for existing callers.
+export { wordmark }
 
 function box(lines: string[], pad = 2): string {
   const inner = Math.max(...lines.map(visLen))
@@ -71,10 +63,6 @@ export async function loadHomeData(api: ByteApi, byteKey: string | undefined, fa
   const conns: any[] = provs?.connections ?? (Array.isArray(provs) ? provs : [])
   const models = conns.reduce((a, c) => a + (Number(c.models ?? c.model_count ?? 0) || 0), 0)
   const series: any[] = usage?.series ?? []
-  const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : Number(v)
-    return Number.isFinite(n) ? n : 0
-  }
   const requests = series.reduce((a, p) => a + num(p.requests), 0)
   const cached = series.reduce((a, p) => a + num(p.cached), 0)
 

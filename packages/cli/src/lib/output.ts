@@ -1,5 +1,25 @@
 import Table from 'cli-table3'
 
+// Coerce an arbitrary value to a finite number, defaulting to 0 for anything non-numeric
+// or non-finite (NaN/±Infinity). Shared by the metrics/usage/compare/home renderers, which
+// all fold JSON-derived fields where a missing or garbage value must read as 0, never throw.
+export function num(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(n) ? n : 0
+}
+
+// Sum of a record's input+output token counts, coerced via num(). Optional-chains the input
+// so a nullish record reads as 0 rather than throwing.
+export function tokensOf(m: { tokens_in?: unknown; tokens_out?: unknown } | null | undefined): number {
+  return num(m?.tokens_in) + num(m?.tokens_out)
+}
+
+// Fixed 6-decimal USD string (e.g. "$0.012345"). Used by the compare table where the
+// per-lane costs are tiny and need full precision, distinct from fmtUsd's 2/4-dp display.
+export function usd(value: unknown): string {
+  return `$${num(value).toFixed(6)}`
+}
+
 export function renderTable(head: string[], rows: Array<Array<string | number | null | undefined>>): string {
   const table = new Table({ head })
   for (const row of rows) {

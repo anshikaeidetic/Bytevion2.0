@@ -2,6 +2,7 @@ import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../base'
 import { deviceLogin } from '../lib/auth'
+import { addProvider, enableFirstModel, enableModelByAlias, importFailed } from '../lib/connect'
 import { getByteKey, getToken, setByteKey } from '../lib/credentials'
 import { ByteError } from '../lib/errors'
 import { PRESET_CARDS } from '../lib/presets'
@@ -190,16 +191,12 @@ export default class Setup extends BaseCommand {
         return existing.connections ?? (Array.isArray(existing) ? existing : [])
       },
       connectProvider: async (a) => {
-        const res: any = await api.providersAdd({
-          api_key: a.apiKey,
-          gateway_mode: flags.mode || a.mode,
-          base_url: a.baseUrl,
-          auto_fetch: true,
+        const { res, models, connId } = await addProvider(api, {
+          body: { api_key: a.apiKey, gateway_mode: flags.mode || a.mode, base_url: a.baseUrl, auto_fetch: true },
+          modelOrder: 'res-first',
         })
         const fetchResult = res.fetch_result ?? {}
-        const models: any[] = res.models ?? fetchResult.models ?? []
-        const connId = res.id ?? res.connection?.id
-        const failed = fetchResult.status === 'error' || Boolean(res.fetch_error) || Boolean(fetchResult.last_error)
+        const failed = importFailed({ fetchStatus: fetchResult.status, fetchError: res.fetch_error, lastError: fetchResult.last_error })
         const status: 'connected' | 'saved' | 'failed' = failed && !models.length ? 'saved' : 'connected'
         return {
           status,
@@ -256,20 +253,26 @@ export default class Setup extends BaseCommand {
     const spin = await ui.spinner()
     spin.start(`Connecting ${preset.label}…`)
     let res: any
+    let connId: number | undefined
+    let models: any[]
     try {
-      res = await api.providersAdd({ api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true })
+      const added = await addProvider(api, {
+        body: { api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true },
+        modelOrder: 'res-first',
+      })
+      res = added.res
+      connId = added.connId
+      models = added.models
     } catch (err: any) {
       spin.stop('Could not save the provider connection.')
       await ui.log.error(err?.message ?? String(err))
       return { status: 'failed' }
     }
-    const connId = res.id ?? res.connection?.id
     let fetchResult: any = res.fetch_result ?? {}
-    let models: any[] = res.models ?? fetchResult.models ?? []
 
     // Retry / keep / skip loop — a failed model import never silently passes as success.
     for (;;) {
-      const failed = fetchResult.status === 'error' || Boolean(res.fetch_error) || Boolean(fetchResult.last_error)
+      const failed = importFailed({ fetchStatus: fetchResult.status, fetchError: res.fetch_error, lastError: fetchResult.last_error })
       if (!failed || models.length) {
         spin.stop(`Connected ${preset.label} — ${models.length} model(s) imported.`)
         break
@@ -307,8 +310,7 @@ export default class Setup extends BaseCommand {
       })
       // Enable the chosen model so the gateway can route to it right away. Imported models
       // start disabled; without this the first `byte run` would hit BYTE_ALIAS_NOT_CONFIGURED.
-      const picked = models.find((m: any) => m.byte_alias === alias)
-      if (picked?.id) await this.warnStep('Could not enable the selected model', () => api.modelEnable(picked.id))
+      await this.warnStep('Could not enable the selected model', () => enableModelByAlias(api, models, alias))
       return { alias, status: 'connected' }
     }
     return { status: 'saved' }
@@ -334,13 +336,16 @@ export default class Setup extends BaseCommand {
       if (!baseUrl) {
         return this.error('Provide --provider <preset> or --provider-base-url for the upstream provider.', { exit: 2 })
       }
-      const res: any = await api.providersAdd({ api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true })
+      const { res, models } = await addProvider(api, {
+        body: { api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true },
+        modelOrder: 'res-only',
+      })
       const fetchResult = res.fetch_result ?? {}
       imported = fetchResult.imported ?? res.imported ?? 0
-      const firstModel = res.models?.[0]
+      const firstModel = models[0]
       chosenAlias = firstModel?.byte_alias
       // Enable the first model so the gateway works immediately (imported models start disabled).
-      if (firstModel?.id) await this.warnStep('Could not enable the imported model', () => api.modelEnable(firstModel.id))
+      await this.warnStep('Could not enable the imported model', () => enableFirstModel(api, models))
       if (fetchResult.status === 'error' || res.fetch_error) {
         providerStatus = 'saved'
         providerError = String(fetchResult.last_error || res.fetch_error)

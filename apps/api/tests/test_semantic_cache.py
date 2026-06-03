@@ -31,6 +31,7 @@ from byte_semantic_cache.engine import (
     ByteVectorIndex,
     SemanticCacheHit,
     lookup_semantic_response,
+    matched_entry_key,
     record_semantic_response,
     reset_semantic_cache,
 )
@@ -480,6 +481,59 @@ def test_back_compat_legacy_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
     d = hit.as_dict()
     for key in ("content", "similarity", "prompt_tokens", "completion_tokens", "matched_prompt_preview"):
         assert key in d
+
+
+# ---------------------------------------------------------------------------
+# 7) Freshness-sentinel prerequisite — stable entry_key round-trips onto the hit
+# ---------------------------------------------------------------------------
+
+
+def test_entry_key_round_trips_onto_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stored ``entry_key`` (the durable DB cache_key/prompt_hash) is surfaced on the
+    matched hit so the request path can validate the served answer against the DB."""
+    monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
+    record_semantic_response(
+        org_id=_ORG,
+        alias="fresh",
+        prompt="how is a 401k taxed when you withdraw early",
+        content="taxed as income plus a penalty",
+        prompt_tokens=10,
+        completion_tokens=12,
+        entry_key="db-cache-key-abc123",
+    )
+    hit = lookup_semantic_response(
+        org_id=_ORG,
+        alias="fresh",
+        prompt="how is a 401k taxed on an early withdrawal",
+        threshold=0.6,
+    )
+    assert hit is not None
+    assert hit.entry_key == "db-cache-key-abc123"
+    assert matched_entry_key(hit) == "db-cache-key-abc123"
+
+
+def test_entry_key_defaults_empty_when_omitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Omitting ``entry_key`` (every existing caller) yields "" on the hit, so the
+    request path skips the freshness check — today's behavior, unchanged."""
+    monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
+    record_semantic_response(
+        org_id=_ORG,
+        alias="nofresh",
+        prompt="explain how a hash map works in simple terms",
+        content="buckets and hashing",
+        prompt_tokens=1,
+        completion_tokens=1,
+    )
+    hit = lookup_semantic_response(org_id=_ORG, alias="nofresh", prompt="explain how a hash map works in simple terms", threshold=0.9)
+    assert hit is not None
+    assert hit.entry_key == ""
+    assert matched_entry_key(hit) == ""
+
+
+def test_matched_entry_key_total_on_none_and_default_hit() -> None:
+    """The pure helper never raises: None and a default-constructed hit both give ""."""
+    assert matched_entry_key(None) == ""
+    assert matched_entry_key(SemanticCacheHit(content="c", similarity=1.0, prompt_tokens=0, completion_tokens=0, matched_prompt_preview="p")) == ""
 
 
 def test_record_ignores_empty_prompt_or_content(monkeypatch: pytest.MonkeyPatch) -> None:

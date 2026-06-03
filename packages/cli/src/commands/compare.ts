@@ -7,12 +7,10 @@ import {
   formatSuiteText,
   type SuiteRunner,
 } from '../lib/compare-suite'
+import { num, tokensOf, usd } from '../lib/output'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
 
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
-const usd = (v: unknown): string => `$${num(v).toFixed(6)}`
-const tokensOf = (m: any): number => num(m?.tokens_in) + num(m?.tokens_out)
 const pad = (s: string, n: number): string => s.padEnd(n)
 
 const QUALITY_PASS = new Set(['quality_held', 'quality_improved', 'passed_verification'])

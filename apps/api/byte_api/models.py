@@ -655,6 +655,17 @@ class ByteRequest(Base):
     prefix_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     adapter_profile: Mapped[str] = mapped_column(String(80), default="")
     message_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Byte Savings Ledger (additive): a tamper-evident, hash-chained receipt for the savings this
+    # request claimed. ``ledger_prev_hash`` links to the prior entry, ``ledger_entry_hash`` is this
+    # entry's content digest, ``ledger_signature`` is the detached signature over that digest, and
+    # ``ledger_basis_json`` pins the exact inputs the claim was computed from. ``regression_axes_json``
+    # records the never-worse axes checked. All default inert (empty / "{}" / "[]"), so a row written
+    # before these existed reads back identically and a request that never reaches the ledger is unchanged.
+    ledger_prev_hash: Mapped[str] = mapped_column(String(64), default="")
+    ledger_entry_hash: Mapped[str] = mapped_column(String(64), default="")
+    ledger_signature: Mapped[str] = mapped_column(String(128), default="")
+    ledger_basis_json: Mapped[str] = mapped_column(Text, default="{}")
+    regression_axes_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -1973,6 +1984,33 @@ class ByteMediaProbe(Base):
     accuracy_method: Mapped[str] = mapped_column(String(40), default="")
     judge_model: Mapped[str] = mapped_column(String(120), default="")
     dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteRequestProbe(Base):
+    """Paired dominance probe for a text request, parallel to ByteMediaProbe: per request we record
+    Byte's measured cost/latency/output-hash alongside one shadow baseline (the user's one-model
+    default), the signed deltas between them, how accuracy was checked, and the equivalence verdict.
+    The headline ``dominance_status='win'`` only fires when the baseline loses on cost/latency while
+    staying equivalent. Inert until the savings-ledger path records, so adding it is never-worse."""
+
+    __tablename__ = "byte_request_probe"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    request_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    byte_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    byte_output_hash: Mapped[str] = mapped_column(String(64), default="")
+    baseline_alias: Mapped[str] = mapped_column(String(120), default="")
+    baseline_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    baseline_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    baseline_output_hash: Mapped[str] = mapped_column(String(64), default="")
+    signed_cost_delta: Mapped[float] = mapped_column(Float, default=0.0)
+    signed_latency_delta: Mapped[int] = mapped_column(Integer, default=0)
+    accuracy_method: Mapped[str] = mapped_column(String(40), default="")
+    equivalence_verdict: Mapped[str] = mapped_column(String(40), default="")
+    dominance_status: Mapped[str] = mapped_column(String(40), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

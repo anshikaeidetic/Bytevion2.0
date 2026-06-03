@@ -11,12 +11,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from byte_api.byte_utils import approx_tokens
+
 _TIKTOKEN_ENCODERS: dict[str, Any] = {}
 _TIKTOKEN_IMPORT_FAILED = False
-
-
-def _approx_tokens(text: str) -> int:
-    return max(1, (len(text) + 3) // 4)
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -90,7 +88,9 @@ def count_tokens(
                 return total
             except Exception:
                 pass
-    return _approx_tokens(_flat_text(messages_list))
+    # max(1, ...) keeps the historical floor: an empty message stack still
+    # estimates at least one token (approx_tokens returns 0 for empty input).
+    return max(1, approx_tokens(_flat_text(messages_list)))
 
 
 def count_text_tokens(text: str, *, model_ref: str = "", adapter_profile: str = "") -> int:
@@ -108,12 +108,31 @@ def count_text_tokens(text: str, *, model_ref: str = "", adapter_profile: str = 
                 return len(encoder.encode(text))
             except Exception:
                 pass
-    return _approx_tokens(text)
+    return approx_tokens(text)
 
 
-# Conservative published context-window sizes for common models. Update as new
-# models ship. Used for pre-call overflow detection; trimming kicks in well
-# before the hard ceiling (see `effective_window`).
+# Conservative published context-window sizes for common models. Used for
+# pre-call overflow detection; trimming kicks in well before the hard ceiling
+# (see `effective_window`).
+#
+# SINGLE SOURCE OF TRUTH: `provider_capabilities` (ProviderCapability.max_context_tokens)
+# is the canonical context-window record. This table is a lookup-only mirror kept
+# in sync with it, and exists because `model_window` is called with just a model
+# ref (no adapter_profile), whereas several capability entries are profile-gated
+# and so unreachable from here. When a window changes, update `provider_capabilities`
+# first, then reconcile the matching key below.
+#
+# Every key here resolves to the same window `provider_capabilities` reports for
+# that model, with three deliberately finer-grained entries that the coarse
+# capability fragments cannot express on their own (kept here so overflow budgeting
+# stays accurate):
+#   * "gpt-4"         -> 8_192   (the bare gpt-4; capabilities has no bare-gpt-4
+#                                 fragment so it would fall through to permissive)
+#   * "gpt-3.5-turbo" -> 16_385  (exact published 16k window; capabilities rounds
+#                                 the "gpt-3.5" fragment to 16_000)
+#   * "*-pro" gemini  -> 2_000_000 (Pro variants are 2M; the "gemini-1.5"/"gemini-2.5"
+#                                 capability fragments report the 1M Flash window and
+#                                 cannot split pro vs flash)
 _MODEL_WINDOWS: dict[str, int] = {
     "gpt-3.5-turbo": 16_385,
     "gpt-4": 8_192,
@@ -121,7 +140,7 @@ _MODEL_WINDOWS: dict[str, int] = {
     "gpt-4o": 128_000,
     "gpt-4o-mini": 128_000,
     "gpt-4.1": 1_000_000,
-    "gpt-5": 400_000,
+    "gpt-5": 1_000_000,  # canonical per provider_capabilities (was 400_000 — drifted)
     "o1": 200_000,
     "o3": 200_000,
     "o4": 200_000,
@@ -130,9 +149,18 @@ _MODEL_WINDOWS: dict[str, int] = {
     "claude-3-opus": 200_000,
     "claude-3-sonnet": 200_000,
     "claude-3-haiku": 200_000,
+    # claude-4 family: keys mirror provider_capabilities' fragments
+    # (claude-{opus,sonnet,haiku}-4) so real refs like "claude-opus-4-20250514"
+    # match. The earlier bare "claude-4*" keys matched no real ref and silently
+    # fell through to the 8_192 default — a 24x window under-budget.
+    "claude-opus-4": 200_000,
+    "claude-sonnet-4": 200_000,
+    "claude-haiku-4": 200_000,
+    # The codebase also uses the "claude-4.x-opus" naming (e.g. claude-4.7-opus, including the
+    # bedrock "anthropic.claude-4.7-opus" form); keep a claude-4 fallback so that style resolves to
+    # 200k too instead of dropping to the 8192 default. Listed after the specific claude-{opus,
+    # sonnet,haiku}-4 keys so real Anthropic ids still match those first.
     "claude-4": 200_000,
-    "claude-4.5": 200_000,
-    "claude-4.7": 200_000,
     "gemini-1.5-pro": 2_000_000,
     "gemini-1.5-flash": 1_000_000,
     "gemini-2.5-pro": 2_000_000,

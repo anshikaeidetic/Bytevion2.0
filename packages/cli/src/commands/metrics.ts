@@ -1,9 +1,8 @@
 import { Args } from '@oclif/core'
 
 import { BaseCommand } from '../base'
-import { fmtUsd } from '../lib/output'
+import { fmtUsd, num } from '../lib/output'
 
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 const pad = (s: string): string => s.padEnd(12)
 
 export default class Metrics extends BaseCommand {

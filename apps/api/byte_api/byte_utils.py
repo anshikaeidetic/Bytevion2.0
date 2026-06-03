@@ -184,6 +184,10 @@ def prompt_hash(text: str, *, length: int = 16) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
 
 
+def content_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def semantic_terms(value: str, *, limit: int = 64, min_length: int = 4) -> list[str]:
     text_value = unicodedata.normalize("NFKC", value or "").lower()
     text_value = re.sub(r"https?://\S+", "<url>", text_value)
