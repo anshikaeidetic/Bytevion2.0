@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from byte_api.byte_utils import approx_tokens
+
 TRIAD_MODES = {
     "passthrough",
     "full_reuse",
@@ -43,12 +45,6 @@ def _content_from_message(message: dict[str, Any]) -> str:
                 parts.append(item)
         return "\n".join(parts)
     return ""
-
-
-def approx_tokens(text: str) -> int:
-    if not text:
-        return 0
-    return max(1, (len(text) + 3) // 4)
 
 
 def _canonical_work_text(text: str) -> str:

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import base64
 import csv
-import hashlib
 import io
 import json
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+from byte_api.byte_utils import approx_tokens
+from byte_api.byte_utils import content_sha256 as content_sha256  # re-exported for byte_api.attachments
 
 EXTRACTOR_VERSION = "1"
 DENSE_VERSION = "1"
@@ -50,16 +52,6 @@ _ARCHIVE_EXT = {"zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "7z", "rar"}
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t]+")
-
-
-def approx_tokens(text: str) -> int:
-    if not text:
-        return 0
-    return max(1, (len(text) + 3) // 4)
-
-
-def content_sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def file_extension(filename: str) -> str:

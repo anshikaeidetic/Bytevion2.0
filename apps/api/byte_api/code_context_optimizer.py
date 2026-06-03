@@ -10,9 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .byte_utils import approx_tokens
 
-def _approx_tokens(text: str) -> int:
-    return max(1, (len(text) + 3) // 4) if text else 0
+# Backward-compatible alias for the prior module-local helper name.
+_approx_tokens = approx_tokens
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,7 @@ def optimize_code_context_messages(
     binary_path: str = "",
 ) -> CodeContextResult:
     started = time.perf_counter()
-    original_tokens = sum(_approx_tokens(str(message.get("content") or "")) for message in messages)
+    original_tokens = sum(approx_tokens(str(message.get("content") or "")) for message in messages)
     if not enabled:
         return CodeContextResult(messages, "disabled", "disabled", original_tokens, original_tokens, 0, 0)
     if context_kind != "code":
@@ -128,7 +129,7 @@ def optimize_code_context_messages(
         next_message["content"] = next_content
         optimized.append(next_message)
 
-    optimized_tokens = sum(_approx_tokens(str(message.get("content") or "")) for message in optimized)
+    optimized_tokens = sum(approx_tokens(str(message.get("content") or "")) for message in optimized)
     tokens_saved = max(0, original_tokens - optimized_tokens)
     latency_ms = max(0, int((time.perf_counter() - started) * 1000))
     if not changed or tokens_saved <= 0:
