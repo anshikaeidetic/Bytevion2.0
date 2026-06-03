@@ -28,6 +28,22 @@ identical to before annotations existed -- never worse.
 
 Non-deterministic tools (random number generators, current-time lookups,
 realtime data) are excluded from the cache via `is_deterministic_tool`.
+
+Semantic argument matching (never-worse layer): the exact-hash path above only
+reuses a cached result when the canonical-args string matches byte-for-byte. A
+paraphrased-but-equivalent arg set on a READ-ONLY / idempotent tool (the same
+question phrased two ways, the same query with a reworded filter) misses it. The
+helpers `embed_tool_args` / `tool_args_cosine` / `rank_tool_candidates` /
+`semantic_tool_reuse` add a calibrated, false-reuse-bounded semantic layer that
+the parent calls only on an exact MISS. They reuse shipped infra:
+`byte_rag.embedder` (optional local int8 ONNX encoder -- returns None on a
+model-less box) and the `ReuseCalibrator` from `byte_answer_change.calibration`
+(reuse only when the calibrated `Pr(correct | similarity) >= 1 - delta`). The
+layer is never-worse by construction: a semantic hit can fire only when the tool
+is read-only AND an embedding exists AND a candidate clears the calibrated bound.
+A non-read-only tool, a missing embedder, no candidate, or a sub-threshold
+similarity all return None, so the exact-match path is untouched and a box with
+no embedder behaves byte-for-byte as exact-only (today).
 """
 
 from __future__ import annotations
@@ -385,17 +401,157 @@ def reset_tool_cost() -> None:
         _COST.clear()
 
 
+# --- semantic argument matching (calibrated, false-reuse-bounded) --------------------
+#
+# These four helpers are PURE and importable in isolation. The parent loads the
+# per-(org, tool) candidate vectors from the durable store and calls them; nothing
+# here touches the in-memory _CACHE or the DB. Every helper degrades to "no semantic
+# hit" (None / [] / 0.0) on the slightest doubt, so adding the layer can only ever
+# add hits on read-only tools above the calibrated bound -- never change the exact path.
+
+
+def embed_tool_args(canonical: str) -> list[float] | None:
+    """Embed a canonical-args string via the optional local encoder.
+
+    Returns the dense vector for `canonical`, or `None` when no local embedder is
+    available (``BYTE_RAG_EMBEDDER_PATH`` unset, onnxruntime/numpy missing, the
+    session can't load, or inference fails). Returning `None` is the signal for the
+    caller to degrade to the exact-only path == today. Also returns `None` for an
+    empty/blank `canonical` or an empty/zero result vector, so a degenerate embedding
+    can never seed a spurious semantic hit.
+
+    The import of ``byte_rag.embedder`` is guarded and lazy so this module stays
+    importable on a box without the embedder, and this function never raises."""
+    if not isinstance(canonical, str) or not canonical.strip():
+        return None
+    try:
+        from byte_rag import embedder as _embedder  # lazy: optional dependency
+
+        vectors = _embedder.embed_texts([canonical])
+    except Exception:
+        # Any embedder problem (import, model load, inference) -> degrade to exact-only.
+        return None
+    if not vectors:
+        # None (no model) or [] (nothing embedded) -> no semantic vector available.
+        return None
+    vec = vectors[0]
+    if not vec:
+        # An empty input string yields an empty slot; treat as "no embedding".
+        return None
+    return [float(v) for v in vec]
+
+
+def tool_args_cosine(a: list[float], b: list[float]) -> float:
+    """Cosine similarity of two arg-embedding vectors, clamped to ``[0, 1]``.
+
+    Reuses ``byte_rag.embedder.cosine`` when importable (a stable pure-Python
+    implementation), else computes the same value locally so the helper works in
+    isolation. Returns ``0.0`` for empty inputs or a length mismatch (the embedder's
+    contract), and floors any negative cosine at ``0.0`` -- a sub-orthogonal pair is
+    "not similar", and the calibrator's decision band lives well inside ``[0, 1]``,
+    so flooring never affects a reuse decision. Never raises."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    sim: float
+    try:
+        from byte_rag import embedder as _embedder  # lazy: optional dependency
+
+        sim = float(_embedder.cosine(a, b))
+    except Exception:
+        dot = norm_a = norm_b = 0.0
+        for x, y in zip(a, b, strict=False):
+            fx = float(x)
+            fy = float(y)
+            dot += fx * fy
+            norm_a += fx * fx
+            norm_b += fy * fy
+        if norm_a <= 0.0 or norm_b <= 0.0:
+            return 0.0
+        sim = dot / math.sqrt(norm_a * norm_b)
+    if sim <= 0.0:
+        return 0.0
+    return 1.0 if sim > 1.0 else sim
+
+
+def rank_tool_candidates(
+    query_vec: list[float] | None,
+    candidates: list[tuple[Any, list[float]]],
+    *,
+    k: int = 5,
+) -> list[tuple[Any, float]]:
+    """Rank `candidates` by cosine to `query_vec`, descending; return the top-`k`.
+
+    `candidates` is a list of ``(opaque_key, vector)`` -- the opaque key is whatever
+    the parent threads through (a row id, a tuple, the cached result) and is never
+    interpreted here. Pure: a plain cosine scan (tool candidate sets are small, so an
+    ANN index would not help and the scan is exactly correct). Returns ``[]`` when
+    `query_vec` is missing/empty, there are no candidates, or `k <= 0`. The sort is
+    stable, so equal-similarity candidates keep their input order (deterministic)."""
+    if not query_vec or not candidates or k <= 0:
+        return []
+    scored = [(key, tool_args_cosine(query_vec, vec)) for key, vec in candidates]
+    # Stable descending sort: ties preserve input order (Python sort is stable).
+    scored.sort(key=lambda kv: kv[1], reverse=True)
+    return scored[:k]
+
+
+def semantic_tool_reuse(
+    query_vec: list[float] | None,
+    candidates: list[tuple[Any, list[float]]],
+    calibrator: Any,
+    *,
+    delta: float,
+    read_only: bool,
+) -> tuple[Any, float] | None:
+    """The never-worse semantic-reuse decision for a tool call.
+
+    Returns the best ``(opaque_key, similarity)`` to reuse ONLY when EVERY guard holds:
+
+      * `read_only` is True -- a semantic hit can never fire on a side-effecting tool;
+      * `query_vec` is present (the embedder produced a vector) -- otherwise we are on
+        the exact-only path == today;
+      * there is at least one candidate; and
+      * the calibrator accepts the best candidate's similarity:
+        ``calibrator.should_reuse(sim, delta=delta, explore=0.0)`` is True. The
+        explicit ``explore=0.0`` makes the decision deterministic, and the calibrated
+        ``Pr(correct | sim) >= 1 - delta`` rule bounds the expected false-reuse rate by
+        `delta`.
+
+    Otherwise returns `None`, so the caller falls back to the exact-match result or a
+    miss. A missing/garbage calibrator, or any exception from `should_reuse`, also
+    yields `None`. This is what guarantees the semantic layer ONLY adds hits on
+    read-only tools above the calibrated bound and never perturbs the exact path."""
+    if not read_only or not query_vec or not candidates or calibrator is None:
+        return None
+    ranked = rank_tool_candidates(query_vec, candidates, k=1)
+    if not ranked:
+        return None
+    best_key, best_sim = ranked[0]
+    try:
+        accept = bool(calibrator.should_reuse(best_sim, delta=delta, explore=0.0))
+    except Exception:
+        # A misbehaving calibrator must never manufacture a hit: fall back to exact/miss.
+        return None
+    if not accept:
+        return None
+    return (best_key, best_sim)
+
+
 __all__ = [
     "ToolCacheHit",
     "cache_size",
     "canonical_args",
+    "embed_tool_args",
     "is_cacheable_tool",
     "is_deterministic_tool",
     "lookup_tool_result",
+    "rank_tool_candidates",
     "record_tool_cost",
     "record_tool_result",
     "reset_tool_cache",
     "reset_tool_cost",
+    "semantic_tool_reuse",
+    "tool_args_cosine",
     "tool_cost_estimate",
     "tool_is_idempotent",
 ]
