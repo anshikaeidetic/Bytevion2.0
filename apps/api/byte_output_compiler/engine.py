@@ -237,9 +237,18 @@ def derive_stop_sequences(contract: ByteOutputContract) -> list[str]:
 def expand_compiled_output(
     content: str,
     contract: ByteOutputContract,
+    allow_compaction: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     if contract.status in {"disabled_preset", "preserved_artifact", "skipped"} or not content:
         return content, {"status": "skipped", "tokens_saved": 0}
+
+    # Learned back-off (never-worse): when the parent's trained output-compiler model predicts this
+    # (intent, family) pair does NOT comply with the injected contract, ``allow_compaction`` is False and
+    # we leave the model's raw bytes UNTOUCHED -- no prose-strip, no JSON-minify. Skipping a transform can
+    # only ever do LESS than today, so a low-compliance pair is strictly safer than blindly compacting
+    # output the model never shaped. The default True preserves both call sites exactly.
+    if not allow_compaction:
+        return content, {"status": "compaction_skipped", "tokens_saved": 0}
 
     # B1 (P0 never-worse): when the contract expects JSON, compact ONLY by a real
     # parse -> re-emit round trip. The old regex path stripped whitespace inside

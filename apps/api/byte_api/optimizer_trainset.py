@@ -501,4 +501,82 @@ def token_economics_training_examples(*, seed: int = 20260601, max_examples: int
     return examples[:max_examples]
 
 
-__all__ = ["compressor_training_examples", "reranker_training_examples", "token_economics_training_examples"]
+def output_compiler_training_examples(*, seed: int = 20260601, max_examples: int = 4000) -> list[dict[str, Any]]:
+    """Ground-truth (compiler features, compliant 0|1, realized savings in [0,1]) examples for the
+    learned output-compiler model. ZERO API cost: both LABELS are constructed from a ground-truth model
+    so the two heads can recover the real signal the STATIC behaviour misses.
+
+    The static compiler is blunt in two ways the construction deliberately seeds:
+      * realized output-token savings vary by (intent, family): a code_edit on the messages family
+        re-emits a tight diff and saves a lot; a conversation on a prompt-only family saves little; and
+      * compliance with the injected contract varies by (intent, family, schema): a JSON-shaped request
+        (has_response_format / structured_output) on a family with NO hard enforcement channel and NO
+        schema frequently does NOT comply, so post-hoc compaction is operating on output the model never
+        shaped -- a net risk. The label encodes that, so the learned model backs OFF compaction exactly
+        there (allow_compaction False) and is decisively better than blindly compacting (the never-worse
+        win the gate measures on held-out compliance AUC + savings R2).
+
+    Features are built with the SAME ``compiler_feature_vector`` the parent consumes at inference, so the
+    train/inference feature distributions match exactly. Rich + edge-covering across every intent, every
+    family, schema/no-schema, response-format/not, both presets, and tiny/huge prompts."""
+    from byte_output_compiler.learned import STATIC_CONTRACT_SAVINGS, compiler_feature_vector
+
+    rng = _seeded(seed + 3)
+    # Intent x base realized-savings center. Mirrors the static band's RELATIVE shape but adds the
+    # family interaction the static single number cannot express.
+    intents = (
+        "code_edit", "code_example", "short_answer", "explanation",
+        "analysis", "conversation", "structured_output", "full_generation", "other",
+    )
+    families = ("compatible", "messages", "generative", "")  # "" == the implicit other bucket
+    presets = (("balanced", 0.0), ("max_savings", 0.3), ("lowest_latency", 0.2))
+    # Per-family realized-savings multiplier: a tight-diff family (messages) realizes more of the
+    # estimated saving; an "other"/unknown family realizes less. Bounded so savings stays in [0,1].
+    family_savings_mult = {"messages": 1.15, "compatible": 1.0, "generative": 0.95, "": 0.8}
+    examples: list[dict[str, Any]] = []
+    for _ in range(max_examples):
+        intent = rng.choice(intents)
+        family = rng.choice(families)
+        preset, bias = rng.choice(presets)
+        has_response_format = rng.random() < 0.45
+        # structured_output is the text-intent the engine uses when a response_format is present.
+        feature_intent = "structured_output" if has_response_format else intent
+        has_schema = has_response_format and (rng.random() < 0.6)  # a schema is a hard enforcement floor
+        json_compact = has_response_format or (intent == "structured_output")
+        prompt_chars = rng.choice((40, 120, 400, 1200, 4000, 12000))
+        features = compiler_feature_vector(
+            intent_class=feature_intent,
+            family=family,
+            has_schema=has_schema,
+            has_response_format=has_response_format,
+            json_compact=json_compact,
+            preset_savings_bias=bias,
+            prompt_chars=prompt_chars,
+        )
+        # Ground-truth realized savings: the static band center scaled by the family multiplier and
+        # nudged by the preset bias, plus small noise. Clamped to [0, 1].
+        base = STATIC_CONTRACT_SAVINGS.get(feature_intent, 0.10)
+        savings = base * family_savings_mult.get(family, 0.85) + 0.12 * bias + rng.uniform(-0.03, 0.03)
+        savings = max(0.0, min(1.0, savings))
+        # Ground-truth compliance. A schema (hard floor) or a strict-channel family (compatible/messages)
+        # complies almost always. A JSON-shaped request with NO schema on a family with no hard channel
+        # (generative / other) is the failure mode: compliance drops, so the model learns to back off.
+        if has_schema or family in {"compatible", "messages"}:
+            p_comply = 0.97
+        elif has_response_format:
+            p_comply = 0.45 if family in {"", "generative"} else 0.7
+        else:
+            # Plain prose intents comply with the lightweight prose contract most of the time.
+            p_comply = 0.9 if intent in {"short_answer", "code_edit", "code_example"} else 0.82
+        compliant = 1 if rng.random() < p_comply else 0
+        examples.append({"features": features, "compliant": compliant, "savings": round(savings, 4), "weight": 1.0})
+    examples.extend(
+        {"features": r["features"], "compliant": int(r.get("label", 0)), "savings": float(r.get("savings", 0.0) or 0.0), "weight": r.get("weight", 1.0)}
+        for r in _external_examples("output_compiler")
+        if isinstance(r, dict) and isinstance(r.get("features"), dict)
+    )
+    rng.shuffle(examples)
+    return examples[:max_examples]
+
+
+__all__ = ["compressor_training_examples", "output_compiler_training_examples", "reranker_training_examples", "token_economics_training_examples"]

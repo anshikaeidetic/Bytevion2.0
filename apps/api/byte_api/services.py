@@ -5209,6 +5209,87 @@ async def _load_output_compiler_model(session: AsyncSession, org_id: int, kind: 
     return payload
 
 
+def _output_compiler_preset_bias(preset: str) -> float:
+    """Encode the engine's preset savings multiplier as the small linear bias the compiler feature
+    vector expects: max_savings / lowest_latency WIDEN the static band (>0), balanced is neutral (0).
+    Mirrors compile_output_contract's preset branch so train/inference see the same bias term."""
+    if preset == "max_savings":
+        return 0.3
+    if preset == "lowest_latency":
+        return 0.2
+    return 0.0
+
+
+async def _apply_output_compiler_decision(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    capability: dict[str, Any],
+    intent_class: str,
+    prompt: str,
+    optimizations: dict[str, Any],
+) -> None:
+    """Decide whether the post-gen compiler may compact this response, via the learned output-compiler
+    model. Stores ``output_compiler_allow_compaction`` (a bool the two expand_compiled_output call sites
+    read) plus the decision telemetry on ``optimizations``.
+
+    Never-worse by construction:
+      * mode ``off``, no compiled contract, or no model -> allow_compaction stays True == today.
+      * ``shadow`` -> the decision is LOGGED but allow_compaction is forced True (no behaviour change).
+      * ``active`` -> a trained model can ONLY flip allow_compaction to False (back off compaction on a
+        low-compliance (intent, family) pair). A cold-start model returns allow_compaction True, so an
+        untrained org is byte-for-byte today. Best-effort: any failure leaves allow_compaction True."""
+    optimizations["output_compiler_allow_compaction"] = True
+    contract = optimizations.get("output_compiler_contract")
+    if contract is None or get_settings().output_compiler_learned_mode == "off":
+        return
+    if str(getattr(contract, "status", "")) not in {"compiled", "skipped"}:
+        # disabled_preset / preserved_artifact never compact anyway; nothing to decide.
+        return
+    try:
+        from byte_output_compiler.learned import (
+            compiler_decision,
+            compiler_feature_vector,
+        )
+        from byte_output_compiler.learned import (
+            deserialize as _deserialize_compiler,
+        )
+        model = _deserialize_compiler(await _load_output_compiler_model(session, org_id))
+        if model is None:
+            return
+        has_response_format = bool(getattr(contract, "has_response_format", False))
+        # The engine keys the static savings band by the TEXT intent (structured_output when a
+        # response_format is present); pass the same key so the model's intent one-hot and the
+        # base_savings_pct fallback stay aligned (matches compiler_feature_vector's contract).
+        feature_intent = "structured_output" if has_response_format else str(intent_class or "")
+        features = compiler_feature_vector(
+            intent_class=feature_intent,
+            family=str(capability.get("family") or ""),
+            has_schema=getattr(contract, "schema", None) is not None,
+            has_response_format=has_response_format,
+            json_compact=bool(getattr(contract, "json_compact", False)),
+            preset_savings_bias=_output_compiler_preset_bias(str(optimizations.get("preset") or "balanced")),
+            prompt_chars=len(prompt or ""),
+        )
+        decision = compiler_decision(
+            model, features, base_savings_pct=float(getattr(contract, "estimated_savings_pct", 0.0) or 0.0)
+        )
+        mode = get_settings().output_compiler_learned_mode
+        # shadow logs the would-be decision but never changes behaviour; active honours it.
+        allow = bool(decision.get("allow_compaction", True)) if mode == "active" else True
+        optimizations["output_compiler_allow_compaction"] = allow
+        optimizations["output_compiler_learned"] = {
+            "mode": mode,
+            "source": getattr(model, "source", ""),
+            "allow_compaction": bool(decision.get("allow_compaction", True)),
+            "honored": allow,
+            "savings_pct": round(float(decision.get("savings_pct", 0.0) or 0.0), 6),
+            "compliance": round(float(decision.get("compliance", 1.0) or 0.0), 6),
+        }
+    except Exception:
+        optimizations["output_compiler_allow_compaction"] = True
+
+
 # Plan A semantic-reuse tuning. The lexical Jaccard is kept as a conservative PRE-FILTER even on the
 # dense rerank path: a candidate must clear this modest term-overlap floor before its cosine is trusted,
 # so a high-cosine / low-overlap polarity flip ("benefits of X" vs "risks of X") can never auto-serve on
@@ -5636,6 +5717,57 @@ async def _train_global_token_economics(session: AsyncSession, org_id: int) -> d
     return {"status": status, "version": version, "r2": float(model.r2), "n_train": int(model.n_train), "promoted": promote, "source": model.source}
 
 
+async def _train_global_output_compiler(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default output-compiler model from the OFFLINE synthetic trainset. Two heads (savings
+    regression + compliance logistic) on a shared standardization; train_compliance_model holds out the
+    last 25% for the reported savings R2 + compliance AUC and falls back to the cold-start model (static
+    band + compliance 1.0) on sparse/degenerate data, so a global default is never worse than the static
+    contract savings band. Promote to active ONLY when a genuinely-trained model cleared the min-train
+    floor AND the held-out metric (savings R2) floor; a cold-start fallback stays shadow (it IS the
+    static band, so promoting it changes nothing). The row carries ``savings`` (the promotion metric).
+    Mirrors _train_global_token_economics. Best-effort."""
+    from byte_output_compiler.learned import serialize as oc_serialize
+    from byte_output_compiler.learned import train_compliance_model
+
+    from byte_api.optimizer_trainset import output_compiler_training_examples
+
+    examples = output_compiler_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    settings = get_settings()
+    model = train_compliance_model(
+        examples, org_id=int(org_id), kind="byte_output_compiler", version=1,
+    )
+    serialized = oc_serialize(model)
+    promote = (
+        model.source == "trained"
+        and int(model.n_train) >= int(settings.output_compiler_learned_min_train)
+        and float(model.metric) >= float(settings.output_compiler_learned_min_auc)
+    )
+    last = (await session.execute(
+        select(ByteOutputCompilerModel)
+        .where(ByteOutputCompilerModel.org_id == org_id, ByteOutputCompilerModel.kind == "byte_output_compiler")
+        .order_by(ByteOutputCompilerModel.version.desc()).limit(1)
+    )).scalar_one_or_none()
+    version = int(getattr(last, "version", 0) or 0) + 1
+    status = "active" if promote else "shadow"
+    if promote:
+        for prior in (await session.execute(
+            select(ByteOutputCompilerModel).where(
+                ByteOutputCompilerModel.org_id == org_id,
+                ByteOutputCompilerModel.kind == "byte_output_compiler",
+                ByteOutputCompilerModel.status == "active",
+            )
+        )).scalars().all():
+            prior.status = "retired"
+    session.add(ByteOutputCompilerModel(
+        org_id=int(org_id), kind="byte_output_compiler", version=version, status=status,
+        model_json=serialized, n_train=int(model.n_train), savings=float(model.metric),
+    ))
+    await session.commit()
+    return {"status": status, "version": version, "savings": float(model.metric), "compliance_auc": float(model.compliance_auc), "n_train": int(model.n_train), "promoted": promote, "source": model.source}
+
+
 async def train_global_models(session: AsyncSession) -> dict[str, Any]:
     """Train the GLOBAL-default compressor + reranker + the 3 learned phases (reasoning effort,
     verifier confidence, reuse validity) from OFFLINE synthetic, ground-truth-labelled datasets — no
@@ -5682,6 +5814,7 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
         ("adaptive_temperature", _train_global_adaptive_temperature),
         ("self_consistency", _train_global_self_consistency),
         ("token_economics", _train_global_token_economics),
+        ("output_compiler", _train_global_output_compiler),
     ):
         try:
             out[name] = await trainer(session, int(org.id))
@@ -8097,9 +8230,12 @@ async def _apply_tool_result_cache(
         return messages
     from byte_tool_cache.engine import (
         canonical_args,
+        embed_tool_args,
         is_cacheable_tool,
         record_tool_cost,
+        semantic_tool_reuse,
         tool_cost_estimate,
+        tool_is_idempotent,
     )
 
     settings = await ensure_optimization_settings(session, org_id)
@@ -8107,6 +8243,10 @@ async def _apply_tool_result_cache(
         get_settings().tool_cache_bind_enabled
         and bool(getattr(settings, "tool_cache_bind_enabled", True))
     )
+    # Semantic-reuse layer (never-worse): only consulted on an EXACT MISS, only when the env mode is
+    # ``active`` AND a local embedder exists AND the tool is read-only/idempotent. shadow/off, a missing
+    # embedder, or a write tool all leave the exact-hash path byte-for-byte what it is today.
+    semantic_enabled = get_settings().tool_cache_semantic_mode == "active"
     now = datetime.now(UTC)
     reused_hints: list[str] = []
     bound_turns: list[dict[str, Any]] = []
@@ -8140,6 +8280,17 @@ async def _apply_tool_result_cache(
         canonical = canonical_args(args)
         canonical_hash = hashlib.sha256(f"{org_id}|{tool_name}|{canonical}".encode()).hexdigest()
         args_hash = hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        # Read-only/idempotent gate for the semantic layer: derived from the SAME annotations/policy the
+        # cacheability veto already read. A semantic hit can fire only on a read-only/idempotent tool, so
+        # a side-effecting tool is never semantically reused (never-worse). Cold start (no annotations and
+        # no policy) treats the tool as NOT read-only for semantics, so the semantic layer stays inert
+        # until a tool is positively attested read-only -- the exact path is untouched either way.
+        tool_read_only = tool_is_idempotent(annotations) or bool(
+            isinstance(policy, dict) and (policy.get("read_only") or policy.get("idempotent"))
+        )
+        # Embed the canonical args once (reused for the semantic candidate compare AND persisted on the
+        # stored row). None on a model-less box -> no semantic hit and a NULL vector column == today.
+        qvec = embed_tool_args(canonical)
         # Prefer the canonical-args hash (merges provably-equivalent arg spellings), but still match a
         # legacy row keyed only by args_hash so rows written before this column existed keep hitting.
         existing = await session.execute(
@@ -8187,6 +8338,66 @@ async def _apply_tool_result_cache(
                 saved_ms += est_ms
                 saved_usd += est_usd
                 continue
+        # Semantic reuse on an EXACT MISS (never-worse): a paraphrased-but-equivalent arg set on a
+        # read-only/idempotent tool can reuse a cached result the byte-for-byte hash missed. EVERY guard
+        # below must hold or we fall straight through to today's store path: env mode == active, the tool
+        # is positively read-only, an embedder produced a query vector, and the per-(org, tool) reuse
+        # calibrator clears the calibrated similarity bound. On a model-less box qvec is None, so this is
+        # inert and the exact-only behaviour is preserved exactly.
+        if semantic_enabled and tool_read_only and qvec is not None:
+            cand_rows = (await session.execute(
+                select(ByteToolResultCache)
+                .where(ByteToolResultCache.org_id == org_id)
+                .where(ByteToolResultCache.tool_name == tool_name)
+                .where(ByteToolResultCache.status == "ready")
+                .where(ByteToolResultCache.vector_json.isnot(None))
+                .where((ByteToolResultCache.expires_at.is_(None)) | (ByteToolResultCache.expires_at > now))
+                .order_by(ByteToolResultCache.id.desc())
+                .limit(64)
+            )).scalars().all()
+            candidates: list[tuple[Any, list[float]]] = []
+            for cand in cand_rows:
+                try:
+                    vec = json.loads(cand.vector_json or "")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(vec, list) and vec:
+                    candidates.append((cand, [float(v) for v in vec]))
+            risk_state = "eligible"
+            calibrator = await _load_tool_reuse_calibrator(session, org_id, tool_name, risk_state)
+            hit = semantic_tool_reuse(
+                qvec,
+                candidates,
+                calibrator,
+                delta=_calibrator_delta(risk_state, 0.88),
+                read_only=True,
+            )
+            if hit is not None:
+                hit_row, hit_sim = hit
+                try:
+                    cached = decrypt_text(hit_row.result_cipher).strip()
+                except Exception:
+                    cached = ""
+                if cached:
+                    hit_row.reuse_count = int(hit_row.reuse_count or 0) + 1
+                    hit_row.last_hit_at = now
+                    tokens_saved += int(hit_row.token_count or approx_tokens(cached))
+                    call_id = str(item.get("tool_call_id") or "").strip()
+                    if bind_enabled and call_id:
+                        bound_turns.append({"role": "tool", "tool_call_id": call_id, "content": cached})
+                        bound_call_ids.add(call_id)
+                    else:
+                        reused_hints.append(f"{tool_name}: {cached if bind_enabled else cached[:1200]}")
+                    est_ms, est_usd = tool_cost_estimate(org_id, tool_name)
+                    saved_ms += est_ms
+                    saved_usd += est_usd
+                    # NOTE: we deliberately do NOT feed calibrator.observe(sim, correct) here. There is no
+                    # post-hoc verifier for a bound tool result (it is served, not re-derived), so we have
+                    # no ground-truth ``correct`` signal. Recording an unverified positive would loosen the
+                    # boundary over time -- the opposite of never-worse -- so the calibrator stays gated at
+                    # its cold-start incumbent boundary until a real correctness signal exists.
+                    optimizations["tool_cache_semantic_hit"] = {"tool": tool_name, "similarity": round(float(hit_sim), 6)}
+                    continue
         # Skip on a unique conflict: a concurrent request cached the same tool call
         # (same org_id/tool_name/args_hash), so the deterministic result is already stored.
         await _add_cache_row(
@@ -8196,6 +8407,9 @@ async def _apply_tool_result_cache(
                 tool_name=tool_name,
                 args_hash=args_hash,
                 canonical_args_hash=canonical_hash,
+                # Persist the dense arg embedding so this row is a semantic-reuse candidate for future
+                # paraphrased calls. NULL when no embedder was available at write (a model-less box).
+                vector_json=json.dumps(qvec) if qvec is not None else None,
                 result_cipher=encrypt_text(result_text),
                 terms_json=json.dumps(semantic_terms(result_text, limit=64), sort_keys=True),
                 token_count=approx_tokens(result_text),
@@ -9708,6 +9922,18 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     compressed_messages = await _apply_token_economics(session, selected_org_id, alias, payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     _apply_output_stop_sequences(payload, optimizations)
     _apply_structured_decoding(payload, capability_profile, optimizations, intent_class)
+    # Learned output-compiler decision (after structured decoding has finalized the contract's schema /
+    # enforcement). Sets optimizations["output_compiler_allow_compaction"] read by both post-gen
+    # expand_compiled_output call sites. Never-worse: shadow logs only, active can only back OFF
+    # compaction, a cold-start / missing model leaves it True == today.
+    await _apply_output_compiler_decision(
+        session,
+        org_id=selected_org_id,
+        capability=capability_profile,
+        intent_class=intent_class,
+        prompt=request_prompt(request),
+        optimizations=optimizations,
+    )
     _apply_adaptive_temperature(payload, optimizations, intent_class, capability_profile)
     compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
     _reasoning_effort_override: int | None = None
@@ -12984,7 +13210,11 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     if output_contract is not None and status == "ok" and content.strip():
         try:
             content = _structured_output_answer(content, output_contract, telemetry, optimizations)
-            content, expansion_info = expand_compiled_output(content, output_contract)
+            # allow_compaction comes from the learned output-compiler decision (shadow=True == today,
+            # active can back OFF). Absent (mode off / no model) -> True, byte-for-byte today.
+            content, expansion_info = expand_compiled_output(
+                content, output_contract, bool(optimizations.get("output_compiler_allow_compaction", True))
+            )
             optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
             optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
         except Exception:
@@ -13516,7 +13746,12 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             output_contract = optimizations.get("output_compiler_contract")
             if output_contract is not None and status == "ok" and content.strip():
                 try:
-                    _, expansion_info = expand_compiled_output(content, output_contract)
+                    # Streaming twin: bytes already streamed to the client, so this only RECORDS the
+                    # would-be savings. Pass the same learned allow_compaction (shadow=True == today) so
+                    # the recorded metric matches the non-stream path; active honours the back-off.
+                    _, expansion_info = expand_compiled_output(
+                        content, output_contract, bool(optimizations.get("output_compiler_allow_compaction", True))
+                    )
                     optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
                     optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
                     # Streaming twin: the bytes already reached the client, so we cannot mutate (repair)

@@ -320,6 +320,16 @@ Resources:
               Value: active
             - Name: BYTE_OUTPUT_STRUCTURED_DECODING_MODE
               Value: active
+            # Two-layer wiring batch: both gated layers have a live consumer + a promotion-gated trainer,
+            # turned on in prod. Semantic tool-arg matching only adds reuse on read-only/idempotent tools
+            # above a calibrated similarity bound on an EXACT MISS (a model-less box / write tool / sub-
+            # threshold sim all fall through to today's exact path -> never-worse). The learned output
+            # compiler can ONLY back OFF compaction on a low-compliance (intent, family) pair (cold-start
+            # keeps compaction on == today). Per-org opt-out + these env vars are the kill-switch.
+            - Name: BYTE_TOOL_CACHE_SEMANTIC_MODE
+              Value: active
+            - Name: BYTE_OUTPUT_COMPILER_LEARNED_MODE
+              Value: active
             - Name: BYTE_ROUTER_NWAY_MODE
               Value: active
             - Name: BYTE_ROUTER_KNN_MODE

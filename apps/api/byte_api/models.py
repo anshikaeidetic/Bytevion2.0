@@ -840,6 +840,11 @@ class ByteToolResultCache(Base):
     # before this column existed reads back identically; the binding path prefers the canonical hash
     # when present and falls back to args_hash, so it is strictly additive and never-worse.
     canonical_args_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # Dense embedding of the canonical-args string (JSON-encoded list[float]) for the semantic-reuse
+    # layer. NULL when no local embedder was available at write time (a model-less box) -- a NULL vector
+    # is simply skipped as a semantic candidate, so the exact-hash path is byte-for-byte unchanged and
+    # the column is strictly additive.
+    vector_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_cipher: Mapped[str] = mapped_column(Text)
     terms_json: Mapped[str] = mapped_column(Text, default="[]")
     token_count: Mapped[int] = mapped_column(Integer, default=0)

@@ -525,6 +525,9 @@ async def init_db() -> None:
             # Nullable + additive: a row written before this column existed reads back identically.
             await add_missing_columns("byte_tool_result_cache", {
                 "canonical_args_hash": "VARCHAR(64)",
+                # Semantic-reuse layer: dense canonical-args embedding (JSON list[float]). NULL on a
+                # model-less box; additive, so the exact-hash path is unchanged.
+                "vector_json": "TEXT",
             })
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_result_cache_canonical_args_hash ON byte_tool_result_cache (canonical_args_hash)"))
             await conn.execute(
