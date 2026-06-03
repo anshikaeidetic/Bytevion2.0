@@ -815,10 +815,18 @@ def create_app() -> FastAPI:
             await session.execute(select(ByteEndpoint).limit(1))
         except Exception:
             db_status = "unavailable"
-        gateway_status = await sidecar_health()
-        engine_status_value = await engine_runtime_status(session, org_id=getattr(current, "org_id", None))
-        sandbox_status_value = await sandbox_health(session, org_id=getattr(current, "org_id", None))
-        kv_status_value = await kv_cache_health(session, org_id=getattr(current, "org_id", None))
+        async def _probe(awaitable: Any) -> Any:
+            # A health probe must never crash the endpoint. Any sub-system error degrades that
+            # component instead of bubbling a 500, which would flap the ALB target group.
+            try:
+                return await awaitable
+            except Exception:
+                return "unavailable"
+
+        gateway_status = await _probe(sidecar_health())
+        engine_status_value = await _probe(engine_runtime_status(session, org_id=getattr(current, "org_id", None)))
+        sandbox_status_value = await _probe(sandbox_health(session, org_id=getattr(current, "org_id", None)))
+        kv_status_value = await _probe(kv_cache_health(session, org_id=getattr(current, "org_id", None)))
 
         def module_status(value: Any) -> str:
             if isinstance(value, dict):

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import AsyncIterator
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import DeclarativeBase
 
 from .config import get_settings
@@ -16,7 +18,22 @@ class Base(DeclarativeBase):
 
 
 settings = get_settings()
-engine = create_async_engine(settings.database_url, future=True)
+
+
+def _create_engine():
+    # Postgres (asyncpg) pooled connections can bind to a stale event loop when reused under the
+    # security middleware request task, which surfaces as "Future attached to a different loop" and
+    # an intermittent 500 on any DB-touching route. Opening a fresh connection per request removes
+    # the cross-loop reuse. Scoped to Postgres and gated by an env flag for fast rollback; sqlite
+    # keeps the default pool so local and test behavior is unchanged.
+    url = settings.database_url
+    kwargs = {"future": True}
+    if os.getenv("BYTE_DB_NULLPOOL", "1") == "1" and url.startswith(("postgresql", "postgres")):
+        kwargs["poolclass"] = NullPool
+    return create_async_engine(url, **kwargs)
+
+
+engine = _create_engine()
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
