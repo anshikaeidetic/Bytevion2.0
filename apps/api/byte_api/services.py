@@ -10422,10 +10422,29 @@ async def _complete_with_provider_fallback(
     request: ChatRequest | None = None,
     optimizations: dict[str, Any] | None = None,
     fallback_enabled: bool = True,
+    slo_policy: Any = None,
+    slo_started: float | None = None,
 ) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
     fallback = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
+
+    def _attempt_timeout() -> float:
+        # Byte Orchestration-Brain (Component 4): spend the REMAINING deadline budget on each
+        # attempt instead of the full flat timeout on every one, so a slow primary still leaves
+        # enough of the SLO envelope for a fallback. A 2s floor keeps the last attempt from being
+        # starved, and remaining_budget_ms is bounded by the deadline (<= full timeout), so this is
+        # never longer than today. slo_policy is None unless the v2 scheduler is enabled, so the
+        # default path stays byte-for-byte identical.
+        if slo_policy is not None and slo_started is not None:
+            try:
+                from .byte_slo_runtime import attempt_timeout_seconds, remaining_budget_ms
+
+                return attempt_timeout_seconds(remaining_budget_ms(slo_policy.deadline_ms, slo_started))
+            except Exception:
+                return float(get_settings().request_timeout_seconds)
+        return float(get_settings().request_timeout_seconds)
+
     try:
-        result = await native_complete(payload, get_settings().request_timeout_seconds)
+        result = await native_complete(payload, _attempt_timeout())
         tool_calls = list(getattr(result, "tool_calls", None) or [])
         allow_empty = bool(tool_calls) and get_settings().tool_call_passthrough_enabled
         if not str(result.content or "").strip() and not allow_empty:
@@ -10437,7 +10456,7 @@ async def _complete_with_provider_fallback(
             telemetry["tool_calls"] = tool_calls
         return result.content, telemetry, "", fallback, original_alias
     except ByteNativeError as exc:
-        routed = await complete_routing_error_fallback(session=session, org_id=org_id, request=request, original_alias=original_alias, error_code=exc.code, fallback=fallback, optimizations=optimizations or {}, resolve_alias_fn=resolve_alias, direct_payload_for_alias_fn=_direct_payload_for_alias, native_complete_fn=native_complete, timeout_seconds=get_settings().request_timeout_seconds) if request is not None else None
+        routed = await complete_routing_error_fallback(session=session, org_id=org_id, request=request, original_alias=original_alias, error_code=exc.code, fallback=fallback, optimizations=optimizations or {}, resolve_alias_fn=resolve_alias, direct_payload_for_alias_fn=_direct_payload_for_alias, native_complete_fn=native_complete, timeout_seconds=_attempt_timeout()) if request is not None else None
         if routed is not None:
             return routed
         if not fallback_enabled or not _provider_retryable(exc.code):
@@ -10449,7 +10468,7 @@ async def _complete_with_provider_fallback(
         fallback["attempts"] = int(fallback["attempts"]) + 1
         fallback["alias"] = str(config["alias"])
         try:
-            result = await native_complete(_fallback_payload(payload, config), get_settings().request_timeout_seconds)
+            result = await native_complete(_fallback_payload(payload, config), _attempt_timeout())
             tool_calls = list(getattr(result, "tool_calls", None) or [])
             if not str(result.content or "").strip() and not (tool_calls and get_settings().tool_call_passthrough_enabled):
                 raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
@@ -10599,6 +10618,9 @@ async def _complete_with_slo_scheduler(
         )
         return content, coalesced_telemetry, error_code, fallback, selected_alias
 
+    from .byte_slo_runtime import slo_policy_for_class
+
+    slo_policy = slo_policy_for_class(slo_class, get_settings()) if get_settings().slo_scheduler_v2_enabled else None
     try:
         result = await _complete_with_provider_fallback(
             session,
@@ -10608,6 +10630,8 @@ async def _complete_with_slo_scheduler(
             request=request,
             optimizations=optimizations,
             fallback_enabled=fallback_enabled,
+            slo_policy=slo_policy,
+            slo_started=started,
         )
         async with _SLO_LOCK:
             entry = _SLO_INFLIGHT.get(key) or {}
