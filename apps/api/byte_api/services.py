@@ -10374,9 +10374,10 @@ def _byte_health_aware_fallback_order(
     if not get_settings().slo_health_aware_fallback_enabled or len(profiles) < 2:
         return profiles
     try:
+        from byte_provider_arbitrage.engine import detect_provider_channel
+
         from byte_api.arbitrage_health import channel_breaker_signal
         from byte_api.native_adapters import breaker_is_open
-        from byte_provider_arbitrage.engine import detect_provider_channel
 
         scored: list[tuple[int, int, tuple[ByteEngineProfile, dict[str, Any]]]] = []
         for idx, (profile, config) in enumerate(profiles):

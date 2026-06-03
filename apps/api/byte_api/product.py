@@ -147,7 +147,6 @@ from .services import (
     clear_session_memory,
     compressor_health,
     configure_managed_sandbox_url,
-    connection_fingerprint,
     create_engine_profile,
     create_model_connection,
     delete_model_connection,
