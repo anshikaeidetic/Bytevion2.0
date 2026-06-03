@@ -10452,6 +10452,68 @@ async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, o
     except LookupError:
         return original
 
+async def _byte_fallback_fanout(
+    session: AsyncSession,
+    pair: list[tuple[ByteEngineProfile, dict[str, Any]]],
+    *,
+    payload: dict[str, Any],
+    original_alias: ByteAlias,
+    org_id: int,
+    fallback: dict[str, Any],
+    attempt_timeout: Any,
+) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias] | None:
+    # Byte Orchestration-Brain (Component 2): race the top-2 ready fallbacks; the first non-empty
+    # response wins, the slower/losing provider call is cancelled and its spend billed into
+    # byte_extra_cost_usd (honest accounting). A non-retryable error from a raced provider blocks
+    # exactly as the sequential loop would. Returns the winner tuple, None when both raced providers
+    # failed retryably (caller continues with the remaining fallbacks), or raises
+    # ByteProviderFallbackError on a blocked (non-retryable) outcome. Reuses the unit-tested byte_race
+    # primitive; never serves two answers.
+    from .byte_race import race_first_accepted
+
+    extra_cost = {"usd": 0.0}
+
+    def _make_factory(cfg: dict[str, Any]):
+        async def _call() -> tuple[dict[str, Any], Any]:
+            return cfg, await native_complete(_fallback_payload(payload, cfg), attempt_timeout())
+
+        return _call
+
+    def _accept(outcome: Any) -> bool:
+        if not (isinstance(outcome, tuple) and len(outcome) == 2):
+            return False
+        _cfg, res = outcome
+        tool_calls = list(getattr(res, "tool_calls", None) or [])
+        return bool(str(getattr(res, "content", "") or "").strip()) or bool(tool_calls and get_settings().tool_call_passthrough_enabled)
+
+    def _meter(outcome: Any) -> None:
+        if isinstance(outcome, tuple) and len(outcome) == 2:
+            _cfg, res = outcome
+            usage = dict(getattr(res, "usage", {}) or {})
+            extra_cost["usd"] += float(usage.get("cost_usd") or 0.0)
+
+    winner, losers = await race_first_accepted([_make_factory(cfg) for _profile, cfg in pair], _accept, max_concurrency=2, on_loser=_meter)
+    fallback["attempts"] = int(fallback["attempts"]) + len(pair)
+    if winner is not None:
+        config, result = winner
+        fallback["alias"] = str(config["alias"])
+        fallback["status"] = "used"
+        telemetry = dict(result.usage)
+        if result.finish_reason:
+            telemetry["finish_reason"] = result.finish_reason
+        tool_calls = list(getattr(result, "tool_calls", None) or [])
+        if tool_calls:
+            telemetry["tool_calls"] = tool_calls
+        if extra_cost["usd"] > 0:
+            telemetry["byte_extra_cost_usd"] = float(telemetry.get("byte_extra_cost_usd") or 0.0) + extra_cost["usd"]
+        selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias)
+        return result.content, telemetry, "", fallback, selected_alias
+    for outcome in losers:
+        if isinstance(outcome, ByteNativeError) and not _provider_retryable(outcome.code):
+            fallback["status"] = "blocked"
+            raise ByteProviderFallbackError(outcome, fallback) from outcome
+    return None
+
 async def _complete_with_provider_fallback(
     session: AsyncSession,
     *,
@@ -10503,7 +10565,21 @@ async def _complete_with_provider_fallback(
         fallback["reason"] = exc.code
         last_error = exc
 
-    for _profile, config in await _ready_provider_fallbacks(session, org_id, original_alias.alias):
+    _fanout_fallbacks = await _ready_provider_fallbacks(session, org_id, original_alias.alias)
+    _fanout_start = 0
+    if get_settings().fallback_fanout_enabled and len(_fanout_fallbacks) >= 2:
+        # Component 2: race the top-2 ready fallbacks (the rest stay sequential below); flag-off skips
+        # this block entirely so the loop is byte-for-byte today's sequential path.
+        try:
+            _fanout_winner = await _byte_fallback_fanout(session, _fanout_fallbacks[:2], payload=payload, original_alias=original_alias, org_id=org_id, fallback=fallback, attempt_timeout=_attempt_timeout)
+            if _fanout_winner is not None:
+                return _fanout_winner
+            _fanout_start = 2
+        except ByteProviderFallbackError:
+            raise
+        except Exception:
+            _fanout_start = 0
+    for _profile, config in _fanout_fallbacks[_fanout_start:]:
         fallback["attempts"] = int(fallback["attempts"]) + 1
         fallback["alias"] = str(config["alias"])
         try:
