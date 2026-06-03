@@ -7754,6 +7754,18 @@ async def _lookup_response_reuse(
                     # The detector judged this unverified in-memory reuse below the false-reuse-bounded
                     # threshold: regenerate fresh instead of serving it (safe — only removes a reuse).
                     return {**base, "reason": "in-memory semantic reuse declined by learned validity gate", "semantic_risk_state": "collision_rejected"}
+                # Byte Orchestration-Brain (Component 3) Freshness Sentinel: validate this served in-mem
+                # hit against the durable DB row (the in-mem TTL can lag a DB invalidation/overwrite).
+                # Only ever DOWNGRADES a hit to a miss; flag-off or a keyless entry serves exactly as today,
+                # and a probe error degrades to serving (never blocks a hit).
+                _fresh_key = str(getattr(sem_hit, "entry_key", "") or "")
+                if get_settings().freshness_sentinel_enabled and _fresh_key:
+                    try:
+                        _fresh_row = (await session.execute(select(ByteCacheEntry.id).where(ByteCacheEntry.org_id == int(org_id), ByteCacheEntry.alias == alias.alias, ByteCacheEntry.cache_key == _fresh_key, (ByteCacheEntry.expires_at.is_(None)) | (ByteCacheEntry.expires_at > now)).limit(1))).first()
+                    except Exception:
+                        _fresh_row = (1,)
+                    if _fresh_row is None:
+                        return {**base, "reason": "in-memory hit failed DB freshness check", "semantic_risk_state": "miss"}
                 return {
                     **base,
                     "status": "hit",
@@ -7796,6 +7808,7 @@ async def _lookup_response_reuse(
                 now=now.timestamp(),
                 expires_at=best_row.expires_at.timestamp() if best_row.expires_at is not None else None,
                 vector=best_vector,
+                entry_key=str(getattr(best_row, "cache_key", "") or ""),
             )
         except Exception:
             pass
@@ -7959,6 +7972,7 @@ async def _store_response_reuse(
             alias=alias.alias,
             prompt=prompt_text or request_prompt(request),
             content=content,
+            entry_key=cache_key,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
             now=now.timestamp(),
