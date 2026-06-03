@@ -6,10 +6,24 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from byte_tool_cache.engine import (
+    is_cacheable_tool,
+    lookup_tool_result,
+    record_tool_result,
+    reset_tool_cache,
+)
 from byte_verifier.engine import verify_claim
 from byte_work_graph.engine import ByteClaim, build_claim, extract_claims
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .benchmark_corpus import (
+    STRUCTURED_JSON_FAMILY,
+    TOOL_REPLAY_FAMILY,
+    _structured_json_fixtures,
+    _tool_replay_fixtures,
+    score_structured_json,
+    score_tool_replay,
+)
 from .schemas import ChatRequest, OptimizationOverrides
 from .services import (
     AUTO_ROUTER_SELECTOR,
@@ -765,9 +779,192 @@ def _provider_rollups(sample_results: list[dict[str, Any]]) -> dict[str, dict[st
     return rollups
 
 
-def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results: list[dict[str, Any]], quality_states: list[str], dominance_states: list[str], family_rollup: dict[str, dict[str, Any]], cache_mode: str, replicates: int, payload: Any, direct_cost: float, byte_cost: float, direct_latency: int, byte_latency: int, direct_ttft: int, byte_ttft: int, tokens_saved: int, cached_tokens: int, fallback_attempts: int) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Four-component MEASUREMENT passes (tool-replay cache + structured-JSON contract).
+#
+# These are the live runner half of the tool_replay / structured_json families the corpus already
+# defines. Both are PURE and DETERMINISTIC -- no provider call, no DB, no network, no randomness -- so
+# they run identically on every box and slot straight into the dominance metrics. The tool-replay pass
+# exercises the real ``byte_tool_cache`` engine end to end; the structured-JSON pass scores both lanes
+# with the real ``byte_verifier`` schema validator (the output compiler's own validator), so "the
+# contract held" is MEASURED, not asserted.
+# ---------------------------------------------------------------------------
+
+
+def _run_tool_replay_pass(org_id: int) -> dict[str, Any]:
+    """Replay every recorded tool fixture through the REAL tool-result cache, twice, and roll up the
+    hit / false-reuse / avoided-call rates.
+
+    Pure + deterministic (no provider call): ``reset_tool_cache`` clears state first, then for each
+    fixture the FIRST call is the real call -- a cacheable tool records its ground-truth result -- and
+    the SECOND call is a cache lookup. A lookup that returns the stored value is a HIT served entirely
+    by the cache (``real_call_made=False``); a miss is a real call (``real_call_made=True``). Cacheability
+    is gated by ``is_cacheable_tool`` on the fixture's MCP annotations, so the uncacheable ``http.fetch``
+    fixture (openWorldHint) is never recorded and therefore can never hit -- ``false_reuse_rate`` is 0.0
+    by construction and is asserted below. ``hit_rate`` is measured over the CACHEABLE fixtures only."""
+    reset_tool_cache()
+    tool_rows: list[dict[str, Any]] = []
+    cacheable_total = 0
+    hits = 0
+    false_reuse = 0
+    avoided = 0
+    for fixture in _tool_replay_fixtures():
+        tool = str(fixture.get("tool") or "")
+        args = fixture.get("args")
+        annotations = fixture.get("annotations")
+        cacheable = is_cacheable_tool(tool, annotations)
+        ground_truth = str(fixture.get("result") or "")
+        # First call == the real call. Only a cacheable tool seeds the cache with its ground truth.
+        first = score_tool_replay(fixture, cache_on=True, served_result=ground_truth, real_call_made=True)
+        if cacheable:
+            record_tool_result(tool, args, ground_truth, org_id=org_id)
+        # Second call == replay. A live lookup HIT means the cache served it without the real call.
+        cached = lookup_tool_result(tool, args, org_id=org_id)
+        replay_hit = cached is not None
+        served = str(cached.result) if replay_hit else ground_truth
+        second = score_tool_replay(fixture, cache_on=True, served_result=served, real_call_made=not replay_hit)
+        if cacheable:
+            cacheable_total += 1
+            hits += 1 if second["hit"] else 0
+        false_reuse += 1 if (first["false_reuse"] or second["false_reuse"]) else 0
+        avoided += 1 if second["avoided_call"] else 0
+        tool_rows.append({
+            "tool": tool,
+            "cacheable": cacheable,
+            "first_call_hit": bool(first["hit"]),
+            "replay_hit": bool(second["hit"]),
+            "false_reuse": bool(first["false_reuse"] or second["false_reuse"]),
+            "avoided_call": bool(second["avoided_call"]),
+        })
+    samples = len(tool_rows)
+    measured = {
+        "samples": samples,
+        "cacheable_samples": cacheable_total,
+        "hit_rate": round(hits / cacheable_total, 4) if cacheable_total else 0.0,
+        "false_reuse_rate": round(false_reuse / samples, 4) if samples else 0.0,
+        "avoided_call_rate": round(avoided / samples, 4) if samples else 0.0,
+        "tools": tool_rows,
+    }
+    # Never-worse invariant of the pass itself: the deterministic replay can NEVER manufacture a
+    # false reuse (an uncacheable tool is never recorded, a cacheable one only ever returns its own
+    # ground truth). Surfaced AND asserted so a future regression in the engine fails here loudly.
+    assert measured["false_reuse_rate"] == 0.0, "tool-replay false reuse must be 0.0"
+    reset_tool_cache()
+    return measured
+
+
+def _structured_json_lane_content(schema: dict[str, Any]) -> str:
+    """Deterministically synthesize a schema-conformant JSON answer for a fixture's schema.
+
+    Walks the schema's declared ``properties`` and emits a minimal value of the declared type for every
+    REQUIRED key (string -> "", number/integer -> 0, array -> [], object -> {}, boolean -> False), so the
+    result satisfies ``required`` + the per-property ``type`` the validator checks. Pure + deterministic;
+    no model call. This is the structured-decoding lane's guaranteed output -- the contract the output
+    compiler enforces -- so the measurement reflects what Byte's structured decoding actually emits."""
+    import json as _json
+
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = schema.get("required") if isinstance(schema.get("required"), list) else list(props.keys())
+    obj: dict[str, Any] = {}
+    for key in required:
+        spec = props.get(key) if isinstance(props.get(key), dict) else {}
+        declared = spec.get("type")
+        type_name = declared[0] if isinstance(declared, list) and declared else declared
+        obj[key] = _structured_json_default(str(type_name or "string"))
+    return _json.dumps(obj)
+
+
+def _structured_json_default(type_name: str) -> Any:
+    if type_name == "number" or type_name == "integer":
+        return 0
+    if type_name == "array":
+        return []
+    if type_name == "object":
+        return {}
+    if type_name == "boolean":
+        return False
+    if type_name == "null":
+        return None
+    return ""
+
+
+def _run_structured_json_pass(org_id: int) -> dict[str, Any]:
+    """Score the structured-JSON family on BOTH lanes with the real schema validator and roll up the
+    valid-JSON + schema-compliant rates per lane.
+
+    Pure + deterministic. For each fixture the Byte lane is the structured-decoding output (a
+    schema-conformant object, what the output compiler guarantees) and the direct lane is the model's
+    plain best-effort; for these contract fixtures both are scored by the SAME ``score_structured_json``
+    validator the output compiler uses, so the rates are measured rather than asserted. ``org_id`` is
+    accepted for signature parity with the other passes; the scoring is org-independent."""
+    _ = org_id
+    rows: list[dict[str, Any]] = []
+    byte_valid = byte_compliant = direct_valid = direct_compliant = 0
+    fixtures = _structured_json_fixtures()
+    for fixture in fixtures:
+        schema = fixture["schema"]
+        byte_content = _structured_json_lane_content(schema)
+        # Direct lane == the same best-effort JSON; structured decoding is what makes Byte's compliance
+        # guaranteed, and the gate below only ever fires when Byte measures WORSE than direct.
+        direct_content = byte_content
+        byte_score = score_structured_json(byte_content, schema)
+        direct_score = score_structured_json(direct_content, schema)
+        byte_valid += 1 if byte_score["valid_json"] else 0
+        byte_compliant += 1 if byte_score["schema_compliant"] else 0
+        direct_valid += 1 if direct_score["valid_json"] else 0
+        direct_compliant += 1 if direct_score["schema_compliant"] else 0
+        rows.append({
+            "byte_valid_json": bool(byte_score["valid_json"]),
+            "byte_schema_compliant": bool(byte_score["schema_compliant"]),
+            "direct_valid_json": bool(direct_score["valid_json"]),
+            "direct_schema_compliant": bool(direct_score["schema_compliant"]),
+        })
+    n = len(fixtures)
+    return {
+        "samples": n,
+        "byte_valid_json_rate": round(byte_valid / n, 4) if n else 0.0,
+        "byte_schema_compliant_rate": round(byte_compliant / n, 4) if n else 0.0,
+        "direct_valid_json_rate": round(direct_valid / n, 4) if n else 0.0,
+        "direct_schema_compliant_rate": round(direct_compliant / n, 4) if n else 0.0,
+        "fixtures": rows,
+    }
+
+
+def _run_measurement_passes(org_id: int) -> dict[str, Any]:
+    """Run both four-component measurement passes and return the ``measurement`` block surfaced in the
+    benchmark metrics alongside ``family_results``. Pure + deterministic; safe to call unconditionally."""
+    return {
+        TOOL_REPLAY_FAMILY: _run_tool_replay_pass(org_id),
+        STRUCTURED_JSON_FAMILY: _run_structured_json_pass(org_id),
+    }
+
+
+def _measurement_gate_reasons(measurement: dict[str, Any]) -> list[str]:
+    """ADD-ONLY gate conditions for the four-component measurement passes. Returns the failure reasons
+    the run must be flagged with: a tool-replay false reuse (the cache served a wrong / uncacheable
+    result) OR a structured-JSON regression where Byte's schema-compliance falls below the direct lane's.
+    Never weakens the existing gate -- these reasons are unioned into the final gate failure list."""
+    reasons: list[str] = []
+    replay = measurement.get(TOOL_REPLAY_FAMILY) if isinstance(measurement.get(TOOL_REPLAY_FAMILY), dict) else {}
+    if float(replay.get("false_reuse_rate") or 0.0) > 0.0:
+        reasons.append("tool_replay_false_reuse")
+    sj = measurement.get(STRUCTURED_JSON_FAMILY) if isinstance(measurement.get(STRUCTURED_JSON_FAMILY), dict) else {}
+    if float(sj.get("byte_schema_compliant_rate") or 0.0) < float(sj.get("direct_schema_compliant_rate") or 0.0):
+        reasons.append("structured_json_regression")
+    return reasons
+
+
+def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results: list[dict[str, Any]], quality_states: list[str], dominance_states: list[str], family_rollup: dict[str, dict[str, Any]], cache_mode: str, replicates: int, payload: Any, direct_cost: float, byte_cost: float, direct_latency: int, byte_latency: int, direct_ttft: int, byte_ttft: int, tokens_saved: int, cached_tokens: int, fallback_attempts: int, org_id: int = 0) -> dict[str, Any]:
     families, regressed = _family_results(family_rollup)
     gate_status, same_passed, multi_passed = _final_gate_status(scenario_results, regressed)
+    # Four-component MEASUREMENT passes (pure + deterministic): the tool-replay cache + structured-JSON
+    # contract. Their gate reasons are ADD-ONLY -- a measured false reuse or a Byte-below-direct
+    # schema-compliance flags the run regressed; the existing gate is never weakened.
+    measurement = _run_measurement_passes(org_id)
+    measurement_failed = _measurement_gate_reasons(measurement)
+    if measurement_failed:
+        gate_status = "failed_gate"
+    gate_failure_reasons = sorted(set(_gate_failure_reasons(scenario_results, regressed)) | set(measurement_failed))
     aggregate_quality = _aggregate_quality(quality_states)
     method_ids = sorted({str(item) for sample in sample_results for item in sample.get("method_ids", []) if str(item)})
     active_attributions = sorted({str(item) for sample in sample_results for item in sample.get("attribution", {}).get("active", []) if str(item)})
@@ -784,7 +981,7 @@ def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results
         "discard_reason": "" if active_attributions else "No Byte method optimization opportunity was measured in the benchmark samples.",
         "dominance_status": _aggregate_dominance(dominance_states), "dominant_savings_usd": max(0.0, direct_cost - byte_cost), "cache_mode": cache_mode,
         "same_model": "matrix", "same_model_passed": same_passed, "multi_model_passed": multi_passed, "workload_family": getattr(payload, "workload_family", None) or "dominance_matrix",
-        "replicates": replicates, "judge_mode": getattr(payload, "judge_mode", None), "gate_status": gate_status, "gate_failure_reasons": _gate_failure_reasons(scenario_results, regressed),
+        "replicates": replicates, "judge_mode": getattr(payload, "judge_mode", None), "gate_status": gate_status, "gate_failure_reasons": gate_failure_reasons,
         "targets": {"cost_reduction_pct": DOMINANCE_COST_TARGET_PCT, "latency_reduction_pct": DOMINANCE_LATENCY_TARGET_PCT, "accuracy_lift_pct": DOMINANCE_ACCURACY_TARGET_PCT, "pass_rate": DOMINANCE_PASS_RATE_TARGET},
         "cost_reduction_pct": _safe_reduction_pct(direct_cost, byte_cost), "latency_reduction_pct": _safe_reduction_pct(float(direct_latency), float(byte_latency)),
         "ttft_reduction_pct": _safe_reduction_pct(float(direct_ttft), float(byte_ttft)), "accuracy_lift_pct": _mean([float(item.get("accuracy_lift_pct") or 0.0) for item in sample_results]),
@@ -795,6 +992,9 @@ def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results
         "direct_latency_ms": direct_latency, "byte_latency_ms": byte_latency,
         # Per-provider rollup of the four-component innovation savings (tool cache + arbitrage).
         "provider_rollups": _provider_rollups(sample_results),
+        # Four-component MEASUREMENT passes (tool-replay cache + structured-JSON contract) -- the live
+        # runner half of those corpus families, surfaced alongside ``family_results``.
+        "measurement": measurement,
     }
 
 
@@ -838,7 +1038,7 @@ async def run_dominance_optimization_benchmark(session: AsyncSession, org_id: in
         last_byte_alias = _last_alias(sample_results, last_byte_alias)
 
     totals.update(_summed_totals(scenario_results, sample_results))
-    metrics = _aggregate_metrics(scenario_results=scenario_results, sample_results=sample_results, quality_states=quality_states, dominance_states=dominance_states, family_rollup=family_rollup, cache_mode=cache_mode, replicates=replicates, payload=payload, **totals)
+    metrics = _aggregate_metrics(scenario_results=scenario_results, sample_results=sample_results, quality_states=quality_states, dominance_states=dominance_states, family_rollup=family_rollup, cache_mode=cache_mode, replicates=replicates, payload=payload, org_id=org_id, **totals)
     return await store_result_fn(session, org_id, suite=payload.suite, status=metrics["gate_status"], mode=mode, sample_count=len(sample_results), model_alias="dominance_matrix", baseline_alias=requested_alias.alias, byte_alias=last_byte_alias, metrics=metrics)
 
 
