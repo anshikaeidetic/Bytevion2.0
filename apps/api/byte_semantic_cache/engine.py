@@ -96,6 +96,12 @@ class _CachedEntry:
     completion_tokens: int
     stored_at: float  # monotonic seconds — relative TTL fallback
     expires_at: float | None = None  # wall-clock epoch seconds — authoritative when set
+    # Stable identifier of the durable row this answer was stored under (the DB
+    # ``cache_key``/``prompt_hash``). Lets the request path re-check that the backing
+    # row still exists and is unexpired before serving the in-mem hit (freshness
+    # sentinel). Empty string when the writer didn't supply one — then the request
+    # path simply skips the freshness check, exactly as today.
+    entry_key: str = ""
 
     def vector_for_persist(self) -> list[float] | None:
         """The dense vector to persist on the durable row for cross-restart rewarm.
@@ -119,6 +125,11 @@ class SemanticCacheHit:
     matched_prompt_preview: str
     vector_kind: str = "bow"
     vector: list[float] | None = None  # dense vector of the MATCHED entry, for persistence
+    # Stable identifier (DB ``cache_key``/``prompt_hash``) of the matched entry. The
+    # request path uses it to issue a key-only freshness check against the durable row
+    # before serving. Defaults to "" when the matched entry carried no key (then the
+    # caller skips the check — today's behavior). Never the cause of a raise.
+    entry_key: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +140,18 @@ class SemanticCacheHit:
             "matched_prompt_preview": self.matched_prompt_preview[:120],
             "vector_kind": self.vector_kind,
         }
+
+
+def matched_entry_key(hit: SemanticCacheHit | None) -> str:
+    """The durable row key (DB ``cache_key``/``prompt_hash``) a fired hit matched.
+
+    Pure and total: returns "" for ``None`` or a hit that carried no stored key, so the
+    request path can branch on a truthy result (run the freshness check) and otherwise
+    serve as today. Never raises.
+    """
+    if hit is None:
+        return ""
+    return getattr(hit, "entry_key", "") or ""
 
 
 def _tokenize(text: str) -> list[str]:
@@ -736,6 +759,9 @@ def lookup_semantic_response(
             matched_prompt_preview=best_entry.prompt,
             vector_kind=best_entry.vector_kind,
             vector=best_entry.vector_for_persist(),
+            # Surface the matched entry's durable key so the request path can validate
+            # the served hit against the DB source of truth. "" when none was stored.
+            entry_key=best_entry.entry_key or "",
         )
 
 
@@ -750,6 +776,7 @@ def record_semantic_response(
     now: float | None = None,
     expires_at: float | None = None,
     vector: list[float] | None = None,
+    entry_key: str = "",
 ) -> None:
     """Add this prompt/answer to the bucket so future semantically-similar requests
     can short-circuit. Eviction is W-TinyLFU: when the bucket is full a newcomer only
@@ -765,6 +792,11 @@ def record_semantic_response(
     * ``vector`` — a precomputed dense embedding of ``prompt`` (e.g. one the caller
       already computed for the DB rerank), stored verbatim so a cross-restart rewarm can
       reuse it without re-embedding. When omitted the prompt is embedded here.
+    * ``entry_key`` — the durable row identifier this answer was stored under (the DB
+      ``cache_key``/``prompt_hash``). Persisted on the entry and surfaced on a future
+      hit (``SemanticCacheHit.entry_key``) so the request path can validate the served
+      hit against the DB source of truth. Defaults to "" — then a future hit reports ""
+      and the request path simply skips the freshness check (today's behavior).
     """
     if not prompt.strip() or not content.strip():
         return
@@ -791,6 +823,8 @@ def record_semantic_response(
         completion_tokens=int(completion_tokens),
         stored_at=mono_now,
         expires_at=float(expires_at) if expires_at is not None else None,
+        # Durable row key (DB cache_key/prompt_hash) for the freshness check; "" when absent.
+        entry_key=str(entry_key or ""),
     )
     cache_key = _entry_key(prompt)
     with _LOCK:
@@ -823,6 +857,7 @@ __all__ = [
     "ByteVectorIndex",
     "SemanticCacheHit",
     "lookup_semantic_response",
+    "matched_entry_key",
     "record_semantic_response",
     "reset_semantic_cache",
 ]
