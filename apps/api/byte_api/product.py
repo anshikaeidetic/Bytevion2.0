@@ -147,6 +147,7 @@ from .services import (
     clear_session_memory,
     compressor_health,
     configure_managed_sandbox_url,
+    connection_fingerprint,
     create_engine_profile,
     create_model_connection,
     delete_model_connection,
@@ -155,6 +156,10 @@ from .services import (
     execute_chat_stream_events,
     execute_sandbox,
     fetch_connection_models,
+    find_connection_by_fingerprint,
+    idempotency_fingerprint,
+    idempotency_lookup,
+    idempotency_store,
     kv_cache_health,
     list_kv_cache_policies,
     list_model_connections,
@@ -362,6 +367,10 @@ class ModelConnectionCreate(BaseModel):
     base_url: str | None = Field(default=None, max_length=2048)
     adapter_mode: str | None = Field(default=None, max_length=80)
     default_model_prefix: str | None = Field(default=None, max_length=80)
+    # When true, a create whose (base_url, secret_last4, adapter) fingerprint matches an existing
+    # connection reuses that connection instead of minting a second one with a random label suffix.
+    # Default false == today's behaviour (always create). The CLI sends this on re-runs.
+    upsert: bool = False
 
 class ProviderRotateIn(BaseModel):
     api_key: str = Field(min_length=1, max_length=4096)
@@ -2982,6 +2991,40 @@ def register_product_routes(app: FastAPI) -> None:
                 await session.commit()
         return {"status": "ok"}
 
+    @app.post("/api/v1/auth/cli/refresh")
+    async def cli_refresh(
+        current: CurrentUser = Depends(require_user),
+        authorization: str | None = Header(default=None),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        """Silent CLI-token renewal (no browser). The caller authenticates with their existing valid
+        byte_cli_* token; we mint a NEW cli token, revoke the OLD one, and return the new token + its
+        ISO expiry. Renewal requires a CLI token specifically (a web JWT cannot rotate a CLI token)."""
+        raw = (authorization or "").removeprefix("Bearer ").strip()
+        if not raw.startswith("byte_cli_"):
+            raise HTTPException(status_code=401, detail="BYTE_CLI_TOKEN_REQUIRED")
+        result = await session.execute(select(ByteCliToken).where(ByteCliToken.token_hash == hash_secret(raw)))
+        old = result.scalar_one_or_none()
+        if old is None or old.org_id != current.org_id or old.revoked:
+            raise HTTPException(status_code=401, detail="BYTE_CLI_TOKEN_INVALID")
+        # Mint the replacement on the same scope/name/client so the renewed token behaves identically,
+        # then revoke the old one. issue_cli_token commits; revoke the old record in the same flush.
+        new_raw, new_record = await issue_cli_token(
+            session,
+            user=current,
+            scope=old.scope,
+            name=old.name,
+            client_name=old.client_name,
+            commit=False,
+        )
+        old.revoked = True
+        await session.commit()
+        await session.refresh(new_record)
+        return {
+            "token": new_raw,
+            "expires_at": serialize_dt(new_record.expires_at) if new_record.expires_at else None,
+        }
+
     @app.post("/api/v1/cli/tokens")
     async def cli_token_create(
         payload: CliTokenCreateIn,
@@ -3097,6 +3140,9 @@ def register_product_routes(app: FastAPI) -> None:
             "avg_latency_ms": avg_latency,
             "avg_latency_delta_pct": 0,
             "total_savings_usd": savings,
+            # Top-level savings_usd alongside total_savings_usd so the CLI dash/doctor (which read
+            # savings_usd) get the value directly; total_savings_usd is kept for existing consumers.
+            "savings_usd": savings,
             "total_savings_delta_pct": 0,
             "cost_raw_usd": raw_cost,
             "cost_byte_usd": byte_cost,
@@ -3405,10 +3451,21 @@ def register_product_routes(app: FastAPI) -> None:
         url = str(payload.get("url") or "").strip()
         if not name or not url:
             raise HTTPException(status_code=400, detail="BYTE_MCP_NAME_URL_REQUIRED")
+        headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
         existing = (await session.execute(select(ByteMcpServer).where(ByteMcpServer.org_id == current.org_id, ByteMcpServer.name == name[:80]))).scalar_one_or_none()
         if existing is not None:
+            # Upsert-on-match: a duplicate name whose url + headers already match is an idempotent
+            # re-register (e.g. the CLI re-runs `byte mcp add`), so return the existing server 200
+            # instead of the hard 400. A name collision with DIFFERENT url/headers stays a 400.
+            existing_headers: dict[str, Any] = {}
+            if existing.headers_cipher:
+                try:
+                    existing_headers = json.loads(decrypt_text(existing.headers_cipher))
+                except Exception:
+                    existing_headers = {}
+            if existing.url == url[:500] and existing_headers == headers:
+                return {"id": existing.id, "name": existing.name, "url": existing.url, "transport": existing.transport, "enabled": existing.enabled, "reused": True}
             raise HTTPException(status_code=400, detail="BYTE_MCP_SERVER_EXISTS")
-        headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
         row = ByteMcpServer(
             org_id=current.org_id,
             name=name[:80],
@@ -3456,13 +3513,68 @@ def register_product_routes(app: FastAPI) -> None:
     async def provider_gateway_chat(payload: dict[str, Any], request: Request, _current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         return await _byte_gateway_json("POST", "chat/completions", request, payload)
 
-    @app.post("/api/v1/model-connections")
-    async def add_model_connection(payload: ModelConnectionCreate, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    async def _model_connection_response(
+        session: AsyncSession, org_id: int, connection_id: int, fetch_result: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Build the full create-connection response (connection summary + fetch_result + models) for
+        a connection id. Shared by the fresh-create, upsert-reuse, and no-fetch paths so each returns
+        an identical shape."""
+        connections = await list_model_connections(session, org_id)
+        connection = next(row for row in connections if row.id == connection_id)
+        models = await list_provider_models(session, org_id)
+        connection_models = [model for model in models if model.connection_id == connection_id]
+        roles = await auto_pair_roles(session, org_id)
+        pair_status = await auto_pair_status(session, org_id)
+        connection_out = _connection_out(connection, len(connection_models))
+        body: dict[str, Any] = {
+            **connection_out,
+            "connection": connection_out,
+            "models": [_provider_model_out(model, roles.get(model.id, ""), bool(pair_status.get("ready"))) for model in connection_models],
+        }
+        if fetch_result is not None:
+            body["fetch_result"] = fetch_result
+        return body
+
+    @app.post("/api/v1/model-connections", response_model=None)
+    async def add_model_connection(
+        payload: ModelConnectionCreate,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        settings = get_settings()
+        idem_key = (idempotency_key or "").strip()
+        # Fingerprint the body WITHOUT the raw api_key (the secret never enters the idempotency map);
+        # secret identity is covered by the connection fingerprint below.
+        fingerprint = idempotency_fingerprint(payload.model_dump(exclude={"api_key"})) if idem_key else ""
+        if idem_key:
+            outcome = idempotency_lookup("model_connections", current.org_id, idem_key, fingerprint)
+            if outcome is not None:
+                if outcome["status"] == "conflict":
+                    raise HTTPException(status_code=409, detail="BYTE_IDEMPOTENCY_KEY_CONFLICT")
+                return {**outcome["response"], "replayed": True}
         try:
             gateway = _resolve_gateway_profile(payload)
             secret_key = normalize_provider_secret(payload.api_key)
             secret_last4 = secret_key[-4:] if len(secret_key) >= 4 else "****"
             label = payload.label or f"{gateway.label} ****{secret_last4}"
+            # Dedup-by-fingerprint on upsert: reuse a matching connection instead of minting a second
+            # one with a random "-<hex>" label suffix. Default (upsert=false) keeps today's behaviour.
+            if payload.upsert:
+                existing = await find_connection_by_fingerprint(
+                    session,
+                    current.org_id,
+                    base_url=gateway.base_url,
+                    secret_last4=secret_last4,
+                    adapter_profile=gateway.adapter_profile,
+                )
+                if existing is not None:
+                    reuse_fetch = {"imported": 0, "updated": 0, "verified": 0, "pending": 0, "status": "ok", "last_error": None} if payload.auto_fetch else None
+                    response = await _model_connection_response(session, current.org_id, existing.id, reuse_fetch)
+                    response["reused"] = True
+                    if idem_key:
+                        idempotency_store("model_connections", current.org_id, idem_key, fingerprint, response, settings.idempotency_ttl_seconds)
+                    return response
             item = await create_model_connection(
                 session,
                 org_id=current.org_id,
@@ -3476,7 +3588,10 @@ def register_product_routes(app: FastAPI) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if not payload.auto_fetch:
-            return _connection_out(item)
+            response = _connection_out(item)
+            if idem_key:
+                idempotency_store("model_connections", current.org_id, idem_key, fingerprint, response, settings.idempotency_ttl_seconds)
+            return response
         fetch_error = ""
         try:
             result = await fetch_connection_models(session, current.org_id, item.id)
@@ -3490,24 +3605,15 @@ def register_product_routes(app: FastAPI) -> None:
             await session.rollback()
             fetch_error = "BYTE_MODEL_FETCH_FAILED"
             result = {"imported": 0, "updated": 0, "verified": 0, "pending": 0}
-        connections = await list_model_connections(session, current.org_id)
-        connection = next(row for row in connections if row.id == item.id)
-        models = await list_provider_models(session, current.org_id)
-        connection_models = [model for model in models if model.connection_id == item.id]
-        roles = await auto_pair_roles(session, current.org_id)
-        pair_status = await auto_pair_status(session, current.org_id)
-        connection_out = _connection_out(connection, len(connection_models))
         fetch_result = {
             **result,
             "status": "error" if fetch_error else "ok",
             "last_error": fetch_error or None,
         }
-        return {
-            **connection_out,
-            "connection": connection_out,
-            "fetch_result": fetch_result,
-            "models": [_provider_model_out(model, roles.get(model.id, ""), bool(pair_status.get("ready"))) for model in connection_models],
-        }
+        response = await _model_connection_response(session, current.org_id, item.id, fetch_result)
+        if idem_key:
+            idempotency_store("model_connections", current.org_id, idem_key, fingerprint, response, settings.idempotency_ttl_seconds)
+        return response
 
     @app.post("/api/v1/model-connections/{connection_id}/fetch-models")
     async def fetch_models(connection_id: int, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:

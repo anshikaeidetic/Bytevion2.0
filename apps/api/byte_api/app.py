@@ -25,6 +25,7 @@ from .auth import CurrentUser, optional_user, require_user_or_dev
 from .config import get_settings
 from .db import SessionLocal, get_session, init_db
 from .media_routes import register_media_routes
+from .crypto import decrypt_text
 from .models import (
     ByteAlias,
     ByteCalibrationRun,
@@ -35,6 +36,7 @@ from .models import (
     ByteEvaluationRun,
     ByteKVCacheEvent,
     ByteKVCachePolicy,
+    ByteModelConnection,
     ByteRequest,
     ByteRouterProfile,
     ByteSandboxProfile,
@@ -86,6 +88,7 @@ from .schemas import (
 from .security import configure_security
 from .services import (
     anthropic_to_chat_request,
+    approx_tokens,
     brand_scan_summary,
     compress_messages,
     compressor_health,
@@ -111,6 +114,9 @@ from .services import (
     execute_kv_cache_plan,
     execute_messages_stream,
     execute_sandbox,
+    idempotency_fingerprint,
+    idempotency_lookup,
+    idempotency_store,
     kv_cache_health,
     list_calibration_runs,
     list_compressor_profiles,
@@ -680,6 +686,122 @@ async def require_api_key(
     return key
 
 
+# --- /v1/embeddings support --------------------------------------------------------
+# Adapter profiles that speak the OpenAI-compatible {input,model} -> {data:[{embedding}]} embeddings
+# shape. byte_compatible is the OpenAI family; voyage / jina are detected by base_url host below.
+_EMBEDDINGS_CAPABLE_ADAPTERS = {"byte_compatible", "byte_adapter", "byte_auto"}
+_EMBEDDINGS_HOST_MARKERS = ("openai", "voyageai", "voyage", "jina", "mistral", "cohere", "together", "deepinfra", "nomic")
+
+
+def _embeddings_provider_label(base_url: str, adapter_profile: str) -> str:
+    """Stable cache provider label for an embeddings connection: prefer the host so identical text
+    embedded via the same provider dedups across orgs, falling back to the adapter profile."""
+    try:
+        from .native_adapters import _breaker_host
+
+        host = _breaker_host(base_url)
+        if host:
+            return host
+    except Exception:
+        pass
+    return adapter_profile or "byte_compatible"
+
+
+async def _resolve_embeddings_connection(session: AsyncSession, org_id: int) -> dict[str, Any] | None:
+    """Return the org's embeddings-capable connection as a transport dict, or None.
+
+    Picks the most recent connection whose adapter is OpenAI-compatible OR whose base_url host is a
+    known embeddings provider (voyage / jina / etc.). When BYTE_EMBEDDINGS_DEFAULT_PROVIDER is set it
+    is preferred as a host/adapter hint. Decryption mirrors the rest of the codebase (Fernet); a row
+    that fails to decrypt is skipped so a single bad row never breaks the surface."""
+    result = await session.execute(
+        select(ByteModelConnection)
+        .where(ByteModelConnection.org_id == org_id)
+        .order_by(ByteModelConnection.id.desc())
+    )
+    rows = list(result.scalars())
+    if not rows:
+        return None
+    default_hint = get_settings().embeddings_default_provider.lower().strip()
+
+    def _decode(row: ByteModelConnection) -> dict[str, Any] | None:
+        try:
+            base_url = decrypt_text(row.base_url_cipher) if row.base_url_cipher else ""
+            secret_key = decrypt_text(row.secret_cipher) if row.secret_cipher else ""
+        except ValueError:
+            return None
+        return {
+            "base_url": (base_url or "").rstrip("/"),
+            "secret_key": secret_key,
+            "adapter_profile": row.adapter_profile or "byte_compatible",
+        }
+
+    def _is_capable(conn: dict[str, Any]) -> bool:
+        adapter = str(conn.get("adapter_profile") or "")
+        host = str(conn.get("base_url") or "").lower()
+        if adapter in _EMBEDDINGS_CAPABLE_ADAPTERS:
+            return True
+        return any(marker in host for marker in _EMBEDDINGS_HOST_MARKERS)
+
+    # First pass: honour the env default-provider hint (host or adapter match).
+    if default_hint:
+        for row in rows:
+            conn = _decode(row)
+            if conn is None:
+                continue
+            host = str(conn.get("base_url") or "").lower()
+            adapter = str(conn.get("adapter_profile") or "").lower()
+            if default_hint in host or default_hint == adapter:
+                return conn
+    # Second pass: any embeddings-capable connection (most recent first).
+    for row in rows:
+        conn = _decode(row)
+        if conn is not None and _is_capable(conn):
+            return conn
+    return None
+
+
+def _embeddings_input_texts(raw: Any) -> list[str]:
+    """Normalize the OpenAI ``input`` field (str | list[str] | list[int-token]) to a list of strings.
+    A list of token ids is joined defensively so the call still produces a single vector per row."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list):
+        if raw and all(isinstance(item, int) for item in raw):
+            return [" ".join(str(item) for item in raw)]
+        texts: list[str] = []
+        for item in raw:
+            if isinstance(item, list):
+                texts.append(" ".join(str(token) for token in item))
+            else:
+                texts.append(str(item))
+        return texts
+    return [str(raw)]
+
+
+def _local_embed_texts(texts: list[str], model: str) -> list[list[float]] | None:
+    """Embed via the local CPU ONNX embedder, or None when it is unavailable / unimportable.
+
+    The embedder is strictly optional (it returns None on a model-less box) and already memoizes
+    through the embedding cache, so this is a thin wrapper that never raises: an import error or any
+    runtime failure degrades to None and the caller returns BYTE_EMBEDDINGS_NOT_CONFIGURED."""
+    try:
+        from byte_rag import embedder as _embedder
+    except Exception:
+        return None
+    try:
+        if not _embedder.available():
+            return None
+        vectors = _embedder.embed_texts(texts, model_ref=model)
+    except Exception:
+        return None
+    if vectors is None:
+        return None
+    return [[float(v) for v in vec] for vec in vectors]
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan)
@@ -992,8 +1114,25 @@ def create_app() -> FastAPI:
         result = await session.execute(query)
         return [alias_out(item) for item in result.scalars()]
 
-    @app.post("/api/v1/keys", response_model=KeyCreateOut)
-    async def add_key(payload: KeyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
+    @app.post("/api/v1/keys", response_model=None)
+    async def add_key(
+        payload: KeyCreate,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        # Optional Idempotency-Key: a retry with the same key + same body returns the SAME prior
+        # response (tagged "replayed": true) instead of minting a second key; the same key with a
+        # different body is a 409 conflict. Without the header the path is byte-identical to today.
+        org_id = getattr(current, "org_id", 0) or 0
+        idem_key = (idempotency_key or "").strip()
+        fingerprint = idempotency_fingerprint(payload.model_dump()) if idem_key else ""
+        if idem_key:
+            outcome = idempotency_lookup("keys", org_id, idem_key, fingerprint)
+            if outcome is not None:
+                if outcome["status"] == "conflict":
+                    raise HTTPException(status_code=409, detail="BYTE_IDEMPOTENCY_KEY_CONFLICT")
+                return {**outcome["response"], "replayed": True}
         overrides_json = ""
         if payload.optimization_overrides:
             try:
@@ -1008,7 +1147,10 @@ def create_app() -> FastAPI:
             preset=payload.preset,
             optimization_overrides_json=overrides_json,
         )
-        return KeyCreateOut(key=raw, record=key_out(record))
+        response = KeyCreateOut(key=raw, record=key_out(record)).model_dump()
+        if idem_key:
+            idempotency_store("keys", org_id, idem_key, fingerprint, response, settings.idempotency_ttl_seconds)
+        return response
 
     @app.get("/api/v1/keys", response_model=list[KeyOut])
     async def list_keys(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[KeyOut]:
@@ -1369,8 +1511,85 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/embeddings", response_model=None)
-    async def compatible_embeddings(_api_key: ByteClientKey = Depends(require_api_key)) -> None:
-        raise HTTPException(status_code=503, detail="BYTE_EMBEDDINGS_NOT_CONFIGURED")
+    async def compatible_embeddings(
+        payload: dict[str, Any],
+        session: AsyncSession = Depends(get_session),
+        api_key: ByteClientKey = Depends(require_api_key),
+    ) -> dict[str, Any] | JSONResponse:
+        """OpenAI-compatible embeddings. Vectors come from (a) the org's configured embeddings-capable
+        provider connection (or BYTE_EMBEDDINGS_DEFAULT_PROVIDER) via the native transport, else (b) the
+        local CPU ONNX embedder when importable/available, else (c) the OpenAI-shaped
+        BYTE_EMBEDDINGS_NOT_CONFIGURED error exactly as before (never-worse). Repeats served from the
+        content-addressed embedding cache (L1 + persistent L2). Upstream provider errors are folded into
+        the OpenAI error envelope with their real code/reason rather than being swallowed."""
+        from byte_embedding_cache import cached_embedding, record_embedding
+
+        from .native_adapters import ByteNativeError
+        from .native_adapters import embed as native_embed
+
+        model = str(payload.get("model") or "byte-embeddings")
+        texts = _embeddings_input_texts(payload.get("input"))
+        if not texts:
+            return _openai_error("BYTE_EMBEDDINGS_INPUT_REQUIRED", 400, message="input is required")
+
+        connection = await _resolve_embeddings_connection(session, api_key.org_id)
+        if connection is not None:
+            provider = _embeddings_provider_label(str(connection.get("base_url") or ""), str(connection.get("adapter_profile") or ""))
+            cache_model = f"{model}"
+            # Serve cache hits; collect misses to embed in one upstream call.
+            vectors: list[list[float] | None] = [None] * len(texts)
+            pending_idx: list[int] = []
+            pending_text: list[str] = []
+            for i, text_value in enumerate(texts):
+                hit = cached_embedding(text_value, model=cache_model, provider=provider) if text_value else None
+                if hit is not None:
+                    vectors[i] = hit
+                else:
+                    pending_idx.append(i)
+                    pending_text.append(text_value)
+            if pending_text:
+                try:
+                    computed = await native_embed(connection, model, pending_text, timeout_seconds=settings.request_timeout_seconds)
+                except ByteNativeError as exc:
+                    status_code = _status_for_byte_error(exc.code, exc.status)
+                    message = f"{exc.code}: {exc.provider_message}" if exc.provider_message else exc.code
+                    return _openai_error(exc.code, status_code, message=message, upstream_status=exc.status)
+                except Exception:
+                    return _openai_error("BYTE_EMBEDDINGS_PROVIDER_FAILED", 502, message="embeddings provider call failed")
+                for slot, vec in zip(pending_idx, computed, strict=False):
+                    vectors[slot] = vec
+                    text_value = texts[slot]
+                    if text_value and vec:
+                        record_embedding(text_value, vec, model=cache_model, provider=provider)
+            data = [
+                {"object": "embedding", "embedding": vec if vec is not None else [], "index": i}
+                for i, vec in enumerate(vectors)
+            ]
+            prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
+            return {
+                "object": "list",
+                "data": data,
+                "model": model,
+                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+            }
+
+        # Fall back to the local CPU ONNX embedder when no provider connection is configured.
+        local_vectors = _local_embed_texts(texts, model)
+        if local_vectors is not None:
+            data = [
+                {"object": "embedding", "embedding": vec, "index": i}
+                for i, vec in enumerate(local_vectors)
+            ]
+            prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
+            return {
+                "object": "list",
+                "data": data,
+                "model": model,
+                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+            }
+
+        # Neither a provider connection nor a local embedder is available: today's behaviour.
+        return _openai_error("BYTE_EMBEDDINGS_NOT_CONFIGURED", 503, message="no embeddings provider or local embedder configured")
 
     @app.get("/api/v1/requests", response_model=None)
     async def list_requests(

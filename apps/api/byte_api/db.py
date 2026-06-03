@@ -178,6 +178,10 @@ async def init_db() -> None:
                 "preset": "VARCHAR(40)",
                 "optimization_overrides_json": "TEXT NOT NULL DEFAULT ''",
             })
+            await add_missing_columns("byte_device_authorizations", {
+                "consumed_at": "DATETIME",
+                "issued_token_cipher": "TEXT",
+            })
             await add_missing_columns("byte_code_projects", {
                 "active_path": "VARCHAR(240) NOT NULL DEFAULT ''",
             })

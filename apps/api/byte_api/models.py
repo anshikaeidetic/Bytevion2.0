@@ -228,6 +228,14 @@ class ByteDeviceAuthorization(Base):
     interval_seconds: Mapped[int] = mapped_column(Integer, default=5)
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # Idempotent-replay support for the approve->consume path. When a poll mints a token, the issued
+    # raw token is stored encrypted (issued_token_cipher) with the consume timestamp (consumed_at);
+    # a re-poll within the replay window returns the SAME token instead of an expired_token, so a
+    # dropped approve response never loses the login. Both are nullable and additive: a row written
+    # before they existed reads back identically, and once the replay window passes the cipher is
+    # purged. The cipher reuses the same Fernet helper as the other at-rest secrets.
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    issued_token_cipher: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -1382,3 +1382,97 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
             yield event
         return
     yield ByteNativeDelta(done=True)
+
+
+# --- Embeddings --------------------------------------------------------------------
+# Provider-agnostic embeddings transport. OpenAI-compatible providers (and the byte_compatible
+# adapter) expose POST {base}/embeddings; voyage and jina expose POST {base}/v1/embeddings under
+# their own hosts but speak the same {input,model} -> {data:[{embedding}]} shape. We reuse the SAME
+# _request_json transport as the chat path (retry / jitter / breaker / per-host semaphore) and the
+# same Bearer auth header, so an embeddings call inherits every resilience property the chat path
+# has and surfaces the real upstream error via ByteNativeError.
+
+# Hosts whose embeddings endpoint lives at /v1/embeddings even when the configured base_url is the
+# bare host root. OpenAI-style bases already carry /v1, so they resolve to {base}/embeddings.
+_EMBEDDINGS_V1_HOSTS = ("voyageai.com", "jina.ai")
+
+
+def _embeddings_url(connection: dict[str, Any]) -> str:
+    """Build the embeddings endpoint URL from a connection's base_url.
+
+    Rules (never guesses a host the caller did not configure):
+      * If the base already targets an embeddings route, it is used verbatim.
+      * An OpenAI-style base ending in ``/v1`` (or any base that already carries a ``/v...`` version
+        segment) gets ``/embeddings`` appended.
+      * voyage / jina bare-host bases get ``/v1/embeddings`` (their documented path).
+      * Otherwise the OpenAI-compatible default ``/v1/embeddings`` is appended.
+    """
+    profile = normalize_adapter_profile(str(connection.get("adapter_profile") or BYTE_COMPATIBLE))
+    base = str(connection.get("base_url") or default_base_url(profile) or default_base_url(BYTE_COMPATIBLE)).strip().rstrip("/")
+    lowered = base.lower()
+    if lowered.endswith("/embeddings"):
+        return base
+    host = _breaker_host(base).lower()
+    # A base that already carries a version segment (…/v1, …/v1beta, …/openai/v1) only needs the
+    # ``/embeddings`` leaf appended.
+    if lowered.endswith("/v1") or "/v1/" in lowered or lowered.endswith("/v1beta") or "/openai/v1" in lowered:
+        return f"{base}/embeddings"
+    if any(marker in host for marker in _EMBEDDINGS_V1_HOSTS):
+        return f"{base}/v1/embeddings"
+    return f"{base}/v1/embeddings"
+
+
+def _parse_embedding_vectors(payload: Any, count: int) -> list[list[float]]:
+    """Parse {data:[{embedding:[...], index:i}]} into index-aligned vectors. Tolerates missing
+    indices (falls back to response order) and a top-level ``embeddings`` list (jina/voyage variants).
+    Raises ByteNativeError when no usable vectors are present so the caller never returns empty rows."""
+    if not isinstance(payload, dict):
+        raise ByteNativeError("BYTE_EMBEDDINGS_RESPONSE_INVALID")
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        rows = payload.get("embeddings") if isinstance(payload.get("embeddings"), list) else None
+    if not isinstance(rows, list) or not rows:
+        raise ByteNativeError("BYTE_EMBEDDINGS_RESPONSE_INVALID")
+    ordered: list[list[float] | None] = [None] * max(count, len(rows))
+    overflow: list[list[float]] = []
+    for position, item in enumerate(rows):
+        if isinstance(item, dict):
+            vector_raw = item.get("embedding")
+            index = item.get("index")
+        else:
+            vector_raw = item
+            index = None
+        if not isinstance(vector_raw, list):
+            continue
+        try:
+            vector = [float(v) for v in vector_raw]
+        except (TypeError, ValueError):
+            continue
+        slot = index if isinstance(index, int) and 0 <= index < len(ordered) else position
+        if slot < len(ordered):
+            ordered[slot] = vector
+        else:
+            overflow.append(vector)
+    vectors = [vec for vec in ordered if vec is not None] + overflow
+    if not vectors:
+        raise ByteNativeError("BYTE_EMBEDDINGS_RESPONSE_INVALID")
+    return vectors
+
+
+async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeout_seconds: float = 60.0) -> list[list[float]]:
+    """Embed ``inputs`` against a configured embeddings-capable connection and return one vector per
+    input (index-aligned). ``connection`` carries ``base_url`` / ``secret_key`` / ``adapter_profile``.
+
+    Uses the SAME _request_json transport as the chat path (retry / jitter / breaker / semaphore) and
+    the same Bearer auth header. Any upstream failure is raised as ByteNativeError carrying the real
+    status + provider reason so the gateway can fold it into the OpenAI error envelope instead of
+    masking it. An empty input list returns [] without a network call."""
+    texts = [str(item) for item in (inputs or [])]
+    if not texts:
+        return []
+    profile = normalize_adapter_profile(str(connection.get("adapter_profile") or BYTE_COMPATIBLE))
+    secret_key = str(connection.get("secret_key") or "")
+    url = _embeddings_url(connection)
+    body: dict[str, Any] = {"model": str(model or ""), "input": texts}
+    payload = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=body, timeout_seconds=timeout_seconds)
+    return _parse_embedding_vectors(payload, len(texts))

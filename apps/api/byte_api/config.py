@@ -328,6 +328,20 @@ class Settings:
         self.embed_cache_cross_org = os.getenv("BYTE_EMBED_CACHE_CROSS_ORG", "1") == "1"
         self.embed_cache_warm_topk = max(0, int(os.getenv("BYTE_EMBED_CACHE_WARM_TOPK", "20000")))
         self.embed_cache_read_through = os.getenv("BYTE_EMBED_CACHE_READ_THROUGH", "0") == "1"
+        # Default provider for the /v1/embeddings surface when no embeddings-capable connection is
+        # found by adapter. Blank (default) => no env-default provider; the route still tries the
+        # org's configured embeddings connection, then the local ONNX embedder, then returns the
+        # OpenAI-shaped BYTE_EMBEDDINGS_NOT_CONFIGURED envelope exactly as today (never-worse).
+        self.embeddings_default_provider = os.getenv("BYTE_EMBEDDINGS_DEFAULT_PROVIDER", "").strip()
+        # Device-token idempotent replay window. After the CLI's approve->consume mints a token, a
+        # re-poll within this many seconds returns the SAME token again (so a dropped approve response
+        # never costs the user their login). After the window the row purges its cipher and returns
+        # the expired_token status exactly as before. 0 disables replay (today's behaviour).
+        self.device_token_replay_seconds = max(0, int(os.getenv("BYTE_DEVICE_TOKEN_REPLAY_SECONDS", "120")))
+        # In-memory idempotency-key TTL (seconds) for the create POSTs that accept an Idempotency-Key
+        # header. Per-instance only (not shared across replicas); a replay within the window returns the
+        # prior response instead of creating a duplicate. Absent header => today's behaviour.
+        self.idempotency_ttl_seconds = max(1, int(os.getenv("BYTE_IDEMPOTENCY_TTL_SECONDS", "86400")))
         # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
         # the kill switch defaults to off in any environment unless explicitly enabled.
         self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"

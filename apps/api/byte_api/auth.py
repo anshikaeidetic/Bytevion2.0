@@ -16,6 +16,8 @@ from .config import get_settings
 from .crypto import (
     create_access_token,
     decode_access_token,
+    decrypt_text,
+    encrypt_text,
     hash_password,
     hash_secret,
     new_cli_token,
@@ -315,6 +317,16 @@ async def poll_device_authorization(
         return "authorization_pending", None
     if row.status == "denied":
         return "access_denied", None
+    if row.status == "consumed":
+        # Idempotent replay: a re-poll after a successful approve->consume (e.g. the original
+        # approved response was dropped in transit) returns the SAME token again within the replay
+        # window, so the CLI keeps the login it already earned. After the window the stored cipher is
+        # purged and the status reverts to today's expired_token. A zero window (or no stored cipher)
+        # keeps the original behaviour exactly.
+        replayed = await _replay_consumed_token(session, row, now)
+        if replayed is not None:
+            return "approved", replayed
+        return "expired_token", None
     if row.status == "approved":
         user = await session.get(ByteUser, row.user_id) if row.user_id else None
         org = await session.get(Organization, row.org_id) if row.org_id else None
@@ -323,6 +335,15 @@ async def poll_device_authorization(
             await session.commit()
             return "expired_token", None
         raw, _ = await issue_cli_token(session, user=user, scope="cli", client_name=row.client_name, commit=False)
+        # Persist the minted token (encrypted) + the consume timestamp BEFORE committing the consume,
+        # so a re-poll can replay it. encrypt_text reuses the same Fernet data key as the other
+        # at-rest secrets; if encryption ever fails we still consume (today's behaviour) and simply
+        # skip replay rather than block the login.
+        try:
+            row.issued_token_cipher = encrypt_text(raw)
+        except Exception:
+            row.issued_token_cipher = None
+        row.consumed_at = now
         row.status = "consumed"
         await session.commit()
         return "approved", {
@@ -332,6 +353,42 @@ async def poll_device_authorization(
             "org": public_org(org),
         }
     return "expired_token", None
+
+
+async def _replay_consumed_token(
+    session: AsyncSession, row: ByteDeviceAuthorization, now: datetime
+) -> dict[str, Any] | None:
+    """Return the previously minted token payload for a consumed row when a re-poll arrives inside the
+    replay window, else None (and purge the stored cipher once the window has passed).
+
+    Never-worse: a zero replay window, a missing/blank cipher, a decrypt failure, or a missing
+    user/org all yield None so the caller falls back to today's expired_token. The cipher is purged
+    after the window so the token is not retained indefinitely."""
+    window = get_settings().device_token_replay_seconds
+    cipher = row.issued_token_cipher
+    if window <= 0 or not cipher or row.consumed_at is None:
+        return None
+    if (now - utc_datetime(row.consumed_at)).total_seconds() > window:
+        # Window elapsed: purge the stored token so it is not kept around, then fall through to
+        # expired_token exactly as before.
+        if row.issued_token_cipher is not None:
+            row.issued_token_cipher = None
+            await session.commit()
+        return None
+    try:
+        raw = decrypt_text(cipher)
+    except ValueError:
+        return None
+    user = await session.get(ByteUser, row.user_id) if row.user_id else None
+    org = await session.get(Organization, row.org_id) if row.org_id else None
+    if user is None or org is None or not raw:
+        return None
+    return {
+        "access_token": raw,
+        "token_type": "bearer",
+        "user": public_user(user),
+        "org": public_org(org),
+    }
 
 
 async def approve_device_authorization(session: AsyncSession, *, user: CurrentUser, user_code: str) -> str:

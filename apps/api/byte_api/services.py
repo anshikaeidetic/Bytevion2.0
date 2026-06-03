@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from collections.abc import AsyncIterator
@@ -14163,3 +14164,101 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
         "avg_compression_ratio": round((sum(row.compression_ratio for row in rows) / requests), 5) if requests else 1.0,
         "modules": ["Byte Native Providers", "Byte Optimization Core", "Byte Prefix Planner", "Byte Verified Reuse", "Byte Step Reuse", "Byte Break-Even Compression", "Byte Deep Context", "Byte Edit Delta", "Byte Tool Contract", "Byte Output Contract", "Byte Quality Gate", "Byte Context Cache", "Byte Local Code Runner", "Byte Router", "Byte Compressor", "Byte Metrics", "Byte Audit", "Byte Admin"],
     }
+
+
+# --- In-memory idempotency store for create POSTs -------------------------------------------------
+# A bounded, per-instance TTL map so a retried create with the same Idempotency-Key returns the SAME
+# prior response instead of creating a duplicate (e.g. on a dropped 200). Per-instance only (NOT
+# shared across replicas): with no Idempotency-Key header the caller path is byte-identical to today.
+# A body fingerprint is stored alongside so reusing a key with a DIFFERENT body is a conflict.
+_IDEMPOTENCY_STORE: dict[tuple[str, int, str], tuple[float, str, dict[str, Any]]] = {}
+_IDEMPOTENCY_LOCK = threading.Lock()
+_IDEMPOTENCY_MAX_ENTRIES = 4096
+
+
+def idempotency_fingerprint(body: Any) -> str:
+    """Stable SHA-256 fingerprint of a request body so the same Idempotency-Key with a different body
+    is detectable. Dicts/lists are serialized with sorted keys; anything else falls back to str()."""
+    try:
+        encoded = json.dumps(body, sort_keys=True, default=str, separators=(",", ":"))
+    except Exception:
+        encoded = str(body)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _idempotency_purge_locked(now: float) -> None:
+    """Drop expired rows (and, if still over the cap, the oldest) under the held lock."""
+    expired = [key for key, (expires_at, _fp, _resp) in _IDEMPOTENCY_STORE.items() if expires_at <= now]
+    for key in expired:
+        _IDEMPOTENCY_STORE.pop(key, None)
+    if len(_IDEMPOTENCY_STORE) > _IDEMPOTENCY_MAX_ENTRIES:
+        # Evict the soonest-to-expire entries first to bound memory.
+        for key, _ in sorted(_IDEMPOTENCY_STORE.items(), key=lambda kv: kv[1][0])[: len(_IDEMPOTENCY_STORE) - _IDEMPOTENCY_MAX_ENTRIES]:
+            _IDEMPOTENCY_STORE.pop(key, None)
+
+
+def idempotency_lookup(scope: str, org_id: int, key: str, fingerprint: str) -> dict[str, Any] | None:
+    """Return a tuple-shaped result for an Idempotency-Key replay.
+
+    Returns one of:
+      * ``{"status": "replay", "response": <prior dict>}`` (same key, same body within TTL).
+      * ``{"status": "conflict"}`` (same key, DIFFERENT body within TTL).
+      * ``None`` (no live entry; the caller should proceed and then call ``idempotency_store``).
+    """
+    if not key:
+        return None
+    now = time.time()
+    store_key = (scope, int(org_id), key)
+    with _IDEMPOTENCY_LOCK:
+        _idempotency_purge_locked(now)
+        entry = _IDEMPOTENCY_STORE.get(store_key)
+        if entry is None:
+            return None
+        _expires_at, stored_fp, stored_resp = entry
+        if stored_fp != fingerprint:
+            return {"status": "conflict"}
+        return {"status": "replay", "response": dict(stored_resp)}
+
+
+def idempotency_store(scope: str, org_id: int, key: str, fingerprint: str, response: dict[str, Any], ttl_seconds: int) -> None:
+    """Record a create response for later replay. No-op when ``key`` is empty (today's path)."""
+    if not key:
+        return
+    expires_at = time.time() + max(1, int(ttl_seconds))
+    store_key = (scope, int(org_id), key)
+    with _IDEMPOTENCY_LOCK:
+        _IDEMPOTENCY_STORE[store_key] = (expires_at, fingerprint, dict(response))
+        _idempotency_purge_locked(time.time())
+
+
+def reset_idempotency_store() -> None:
+    """Clear the idempotency map. Test helper; harmless in prod."""
+    with _IDEMPOTENCY_LOCK:
+        _IDEMPOTENCY_STORE.clear()
+
+
+def connection_fingerprint(base_url: str, secret_last4: str, adapter_profile: str) -> str:
+    """Dedup fingerprint for a model connection = hash(base_url + secret_last4 + adapter). Used to
+    upsert an existing connection instead of creating a second one with a random label suffix."""
+    raw = f"{(base_url or '').strip().rstrip('/')}|{secret_last4 or ''}|{adapter_profile or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+async def find_connection_by_fingerprint(
+    session: AsyncSession, org_id: int, *, base_url: str, secret_last4: str, adapter_profile: str
+) -> ByteModelConnection | None:
+    """Return an existing org connection whose (base_url, secret_last4, adapter) fingerprint matches,
+    else None. base_url is compared against the decrypted stored value; a row that fails to decrypt is
+    skipped so one bad row never breaks the lookup. Additive: callers only use this when upserting."""
+    target = connection_fingerprint(base_url, secret_last4, adapter_profile)
+    result = await session.execute(
+        select(ByteModelConnection).where(ByteModelConnection.org_id == org_id).order_by(ByteModelConnection.id.asc())
+    )
+    for row in result.scalars():
+        try:
+            stored_base = decrypt_text(row.base_url_cipher) if row.base_url_cipher else ""
+        except ValueError:
+            continue
+        if connection_fingerprint(stored_base, row.secret_last4, row.adapter_profile) == target:
+            return row
+    return None
