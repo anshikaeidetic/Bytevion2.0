@@ -156,6 +156,11 @@ _MODEL_WINDOWS: dict[str, int] = {
     "claude-opus-4": 200_000,
     "claude-sonnet-4": 200_000,
     "claude-haiku-4": 200_000,
+    # The codebase also uses the "claude-4.x-opus" naming (e.g. claude-4.7-opus, including the
+    # bedrock "anthropic.claude-4.7-opus" form); keep a claude-4 fallback so that style resolves to
+    # 200k too instead of dropping to the 8192 default. Listed after the specific claude-{opus,
+    # sonnet,haiku}-4 keys so real Anthropic ids still match those first.
+    "claude-4": 200_000,
     "gemini-1.5-pro": 2_000_000,
     "gemini-1.5-flash": 1_000_000,
     "gemini-2.5-pro": 2_000_000,
