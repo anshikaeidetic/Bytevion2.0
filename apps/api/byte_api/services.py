@@ -301,6 +301,10 @@ WORK_GRAPH_MAX_CLAIMS = 96
 WORK_GRAPH_REUSE_STATES = {"verified", "passed"}
 _SLO_LOCK = asyncio.Lock()
 _SLO_INFLIGHT: dict[str, dict[str, Any]] = {}
+# Byte Orchestration-Brain (Component 5): process-local per-org savings-ledger hash-chain head. The
+# latest signed entry_hash per org seeds the next entry's prev_hash, giving a tamper-evident chain
+# within a process run (lazily warm-started as "" -> safe). Inert unless ledger_signing_enabled.
+_LEDGER_PREV_HASH: dict[int, str] = {}
 _STREAM_INFLIGHT: dict[str, dict[str, Any]] = {}
 
 def _safe_json_list(value: str | None) -> list[str]:
@@ -11898,28 +11902,52 @@ async def _record_chat_metrics(
     )
     cost_delta_usd = float(billing_summary["byte_cost_usd"]) - float(billing_summary["raw_cost_usd"])
     latency_delta_ms = int(optimizations.get("latency_delta_ms") or -(int(native_outcome.get("latency_saved_ms") or 0)))
-    token_delta = max(
-        0,
-        prompt_tokens_saved
-        + dictionary_tokens_saved
-        + context_tokens_saved
-        + retrieval_tokens_saved
-        + step_tokens_saved
-        + input_tokens_removed
-        + schema_tokens_avoided
-        + output_tokens_avoided
-        + (0 if provider_call_skipped else provider_cached_tokens)
-        + max(0, int(provider_payload_compiler.get("tokens_avoided") or 0))
-        + max(0, int(session_memory.get("tokens_saved") or 0))
-        + max(0, int(tool_result_cache.get("tokens_saved") or 0))
-        + output_contract_tokens_saved
-        + max(0, int(prompt_module.get("tokens_saved") or 0))
-    )
+    _ledger_token_sources = {
+        "prompt_tokens_saved": prompt_tokens_saved,
+        "dictionary_tokens_saved": dictionary_tokens_saved,
+        "context_tokens_saved": context_tokens_saved,
+        "retrieval_tokens_saved": retrieval_tokens_saved,
+        "step_tokens_saved": step_tokens_saved,
+        "input_tokens_removed": input_tokens_removed,
+        "schema_tokens_avoided": schema_tokens_avoided,
+        "output_tokens_avoided": output_tokens_avoided,
+        "provider_cached_tokens": (0 if provider_call_skipped else provider_cached_tokens),
+        "provider_payload_compiler": max(0, int(provider_payload_compiler.get("tokens_avoided") or 0)),
+        "session_memory": max(0, int(session_memory.get("tokens_saved") or 0)),
+        "tool_result_cache": max(0, int(tool_result_cache.get("tokens_saved") or 0)),
+        "output_contract_tokens_saved": output_contract_tokens_saved,
+        "prompt_module": max(0, int(prompt_module.get("tokens_saved") or 0)),
+    }
+    token_delta = max(0, sum(_ledger_token_sources.values()))
+    if get_settings().ledger_token_dedup_enabled:
+        # Byte Orchestration-Brain (Component 5): subtract tokens two overlapping layers would both
+        # bank (e.g. provider-cached vs input-removed) so a win is never double-counted. Dedup can
+        # only LOWER the claim; flag-off keeps today's additive total byte-for-byte.
+        try:
+            from .savings_runtime import deduped_token_delta
+
+            token_delta, _ledger_token_attribution = deduped_token_delta(_ledger_token_sources)
+            optimizations["token_attribution"] = _ledger_token_attribution
+        except Exception:
+            token_delta = max(0, sum(_ledger_token_sources.values()))
     dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, token_delta)
     dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
     if provider_call_skipped and savings_eligible:
-        projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
-        latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
+        if get_settings().ledger_projection_honesty_enabled:
+            # Byte Orchestration-Brain (Component 5): on a cache hit credit only a defensible
+            # token-floor (or a projection clamped to it), never an inflated projection; record the
+            # basis used. Flag-off keeps today's clamp byte-for-byte.
+            try:
+                from .savings_runtime import honest_cache_latency_delta
+
+                latency_delta_ms, _ledger_latency_basis = honest_cache_latency_delta(0, int(optimizations.get("projected_latency_delta_ms") or 0), response_prompt_tokens + response_output_tokens)
+                optimizations["latency_projection_basis"] = _ledger_latency_basis
+            except Exception:
+                projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
+                latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
+        else:
+            projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
+            latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
         dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, max(token_delta, response_prompt_tokens + response_output_tokens))
         dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
     triad_state = str(optimizations.get("triad_state") or ("baseline" if "direct" in surface else "no_opportunity"))
@@ -11970,6 +11998,17 @@ async def _record_chat_metrics(
         savings_ledger_state = "signed_negative"
     else:
         savings_ledger_state = "measured"
+    # Byte Orchestration-Brain (Component 5): record which axis regressed (additive telemetry,
+    # persisted to regression_axes_json) so a signed_negative is not an opaque lump.
+    optimizations["regression_axes"] = [
+        axis
+        for axis, regressed in (
+            ("cost", cost_delta_usd > 0.0000001),
+            ("latency", latency_delta_ms > 0),
+            ("quality", quality_guard_state not in QUALITY_GATE_PASS_STATES),
+        )
+        if regressed
+    ]
     no_opportunity_reason = triad_reason[:160] if triad_state == "no_opportunity" else ""
     activated_actions = [str(item) for item in optimizations.get("activated_actions", []) if str(item)]
     skipped_actions = [item for item in optimizations.get("skipped_actions", []) if isinstance(item, dict)]
@@ -12193,6 +12232,35 @@ async def _record_chat_metrics(
         }
     )
     work_class_hash = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
+    _ledger_prev_hash = ""
+    _ledger_entry_hash = ""
+    _ledger_signature = ""
+    _ledger_basis_json = "{}"
+    _regression_axes_json = json.dumps(optimizations.get("regression_axes") or [], default=str)
+    if get_settings().ledger_signing_enabled:
+        # Byte Orchestration-Brain (Component 5): per-org hash chain + HMAC over the canonical signed
+        # delta subset for tamper-evident savings auditing. Flag-off leaves every ledger_* column at
+        # its empty default (never-worse); a signing error never blocks finalize.
+        try:
+            from .savings_runtime import sign_ledger_entry
+
+            _ledger_org = int(selected_org_id or 0)
+            _ledger_prev_hash = _LEDGER_PREV_HASH.get(_ledger_org, "")
+            _ledger_fields = {
+                "org_id": _ledger_org,
+                "cost_delta_usd": round(float(cost_delta_usd), 10),
+                "latency_delta_ms": int(latency_delta_ms),
+                "token_delta": int(token_delta),
+                "dominant_savings_usd": round(float(dominant_savings_usd), 10),
+                "savings_ledger_state": savings_ledger_state,
+                "dominance_status": dominance_status,
+            }
+            _ledger_entry_hash, _ledger_signature = sign_ledger_entry(_ledger_org, _ledger_prev_hash, _ledger_fields, get_settings().ledger_signing_key)
+            _LEDGER_PREV_HASH[_ledger_org] = _ledger_entry_hash
+            _ledger_basis_json = json.dumps({"fields": _ledger_fields, "token_attribution": optimizations.get("token_attribution"), "latency_projection_basis": optimizations.get("latency_projection_basis")}, sort_keys=True, default=str)
+        except Exception:
+            _ledger_prev_hash = _ledger_entry_hash = _ledger_signature = ""
+            _ledger_basis_json = "{}"
     record = ByteRequest(
         org_id=selected_org_id,
         surface=surface,
@@ -12309,6 +12377,11 @@ async def _record_chat_metrics(
         coalesced_requests=coalesced_requests,
         batch_job_id=batch_job_id,
         savings_ledger_state=savings_ledger_state,
+        ledger_prev_hash=_ledger_prev_hash,
+        ledger_entry_hash=_ledger_entry_hash,
+        ledger_signature=_ledger_signature,
+        ledger_basis_json=_ledger_basis_json,
+        regression_axes_json=_regression_axes_json,
         no_opportunity_reason=no_opportunity_reason,
         action_router_state=action_router_state,
         activated_actions_json=json.dumps(activated_actions, sort_keys=True, default=str),
