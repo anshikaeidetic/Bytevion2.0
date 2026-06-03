@@ -14052,6 +14052,15 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             break
                         except ByteNativeError as exc:
                             if emitted or not _provider_retryable(exc.code):
+                                if emitted and _provider_retryable(exc.code) and bool(optimizations.get("provider_fallback", True)) and get_settings().stream_mend_mode != "off":
+                                    # Byte Orchestration-Brain (Component 2) Stream Mend (shadow): a retryable
+                                    # failure AFTER bytes were emitted kills the stream today. Record that a
+                                    # fallback-continuation mend was possible (so we can measure the recoverable
+                                    # mid-stream-failure rate before enabling the active splice, which dedups the
+                                    # seam via byte_race.overlap_dedup). This only LOGS and still re-raises, so the
+                                    # terminal frame is byte-for-byte today's (never-worse).
+                                    with contextlib.suppress(Exception):
+                                        optimizations["stream_mend_shadow"] = {"emitted_chars": len("".join(content_parts)), "error_code": exc.code, "mode": get_settings().stream_mend_mode}
                                 if current_fallback_alias:
                                     fallback["status"] = "blocked" if not _provider_retryable(exc.code) else "failed_after_output"
                                 raise
