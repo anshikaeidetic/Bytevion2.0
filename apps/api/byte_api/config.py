@@ -262,6 +262,18 @@ class Settings:
         self.provider_arbitrage_viability_floor = max(1, int(os.getenv("BYTE_PROVIDER_ARBITRAGE_VIABILITY_FLOOR", "20")))
         self.provider_arbitrage_latency_target_ms = max(1.0, float(os.getenv("BYTE_PROVIDER_ARBITRAGE_LATENCY_TARGET_MS", "1500")))
         self.stream_interceptor_enabled = os.getenv("BYTE_STREAM_INTERCEPTOR_ENABLED", "1") == "1"
+        # Stream interceptor confirmation knobs. ``cancel`` closes the provider stream the moment the
+        # interceptor decides to terminate, so the $-savings are real (the tokens we would have cut are
+        # never billed); default ON and byte-identical because cancelling AFTER terminate emits no extra
+        # bytes. ``stop_inject`` merges the interceptor's structural terminators into the payload ``stop[]``
+        # so generation halts server-side; default ON and empty pre-stream so prose is unaffected.
+        # ``lookahead_k`` is the bounded buffer depth; default 0 == pure pass-through (byte-identical).
+        # ``redact`` (off|shadow|active) masks secret/PII spans in the emitted stream; default shadow logs
+        # the redaction count without altering any byte.
+        self.stream_interceptor_cancel = os.getenv("BYTE_STREAM_INTERCEPTOR_CANCEL", "1") == "1"
+        self.stream_interceptor_stop_inject = os.getenv("BYTE_STREAM_INTERCEPTOR_STOP_INJECT", "1") == "1"
+        self.stream_interceptor_lookahead_k = max(0, int(os.getenv("BYTE_STREAM_INTERCEPTOR_LOOKAHEAD_K", "0")))
+        self.stream_interceptor_redact = os.getenv("BYTE_STREAM_INTERCEPTOR_REDACT", "shadow").strip().lower() or "shadow"
         self.prefix_immutability_enabled = os.getenv("BYTE_PREFIX_IMMUTABILITY_ENABLED", "1") == "1"
         self.token_economics_enabled = os.getenv("BYTE_TOKEN_ECONOMICS_ENABLED", "1") == "1"
         # Tool Result Cache binding. Default ON because its cold start is byte-identical to today: an
@@ -297,9 +309,37 @@ class Settings:
         self.parallel_hedging_enabled = os.getenv("BYTE_PARALLEL_HEDGING_ENABLED", "0") == "1"
         self.semantic_cache_enabled = os.getenv("BYTE_SEMANTIC_CACHE_ENABLED", "1") == "1"
         self.semantic_cache_similarity_floor = max(0.5, min(1.0, float(os.getenv("BYTE_SEMANTIC_CACHE_SIMILARITY_FLOOR", "0.93"))))
+        # Off-peak cross-request cache warmer. A scheduled batch job pre-warms each org's top-N stable
+        # prefixes so the first real request of the day hits a warm provider cache. Writes-only, OpenAI-
+        # compatible only, amortization/frequency gated, with an env kill-switch + per-org opt-out; a cold
+        # org yields zero candidates, so default ON is never-worse. ``max_warm_tokens`` caps the warm-event
+        # token estimate (the throwaway completion asks for <= 1 output token regardless).
+        self.cache_warmer_enabled = os.getenv("BYTE_CACHE_WARMER_ENABLED", "1") == "1"
+        self.cache_warmer_top_n = max(1, int(os.getenv("BYTE_CACHE_WARMER_TOP_N", "8")))
+        self.cache_warmer_concurrency = max(1, int(os.getenv("BYTE_CACHE_WARMER_CONCURRENCY", "2")))
+        self.cache_warmer_lookback_hours = max(1, int(os.getenv("BYTE_CACHE_WARMER_LOOKBACK_HOURS", "48")))
+        self.cache_warmer_max_warm_tokens = max(1, int(os.getenv("BYTE_CACHE_WARMER_MAX_WARM_TOKENS", "1")))
+        # Persistent L2 for the embedding cache (content-addressed, cross-org dedup). ``persist`` binds the
+        # DB-backed store + warm-starts L1 from the hottest rows on boot; with it off the engine is the
+        # pure in-process LRU exactly as today. ``read_through`` (default shadow OFF) controls whether an
+        # L1 miss consults the store on the hot read path; warm-start alone already covers the win. A store
+        # error never breaks the L1 fast path, so every setting here is never-worse.
+        self.embed_cache_persist = os.getenv("BYTE_EMBED_CACHE_PERSIST", "1") == "1"
+        self.embed_cache_cross_org = os.getenv("BYTE_EMBED_CACHE_CROSS_ORG", "1") == "1"
+        self.embed_cache_warm_topk = max(0, int(os.getenv("BYTE_EMBED_CACHE_WARM_TOPK", "20000")))
+        self.embed_cache_read_through = os.getenv("BYTE_EMBED_CACHE_READ_THROUGH", "0") == "1"
         # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
         # the kill switch defaults to off in any environment unless explicitly enabled.
         self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"
+        # Within-request media coalescing (image / video-frame dedup). Default ON because its cold path is
+        # byte-identical to today: a turn with <2 tiles, an order-sensitive intent, or no redundant tile
+        # is a no-op. Shadow (default OFF) computes + measures the saving without reassigning the staged
+        # lists; active drops provably-redundant tiles before the provider call. ``phash_k``/``dhash_k``
+        # are the Hamming near-duplicate thresholds (both must match for a near-drop).
+        self.multimodal_coalesce_enabled = os.getenv("BYTE_MULTIMODAL_COALESCE_ENABLED", "1") == "1"
+        self.multimodal_coalesce_shadow = os.getenv("BYTE_MULTIMODAL_COALESCE_SHADOW", "0") == "1"
+        self.multimodal_coalesce_phash_k = max(0, int(os.getenv("BYTE_MULTIMODAL_COALESCE_PHASH_K", "4")))
+        self.multimodal_coalesce_dhash_k = max(0, int(os.getenv("BYTE_MULTIMODAL_COALESCE_DHASH_K", "4")))
         self.av_probe_rate = max(0.0, min(1.0, float(os.getenv("BYTE_AV_PROBE_RATE", "0.02"))))
         self.av_probe_max_concurrency = max(1, int(os.getenv("BYTE_AV_PROBE_MAX_CONCURRENCY", "1")))
         self.av_provider_arbitrage_enabled = os.getenv("BYTE_AV_PROVIDER_ARBITRAGE_ENABLED", "1") == "1"

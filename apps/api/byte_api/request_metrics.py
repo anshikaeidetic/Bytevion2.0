@@ -213,6 +213,7 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "stream_interceptor": _mapping_status(_dict(optimizations, "stream_interceptor_metrics"), "status", "disabled"),
         "prefix_immutability": _mapping_status(_dict(optimizations, "prefix_immutability_metrics"), "status", "disabled"),
         "token_economics": _mapping_status(_dict(optimizations, "token_economics_metrics"), "status", "disabled"),
+        "byte_multimodal_coalesce": _mapping_status(_dict(optimizations, "media_coalesce_metrics"), "status", "disabled"),
     }
 
 
@@ -262,4 +263,5 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "stream_interceptor": _nested_int(optimizations, "stream_interceptor_metrics", "estimated_tokens_saved"),
         "prefix_immutability": _nested_int(optimizations, "prefix_immutability_metrics", "stable_tokens"),
         "token_economics": _nested_int(optimizations, "token_economics_metrics", "prefill_tokens") + _nested_int(optimizations, "token_economics_metrics", "predicted_tokens"),
+        "byte_multimodal_coalesce": _nested_int(optimizations, "media_coalesce_metrics", "tokens_saved_est"),
     }

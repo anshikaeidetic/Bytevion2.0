@@ -168,6 +168,7 @@ async def init_db() -> None:
                 "output_compiler_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "provider_arbitrage_viability_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "tool_cache_bind_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "cache_warmer_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "updated_at": "DATETIME",
             })
             await add_missing_columns("byte_client_keys", {
@@ -379,7 +380,11 @@ async def init_db() -> None:
                 "verifier_receipt_status": "VARCHAR(40) NOT NULL DEFAULT ''",
                 "verifier_receipt_count": "INTEGER NOT NULL DEFAULT 0",
                 "decision_trace_json": "TEXT NOT NULL DEFAULT '{}'",
+                "prefix_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "adapter_profile": "VARCHAR(80) NOT NULL DEFAULT ''",
+                "message_count": "INTEGER NOT NULL DEFAULT 0",
             })
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_requests_prefix_hash ON byte_requests (prefix_hash)"))
             await add_missing_columns("byte_work_claims", {
                 "work_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
                 "content_text": "TEXT NOT NULL DEFAULT ''",

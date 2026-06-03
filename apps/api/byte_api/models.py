@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
@@ -151,6 +152,9 @@ class ByteOptimizationSettings(Base):
     output_compiler_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     provider_arbitrage_viability_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_cache_bind_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Per-org opt-out for the off-peak cross-request cache warmer (the warmer also has an env kill-switch
+    # and is amortization/frequency gated). Default on; cold orgs simply yield zero warmup candidates.
+    cache_warmer_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -636,6 +640,13 @@ class ByteRequest(Base):
     video_multi_model_dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
     frames_uploaded: Mapped[int] = mapped_column(Integer, default=0)
     tokens_avoided: Mapped[int] = mapped_column(Integer, default=0)
+    # Cross-request cache-warmer telemetry (additive): the stable-prefix content hash, the routed adapter
+    # profile, and the message count, recorded so the off-peak warmer can pick an org's top-N stable
+    # prefixes from real traffic. All default to inert empty/zero values, so a row written before these
+    # existed reads back identically and the warmer simply finds no candidates for cold orgs.
+    prefix_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    adapter_profile: Mapped[str] = mapped_column(String(80), default="")
+    message_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -789,6 +800,34 @@ class ByteCacheEntry(Base):
     reuse_count: Mapped[int] = mapped_column(Integer, default=0)
     last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteEmbeddingVector(Base):
+    """Content-addressed persistent L2 for the embedding cache.
+
+    Embeddings are a deterministic function of (provider, model, text), so a row is keyed on the
+    sha256 of the text plus the provider/model and carries NO org_id: the same text embeds to the same
+    vector for every org, so dedup is cross-org by construction. ``byte_embedding_cache`` reads/writes
+    this through its injectable store and warm-starts the in-process L1 from the hottest rows on boot.
+    Best-effort: a store error never breaks the L1 fast path, so persist=0 is byte-identical to today's
+    pure-LRU behavior."""
+
+    __tablename__ = "byte_embedding_vectors"
+    __table_args__ = (
+        UniqueConstraint("provider", "model", "text_hash", name="uq_byte_embedding_vector_key"),
+        Index("ix_byte_embedding_vectors_provider_model", "provider", "model"),
+        Index("ix_byte_embedding_vectors_hit", "hit_count", "last_hit_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40), default="")
+    model: Mapped[str] = mapped_column(String(120), default="")
+    text_hash: Mapped[str] = mapped_column(String(64), index=True)
+    dim: Mapped[int] = mapped_column(Integer, default=0)
+    vector_json: Mapped[str] = mapped_column(Text, default="[]")
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

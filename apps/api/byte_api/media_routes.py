@@ -323,6 +323,10 @@ async def _voice_search_impl(session: AsyncSession, *, org_id: int, attachment_i
         score = _lexical_score(question, text.lower())
         if score > 0:
             scored.append((score, row, text))
+    # Dense re-rank: when a local embedder is available, blend cosine similarity into the score of the
+    # lexically-matched segments. Never-worse: the lexical hit set is unchanged and lexical stays the
+    # floor (a blended score can only raise a segment, never demote it below its lexical score).
+    scored = _blend_dense_rerank(question, scored, text_at=lambda item: item[2])
     scored.sort(key=lambda item: -item[0])
     return {
         "transcript_id": transcript.id,
@@ -450,6 +454,40 @@ def _lexical_score(question: str, text: str) -> float:
     return matches / len(q_terms)
 
 
+def _blend_dense_rerank(question: str, scored: list, text_at) -> list:
+    """Blend dense cosine similarity into a lexically-scored candidate list, never-worse.
+
+    ``scored`` is a list of tuples whose FIRST element is the lexical score; ``text_at(item)`` returns the
+    candidate's text. When a local embedder is available, each item's score becomes
+    ``max(lexical, 0.5*lexical + 0.5*max(0, cosine))`` -- the lexical score is a strict floor, so a dense
+    match can only promote an item and the lexical hit set is preserved. When no embedder is available
+    (or anything fails) the list is returned unchanged, so the pure-lexical path is byte-identical."""
+    if not scored:
+        return scored
+    try:
+        from byte_audio.embed_rag import cosine, embed_query, embed_segments
+        from byte_rag import embedder
+
+        if not embedder.available():
+            return scored
+        q_vec = embed_query(question)
+        if not q_vec:
+            return scored
+        texts = [str(text_at(item) or "") for item in scored]
+        doc_vecs = embed_segments(texts)
+        if not doc_vecs or len(doc_vecs) != len(scored):
+            return scored
+        blended: list = []
+        for item, doc_vec in zip(scored, doc_vecs, strict=False):
+            lexical = float(item[0])
+            sim = max(0.0, cosine(q_vec, doc_vec))
+            final = max(lexical, 0.5 * lexical + 0.5 * sim)
+            blended.append((final, *item[1:]))
+        return blended
+    except Exception:
+        return scored
+
+
 async def _video_chapters_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
     attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
     if attachment is None:
@@ -571,6 +609,14 @@ async def _video_segment_search_impl(session: AsyncSession, *, org_id: int, atta
                 "ocr_text": text,
                 "score": round(score, 4),
             }))
+    # Dense re-rank over the lexically-matched chapters/keyframes (never-worse: lexical stays the floor,
+    # the hit set is unchanged). The blended score is written back into each match dict so the surfaced
+    # "score" reflects the final ranking.
+    haystack = _blend_dense_rerank(
+        question, haystack, text_at=lambda item: f"{item[1].get('title', '')} {item[1].get('ocr_text', '')}".strip()
+    )
+    for blended_score, match in haystack:
+        match["score"] = round(float(blended_score), 4)
     haystack.sort(key=lambda item: -item[0])
     return {"attachment_id": attachment_id, "matches": [match for _score, match in haystack[:k]]}
 

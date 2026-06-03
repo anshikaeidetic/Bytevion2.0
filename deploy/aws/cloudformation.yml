@@ -608,6 +608,94 @@ Resources:
                 - !Ref ServiceSecurityGroup
               Subnets: !Ref SubnetIds
 
+  # --- Scheduled cache warmer (EventBridge Scheduler -> ECS RunTask) -------------------
+  # An hourly, auth-free batch job that pre-warms each opted-in org's top-N stable prefixes so the first
+  # real request of the day hits a warm provider cache. Reuses the API image + DB secrets in a single-
+  # container task that exits when done. Writes-only, amortization/frequency gated, byte_compatible /
+  # byte_reasoning profiles only, env kill-switch + per-org opt-out; see byte_api/warmup_job.py.
+  WarmupTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-warmup
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: warmup
+          Image: !Ref ApiImageUri
+          Essential: true
+          Command:
+            - python
+            - /app/apps/api/byte_api/warmup_job.py
+          Environment:
+            - Name: BYTE_ENV
+              Value: production
+          Secrets:
+            - Name: BYTE_SECRET
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_SECRET::"
+            - Name: BYTE_DATABASE_URL
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_DATABASE_URL::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: warmup
+
+  WarmupSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-warmup-scheduler
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub ${ProjectName}-warmup-runtask
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref WarmupTaskDefinition
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt TaskExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+
+  WarmupSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub ${ProjectName}-cache-warmup
+      Description: Hourly pre-warm of each org's top-N stable prefixes (writes-only, amortization-gated).
+      ScheduleExpression: rate(1 hour)
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt WarmupSchedulerRole.Arn
+        EcsParameters:
+          TaskDefinitionArn: !Ref WarmupTaskDefinition
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: ENABLED
+              SecurityGroups:
+                - !Ref ServiceSecurityGroup
+              Subnets: !Ref SubnetIds
+
 Outputs:
   ServiceUrl:
     Value: !If

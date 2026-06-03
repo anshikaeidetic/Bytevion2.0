@@ -168,6 +168,11 @@ async def lifespan(app: FastAPI):
 
     from .services import autotrain_global_optimizers_if_enabled
     app.state.autotrain_task = _asyncio.create_task(autotrain_global_optimizers_if_enabled())
+    # Bind the persistent embedding L2 and warm-start the in-process L1 from the hottest rows. Env-gated
+    # (BYTE_EMBED_CACHE_PERSIST) and backgrounded so it never delays readiness; with persist off it is a
+    # clean no-op and the embedding cache stays the pure in-process LRU.
+    from byte_embedding_cache.store import install_store_and_warm
+    app.state.embed_l2_task = _asyncio.create_task(install_store_and_warm())
     yield
     await stop_sidecar()
     async with SessionLocal() as session:

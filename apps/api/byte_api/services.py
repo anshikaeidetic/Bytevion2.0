@@ -33,6 +33,10 @@ from byte_kv_cache import (
     plan_provider_cache,
     update_ledger_snapshot,
 )
+from byte_multimodal_coalesce import (
+    coalesce_media,
+    should_coalesce_media,
+)
 from byte_output_compiler.engine import (
     compile_output_contract,
     compile_output_grammar,
@@ -80,8 +84,11 @@ from byte_stream_interceptor.engine import (
     InterceptorState,
     create_interceptor,
     feed_token,
+    flush_pending,
     interceptor_metrics,
     interceptor_result,
+    interceptor_stop_sequences,
+    shape_pending,
 )
 from byte_token_economics.engine import (
     inject_prediction,
@@ -6590,6 +6597,48 @@ def _apply_output_stop_sequences(payload: dict[str, Any], optimizations: dict[st
     optimizations["output_stop_metrics"] = {"status": "applied", "applied": additions}
 
 
+def _apply_interceptor_stop_sequences(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    """Merge the stream interceptor's structural terminators into ``payload['stop']`` so the provider
+    halts a finished structured value server-side instead of streaming tokens the interceptor would cut.
+
+    The interceptor state does not exist yet at payload-prep time, so we derive a transient state from the
+    contract/intent the same way :func:`_create_stream_interceptor` seeds the live one (JSON format ->
+    ``json_detected``). ``interceptor_stop_sequences`` only emits a terminator once a format is actually in
+    flight, so a plain-prose request yields ``[]`` and this is a strict no-op. Honors any caller ``stop[]``
+    (merge, never override) and respects the provider cap, reusing the ``_apply_output_stop_sequences``
+    merge pattern. Never-worse: gated on ``stream_interceptor_stop_inject`` and skipped when empty."""
+    if not get_settings().stream_interceptor_stop_inject:
+        return
+    transient = _create_stream_interceptor(optimizations)
+    derived = interceptor_stop_sequences(transient)
+    if not derived:
+        return
+    existing = payload.get("stop")
+    if isinstance(existing, str):
+        current = [existing]
+    elif isinstance(existing, list):
+        current = [str(item) for item in existing if isinstance(item, str | int | float)]
+    else:
+        current = []
+    seen = set(current)
+    additions: list[str] = []
+    for candidate in derived:
+        if candidate in seen:
+            continue
+        if len(current) + len(additions) >= _MAX_STOP_SEQUENCES:
+            break
+        seen.add(candidate)
+        additions.append(candidate)
+    if not additions:
+        return
+    payload["stop"] = current + additions
+    prior = optimizations.get("output_stop_metrics")
+    optimizations["interceptor_stop_metrics"] = {"status": "applied", "applied": additions}
+    if isinstance(prior, dict):
+        merged_applied = list(prior.get("applied") or []) + additions
+        optimizations["output_stop_metrics"] = {**prior, "applied": merged_applied}
+
+
 def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> None:
     fields = {
         "temperature": request.temperature,
@@ -9344,6 +9393,33 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
     optimizations["byte_vision_images"] = list((request.metadata or {}).get("byte_vision_images") or [])
+    # Within-request media dedup: a single multimodal turn often carries the SAME tile twice (a pasted
+    # screenshot, a static-shot keyframe). Drop the provably-redundant tiles BEFORE the turn is built so
+    # the provider re-prefills fewer tiles for an identical answer. Shadow (default OFF) measures only;
+    # active reassigns the two staged lists the provider later reads. Never-worse: skipped intents and
+    # cold turns (<2 tiles) are no-ops, undecodable tiles pass through, each modality keeps >=1 tile.
+    if get_settings().multimodal_coalesce_enabled:
+        _mc_images = optimizations["byte_vision_images"]
+        _mc_frames = list((request.metadata or {}).get("byte_video_frames") or [])
+        _mc_intent = _intent_class(request)
+        if should_coalesce_media(intent_class=_mc_intent, images=_mc_images, video_frames=_mc_frames):
+            _mc_result = coalesce_media(
+                _mc_images,
+                _mc_frames,
+                intent_class=_mc_intent,
+                phash_k=get_settings().multimodal_coalesce_phash_k,
+                dhash_k=get_settings().multimodal_coalesce_dhash_k,
+            )
+            _mc_shadow = get_settings().multimodal_coalesce_shadow
+            if not _mc_shadow:
+                optimizations["byte_vision_images"] = _mc_result.images
+                request = request.model_copy(
+                    update={"metadata": {**(request.metadata or {}), "byte_video_frames": _mc_result.video_frames}}
+                )
+            optimizations["media_coalesce_metrics"] = {
+                **_mc_result.metrics,
+                "status": "shadow" if _mc_shadow else "active",
+            }
     _av_meta = dict((request.metadata or {}).get("av_request_metrics") or {})
     if _av_meta:
         optimizations["av_request_metrics"] = _av_meta
@@ -9921,6 +9997,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         _apply_provider_cache_plan_hints(payload, kv_cache, capability_profile, optimizations)
     compressed_messages = await _apply_token_economics(session, selected_org_id, alias, payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     _apply_output_stop_sequences(payload, optimizations)
+    _apply_interceptor_stop_sequences(payload, optimizations)
     _apply_structured_decoding(payload, capability_profile, optimizations, intent_class)
     # Learned output-compiler decision (after structured decoding has finalized the contract's schema /
     # enforcement). Sets optimizations["output_compiler_allow_compaction"] read by both post-gen
@@ -12292,6 +12369,11 @@ async def _record_chat_metrics(
         video_multi_model_dominance_status=str(av_request_metrics.get("video_multi_model_dominance_status") or "neutral"),
         frames_uploaded=int(av_request_metrics.get("frames_uploaded") or 0),
         tokens_avoided=int(av_request_metrics.get("tokens_avoided") or 0),
+        # Cross-request cache-warmer signals: the stable-prefix content hash, the routed adapter family,
+        # and the message count. The off-peak warmer reads these to pick an org's top-N stable prefixes.
+        prefix_hash=str((optimizations.get("prefix_immutability_metrics") or {}).get("prefix_hash") or ""),
+        adapter_profile=str((optimizations.get("model_capability_profile") or {}).get("adapter_profile") or ""),
+        message_count=len(request.messages),
     )
     session.add(record)
     await session.flush()
@@ -13581,25 +13663,52 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             fallback["alias"] = current_fallback_alias
                         try:
                             _si_state = _create_stream_interceptor(optimizations)
-                            async for event in native_stream(current_payload, get_settings().request_timeout_seconds):
-                                if event.usage:
-                                    telemetry.update(event.usage)
-                                if event.finish_reason:
-                                    telemetry["finish_reason"] = event.finish_reason
-                                if getattr(event, "tool_calls", None):
-                                    emitted = True
-                                    tool_call_seen = True
-                                    first_delta_at = first_delta_at or time.perf_counter()
-                                    await _stream_coalescing_publish(stream_key, {"type": "tool_calls", "tool_calls": event.tool_calls}, committed=True)
-                                    yield {"done": False, "tool_calls": event.tool_calls}
-                                if event.delta:
-                                    emitted = True
-                                    first_delta_at = first_delta_at or time.perf_counter()
-                                    content_parts.append(event.delta)
-                                    await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": event.delta}, committed=True)
-                                    yield {"done": False, "delta": event.delta}
-                                    if feed_token(_si_state, event.delta).should_terminate:
-                                        break
+                            _si_state.max_lookahead = get_settings().stream_interceptor_lookahead_k
+                            _si_redact = get_settings().stream_interceptor_redact == "active"
+                            # Wrap the provider generator so closing it (early-stop cancel) cleanly tears
+                            # down the underlying httpx stream via native_adapters.stream's `async with`.
+                            async with contextlib.aclosing(native_stream(current_payload, get_settings().request_timeout_seconds)) as upstream:
+                                async for event in upstream:
+                                    if event.usage:
+                                        telemetry.update(event.usage)
+                                    if event.finish_reason:
+                                        telemetry["finish_reason"] = event.finish_reason
+                                    if getattr(event, "tool_calls", None):
+                                        emitted = True
+                                        tool_call_seen = True
+                                        first_delta_at = first_delta_at or time.perf_counter()
+                                        await _stream_coalescing_publish(stream_key, {"type": "tool_calls", "tool_calls": event.tool_calls}, committed=True)
+                                        yield {"done": False, "tool_calls": event.tool_calls}
+                                    if event.delta:
+                                        first_delta_at = first_delta_at or time.perf_counter()
+                                        # Inspect this token BEFORE releasing any buffered piece, then emit
+                                        # only the pieces the bounded lookahead window now confirms are safe.
+                                        # At k=0 shape_pending returns [event.delta], so this is byte-identical.
+                                        sig = feed_token(_si_state, event.delta)
+                                        for piece in shape_pending(_si_state, event.delta, sig, redact=_si_redact):
+                                            emitted = True
+                                            content_parts.append(piece)
+                                            await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": piece}, committed=True)
+                                            yield {"done": False, "delta": piece}
+                                        if sig.should_terminate:
+                                            for piece in flush_pending(_si_state, redact=_si_redact):
+                                                emitted = True
+                                                content_parts.append(piece)
+                                                await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": piece}, committed=True)
+                                                yield {"done": False, "delta": piece}
+                                            # Break out: the enclosing contextlib.aclosing() then calls
+                                            # aclose() on the provider generator, which deterministically
+                                            # tears down the underlying httpx stream (so the cut tokens are
+                                            # never generated or billed). Calling aclose() here -- while we
+                                            # are still suspended inside `async for upstream` -- would raise
+                                            # "generator already running", so we let the context manager do
+                                            # it on exit. When cancel is enabled we mark the close as
+                                            # confirmed so confirmed_tokens_saved is credited; with cancel
+                                            # off the stream still closes on break (today's behavior) but we
+                                            # do not claim the savings.
+                                            if get_settings().stream_interceptor_cancel:
+                                                _si_state.provider_stream_closed = True
+                                            break
                             if not emitted:
                                 repaired = await native_complete({**current_payload, "stream": False, "byte_gateway_url": ""}, get_settings().request_timeout_seconds)
                                 if repaired.usage:
