@@ -592,7 +592,11 @@ def test_apply_code_delta_branches() -> None:
     req = _request("edit code", metadata={"active_content": big})
     svc._apply_code_delta(payload2, req, optimizations2, "code")
     assert optimizations2["code_delta_metrics"]["status"] == "prepared"
-    assert payload2["prediction"]["type"] == "content"
+    # Reconciled to the single prediction-writer: _apply_code_delta no longer writes payload["prediction"]
+    # itself; it STAGES the active_content for _apply_token_economics (the one writer). This kills the
+    # prior double-write of the prediction field.
+    assert "prediction" not in payload2
+    assert optimizations2["_code_delta_active_content"].startswith("def f():")
 
 
 def test_apply_prefix_cache_hints() -> None:
@@ -638,24 +642,60 @@ def test_apply_adaptive_temperature() -> None:
     assert payload2["temperature"] == "bad"
 
 
-def test_apply_constrained_decoding_branches() -> None:
+def test_apply_structured_decoding_branches() -> None:
+    import os
+
+    from byte_api.config import get_settings
+
+    # A non-structured intent with no caller response_format is never enforced.
     optimizations: dict[str, Any] = {}
-    svc._apply_constrained_decoding({}, {}, optimizations, "explanation")
+    svc._apply_structured_decoding({}, {}, optimizations, "explanation")
     assert optimizations["constrained_decoding_metrics"]["reason"] == "intent_not_structured"
 
+    # A caller-pinned response_format is always honoured (passthrough), in any mode.
     optimizations2: dict[str, Any] = {}
     payload2: dict[str, Any] = {"response_format": {"type": "json_object"}}
-    svc._apply_constrained_decoding(payload2, {}, optimizations2, "structured_output")
+    svc._apply_structured_decoding(payload2, {}, optimizations2, "structured_output")
     assert optimizations2["constrained_decoding_metrics"]["status"] == "passthrough_caller"
 
+    # SHADOW (default): the would-be enforcement is logged but the payload is NOT mutated (never-worse).
     optimizations3: dict[str, Any] = {}
     payload3: dict[str, Any] = {}
-    svc._apply_constrained_decoding(payload3, {"supports_json_object": True}, optimizations3, "structured_output")
-    assert payload3.get("response_format", {}).get("type") == "json_object"
+    svc._apply_structured_decoding(payload3, {"family": "compatible", "supports_json_object": True}, optimizations3, "structured_output")
+    assert optimizations3["constrained_decoding_metrics"]["status"] == "shadow"
+    assert "response_format" not in payload3  # shadow does not emit
+    assert optimizations3["constrained_decoding_metrics"]["enforcement"] == "json_object"
 
-    optimizations4: dict[str, Any] = {}
-    svc._apply_constrained_decoding({}, {"supports_json_object": False}, optimizations4, "json_object")
-    assert optimizations4["constrained_decoding_metrics"]["reason"] == "model_unsupported"
+    # ACTIVE: the json_object enforcement is emitted onto the payload.
+    os.environ["BYTE_OUTPUT_STRUCTURED_DECODING_MODE"] = "active"
+    get_settings.cache_clear()
+    try:
+        optimizations4: dict[str, Any] = {}
+        payload4: dict[str, Any] = {}
+        svc._apply_structured_decoding(payload4, {"family": "compatible", "supports_json_object": True}, optimizations4, "structured_output")
+        assert payload4.get("response_format", {}).get("type") == "json_object"
+        assert optimizations4["constrained_decoding_metrics"]["status"] == "applied"
+        # openai_strict family emits a json_schema strict response_format.
+        optimizations5: dict[str, Any] = {}
+        payload5: dict[str, Any] = {}
+        svc._apply_structured_decoding(payload5, {"family": "compatible", "supports_json_schema_strict": True}, optimizations5, "structured_output")
+        assert payload5["response_format"]["type"] == "json_schema"
+        assert payload5["response_format"]["json_schema"]["strict"] is True
+        # anthropic_tool family injects a forced byte_emit tool + tool_choice.
+        optimizations6: dict[str, Any] = {}
+        payload6: dict[str, Any] = {}
+        svc._apply_structured_decoding(payload6, {"family": "messages"}, optimizations6, "structured_output")
+        assert any(t.get("function", {}).get("name") == "byte_emit" for t in payload6.get("tools", []))
+        assert payload6["tool_choice"]["function"]["name"] == "byte_emit"
+        # gemini_schema family stages response_schema / response_mime_type.
+        optimizations7: dict[str, Any] = {}
+        payload7: dict[str, Any] = {}
+        svc._apply_structured_decoding(payload7, {"family": "generative", "supports_structured_output": True}, optimizations7, "structured_output")
+        assert isinstance(payload7.get("response_schema"), dict)
+        assert payload7.get("response_mime_type") == "application/json"
+    finally:
+        os.environ["BYTE_OUTPUT_STRUCTURED_DECODING_MODE"] = "shadow"
+        get_settings.cache_clear()
 
 
 def test_apply_output_stop_sequences() -> None:
@@ -1020,7 +1060,21 @@ def test_apply_prefix_immutability_and_token_economics() -> None:
     messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
     out = svc._apply_prefix_immutability({"adapter_profile": "byte_compatible"}, messages, {}, optimizations)
     assert isinstance(out, list)
-    out2 = svc._apply_token_economics({"adapter_profile": "byte_compatible"}, messages, {}, {"preset": "balanced"}, "short_answer", _request())
+
+    async def _run() -> list[dict[str, Any]]:
+        async with SessionLocal() as session:
+            org = await svc.ensure_org(session)
+            # _apply_token_economics is now the single prediction-writer (async, threads session/org/
+            # alias for the alias prices + the shadow learned acceptance). A priceless alias keeps the
+            # planner on the legacy priority order, so the return stays byte-identical to before.
+            alias = _alias("te-alias")
+            return await svc._apply_token_economics(
+                session, org.id, alias,
+                {"adapter_profile": "byte_compatible", "model_ref": "gpt-4o"},
+                messages, {"family": "compatible"}, {"preset": "balanced"}, "short_answer", _request(),
+            )
+
+    out2 = asyncio.run(_run())
     assert isinstance(out2, list)
 
 

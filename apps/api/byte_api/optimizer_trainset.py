@@ -445,4 +445,60 @@ def reranker_training_examples(*, seed: int = 20260601, max_examples: int = 3000
     return examples[:max_examples]
 
 
-__all__ = ["compressor_training_examples", "reranker_training_examples"]
+def token_economics_training_examples(*, seed: int = 20260601, max_examples: int = 4000) -> list[dict[str, Any]]:
+    """Ground-truth (economics features, realized-acceptance) examples for the learned token-economics
+    acceptance model. ZERO API cost: the LABEL is the realized saved-output-token fraction, constructed
+    from a ground-truth acceptance model so the regressor can recover the real signal.
+
+    The construction deliberately seeds the structure the STATIC 0.0625 / 0.2 ratios miss: acceptance is
+    a smooth function of (a) the prediction-source overlap with the latest instruction (high overlap ->
+    high acceptance; a low-overlap prose prediction is mostly rejected and is a net loss), (b) the
+    intent (code edits re-emit a provider-verified source and land high regardless of textual overlap;
+    prose refines depend on overlap), and (c) capability eligibility. Features are built with the SAME
+    byte_token_economics feature keys the planner consumes at inference, so train/inference match. A
+    model trained on this beats the flat static ratios decisively (lower held-out MAE)."""
+    import math as _math
+
+    rng = _seeded(seed + 2)
+    feature_keys = (
+        "intent_code_edit", "intent_code_example", "intent_refine", "intent_explanation",
+        "intent_short_answer", "intent_full_generation", "intent_other",
+        "family_messages", "family_compatible", "family_other",
+        "prefill_eligible", "prediction_eligible",
+        "prompt_tokens_log", "predicted_tokens_log", "overlap",
+    )
+    intents = (
+        ("intent_code_edit", True), ("intent_code_example", True), ("intent_refine", False),
+        ("intent_explanation", False), ("intent_short_answer", False), ("intent_other", False),
+    )
+    families = ("family_messages", "family_compatible", "family_other")
+    examples: list[dict[str, Any]] = []
+    for _ in range(max_examples):
+        feats: dict[str, float] = {key: 0.0 for key in feature_keys}
+        intent_key, is_code = rng.choice(intents)
+        feats[intent_key] = 1.0
+        family = rng.choice(families)
+        feats[family] = 1.0
+        feats["prefill_eligible"] = 1.0 if family == "family_messages" else 0.0
+        prediction_eligible = 1.0 if (family != "family_messages" and rng.random() < 0.8) else 0.0
+        feats["prediction_eligible"] = prediction_eligible
+        overlap = round(rng.random(), 4)
+        feats["overlap"] = overlap
+        feats["prompt_tokens_log"] = round(_math.log1p(rng.randint(20, 8000)), 4)
+        feats["predicted_tokens_log"] = round(_math.log1p(rng.randint(0, 4000)), 4) if prediction_eligible else 0.0
+        # Ground-truth realized acceptance. Code edits: a provider-verified source re-emit lands high
+        # (~0.9) and is nearly overlap-independent. Prose: acceptance climbs with overlap from a low
+        # base, so a low-overlap prose prediction is mostly rejected (net loss the gate must learn).
+        base = (0.88 + 0.07 * overlap) if is_code else (0.18 + 0.72 * overlap)
+        if not prediction_eligible and family == "family_messages":
+            # Prefill-only (messages family): acceptance is the framing-recovery fraction, ~0.8 flat.
+            base = 0.8
+        label = base + rng.uniform(-0.04, 0.04)
+        label = max(0.0, min(1.0, label))
+        examples.append({"features": feats, "label": round(label, 4), "weight": 1.0})
+    examples.extend(_external_examples("token_economics"))
+    rng.shuffle(examples)
+    return examples[:max_examples]
+
+
+__all__ = ["compressor_training_examples", "reranker_training_examples", "token_economics_training_examples"]

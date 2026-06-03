@@ -35,10 +35,16 @@ from byte_kv_cache import (
 )
 from byte_output_compiler.engine import (
     compile_output_contract,
+    compile_output_grammar,
     derive_stop_sequences,
     expand_compiled_output,
     inject_output_contract,
     output_compiler_metrics,
+    select_enforcement,
+    verify_contract_compliance,
+)
+from byte_output_compiler.engine import (
+    repair as repair_output_contract,
 )
 from byte_prefix_engine.engine import (
     apply_prefix_to_payload,
@@ -50,8 +56,10 @@ from byte_prefix_engine.engine import (
 from byte_provider_arbitrage.engine import (
     arbitrage_metrics,
     build_arbitrage_registry,
+    canonical_model_name,
     find_cheapest_channel,
 )
+from byte_provider_arbitrage.viability import ChannelHealth
 from byte_reasoning.engine import compute_reasoning_budget
 from byte_router import (
     ROUTER_KIND_LABELS,
@@ -76,7 +84,6 @@ from byte_stream_interceptor.engine import (
     interceptor_result,
 )
 from byte_token_economics.engine import (
-    compute_token_economics,
     inject_prediction,
     inject_prefill,
     token_economics_metrics,
@@ -174,6 +181,7 @@ from .models import (
     ByteAdaptiveTempModel,
     ByteAlias,
     ByteAnswerMacro,
+    ByteArbitrageLedger,
     ByteAttachmentBudget,
     ByteAuditEvent,
     ByteCacheEntry,
@@ -193,8 +201,10 @@ from .models import (
     ByteMetricSnapshot,
     ByteModelCapabilityObservation,
     ByteModelConnection,
+    ByteModelEquivalence,
     ByteOptimizationPolicy,
     ByteOptimizationSettings,
+    ByteOutputCompilerModel,
     BytePricingSnapshot,
     ByteProviderModel,
     ByteReasoningModel,
@@ -210,6 +220,8 @@ from .models import (
     ByteSandboxRun,
     ByteSelfConsistencyModel,
     ByteSessionMemory,
+    ByteTokenEconomicsModel,
+    ByteToolPolicy,
     ByteToolResultCache,
     ByteTriadLedger,
     ByteTriadValueModel,
@@ -1937,10 +1949,13 @@ async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | Non
     if not profile.enabled:
         raise ValueError("BYTE_SANDBOX_PROFILE_DISABLED")
     request_payload = _sandbox_payload(payload, profile)
-    # Deterministic sandbox runs (same code + stdin + args) replay from cache.
+    # Deterministic sandbox runs (same code + stdin + args) replay from cache. P0 tenant isolation:
+    # the cache is org-scoped, so one org can never replay another org's sandbox output. A missing
+    # org_id folds onto org 0 (byte-identical to the pre-org-scope behaviour for single-tenant callers).
     from byte_tool_cache import lookup_tool_result, record_tool_result
+    cache_org_id = int(org_id) if org_id is not None else 0
     tool_cache_key = {"profile": profile.slug, **{k: request_payload.get(k) for k in ("language", "version", "files", "stdin", "args")}}
-    cached_hit = lookup_tool_result("sandbox.run", tool_cache_key)
+    cached_hit = lookup_tool_result("sandbox.run", tool_cache_key, org_id=cache_org_id)
     if cached_hit is not None and isinstance(cached_hit.result, dict):
         cached_result = dict(cached_hit.result)
         cached_byte = dict(cached_result.get("byte") or {})
@@ -1976,7 +1991,7 @@ async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | Non
             },
         }
         if not item.error_code:
-            record_tool_result("sandbox.run", tool_cache_key, response)
+            record_tool_result("sandbox.run", tool_cache_key, response, org_id=cache_org_id)
         return response
     try:
         result = await client.execute(request_payload)
@@ -3208,11 +3223,32 @@ async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> lis
         .where(ByteAlias.org_id == org_id)
         .where(ByteAlias.enabled.is_(True))
     )
+    aliases = list(result.scalars().all())
+    alias_names = [a.alias for a in aliases]
+    # Bulk-join the per-alias MEASURED health (verifier pass-rate / error-rate / request-count /
+    # avg-latency) from ByteModelCapabilityObservation and the model's context_window from
+    # ByteProviderModel, so the best-execution viability build does not issue an N+1 of per-alias
+    # selects on the hot path. Both maps are empty for a brand-new org (no observations / no provider
+    # rows), which collapses viability to the cold-start parity prior -- byte-identical to today.
+    obs_by_alias: dict[str, ByteModelCapabilityObservation] = {}
+    ctx_by_alias: dict[str, int] = {}
+    if alias_names:
+        obs_rows = (await session.execute(
+            select(ByteModelCapabilityObservation)
+            .where(ByteModelCapabilityObservation.org_id == org_id, ByteModelCapabilityObservation.alias.in_(alias_names))
+        )).scalars().all()
+        obs_by_alias = {str(o.alias): o for o in obs_rows}
+        prov_rows = (await session.execute(
+            select(ByteProviderModel.byte_alias, ByteProviderModel.context_window)
+            .where(ByteProviderModel.org_id == org_id, ByteProviderModel.byte_alias.in_(alias_names))
+        )).all()
+        ctx_by_alias = {str(name): int(cw or 0) for name, cw in prov_rows if name}
     candidates: list[dict[str, Any]] = []
-    for alias in result.scalars().all():
+    for alias in aliases:
         endpoint = alias.endpoint
         if endpoint is None:
             continue
+        obs = obs_by_alias.get(alias.alias)
         candidates.append({
             "alias": alias.alias,
             "model_ref": decrypt_text(alias.model_cipher),
@@ -3221,8 +3257,123 @@ async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> lis
             "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
             "adapter_profile": endpoint.adapter_profile or "",
             "enabled": True,
+            # Measured-health + capacity fields the viability build consumes (absent == cold start).
+            "verifier_pass_rate": float(getattr(obs, "verifier_pass_rate", 0.0) or 0.0) if obs is not None else None,
+            "error_rate": float(getattr(obs, "error_rate", 0.0) or 0.0) if obs is not None else None,
+            "request_count": int(getattr(obs, "request_count", 0) or 0) if obs is not None else 0,
+            "avg_latency_ms": float(getattr(obs, "avg_latency_ms", 0.0) or 0.0) if obs is not None else 0.0,
+            "context_window": int(ctx_by_alias.get(alias.alias, 0) or 0),
         })
     return candidates
+
+
+def _candidate_channel_health(candidate: dict[str, Any], canonical: str) -> ChannelHealth:
+    """Merge a candidate's three health sources into one ChannelHealth: the in-process per-channel
+    latency/error EWMA (arbitrage_health), the persisted ByteModelCapabilityObservation (verifier
+    pass-rate / error-rate / request-count / avg-latency), and the live concurrency headroom
+    (native_adapters.headroom_for_host). The persisted observation is authoritative for request_count
+    and quality (the in-process store is latency-only and resets on restart); the EWMA contributes the
+    reactive latency signal. A candidate with no observation has request_count 0, which keeps it at the
+    cold-start parity prior so the never-worse gate will not admit it on price alone."""
+    from byte_provider_arbitrage.engine import detect_provider_channel
+
+    from byte_api.arbitrage_health import channel_health_snapshot
+    from byte_api.native_adapters import headroom_for_host
+
+    channel = detect_provider_channel(str(candidate.get("endpoint_url") or ""), str(candidate.get("adapter_profile") or ""))
+    snap = channel_health_snapshot(canonical, channel)
+    obs_count = int(candidate.get("request_count") or 0)
+    snap_count = int(snap.get("request_count") or 0)
+    # ewma latency from the in-process store, falling back to the persisted mean when the store is cold.
+    ewma_latency = float(snap.get("ewma_latency_ms") or 0.0) or float(candidate.get("avg_latency_ms") or 0.0)
+    return ChannelHealth(
+        avg_latency_ms=float(candidate.get("avg_latency_ms") or snap.get("avg_latency_ms") or 0.0),
+        ewma_latency_ms=ewma_latency,
+        error_rate=float(candidate.get("error_rate")) if candidate.get("error_rate") is not None else float(snap.get("error_rate") or 0.0),
+        verifier_pass_rate=float(candidate.get("verifier_pass_rate")) if candidate.get("verifier_pass_rate") is not None else 1.0,
+        request_count=max(obs_count, snap_count),
+        headroom=headroom_for_host(str(candidate.get("endpoint_url") or "")),
+        consecutive_failures=int(snap.get("consecutive_failures") or 0),
+        quality_drift=float(candidate.get("quality_drift") or 0.0),
+    )
+
+
+def _build_arbitrage_health(
+    candidates: list[dict[str, Any]],
+    canonical: str,
+    *,
+    current_alias: str,
+    current_endpoint_url: str,
+    current_adapter_profile: str,
+) -> tuple[dict[str, ChannelHealth], ChannelHealth | None]:
+    """Build the per-alias ChannelHealth map + the incumbent's health for find_cheapest_channel. Only
+    candidates on the SAME canonical model are scored (a cross-model alias is never an arbitrage twin).
+    The incumbent's health is keyed by current_alias; when the incumbent is not among the same-canonical
+    candidates we synthesise it from its own channel snapshot so the never-worse gate still has a real
+    incumbent to compare against."""
+    health_by_alias: dict[str, ChannelHealth] = {}
+    incumbent_health: ChannelHealth | None = None
+    for candidate in candidates:
+        if canonical_model_name(str(candidate.get("model_ref") or "")) != canonical:
+            continue
+        health = _candidate_channel_health(candidate, canonical)
+        health_by_alias[str(candidate.get("alias") or "")] = health
+        if str(candidate.get("alias") or "") == current_alias:
+            incumbent_health = health
+    if incumbent_health is None:
+        incumbent_health = _candidate_channel_health(
+            {"endpoint_url": current_endpoint_url, "adapter_profile": current_adapter_profile, "verifier_pass_rate": None, "error_rate": None},
+            canonical,
+        )
+        health_by_alias.setdefault(current_alias, incumbent_health)
+    return health_by_alias, incumbent_health
+
+
+async def _arbitrage_equivalence_overrides(session: AsyncSession, org_id: int, canonical: str) -> dict[str, str] | None:
+    """Load the curated ByteModelEquivalence rows for this org (its own rows + the global org-NULL
+    defaults) into the {detected_canonical -> group_key} override table find_cheapest_channel /
+    canonical_model_name consume. None/empty (the default) leaves canonicalisation pattern-only --
+    byte-identical to today. A per-org row overrides a global one for the same canonical."""
+    rows = (await session.execute(
+        select(ByteModelEquivalence).where(
+            (ByteModelEquivalence.org_id == org_id) | (ByteModelEquivalence.org_id.is_(None))
+        )
+    )).scalars().all()
+    if not rows:
+        return None
+    overrides: dict[str, str] = {}
+    # Apply global (org_id NULL) first, then per-org on top so a customer override wins.
+    for row in sorted(rows, key=lambda r: (r.org_id is not None)):
+        canon = str(row.canonical_model or "").strip().lower()
+        group = str(row.group_key or "").strip()
+        if canon and group:
+            overrides[canon] = group
+    return overrides or None
+
+
+async def _write_arbitrage_ledger(session: AsyncSession, org_id: int, arb_result: Any, *, slo_class: str = "") -> None:
+    """Persist one ByteArbitrageLedger row for an arbitrage decision (additive telemetry). Realized
+    savings are unknown at decision time (filled by post-completion accounting elsewhere), so the row
+    records the EXPECTED economics + the decision status. Best-effort: never raises; commits the row."""
+    session.add(ByteArbitrageLedger(
+        org_id=int(org_id),
+        canonical_model=str(getattr(arb_result, "canonical_model", "") or ""),
+        original_alias=str(getattr(arb_result, "original_alias", "") or ""),
+        selected_alias=str(getattr(arb_result, "selected_alias", "") or ""),
+        status=str(getattr(arb_result, "status", "") or ""),
+        savings_pct=float(getattr(arb_result, "savings_pct", 0.0) or 0.0),
+        realized_savings_usd=0.0,
+        viability_score=float(getattr(arb_result, "viability_score", 1.0) or 1.0),
+        effective_price=float(getattr(arb_result, "effective_price", 0.0) or 0.0),
+        original_effective_price=float(getattr(arb_result, "original_effective_price", 0.0) or 0.0),
+        quality_drift=float(getattr(arb_result, "quality_drift", 0.0) or 0.0),
+        provider_channel=str(getattr(arb_result, "provider_channel", "") or ""),
+        served_latency_ms=0.0,
+        slo_class=str(slo_class or ""),
+    ))
+    with contextlib.suppress(Exception):
+        await session.commit()
+
 
 async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
     if decision is not None and getattr(decision, "profile_slug", "") == AUTO_ROUTER_PROFILE:
@@ -4451,6 +4602,11 @@ _TRIAD_VALUE_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _ADAPTIVE_TEMP_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _SELF_CONSISTENCY_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _REUSE_CALIBRATOR_CACHE: dict[tuple[int, str, str], tuple[float, str]] = {}
+# Four-component innovation learned-model caches (token-economics acceptance + output-compiler
+# savings). Same short-TTL per-(org,kind) contract; the consumers default SHADOW so the load stays
+# off the hot path. Cleared by train_global_models like _COMPRESSOR_MODEL_CACHE.
+_TOKEN_ECONOMICS_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
+_OUTPUT_COMPILER_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _LEARNED_AUX_TTL = 60.0
 
 # The dedicated org that holds the GLOBAL DEFAULT learned models. The realistic benchmark runs under
@@ -4974,6 +5130,85 @@ async def _persist_reuse_calibrator(session: AsyncSession, org_id: int, intent_c
     _REUSE_CALIBRATOR_CACHE.pop((int(org_id), intent, risk), None)
 
 
+async def _load_tool_reuse_calibrator(session: AsyncSession, org_id: int, tool_name: str, risk_state: str = "eligible") -> Any:
+    """A thin clone of _load_reuse_calibrator scoped to one tool: it REUSES ByteReuseCalibratorState
+    with the intent slot set to ``f"tool:{tool_name}"`` (no new calibrator table). Absent/garbage ->
+    cold_start_calibrator(0.88), so a tool the cache has never reused stays exactly at today's
+    incumbent boundary (never worse). The per-tool intent_class isolates a flaky tool's boundary from
+    a reliable one. Used to gate whether a cached tool result is fresh enough to bind."""
+    intent = f"tool:{str(tool_name or 'unknown').strip().lower()}"
+    return await _load_reuse_calibrator(session, org_id, intent, risk_state)
+
+
+async def _load_token_economics_model(session: AsyncSession, org_id: int, kind: str = "byte_token_economics") -> str:
+    """Serialized learned token-economics acceptance model JSON for (org, kind), or '' to keep the
+    static 0.0625 / 0.2 ratios. active: the promoted model (cold-start if none yet, whose
+    expected_acceptance reproduces the static ratios exactly so a new org is never worse); shadow: the
+    latest model for logging; '' if none. Mirrors _load_compressor_model."""
+    mode = get_settings().token_economics_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _TOKEN_ECONOMICS_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "token_economics_learned_enabled", True)):
+        _TOKEN_ECONOMICS_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteTokenEconomicsModel)
+        .where(ByteTokenEconomicsModel.org_id == org_id, ByteTokenEconomicsModel.kind == kind, ByteTokenEconomicsModel.status.in_(statuses))
+        .order_by(ByteTokenEconomicsModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteTokenEconomicsModel, kind)
+        if not payload:
+            from byte_token_economics.learned import cold_start_model, serialize
+            payload = serialize(cold_start_model(org_id=int(org_id), kind=kind))
+    else:
+        payload = ""
+    _TOKEN_ECONOMICS_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
+async def _load_output_compiler_model(session: AsyncSession, org_id: int, kind: str = "byte_output_compiler") -> str:
+    """Serialized learned output-compiler savings model JSON for (org, kind), or '' to keep the static
+    contract savings band. active: the promoted model (global default then '' -> heuristic band);
+    shadow: the latest model for logging; '' if none. Mirrors _load_compressor_model. The compiler is a
+    pure module today, so the cold-start path simply returns '' (the static band) — never worse."""
+    mode = get_settings().output_compiler_learned_mode
+    if mode == "off":
+        return ""
+    key = (int(org_id), kind)
+    now = time.monotonic()
+    cached = _OUTPUT_COMPILER_MODEL_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    if not bool(getattr(await ensure_optimization_settings(session, org_id), "output_compiler_learned_enabled", True)):
+        _OUTPUT_COMPILER_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, "")
+        return ""
+    statuses = ("active",) if mode == "active" else ("active", "shadow")
+    row = (await session.execute(
+        select(ByteOutputCompilerModel)
+        .where(ByteOutputCompilerModel.org_id == org_id, ByteOutputCompilerModel.kind == kind, ByteOutputCompilerModel.status.in_(statuses))
+        .order_by(ByteOutputCompilerModel.version.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if row is not None:
+        payload = str(row.model_json or "")
+    elif mode == "active":
+        payload = await _load_global_model_json(session, ByteOutputCompilerModel, kind)
+    else:
+        payload = ""
+    _OUTPUT_COMPILER_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
+    return payload
+
+
 # Plan A semantic-reuse tuning. The lexical Jaccard is kept as a conservative PRE-FILTER even on the
 # dense rerank path: a candidate must clear this modest term-overlap floor before its cosine is trusted,
 # so a high-cosine / low-overlap polarity flip ("benefits of X" vs "risks of X") can never auto-serve on
@@ -5349,6 +5584,58 @@ async def _train_global_self_consistency(session: AsyncSession, org_id: int) -> 
     )
 
 
+async def _train_global_token_economics(session: AsyncSession, org_id: int) -> dict[str, Any]:
+    """Global-default token-economics acceptance model from the OFFLINE synthetic trainset. REGRESSION
+    on realized acceptance: train_acceptance_model holds out the last 25% for an R2 fit and falls back
+    to the cold-start (static-ratio) model on sparse/degenerate data, so a global default is never
+    worse than the static 0.0625 / 0.2 ratios. Promote to active only when the held-out R2 clears the
+    floor AND a real (trained, not cold-start) model fit. The row carries r2 (not auc); we persist it
+    directly rather than via _store_global_learned_row (which writes auc/holdout_pgr columns). Best-effort."""
+    from byte_token_economics.learned import serialize as te_serialize
+    from byte_token_economics.learned import train_acceptance_model
+
+    from byte_api.optimizer_trainset import token_economics_training_examples
+
+    examples = token_economics_training_examples()
+    if len(examples) < 20:
+        return {"status": "insufficient_data", "n": len(examples)}
+    settings = get_settings()
+    model = train_acceptance_model(
+        examples, org_id=int(org_id), kind="byte_token_economics", version=1,
+    )
+    serialized = te_serialize(model)
+    # Promote only a genuinely-trained model that cleared the held-out R2 floor + the min-train floor;
+    # a cold-start fallback stays shadow (it IS the static ratios, so promoting it changes nothing, but
+    # keeping it shadow is the honest never-worse signal).
+    promote = (
+        model.source == "trained"
+        and int(model.n_train) >= int(settings.token_economics_learned_min_train)
+        and float(model.r2) >= float(settings.token_economics_learned_min_auc)
+    )
+    last = (await session.execute(
+        select(ByteTokenEconomicsModel)
+        .where(ByteTokenEconomicsModel.org_id == org_id, ByteTokenEconomicsModel.kind == "byte_token_economics")
+        .order_by(ByteTokenEconomicsModel.version.desc()).limit(1)
+    )).scalar_one_or_none()
+    version = int(getattr(last, "version", 0) or 0) + 1
+    status = "active" if promote else "shadow"
+    if promote:
+        for prior in (await session.execute(
+            select(ByteTokenEconomicsModel).where(
+                ByteTokenEconomicsModel.org_id == org_id,
+                ByteTokenEconomicsModel.kind == "byte_token_economics",
+                ByteTokenEconomicsModel.status == "active",
+            )
+        )).scalars().all():
+            prior.status = "retired"
+    session.add(ByteTokenEconomicsModel(
+        org_id=int(org_id), kind="byte_token_economics", version=version, status=status,
+        model_json=serialized, n_train=int(model.n_train), r2=float(model.r2),
+    ))
+    await session.commit()
+    return {"status": status, "version": version, "r2": float(model.r2), "n_train": int(model.n_train), "promoted": promote, "source": model.source}
+
+
 async def train_global_models(session: AsyncSession) -> dict[str, Any]:
     """Train the GLOBAL-default compressor + reranker + the 3 learned phases (reasoning effort,
     verifier confidence, reuse validity) from OFFLINE synthetic, ground-truth-labelled datasets — no
@@ -5394,6 +5681,7 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
         ("triad", _train_global_triad),
         ("adaptive_temperature", _train_global_adaptive_temperature),
         ("self_consistency", _train_global_self_consistency),
+        ("token_economics", _train_global_token_economics),
     ):
         try:
             out[name] = await trainer(session, int(org.id))
@@ -5411,6 +5699,8 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
     _ADAPTIVE_TEMP_MODEL_CACHE.clear()
     _SELF_CONSISTENCY_MODEL_CACHE.clear()
     _REUSE_CALIBRATOR_CACHE.clear()
+    _TOKEN_ECONOMICS_MODEL_CACHE.clear()
+    _OUTPUT_COMPILER_MODEL_CACHE.clear()
     return out
 
 
@@ -5982,31 +6272,138 @@ def _enforce_window_budget(
     return trimmed
 
 
-def _apply_constrained_decoding(
+def _structured_output_answer(content: str, contract: Any, telemetry: dict[str, Any] | None, optimizations: dict[str, Any]) -> str:
+    """Post-generation structured-output finalize: (1) when enforcement was a forced tool / strict
+    schema and the provider returned the answer as a ``byte_emit`` tool-call's arguments, prefer those
+    arguments as the answer; (2) verify the content against the contract grammar; (3) when
+    non-compliant and repair is enabled, run the value-preserving deterministic repair and keep it ONLY
+    if it then parses + validates (otherwise the original is returned unchanged). Records the verdict +
+    repair telemetry. Strictly never-worse: a compliant answer is never touched, and a failed repair is
+    discarded -- the original content is always the floor."""
+    schema = getattr(contract, "schema", None)
+    enforcement = str(getattr(contract, "enforcement", "prompt") or "prompt")
+    verify_meta: dict[str, Any] = {"enforcement": enforcement}
+    # (1) Prefer the forced-tool-call arguments as the answer for the tool / strict channels.
+    if enforcement in {"anthropic_tool", "openai_strict"} and isinstance(telemetry, dict):
+        for call in (telemetry.get("tool_calls") or []):
+            fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else None
+            if fn and str(fn.get("name") or "") == "byte_emit":
+                args = fn.get("arguments")
+                if isinstance(args, str) and args.strip():
+                    content = args
+                    verify_meta["answer_from_tool_call"] = True
+                elif isinstance(args, dict):
+                    content = json.dumps(args, ensure_ascii=False)
+                    verify_meta["answer_from_tool_call"] = True
+                break
+    if not isinstance(schema, dict) or not schema:
+        return content
+    # (2) verify
+    try:
+        verdict = verify_contract_compliance(content, contract)
+    except Exception:
+        return content
+    verify_meta["valid_json"] = bool(verdict.get("valid_json"))
+    verify_meta["contract_compliant"] = bool(verdict.get("contract_compliant"))
+    # (3) repair when non-compliant + enabled (kept only when the repair becomes compliant).
+    if not verdict.get("contract_compliant") and get_settings().output_compiler_repair_enabled:
+        try:
+            repaired_text, info = repair_output_contract(content, contract)
+            verify_meta["repair_status"] = str(info.get("status") or "")
+            if info.get("repaired"):
+                content = repaired_text
+                verify_meta["repaired"] = True
+        except Exception:
+            pass
+    optimizations["output_contract_compliance"] = verify_meta
+    return content
+
+
+def _apply_structured_decoding(
     payload: dict[str, Any],
     capability: dict[str, Any],
     optimizations: dict[str, Any],
     intent_class: str,
 ) -> None:
-    """For structured intents on capable models, request server-side grammar-constrained
-    decoding via OpenAI's response_format. Pass user-supplied json_schema through as-is;
-    only auto-promote when no response_format was set by the caller."""
-    metrics: dict[str, Any] = {"status": "skipped", "reason": ""}
+    """Generalized structured-output enforcement (was _apply_constrained_decoding). For a
+    schema-constrained request, compile the ONE canonical JSON-Schema-2020-12 grammar from the
+    contract / caller response_format / a single forced tool, pick the best provider-family
+    enforcement channel, and emit it per family:
+
+      * openai_strict -> response_format json_schema (strict)
+      * json_object   -> response_format json_object (today's path)
+      * anthropic_tool-> one forced ``byte_emit`` tool whose input_schema is the grammar + tool_choice
+      * gemini_schema -> stage response_schema / response_mime_type for generationConfig
+      * prompt        -> instruction-only (today's behaviour; the safe default)
+
+    Gated on BYTE_OUTPUT_STRUCTURED_DECODING_MODE: ``shadow`` (default) LOGS the would-be enforcement
+    in metrics but does NOT mutate the payload (byte-for-byte today); ``active`` emits. A caller that
+    already set a hard response_format is always honoured as-is (passthrough). The selected enforcement
+    + schema are stored back on the contract so the post-gen verifier knows what to check."""
+    import dataclasses as _dc
+
+    metrics: dict[str, Any] = {"status": "skipped", "reason": "", "enforcement": "prompt"}
     optimizations["constrained_decoding_metrics"] = metrics
-    if intent_class not in _STRUCTURED_INTENTS:
+    mode = get_settings().output_structured_decoding_mode
+    if mode == "off":
+        metrics["reason"] = "mode_off"
+        return
+    if intent_class not in _STRUCTURED_INTENTS and not (isinstance(payload.get("response_format"), dict)):
         metrics["reason"] = "intent_not_structured"
         return
     existing = payload.get("response_format")
-    if isinstance(existing, dict) and existing.get("type") in {"json_object", "json_schema"}:
+    caller_set = isinstance(existing, dict) and existing.get("type") in {"json_object", "json_schema"}
+
+    contract = optimizations.get("output_compiler_contract")
+    # Compile the canonical grammar from the contract + the caller response_format + a single forced
+    # tool. With no contract we synthesize a minimal object contract so enforcement can still be chosen.
+    if contract is None:
+        from byte_output_compiler.engine import ByteOutputContract
+        contract = ByteOutputContract(intent_class=intent_class, contract_text="", estimated_savings_pct=0.0, status="compiled")
+    schema = compile_output_grammar(contract, caller_response_format=existing if isinstance(existing, dict) else None, tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None)
+    enforcement = select_enforcement(capability, schema)
+    metrics["enforcement"] = enforcement
+    metrics["mode"] = mode
+    # Persist enforcement + schema on the contract for the post-gen verifier (frozen dataclass -> replace).
+    with contextlib.suppress(Exception):
+        optimizations["output_compiler_contract"] = _dc.replace(contract, schema=schema, enforcement=enforcement)
+
+    if caller_set:
+        # The caller pinned a hard response_format; never override it. Record and (in active mode) still
+        # stage the gemini schema if the family needs it and the caller used json_schema.
         metrics["status"] = "passthrough_caller"
-        metrics["mode"] = str(existing.get("type"))
+        metrics["caller_mode"] = str(existing.get("type"))
+        if mode == "active" and enforcement == "gemini_schema" and isinstance(schema, dict):
+            payload["response_schema"] = schema
+            payload["response_mime_type"] = "application/json"
         return
-    if not capability.get("supports_json_object"):
-        metrics["reason"] = "model_unsupported"
+
+    if mode == "shadow":
+        # Shadow: log the would-be enforcement without mutating the payload.
+        metrics["status"] = "shadow"
         return
-    payload["response_format"] = {"type": "json_object"}
-    metrics["status"] = "applied"
-    metrics["mode"] = "json_object"
+
+    # active mode: emit per family.
+    if enforcement == "openai_strict":
+        payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "byte_output", "schema": schema, "strict": True}}
+        metrics["status"] = "applied"
+    elif enforcement == "json_object":
+        payload["response_format"] = {"type": "json_object"}
+        metrics["status"] = "applied"
+    elif enforcement == "anthropic_tool":
+        # Inject one forced tool whose input_schema is the contract grammar; force the model to call it.
+        existing_tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        forced_tool = {"type": "function", "function": {"name": "byte_emit", "description": "Emit the structured answer.", "parameters": schema}}
+        payload["tools"] = [*existing_tools, forced_tool]
+        payload["tool_choice"] = {"type": "function", "function": {"name": "byte_emit"}}
+        metrics["status"] = "applied"
+    elif enforcement == "gemini_schema":
+        payload["response_schema"] = schema
+        payload["response_mime_type"] = "application/json"
+        metrics["status"] = "applied"
+    else:
+        # prompt: instruction-only, exactly today's behaviour when the model has no hard channel.
+        metrics["status"] = "prompt_only"
     metrics["capability_supports_strict"] = bool(capability.get("supports_json_schema_strict"))
 
 
@@ -7620,6 +8017,52 @@ def _safe_tool_result(item: dict[str, Any]) -> tuple[str, dict[str, Any], str, i
     ttl_seconds = int(item.get("ttl_seconds") or 3600)
     return tool_name, args, result_text.strip(), max(60, min(ttl_seconds, 86400))
 
+
+_TOOL_POLICY_CACHE: dict[tuple[int, str], tuple[float, dict[str, Any] | None]] = {}
+
+
+async def _load_tool_policy(session: AsyncSession, org_id: int, tool_name: str) -> dict[str, Any] | None:
+    """Return the curated ByteToolPolicy for (org, tool) as a plain dict, or None when none exists.
+    TTL-cached like the learned-model loaders so the lookup stays off the hot path. The dict carries
+    ``cacheable`` (the override is_cacheable_tool reads as its highest-priority signal), ``ttl_seconds``,
+    and ``sensitivity``. Absent (the default) == cold start: the cache decides from annotations then the
+    static allowlist, byte-for-byte what it was before tool policies existed."""
+    key = (int(org_id), str(tool_name or "").strip())
+    now = time.monotonic()
+    cached = _TOOL_POLICY_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    row = (await session.execute(
+        select(ByteToolPolicy).where(ByteToolPolicy.org_id == org_id, ByteToolPolicy.tool_name == key[1]).limit(1)
+    )).scalar_one_or_none()
+    policy: dict[str, Any] | None = None
+    if row is not None:
+        policy = {
+            row.tool_name: bool(row.cacheable),  # is_cacheable_tool reads {tool: bool}
+            "cacheable": bool(row.cacheable),
+            "ttl_seconds": int(row.ttl_seconds) if row.ttl_seconds is not None else None,
+            "idempotent": bool(row.idempotent),
+            "read_only": bool(row.read_only),
+            "sensitivity": str(row.sensitivity or "normal"),
+        }
+    _TOOL_POLICY_CACHE[key] = (now + _LEARNED_AUX_TTL, policy)
+    return policy
+
+
+async def _tool_reuse_admitted(session: AsyncSession, org_id: int, tool_name: str) -> bool:
+    """Gate whether an EXACT-canonical-args cached tool result is fresh enough to reuse, via a per-tool
+    reuse calibrator (REUSING ByteReuseCalibratorState scoped to ``tool:<name>``). An exact match is a
+    perfect-similarity (1.0) hit -- identical inputs to a deterministic tool yield the identical output --
+    so the cold-start calibrator (boundary 0.88) admits it, exactly as today. Deterministic (explore=0.0:
+    no exploration declines in the cache path). Defensive: any failure admits the reuse (today's
+    behaviour was to always reuse an unexpired exact match), so the gate is strictly never-worse."""
+    try:
+        calibrator = await _load_tool_reuse_calibrator(session, org_id, tool_name)
+        return bool(calibrator.should_reuse(1.0, explore=0.0))
+    except Exception:
+        return True
+
+
 async def _apply_tool_result_cache(
     session: AsyncSession,
     *,
@@ -7635,23 +8078,63 @@ async def _apply_tool_result_cache(
     if not items:
         optimizations["tool_result_cache_metrics"] = {"status": "miss", "hit": False, "tokens_saved": 0}
         return messages
+    from byte_tool_cache.engine import (
+        canonical_args,
+        is_cacheable_tool,
+        record_tool_cost,
+        tool_cost_estimate,
+    )
+
+    settings = await ensure_optimization_settings(session, org_id)
+    bind_enabled = (
+        get_settings().tool_cache_bind_enabled
+        and bool(getattr(settings, "tool_cache_bind_enabled", True))
+    )
     now = datetime.now(UTC)
-    reused: list[str] = []
+    reused_hints: list[str] = []
+    bound_turns: list[dict[str, Any]] = []
+    bound_call_ids: set[str] = set()
     stored = 0
     tokens_saved = 0
+    saved_usd = 0.0
+    saved_ms = 0.0
     for item in items:
         if item.get("volatile") or item.get("deterministic") is False or item.get("sensitive"):
             continue
         tool_name, args, result_text, ttl_seconds = _safe_tool_result(item)
         if not tool_name or not result_text or _sensitive_text(result_text):
             continue
+        # Cacheability veto (never-worse): the caller's explicit volatile/deterministic/sensitive flags
+        # above remain the primary gate (today's behaviour). is_cacheable_tool is consulted as an
+        # ADDITIONAL safety signal: when MCP annotations (carried as x_byte_annotations) or a curated
+        # ByteToolPolicy explicitly mark the tool non-cacheable (destructive / open-world / policy off),
+        # we refuse to cache it even if the caller did not flag it. With no annotations AND no policy
+        # (cold start) we do NOT consult the static allowlist here -- that would shrink today's cache --
+        # so an un-annotated tool the gateway cached before is still cached. Strictly additive safety.
+        annotations = item.get("x_byte_annotations")
+        if not isinstance(annotations, dict):
+            annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else None
+        policy = await _load_tool_policy(session, org_id, tool_name)
+        if (annotations or policy is not None) and not is_cacheable_tool(tool_name, annotations, policy):
+            continue
+        ttl_override = policy.get("ttl_seconds") if isinstance(policy, dict) else None
+        if isinstance(ttl_override, int) and ttl_override > 0:
+            ttl_seconds = max(60, min(int(ttl_override), 86400))
+        canonical = canonical_args(args)
+        canonical_hash = hashlib.sha256(f"{org_id}|{tool_name}|{canonical}".encode()).hexdigest()
         args_hash = hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        # Prefer the canonical-args hash (merges provably-equivalent arg spellings), but still match a
+        # legacy row keyed only by args_hash so rows written before this column existed keep hitting.
         existing = await session.execute(
             select(ByteToolResultCache)
             .where(ByteToolResultCache.org_id == org_id)
             .where(ByteToolResultCache.tool_name == tool_name)
-            .where(ByteToolResultCache.args_hash == args_hash)
+            .where(
+                (ByteToolResultCache.canonical_args_hash == canonical_hash)
+                | (ByteToolResultCache.args_hash == args_hash)
+            )
             .where(ByteToolResultCache.status == "ready")
+            .order_by(ByteToolResultCache.id.desc())
             .limit(1)
         )
         row = existing.scalar_one_or_none()
@@ -7663,11 +8146,29 @@ async def _apply_tool_result_cache(
                 cached = decrypt_text(row.result_cipher).strip()
             except Exception:
                 cached = ""
-            if cached:
+            # Freshness gate: a per-(org, tool) reuse calibrator decides whether the cached result is
+            # still safe to reuse. Cold start == cold_start_calibrator(0.88) (today's incumbent
+            # boundary), so a tool the cache has never reused is gated exactly as before -- never worse.
+            if cached and await _tool_reuse_admitted(session, org_id, tool_name):
                 row.reuse_count = int(row.reuse_count or 0) + 1
                 row.last_hit_at = now
-                reused.append(f"{tool_name}: {cached[:1200]}")
+                # Backfill the canonical hash on a legacy row so the next lookup is canonical-keyed.
+                if not getattr(row, "canonical_args_hash", None):
+                    row.canonical_args_hash = canonical_hash
                 tokens_saved += int(row.token_count or approx_tokens(cached))
+                call_id = str(item.get("tool_call_id") or "").strip()
+                if bind_enabled and call_id:
+                    # BINDING: answer the model's tool call with a proper tool turn carrying the FULL
+                    # result (no truncation) so the model never re-issues a call it already has the
+                    # result for. The legacy hint path truncated to 1200 chars and used a system note.
+                    bound_turns.append({"role": "tool", "tool_call_id": call_id, "content": cached})
+                    bound_call_ids.add(call_id)
+                else:
+                    reused_hints.append(f"{tool_name}: {cached if bind_enabled else cached[:1200]}")
+                # Credit the avoided real call's measured $/ms (0 until a real call has been observed).
+                est_ms, est_usd = tool_cost_estimate(org_id, tool_name)
+                saved_ms += est_ms
+                saved_usd += est_usd
                 continue
         # Skip on a unique conflict: a concurrent request cached the same tool call
         # (same org_id/tool_name/args_hash), so the deterministic result is already stored.
@@ -7677,25 +8178,39 @@ async def _apply_tool_result_cache(
                 org_id=org_id,
                 tool_name=tool_name,
                 args_hash=args_hash,
+                canonical_args_hash=canonical_hash,
                 result_cipher=encrypt_text(result_text),
                 terms_json=json.dumps(semantic_terms(result_text, limit=64), sort_keys=True),
                 token_count=approx_tokens(result_text),
                 ttl_seconds=ttl_seconds,
+                sensitivity=str(policy.get("sensitivity")) if isinstance(policy, dict) and policy.get("sensitivity") else "normal",
                 expires_at=now + timedelta(seconds=ttl_seconds),
             ),
         )
         stored += 1
-    if reused:
+        # Record this real tool call's latency (when the caller supplied it) so future cache hits can
+        # credit the avoided $/ms. A missing latency is a no-op (the EWMA stays as-is).
+        latency_ms = item.get("latency_ms")
+        if isinstance(latency_ms, int | float) and latency_ms > 0:
+            record_tool_cost(org_id, tool_name, float(latency_ms), float(item.get("usd") or 0.0))
+    reused_count = len(bound_turns) + len(reused_hints)
+    if bound_turns:
+        # Inject the bound tool turns at the front so they answer the prior assistant tool_calls.
+        messages = [*bound_turns, *messages]
+    if reused_hints:
         messages = [
-            {"role": "system", "content": "Byte reused deterministic tool results:\n" + "\n\n".join(reused[:6])},
+            {"role": "system", "content": "Byte reused deterministic tool results:\n" + "\n\n".join(reused_hints[:6])},
             *messages,
         ]
     optimizations["tool_result_cache_metrics"] = {
-        "status": "hit" if reused else "stored" if stored else "miss",
-        "hit": bool(reused),
+        "status": "hit" if reused_count else "stored" if stored else "miss",
+        "hit": bool(reused_count),
         "tokens_saved": tokens_saved,
         "stored": stored,
-        "reused": len(reused),
+        "reused": reused_count,
+        "bound": len(bound_turns),
+        "saved_usd": round(saved_usd, 8),
+        "saved_ms": round(saved_ms, 3),
     }
     return messages
 
@@ -7910,6 +8425,20 @@ async def _update_capability_observation(
     row.last_reason = reason[:160]
     row.updated_at = datetime.now(UTC)
     score = max(0.0, min(1.0, float(row.verifier_pass_rate or 0.0) * (1.0 - min(float(row.error_rate or 0.0), 1.0))))
+    # Best-execution health: fold this finalized outcome into the in-process per-(canonical, channel)
+    # latency/error EWMA the arbitrage viability layer reads. Latency-only, process-local, best-effort
+    # (never raises -- finalize must not fail on telemetry); a restart simply falls back to the
+    # cold-start parity prior. ``ok`` == a clean success (no transport/provider/quality-hard failure).
+    with contextlib.suppress(Exception):
+        from byte_provider_arbitrage.engine import detect_provider_channel
+
+        from byte_api.arbitrage_health import record_channel_outcome
+        provider_channel = detect_provider_channel("", adapter_profile)
+        ok = status == "ok" and normalize_quality_gate_state(quality_guard_state) in QUALITY_GATE_PASS_STATES
+        record_channel_outcome(
+            canonical_model_name(model_ref), provider_channel, float(max(0, latency_ms)), ok,
+            ttft_ms=float(max(0, ttft_ms)) if ttft_ms else None,
+        )
     return "observed local model capability", score
 
 async def clear_session_memory(session: AsyncSession, org_id: int, user_id: str | None = None) -> dict[str, int]:
@@ -8455,6 +8984,13 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
     optimizations["tool_contract_metrics"] = {"status": "optimized", "schema_tokens_avoided": max(0, before - after), "tools_before": tools_before, "tools_after": len(kept)}
 
 def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any], context_kind: str) -> None:
+    """Resolve the code-edit prediction SOURCE (the active file/buffer) and stage it for the single
+    prediction-writer (_apply_token_economics). RECONCILIATION (never double-write): this no longer
+    writes ``payload["prediction"]`` itself -- it records the active_content under a private
+    optimizations key and the code-delta telemetry, then the token-economics planner decides (with
+    real prices + a learned/shadow acceptance) whether injecting that prediction is net-positive and is
+    the ONE place the prediction is written. Behaviour is preserved: when token economics is disabled,
+    it still injects the staged source as a fallback (see _apply_token_economics)."""
     if context_kind != "code" or not bool(optimizations.get("prediction_prepared_tokens", False)):
         optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
         return
@@ -8468,7 +9004,8 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
         optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
         return
     predicted = active_content[:16000]
-    payload["prediction"] = {"type": "content", "content": predicted}
+    # Stage the prediction source for the single writer; do NOT write payload["prediction"] here.
+    optimizations["_code_delta_active_content"] = predicted
     optimizations["code_delta_metrics"] = {"status": "prepared", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0, "predicted_tokens": approx_tokens(predicted)}
 
 def _apply_provider_cache_plan_hints(payload: dict[str, Any], kv_cache: dict[str, Any], capability: dict[str, Any], optimizations: dict[str, Any]) -> None:
@@ -8689,10 +9226,29 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     model_ref = decrypt_text(alias.model_cipher)
     if get_settings().provider_arbitrage_enabled:
         try:
+            settings_now = get_settings()
             arb_aliases = await _arbitrage_alias_candidates(session, selected_org_id)
             if bool(getattr(opt_settings, "capability_route_planner_enabled", True)):
                 arb_aliases = filter_candidates_by_capability(arb_aliases, request)
-            arb_registry = build_arbitrage_registry(arb_aliases)
+            # Best-execution (viability) layer: enabled by the env flag AND the per-org opt-out, and only
+            # actually engaged when we can build measured health. Cold start (no observations) scores
+            # every channel at the parity prior and the never-worse gate refuses to move onto an
+            # under-observed channel, so the layer can only ever HOLD the incumbent -- byte-identical to
+            # the price-only path until a candidate has cleared the observation floor.
+            viability_on = (
+                settings_now.provider_arbitrage_viability_enabled
+                and bool(getattr(opt_settings, "provider_arbitrage_viability_enabled", True))
+            )
+            canonical = canonical_model_name(model_ref)
+            equivalence_overrides = await _arbitrage_equivalence_overrides(session, selected_org_id, canonical) if viability_on else None
+            arb_registry = build_arbitrage_registry(arb_aliases, equivalence_overrides)
+            health_by_alias = None
+            incumbent_health = None
+            if viability_on:
+                health_by_alias, incumbent_health = _build_arbitrage_health(
+                    arb_aliases, canonical, current_alias=alias.alias,
+                    current_endpoint_url=endpoint_url, current_adapter_profile=endpoint.adapter_profile or "",
+                )
             arb_result = find_cheapest_channel(
                 arb_registry,
                 current_alias=alias.alias,
@@ -8701,10 +9257,25 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 current_output_price=float(alias.output_price_per_million or 0.0),
                 current_endpoint_url=endpoint_url,
                 current_adapter_profile=endpoint.adapter_profile or "",
-                min_savings_pct=get_settings().provider_arbitrage_min_savings_pct,
+                min_savings_pct=settings_now.provider_arbitrage_min_savings_pct,
+                health_by_alias=health_by_alias,
+                incumbent_health=incumbent_health,
+                floor_requests=settings_now.provider_arbitrage_viability_floor,
+                viability_weights=None,
+                equivalence_overrides=equivalence_overrides,
             )
             optimizations["provider_arbitrage_metrics"] = arbitrage_metrics(arb_result)
+            # Real context-window gate: never move to a channel whose model context_window is smaller
+            # than the incumbent's when the request needs the room. A candidate with an unknown (0)
+            # window is treated as "no smaller" (today's behaviour: we did not gate on it at all).
             if arb_result.status == "arbitraged" and arb_result.selected_alias != alias.alias:
+                prompt_tokens_estimate = sum(approx_tokens(getattr(m, "content", "") or "") for m in request.messages)
+                incumbent_ctx = next((int(c.get("context_window") or 0) for c in arb_aliases if c.get("alias") == alias.alias), 0)
+                selected_ctx = next((int(c.get("context_window") or 0) for c in arb_aliases if c.get("alias") == arb_result.selected_alias), 0)
+                if selected_ctx and incumbent_ctx and selected_ctx < incumbent_ctx and prompt_tokens_estimate > selected_ctx:
+                    optimizations["provider_arbitrage_metrics"]["status"] = "held_context_window"
+                    arb_result = None  # type: ignore[assignment]
+            if arb_result is not None and arb_result.status == "arbitraged" and arb_result.selected_alias != alias.alias:
                 try:
                     arb_alias, arb_endpoint = await resolve_alias(session, arb_result.selected_alias, org_id=selected_org_id)
                     alias = arb_alias
@@ -8715,6 +9286,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     optimizations["provider_arbitrage_applied"] = True
                 except LookupError:
                     optimizations["provider_arbitrage_metrics"]["status"] = "resolve_failed"
+            # Persist a ByteArbitrageLedger row for the decision (additive telemetry; never changes
+            # routing). Written for any decision that ran the layer, so a "held_not_viable" hold is
+            # auditable too. Best-effort: a ledger write must never fail the request.
+            if arb_result is not None and viability_on:
+                with contextlib.suppress(Exception):
+                    await _write_arbitrage_ledger(session, selected_org_id, arb_result, slo_class=_slo_class_for_request(surface, request))
         except Exception:
             optimizations["provider_arbitrage_metrics"] = {"status": "error"}
     capability_profile = model_capability_profile(endpoint.adapter_profile, model_ref)
@@ -9111,9 +9688,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     # reaches _messages_payload. Gated on the provider_cache_signals opt-out (never-worse when OFF).
     if bool(optimizations.get("provider_cache_signals", True)):
         _apply_provider_cache_plan_hints(payload, kv_cache, capability_profile, optimizations)
-    compressed_messages = _apply_token_economics(payload, compressed_messages, capability_profile, optimizations, intent_class, request)
+    compressed_messages = await _apply_token_economics(session, selected_org_id, alias, payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     _apply_output_stop_sequences(payload, optimizations)
-    _apply_constrained_decoding(payload, capability_profile, optimizations, intent_class)
+    _apply_structured_decoding(payload, capability_profile, optimizations, intent_class)
     _apply_adaptive_temperature(payload, optimizations, intent_class, capability_profile)
     compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
     _reasoning_effort_override: int | None = None
@@ -9314,21 +9891,112 @@ def _apply_prefix_immutability(payload: dict[str, Any], messages: list[dict[str,
         optimizations["prefix_immutability_metrics"] = {"status": "error"}
     return messages
 
-def _apply_token_economics(payload: dict[str, Any], messages: list[dict[str, Any]], capability: dict[str, Any], optimizations: dict[str, Any], intent_class: str, request: Any) -> list[dict[str, Any]]:
+async def _apply_token_economics(
+    session: AsyncSession,
+    org_id: int,
+    alias: Any,
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    capability: dict[str, Any],
+    optimizations: dict[str, Any],
+    intent_class: str,
+    request: Any,
+) -> list[dict[str, Any]]:
+    """The SINGLE prediction-writer. Calls plan_spend with the real per-model tokenizer (model_ref),
+    the alias's input/output prices (so the <=0 expected-net floor is honest), the code-edit
+    active_content staged by _apply_code_delta, and a SHADOW learned expected_acceptance from a
+    promotion-gated ByteTokenEconomicsModel (cold-start reproduces the static ratios, so a new org is
+    byte-identical). Writes payload["prediction"] / the assistant prefill exactly once; on
+    structured_decoding it keeps response_format/schema and stages response_schema/response_mime_type
+    for the Gemini family. inject_prediction itself returns early if a prediction is already present, a
+    second guard against a double-write."""
     if not get_settings().token_economics_enabled:
+        # Fallback parity: token economics disabled -> honour the legacy code-delta prediction so we
+        # never regress the prepared-tokens path. (When enabled, the planner is the one writer.)
+        staged = str(optimizations.get("_code_delta_active_content") or "")
+        if staged and "prediction" not in payload:
+            payload["prediction"] = {"type": "content", "content": staged}
         return messages
     try:
+        from byte_token_economics.engine import (
+            economics_feature_vector,
+            plan_spend,
+        )
+        from byte_token_economics.learned import deserialize as _deserialize_te
+        from byte_token_economics.learned import expected_acceptance as _expected_acceptance
+
         has_fmt = bool(request.response_format) if hasattr(request, "response_format") else False
-        result = compute_token_economics(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability, intent_class=intent_class, preset=str(optimizations.get("preset") or "balanced"), has_response_format=has_fmt)
+        model_ref = str(payload.get("model_ref") or "")
+        adapter_profile = str(payload.get("adapter_profile") or "")
+        active_content = str(optimizations.get("_code_delta_active_content") or (request.metadata or {}).get("active_content") or "")
+        input_price = float(getattr(alias, "input_price_per_million", 0.0) or 0.0)
+        output_price = float(getattr(alias, "output_price_per_million", 0.0) or 0.0)
+        # SHADOW learned acceptance: load the promotion-gated model (cold-start == static ratios) and
+        # score this exact request's feature vector. The result conditions the planner's expected-net
+        # math; with no trained model it equals the static ratio, so the plan is byte-identical.
+        expected_acc: float | None = None
+        try:
+            serialized = await _load_token_economics_model(session, org_id)
+            model = _deserialize_te(serialized) if serialized else None
+            if model is not None:
+                features = economics_feature_vector(
+                    messages, capability=capability, intent_class=intent_class,
+                    model_ref=model_ref, adapter_profile=adapter_profile, active_content=active_content,
+                )
+                expected_acc = float(_expected_acceptance(model, features))
+        except Exception:
+            expected_acc = None
+        result = plan_spend(
+            messages,
+            capability=capability,
+            intent_class=intent_class,
+            preset=str(optimizations.get("preset") or "balanced"),
+            has_response_format=has_fmt,
+            model_ref=model_ref,
+            adapter_profile=adapter_profile,
+            active_content=active_content,
+            input_price=input_price,
+            output_price=output_price,
+            expected_acceptance=expected_acc,
+        )
+        # Defence-in-depth net floor (atop the engine's own <=0 floor): an operator min-net can hold
+        # a marginal prediction back. Only ever turns a strategy OFF (never on), so never-worse.
+        min_net = float(get_settings().token_economics_min_net_savings_usd)
+        if result.strategy in ("prediction_injection", "assistant_prefill", "structured_decoding") and (input_price > 0.0 or output_price > 0.0) and float(result.expected_net_savings_usd) < min_net:
+            from byte_token_economics.engine import TokenEconomicsResult as _TER
+            result = _TER(
+                status="below_min_net", strategy="none", prefill_tokens=0, predicted_tokens=0,
+                estimated_input_cost_ratio=1.0, estimated_output_cost_ratio=1.0, estimated_savings_pct=0.0,
+                expected_net_savings_usd=float(result.expected_net_savings_usd), expected_acceptance=float(result.expected_acceptance),
+            )
         if result.strategy == "assistant_prefill":
             from byte_token_economics.engine import _detect_expected_format
             payload["messages"] = messages = inject_prefill(messages, result, _detect_expected_format(messages, intent_class, has_fmt))
         elif result.strategy == "prediction_injection":
-            payload.update(inject_prediction(payload, result, messages, intent_class))
+            payload.update(inject_prediction(payload, result, messages, intent_class, active_content=active_content, model_ref=model_ref, adapter_profile=adapter_profile))
+        elif result.strategy == "structured_decoding":
+            # Keep response_format/schema (the parent already set it). For the Gemini (generative)
+            # family, stage response_schema/response_mime_type so the adapter constrains decoding.
+            schema = _schema_from_response_format_payload(payload.get("response_format"))
+            if schema and str(capability.get("family") or "") == "generative":
+                payload["response_schema"] = schema
+                payload["response_mime_type"] = "application/json"
         optimizations["token_economics_metrics"] = token_economics_metrics(result)
+        if expected_acc is not None:
+            optimizations["token_economics_metrics"]["shadow_expected_acceptance"] = round(float(expected_acc), 6)
     except Exception:
         optimizations["token_economics_metrics"] = {"status": "error"}
     return messages
+
+
+def _schema_from_response_format_payload(response_format: Any) -> dict[str, Any] | None:
+    """Extract the JSON schema from an OpenAI-shaped response_format (json_schema.schema), else None."""
+    if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+        return None
+    js = response_format.get("json_schema")
+    if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+        return js["schema"]
+    return None
 
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
@@ -10576,6 +11244,39 @@ async def _record_chat_metrics(
     output_contract_status = str(optimizations.get("output_contract_state") or optimizations.get("output_budget_state") or "skipped")
     output_contract_tokens_saved = max(0, int(output_contract_compiler.get("tokens_saved") or 0))
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    # Token economics REALIZED savings (R2): measure what the prediction / provider-cache strategy
+    # ACTUALLY saved from the provider usage block, using the alias's real prices. Persisted into the
+    # token_economics_metrics row (realized_savings_usd + net_negative) so a net-negative prediction is
+    # surfaced, never hidden. Best-effort + price-guarded: a priced-less alias or a missing usage block
+    # simply yields zero realized savings (today's behaviour). Also stages a per-request training row
+    # (feature vector + realized acceptance) for offline use; the global model trains on the rich
+    # synthetic set, so this is additive telemetry, never on the hot path of a decision.
+    if usage:
+        try:
+            from byte_token_economics.engine import realized_token_economics
+            realized = realized_token_economics(
+                usage,
+                input_price_per_million=float(billing.get("input_price_per_million") or 0.0),
+                output_price_per_million=float(billing.get("output_price_per_million") or 0.0),
+            )
+            te_metrics = optimizations.get("token_economics_metrics")
+            if not isinstance(te_metrics, dict):
+                te_metrics = {}
+                optimizations["token_economics_metrics"] = te_metrics
+            te_metrics["realized_savings_usd"] = round(float(realized.get("realized_savings_usd") or 0.0), 8)
+            te_metrics["net_negative"] = bool(realized.get("net_negative"))
+            te_metrics["prediction_acceptance_rate"] = round(float(realized.get("prediction_acceptance_rate") or 0.0), 6)
+            te_metrics["output_token_reduction"] = round(float(realized.get("output_token_reduction") or 0.0), 6)
+            # Stage the offline training row only when a real prediction was exercised (accepted or
+            # rejected predicted tokens reported), so we never train on no-op requests.
+            if int(realized.get("prediction_accepted_tokens") or 0) + int(realized.get("prediction_rejected_tokens") or 0) > 0:
+                optimizations["token_economics_training"] = {
+                    "realized_acceptance": round(float(realized.get("prediction_acceptance_rate") or 0.0), 6),
+                    "realized_savings_usd": round(float(realized.get("realized_savings_usd") or 0.0), 8),
+                    "intent_class": intent_class,
+                }
+        except Exception:
+            pass
     step_tokens_saved = 0
     if bool(optimizations.get("step_reuse", True)) and not provider_call_skipped and int(optimizations.get("claims_reused") or 0) > 0:
         step_tokens_saved = max(0, int(optimizations.get("reused_output_tokens") or 0))
@@ -12265,6 +12966,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     output_contract = optimizations.get("output_compiler_contract")
     if output_contract is not None and status == "ok" and content.strip():
         try:
+            content = _structured_output_answer(content, output_contract, telemetry, optimizations)
             content, expansion_info = expand_compiled_output(content, output_contract)
             optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
             optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
@@ -12333,7 +13035,7 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
     servers = await _load_mcp_servers(session, org_id)
     if not servers:
         return None
-    manager = McpManager(_shared_mcp_client(), servers)
+    manager = McpManager(_shared_mcp_client(), servers, org_id=org_id)
     try:
         mcp_tools = await manager.aggregate_tools()
     except Exception:
@@ -12342,6 +13044,68 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         return None
     merged_tools = list(request.tools or []) + mcp_tools
     captured: dict[str, Any] = {}
+
+    # Tool-cache bridge for the agentic loop (org-scoped, behind never-worse gates). The annotations a
+    # tool advertised (carried as x_byte_annotations on the OpenAI-shaped function) drive cacheability;
+    # a curated ByteToolPolicy override wins via _agentic_tool_policy. With nothing cacheable the bridge
+    # is a pure passthrough (engine functions no-op off the allowlist), so this is never-worse.
+    from byte_tool_cache.engine import (
+        is_cacheable_tool as _is_cacheable_tool,
+    )
+    from byte_tool_cache.engine import (
+        lookup_tool_result as _lookup_tool_result,
+    )
+    from byte_tool_cache.engine import (
+        record_tool_cost as _record_tool_cost,
+    )
+    from byte_tool_cache.engine import (
+        record_tool_result as _record_tool_result,
+    )
+    annotations_by_tool: dict[str, Any] = {}
+    for _tool in merged_tools:
+        fn = _tool.get("function") if isinstance(_tool, dict) and isinstance(_tool.get("function"), dict) else None
+        if fn and fn.get("name") and isinstance(fn.get("x_byte_annotations"), dict):
+            annotations_by_tool[str(fn["name"])] = fn["x_byte_annotations"]
+    bind_enabled = (
+        settings.tool_cache_bind_enabled
+        and bool(getattr(await ensure_optimization_settings(session, org_id), "tool_cache_bind_enabled", True))
+    )
+    policy_cache: dict[str, dict[str, Any] | None] = {}
+
+    async def _agentic_policy_for(name: str) -> dict[str, Any] | None:
+        if name not in policy_cache:
+            policy_cache[name] = await _load_tool_policy(session, org_id, name)
+        return policy_cache[name]
+
+    def _agentic_tool_policy(name: str) -> bool | None:
+        # is_cacheable_tool's per-tool override: True/False decides outright, None defers to the
+        # engine's annotation + allowlist resolution. Cold start (no policy) returns None == today.
+        policy = policy_cache.get(name)
+        if isinstance(policy, dict) and "cacheable" in policy:
+            return bool(policy["cacheable"])
+        return None
+
+    def tool_cache_get(name: str, arguments: dict[str, Any]) -> Any:
+        if not bind_enabled:
+            return None
+        annotations = annotations_by_tool.get(name)
+        if not _is_cacheable_tool(name, annotations, _agentic_tool_policy(name)):
+            return None
+        hit = _lookup_tool_result(name, arguments, org_id=org_id)
+        return hit.result if hit is not None else None
+
+    def tool_cache_put(name: str, arguments: dict[str, Any], result: Any, latency_ms: float) -> None:
+        if not bind_enabled:
+            return
+        annotations = annotations_by_tool.get(name)
+        if not _is_cacheable_tool(name, annotations, _agentic_tool_policy(name)):
+            return
+        _record_tool_result(name, arguments, result, org_id=org_id)
+        _record_tool_cost(org_id, name, float(latency_ms or 0.0))
+
+    def tool_policy(name: str) -> bool:
+        annotations = annotations_by_tool.get(name)
+        return bool(_is_cacheable_tool(name, annotations, _agentic_tool_policy(name)))
 
     async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         turn = ChatRequest(
@@ -12358,9 +13122,18 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         return {"content": content, "tool_calls": metrics.get("tool_calls") or []}
 
     async def tool_exec(name: str, arguments: dict[str, Any]) -> str:
+        # Warm the per-tool policy cache before the loop consults the sync policy/cache callbacks.
+        await _agentic_policy_for(name)
         if McpManager.is_mcp_tool(name):
-            return await manager.call(name, arguments)
+            return await manager.call(name, arguments, org_id=org_id)
         return f"Byte does not host a tool named '{name}'."
+
+    # Pre-warm the policy cache for every advertised tool so the synchronous cache/policy callbacks the
+    # loop calls (before tool_exec) see the curated override on the first turn too.
+    for _tool in merged_tools:
+        fn = _tool.get("function") if isinstance(_tool, dict) and isinstance(_tool.get("function"), dict) else None
+        if fn and fn.get("name"):
+            await _agentic_policy_for(str(fn["name"]))
 
     base_messages = [message.model_dump(exclude_none=True) for message in request.messages]
     result = await run_agentic_loop(
@@ -12369,6 +13142,9 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         model_call=model_call,
         tool_exec=tool_exec,
         max_iterations=settings.agentic_max_iterations,
+        tool_cache_get=tool_cache_get if bind_enabled else None,
+        tool_cache_put=tool_cache_put if bind_enabled else None,
+        tool_policy=tool_policy,
     )
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
@@ -12726,6 +13502,16 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     _, expansion_info = expand_compiled_output(content, output_contract)
                     optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
                     optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
+                    # Streaming twin: the bytes already reached the client, so we cannot mutate (repair)
+                    # the answer here -- record the compliance verdict for telemetry only. Verification is
+                    # read-only, so it is strictly never-worse (no payload change on the live stream).
+                    if isinstance(getattr(output_contract, "schema", None), dict) and output_contract.schema:
+                        with contextlib.suppress(Exception):
+                            optimizations["output_contract_compliance"] = {
+                                "enforcement": str(getattr(output_contract, "enforcement", "prompt") or "prompt"),
+                                "streaming": True,
+                                **{k: bool(v) for k, v in verify_contract_compliance(content, output_contract).items() if k in ("valid_json", "contract_compliant")},
+                            }
                 except Exception:
                     optimizations["output_contract_tokens_saved"] = 0
             tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)

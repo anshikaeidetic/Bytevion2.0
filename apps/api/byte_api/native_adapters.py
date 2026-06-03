@@ -148,6 +148,37 @@ def reset_provider_concurrency() -> None:
     _PROVIDER_SEMAPHORE_LIMITS.clear()
 
 
+def headroom_for_host(url: str) -> float:
+    """Remaining concurrency headroom for a host's provider lane, in [0, 1] (1 == fully idle).
+
+    Read off the live ``asyncio.Semaphore`` for the host: available permits / the lane's configured
+    limit. A host with no seated semaphore yet (never routed to in this process) reports full headroom
+    (1.0) -- the conservative cold-start value the arbitrage viability layer treats as "no penalty",
+    matching the parity prior. Pure read, no locking, never raises: the arbitrage health build calls
+    this on the hot path and must never fail on telemetry.
+
+    The semaphore's available-permit count is read from its public ``_value`` (CPython asyncio's
+    internal counter); if that attribute is ever absent we degrade to full headroom rather than raise.
+    """
+    try:
+        host = _breaker_host(url)
+        sem = _PROVIDER_SEMAPHORES.get(host)
+        limit = _PROVIDER_SEMAPHORE_LIMITS.get(host)
+        if sem is None or not limit or limit <= 0:
+            return 1.0
+        available = getattr(sem, "_value", None)
+        if available is None:
+            return 1.0
+        ratio = float(available) / float(limit)
+        if ratio < 0.0:
+            return 0.0
+        if ratio > 1.0:
+            return 1.0
+        return ratio
+    except Exception:
+        return 1.0
+
+
 # --- Per-provider circuit breaker -------------------------------------------------
 # Trip after `_BREAKER_FAILURE_THRESHOLD` failures within `_BREAKER_WINDOW_SECONDS`;
 # stay open for `_BREAKER_OPEN_SECONDS`; first request after cooldown probes (half-open).
@@ -465,6 +496,11 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "logprobs",
         "top_logprobs",
         "store",
+        # Gemini structured-output enforcement, staged by the output compiler. Inert on every other
+        # family (the compatible/messages payload builders never read them); on the generative family
+        # _generate_payload promotes them into generationConfig. Absent == today's behaviour.
+        "response_schema",
+        "response_mime_type",
     }
     return {key: value for key, value in payload.items() if key in allowed and value is not None and value != {} and value != []}
 
@@ -624,6 +660,18 @@ def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         thinking_config["thinkingLevel"] = generation["thinking_level"]
     if thinking_config:
         generation_config["thinkingConfig"] = thinking_config
+    # Structured-output enforcement (gemini_schema channel): the output compiler stages a
+    # ``response_schema`` (+ optional ``response_mime_type``) when the target is the generative family
+    # and the structured-decoding mode is active. We promote them into generationConfig as the native
+    # ``responseSchema`` / ``responseMimeType`` so Gemini constrains decoding. When the schema is
+    # present we default the MIME type to application/json (the only type responseSchema applies to).
+    # Absent (the default) == byte-for-byte today's payload.
+    response_schema = generation.get("response_schema")
+    if isinstance(response_schema, dict) and response_schema:
+        generation_config["responseSchema"] = response_schema
+        generation_config["responseMimeType"] = str(generation.get("response_mime_type") or "application/json")
+    elif generation.get("response_mime_type"):
+        generation_config["responseMimeType"] = str(generation.get("response_mime_type"))
     if generation_config:
         body["generationConfig"] = generation_config
     if generation.get("cached_content_name"):
@@ -651,7 +699,7 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
     }
     body.update(generation)
-    for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name"):
+    for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name", "response_schema", "response_mime_type"):
         body.pop(unsupported, None)
     # OpenAI rejects `metadata` unless `store=true` is set on the same request.
     # We don't auto-opt callers into OpenAI's data retention -- if they didn't

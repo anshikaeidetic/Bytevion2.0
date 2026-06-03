@@ -99,6 +99,28 @@ class Settings:
         self.adaptive_temperature_min_auc = float(os.getenv("BYTE_ADAPTIVE_TEMPERATURE_MIN_AUC", "0.60"))
         self.self_consistency_learned_mode = os.getenv("BYTE_SELF_CONSISTENCY_LEARNED_MODE", "shadow").strip().lower() or "shadow"
         self.self_consistency_learned_min_auc = float(os.getenv("BYTE_SELF_CONSISTENCY_LEARNED_MIN_AUC", "0.60"))
+        # Token-economics learned acceptance model (R5). Default SHADOW: the planner computes + logs a
+        # would-be expected_acceptance from the model but the STATIC ratios still decide, so a fresh
+        # prod rollout is byte-for-byte identical until a row is promoted to "active" after the
+        # held-out + measurement review. ``min_auc`` here is repurposed as the held-out R2 promotion
+        # floor (the model regresses acceptance, not a binary outcome). The overlap floor mirrors the
+        # engine's prediction overlap gate; ``min_net_savings_usd`` is the per-request expected-net
+        # floor below which the planner stays on ``none`` (defence in depth atop the engine's <=0 floor).
+        self.token_economics_learned_mode = os.getenv("BYTE_TOKEN_ECONOMICS_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.token_economics_learned_min_train = int(os.getenv("BYTE_TOKEN_ECONOMICS_LEARNED_MIN_TRAIN", "50"))
+        self.token_economics_learned_min_auc = float(os.getenv("BYTE_TOKEN_ECONOMICS_LEARNED_MIN_AUC", "0.10"))
+        self.token_economics_prediction_overlap_floor = max(0.0, min(1.0, float(os.getenv("BYTE_TOKEN_ECONOMICS_PREDICTION_OVERLAP_FLOOR", "0.12"))))
+        self.token_economics_min_net_savings_usd = max(0.0, float(os.getenv("BYTE_TOKEN_ECONOMICS_MIN_NET_SAVINGS_USD", "0.0")))
+        # Output structured-decoding + learned output-compiler layers. Both default SHADOW so the
+        # structured-enforcement channel and the learned savings model are computed/logged but the
+        # payload is NOT mutated (today's instruction-only contract stands) until promoted to "active".
+        # The deterministic repair ladder defaults ON (it is strictly never-worse: a repair is kept
+        # only when it then parses + validates, otherwise the original content is returned unchanged).
+        self.output_structured_decoding_mode = os.getenv("BYTE_OUTPUT_STRUCTURED_DECODING_MODE", "shadow").strip().lower() or "shadow"
+        self.output_compiler_learned_mode = os.getenv("BYTE_OUTPUT_COMPILER_LEARNED_MODE", "shadow").strip().lower() or "shadow"
+        self.output_compiler_learned_min_train = int(os.getenv("BYTE_OUTPUT_COMPILER_LEARNED_MIN_TRAIN", "50"))
+        self.output_compiler_learned_min_auc = float(os.getenv("BYTE_OUTPUT_COMPILER_LEARNED_MIN_AUC", "0.10"))
+        self.output_compiler_repair_enabled = os.getenv("BYTE_OUTPUT_COMPILER_REPAIR_ENABLED", "1") == "1"
         # Phase 5 measured latency/capability features. Default OFF: production behaviour is
         # byte-for-byte identical until enabled per-org. When on, the router augments the prompt
         # features with each candidate alias's MEASURED behaviour (avg latency / verifier pass rate
@@ -231,9 +253,24 @@ class Settings:
         self.output_compiler_enabled = os.getenv("BYTE_OUTPUT_COMPILER_ENABLED", "1") == "1"
         self.provider_arbitrage_enabled = os.getenv("BYTE_PROVIDER_ARBITRAGE_ENABLED", "1") == "1"
         self.provider_arbitrage_min_savings_pct = max(0.0, min(1.0, float(os.getenv("BYTE_PROVIDER_ARBITRAGE_MIN_SAVINGS_PCT", "0.02"))))
+        # Best-execution (viability) layer for arbitrage. Default ON, but byte-identical to today at
+        # cold start: with no measured channel health every candidate scores at the conservative
+        # parity prior and the never-worse gate refuses to move traffic onto an under-observed channel,
+        # so the layer only ever *holds* the incumbent until a candidate has provably cleared the
+        # observation floor on quality / latency / errors. The kill-switch reverts to price-only ranking.
+        self.provider_arbitrage_viability_enabled = os.getenv("BYTE_PROVIDER_ARBITRAGE_VIABILITY_ENABLED", "1") == "1"
+        self.provider_arbitrage_viability_floor = max(1, int(os.getenv("BYTE_PROVIDER_ARBITRAGE_VIABILITY_FLOOR", "20")))
+        self.provider_arbitrage_latency_target_ms = max(1.0, float(os.getenv("BYTE_PROVIDER_ARBITRAGE_LATENCY_TARGET_MS", "1500")))
         self.stream_interceptor_enabled = os.getenv("BYTE_STREAM_INTERCEPTOR_ENABLED", "1") == "1"
         self.prefix_immutability_enabled = os.getenv("BYTE_PREFIX_IMMUTABILITY_ENABLED", "1") == "1"
         self.token_economics_enabled = os.getenv("BYTE_TOKEN_ECONOMICS_ENABLED", "1") == "1"
+        # Tool Result Cache binding. Default ON because its cold start is byte-identical to today: an
+        # empty cache yields no hits, and the binding only changes the SHAPE of a hit (a proper
+        # answered tool turn instead of a truncated system hint) so the model never re-issues a tool
+        # call it already has the full result for. Kill-switch reverts to the legacy hint path. The
+        # semantic (embedding) cache match mode is OFF by default (exact canonical-args match only).
+        self.tool_cache_bind_enabled = os.getenv("BYTE_TOOL_CACHE_BIND_ENABLED", "1") == "1"
+        self.tool_cache_semantic_mode = os.getenv("BYTE_TOOL_CACHE_SEMANTIC_MODE", "off").strip().lower() or "off"
         # Tool-call round-trips: forward tool defs to every adapter and surface tool_calls back to the
         # client. A tool-call turn legitimately carries empty text, so the gateway must not treat it as
         # an empty/failed response. Default on (correctness); kill-switch for safe rollback.

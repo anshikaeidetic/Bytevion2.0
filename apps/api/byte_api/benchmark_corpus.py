@@ -177,8 +177,132 @@ def _answer_change_adversarial_rows() -> list[dict[str, Any]]:
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Four-component innovation benchmark families.
+#
+# tool_replay: replay a recorded tool trace cache-OFF then cache-ON and measure hit-rate, false-reuse
+#   (a hit whose served result differs from the deterministic ground truth), and the $/ms saved.
+#   Each fixture is a deterministic tool call (tool + args + ground-truth result) repeated, so a
+#   correct cache returns the SAME result on the replay (zero false-reuse) and avoids the second call.
+#
+# structured_json: a schema + a prompt; the benchmark scores valid-JSON and schema-compliance of the
+#   served answer via byte_verifier.validate_schema (the same validator the output compiler uses), so
+#   "the contract held" becomes measured, not asserted. The schema rides in metadata.
+#
+# Both follow the standard corpus row schema (family + tags + prompt + metadata) so the existing
+# metadata-merge carries the labels untouched and no other family is affected. The per-family scoring
+# helpers below are the metrics hooks a benchmark runner consumes.
+# ---------------------------------------------------------------------------
+TOOL_REPLAY_FAMILY = "tool_replay"
+STRUCTURED_JSON_FAMILY = "structured_json"
+
+
+def _tool_replay_fixtures() -> list[dict[str, Any]]:
+    """Deterministic tool-call traces (tool, args, ground-truth result). Each is replayed twice in a
+    benchmark: the first call populates the org-scoped cache, the second must hit it and return the
+    identical result (zero false-reuse) while avoiding the real call."""
+    return [
+        {"tool": "calculator", "args": {"expr": "2+2"}, "result": "4", "annotations": {"readOnlyHint": True}},
+        {"tool": "math.eval", "args": {"expr": "sqrt(144)"}, "result": "12", "annotations": {"readOnlyHint": True}},
+        {"tool": "json.transform", "args": {"path": "$.a", "doc": {"a": 7}}, "result": "7", "annotations": {"idempotentHint": True}},
+        {"tool": "regex.match", "args": {"pattern": "\\d+", "text": "abc123"}, "result": "123", "annotations": {"readOnlyHint": True}},
+        {"tool": "datetime.parse", "args": {"value": "2026-06-03"}, "result": "2026-06-03T00:00:00Z", "annotations": {"readOnlyHint": True}},
+        # A non-deterministic tool must NEVER be cached -- a fixture that proves the cache holds back
+        # (so false-reuse stays 0 even when the underlying result legitimately changes between calls).
+        {"tool": "http.fetch", "args": {"url": "https://example.com/now"}, "result": "live-1", "result_replay": "live-2", "annotations": {"openWorldHint": True}, "cacheable": False},
+    ]
+
+
+def _tool_replay_rows() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for fixture in _tool_replay_fixtures():
+        cacheable = bool(fixture.get("cacheable", True))
+        tags = [TOOL_REPLAY_FAMILY, "tool", "cacheable" if cacheable else "uncacheable"]
+        rows.append({
+            "family": TOOL_REPLAY_FAMILY,
+            "tags": tags,
+            "prompt": f"Call tool {fixture['tool']} with {fixture['args']} and return its result.",
+            "metadata": {"tool_replay_fixture": dict(fixture)},
+        })
+    return rows
+
+
+def _structured_json_fixtures() -> list[dict[str, Any]]:
+    """A prompt + a JSON-Schema-2020-12 the served answer must satisfy. The benchmark scores valid-JSON
+    and schema-compliance with byte_verifier.validate_schema (the output compiler's own validator)."""
+    return [
+        {
+            "prompt": "Return ONLY a JSON object with keys summary (string) and risks (array of strings) for a CPU int8 migration.",
+            "schema": {"type": "object", "properties": {"summary": {"type": "string"}, "risks": {"type": "array", "items": {"type": "string"}}}, "required": ["summary", "risks"]},
+        },
+        {
+            "prompt": "Extract name (string) and amount_usd (number) from 'Invoice for Acme, total $1,240.50'. Return ONLY JSON.",
+            "schema": {"type": "object", "properties": {"name": {"type": "string"}, "amount_usd": {"type": "number"}}, "required": ["name", "amount_usd"]},
+        },
+        {
+            "prompt": "Classify the sentiment of 'support was slow'. Return ONLY JSON with label (string) and confidence (number).",
+            "schema": {"type": "object", "properties": {"label": {"type": "string"}, "confidence": {"type": "number"}}, "required": ["label", "confidence"]},
+        },
+    ]
+
+
+def _structured_json_rows() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for fixture in _structured_json_fixtures():
+        rows.append({
+            "family": STRUCTURED_JSON_FAMILY,
+            "tags": [STRUCTURED_JSON_FAMILY, "json", "schema"],
+            "prompt": fixture["prompt"],
+            "metadata": {"structured_json_fixture": {"schema": fixture["schema"]}, "output_contract": "json object matching the supplied schema"},
+        })
+    return rows
+
+
+def score_structured_json(content: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """Metrics hook for the structured_json family: returns valid_json + schema_compliant for ``content``
+    against ``schema`` using byte_verifier.validate_schema (the same Draft-2020-12 validator the output
+    compiler enforces with), so the benchmark's contract-compliance is measured by the real validator."""
+    import json as _json
+
+    from byte_verifier.jsonschema import validate_schema
+
+    text = str(content or "").strip()
+    fence_open = text.find("```")
+    if fence_open != -1:
+        inner = text[fence_open + 3:]
+        if inner[:4].lower() == "json":
+            inner = inner[4:]
+        fence_close = inner.find("```")
+        text = (inner[:fence_close] if fence_close != -1 else inner).strip()
+    try:
+        data = _json.loads(text)
+    except (ValueError, TypeError):
+        return {"valid_json": False, "schema_compliant": False, "failures": ["parse"]}
+    failures = [f.as_dict() for f in validate_schema(data, schema)]
+    return {"valid_json": True, "schema_compliant": not failures, "failures": failures}
+
+
+def score_tool_replay(fixture: dict[str, Any], *, cache_on: bool, served_result: str, real_call_made: bool) -> dict[str, Any]:
+    """Metrics hook for the tool_replay family. Given a replay outcome, returns hit / false_reuse /
+    avoided_call flags. A FALSE REUSE is a cache hit whose served result differs from the deterministic
+    ground truth (``result``); for an uncacheable fixture any cache hit is a false reuse."""
+    cacheable = bool(fixture.get("cacheable", True))
+    ground_truth = str(fixture.get("result") or "")
+    hit = cache_on and not real_call_made
+    false_reuse = bool(hit and (not cacheable or str(served_result) != ground_truth))
+    return {
+        "tool": str(fixture.get("tool") or ""),
+        "cacheable": cacheable,
+        "hit": hit,
+        "false_reuse": false_reuse,
+        "avoided_call": bool(hit and not false_reuse),
+    }
+
+
 CORPUS.extend(_verifier_accuracy_rows())
 CORPUS.extend(_answer_change_adversarial_rows())
+CORPUS.extend(_tool_replay_rows())
+CORPUS.extend(_structured_json_rows())
 
 
 def corpus_rows(*, families: tuple[str, ...] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
@@ -195,9 +319,13 @@ def corpus_families() -> tuple[str, ...]:
 __all__ = [
     "ANSWER_CHANGE_ADVERSARIAL_FAMILY",
     "CORPUS",
+    "STRUCTURED_JSON_FAMILY",
+    "TOOL_REPLAY_FAMILY",
     "VERIFIER_ACCURACY_FAMILY",
     "answer_change_hard_negatives",
     "corpus_families",
     "corpus_rows",
+    "score_structured_json",
+    "score_tool_replay",
     "verifier_error_fixtures",
 ]

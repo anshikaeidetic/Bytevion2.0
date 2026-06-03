@@ -438,6 +438,35 @@ def _measured_sample(prompt: str, direct_content: str, direct_metrics: dict[str,
         "provider": _sample_provider_label(meta, byte_metrics, direct_metrics),
         "same_model_savings_usd": float(byte_metrics.get("same_model_savings_usd") or byte_metrics.get("single_model_savings_usd") or 0.0),
         "multi_model_savings_usd": float(byte_metrics.get("multi_model_savings_usd") or byte_metrics.get("routing_savings_usd") or byte_metrics.get("cascade_savings_usd") or 0.0),
+        # Four-component innovation per-sample telemetry for the per-provider rollups: the tool-cache
+        # avoided $/ms + hit, and the arbitrage realized savings + status. Absent metrics read as 0.
+        "tool_cache": _sample_tool_cache(byte_metrics),
+        "arbitrage": _sample_arbitrage(byte_metrics),
+    }
+
+
+def _sample_tool_cache(byte_metrics: dict[str, Any]) -> dict[str, Any]:
+    """Pull the tool-result-cache savings a benchmark sample observed (saved_usd / saved_ms / hit) from
+    the byte lane's recorded optimizations. Empty / absent metrics read as a clean zero (no hit)."""
+    m = byte_metrics.get("tool_result_cache_metrics") if isinstance(byte_metrics.get("tool_result_cache_metrics"), dict) else {}
+    return {
+        "hit": bool(m.get("hit")),
+        "saved_usd": float(m.get("saved_usd") or 0.0),
+        "saved_ms": float(m.get("saved_ms") or 0.0),
+        "reused": int(m.get("reused") or 0),
+        "bound": int(m.get("bound") or 0),
+    }
+
+
+def _sample_arbitrage(byte_metrics: dict[str, Any]) -> dict[str, Any]:
+    """Pull the arbitrage decision + savings a benchmark sample observed from the byte lane's recorded
+    optimizations. Absent metrics read as a no-arbitrage hold (status '', zero savings)."""
+    m = byte_metrics.get("provider_arbitrage_metrics") if isinstance(byte_metrics.get("provider_arbitrage_metrics"), dict) else {}
+    return {
+        "status": str(m.get("status") or ""),
+        "savings_pct": float(m.get("savings_pct") or 0.0),
+        "provider_channel": str(m.get("provider_channel") or ""),
+        "applied": str(m.get("status") or "") == "arbitraged",
     }
 
 
@@ -702,6 +731,40 @@ def _final_gate_status(scenarios: list[dict[str, Any]], regressed_families: list
     return ("passed" if all_passed and same_passed and multi_passed and not regressed_families else "failed_gate", same_passed, multi_passed)
 
 
+def _provider_rollups(sample_results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per-provider rollup of the tool-cache + arbitrage savings across the benchmark samples, keyed by
+    the byte lane's provider/family label. Each entry sums the cache avoided $/ms + hit-rate and the
+    arbitrage applied-rate + mean savings_pct, so a per-provider 'how much did cache/arbitrage save
+    here' lands in the result. Pure aggregation over the per-sample telemetry; no extra runs."""
+    rollups: dict[str, dict[str, Any]] = {}
+    for sample in sample_results:
+        provider = str((sample.get("provider") or {}).get("byte_provider") or "unknown")
+        entry = rollups.setdefault(provider, {
+            "samples": 0, "tool_cache_hits": 0, "tool_cache_saved_usd": 0.0, "tool_cache_saved_ms": 0.0,
+            "arbitrage_applied": 0, "arbitrage_savings_pct_sum": 0.0,
+        })
+        entry["samples"] += 1
+        tc = sample.get("tool_cache") or {}
+        if tc.get("hit"):
+            entry["tool_cache_hits"] += 1
+        entry["tool_cache_saved_usd"] += float(tc.get("saved_usd") or 0.0)
+        entry["tool_cache_saved_ms"] += float(tc.get("saved_ms") or 0.0)
+        arb = sample.get("arbitrage") or {}
+        if arb.get("applied"):
+            entry["arbitrage_applied"] += 1
+            entry["arbitrage_savings_pct_sum"] += float(arb.get("savings_pct") or 0.0)
+    for entry in rollups.values():
+        n = max(1, int(entry["samples"]))
+        applied = max(1, int(entry["arbitrage_applied"]))
+        entry["tool_cache_hit_rate"] = round(entry["tool_cache_hits"] / n, 4)
+        entry["tool_cache_saved_usd"] = round(entry["tool_cache_saved_usd"], 8)
+        entry["tool_cache_saved_ms"] = round(entry["tool_cache_saved_ms"], 3)
+        entry["arbitrage_applied_rate"] = round(entry["arbitrage_applied"] / n, 4)
+        entry["arbitrage_mean_savings_pct"] = round(entry["arbitrage_savings_pct_sum"] / applied, 4) if entry["arbitrage_applied"] else 0.0
+        entry.pop("arbitrage_savings_pct_sum", None)
+    return rollups
+
+
 def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results: list[dict[str, Any]], quality_states: list[str], dominance_states: list[str], family_rollup: dict[str, dict[str, Any]], cache_mode: str, replicates: int, payload: Any, direct_cost: float, byte_cost: float, direct_latency: int, byte_latency: int, direct_ttft: int, byte_ttft: int, tokens_saved: int, cached_tokens: int, fallback_attempts: int) -> dict[str, Any]:
     families, regressed = _family_results(family_rollup)
     gate_status, same_passed, multi_passed = _final_gate_status(scenario_results, regressed)
@@ -730,6 +793,8 @@ def _aggregate_metrics(*, scenario_results: list[dict[str, Any]], sample_results
         "no_opportunity_count": sum(1 for item in sample_results if item.get("attribution", {}).get("no_opportunity")), "scenario_results": scenario_results,
         "family_results": families, "regressed_families": regressed, "sample_results": sample_results[-50:], "direct_cost_usd": direct_cost, "byte_cost_usd": byte_cost,
         "direct_latency_ms": direct_latency, "byte_latency_ms": byte_latency,
+        # Per-provider rollup of the four-component innovation savings (tool cache + arbitrage).
+        "provider_rollups": _provider_rollups(sample_results),
     }
 
 

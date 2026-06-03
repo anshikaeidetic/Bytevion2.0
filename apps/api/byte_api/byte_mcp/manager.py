@@ -10,9 +10,12 @@ class McpManager:
     OpenAI-shaped list, and route a returned tool call back to the server that owns it. A
     server that is unreachable when listing is skipped rather than failing the whole turn."""
 
-    def __init__(self, client: McpClient, servers: list[McpServer]) -> None:
+    def __init__(self, client: McpClient, servers: list[McpServer], *, org_id: Any = 0) -> None:
         self._client = client
         self._servers: dict[str, McpServer] = {s.name: s for s in servers}
+        # The owning org. Threaded into call_tool so the client's per-tool result cache is org-scoped
+        # (P0 tenant isolation). Defaults to 0 for back-compat (single-tenant callers).
+        self._org_id = org_id
 
     def has_servers(self) -> bool:
         return bool(self._servers)
@@ -30,7 +33,7 @@ class McpManager:
                 continue  # a down server shouldn't block the others' tools
         return merged
 
-    async def call(self, name: str, arguments: Any, *, use_cache: bool = True) -> str:
+    async def call(self, name: str, arguments: Any, *, use_cache: bool = True, org_id: Any = None) -> str:
         parts = split_mcp_tool_name(name)
         if not parts:
             raise McpError("BYTE_MCP_TOOL_UNKNOWN", name)
@@ -38,4 +41,5 @@ class McpManager:
         server = self._servers.get(server_name)
         if server is None:
             raise McpError("BYTE_MCP_SERVER_UNKNOWN", server_name)
-        return await self._client.call_tool(server, tool, arguments, use_cache=use_cache)
+        scoped_org = self._org_id if org_id is None else org_id
+        return await self._client.call_tool(server, tool, arguments, use_cache=use_cache, org_id=scoped_org)

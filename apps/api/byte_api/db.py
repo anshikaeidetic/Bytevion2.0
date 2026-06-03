@@ -161,6 +161,13 @@ async def init_db() -> None:
                 "rag_reranker_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "compressor_pruner_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "rag_cross_encoder_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "triad_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "adaptive_temperature_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "self_consistency_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "token_economics_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "output_compiler_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "provider_arbitrage_viability_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "tool_cache_bind_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "updated_at": "DATETIME",
             })
             await add_missing_columns("byte_client_keys", {
@@ -514,6 +521,113 @@ async def init_db() -> None:
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_result_cache_org_id ON byte_tool_result_cache (org_id)"))
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_result_cache_tool_name ON byte_tool_result_cache (tool_name)"))
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_result_cache_args_hash ON byte_tool_result_cache (args_hash)"))
+            # Four-component innovation: the org-scoped canonical-args hash the binding path keys on.
+            # Nullable + additive: a row written before this column existed reads back identically.
+            await add_missing_columns("byte_tool_result_cache", {
+                "canonical_args_hash": "VARCHAR(64)",
+            })
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_result_cache_canonical_args_hash ON byte_tool_result_cache (canonical_args_hash)"))
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS byte_tool_policies (
+                        id INTEGER PRIMARY KEY,
+                        org_id INTEGER NOT NULL,
+                        tool_name VARCHAR(120) NOT NULL,
+                        cacheable BOOLEAN NOT NULL DEFAULT 1,
+                        ttl_seconds INTEGER,
+                        idempotent BOOLEAN NOT NULL DEFAULT 0,
+                        read_only BOOLEAN NOT NULL DEFAULT 0,
+                        sensitivity VARCHAR(40) NOT NULL DEFAULT 'normal',
+                        source_version VARCHAR(80) NOT NULL DEFAULT '',
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(org_id) REFERENCES byte_organizations (id),
+                        UNIQUE(org_id, tool_name)
+                    )
+                    """
+                )
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_policies_org_id ON byte_tool_policies (org_id)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_tool_policies_tool_name ON byte_tool_policies (tool_name)"))
+            for _model_table, _model_kind, _model_metric in (
+                ("byte_token_economics_models", "byte_token_economics", "r2"),
+                ("byte_output_compiler_models", "byte_output_compiler", "savings"),
+            ):
+                await conn.execute(
+                    text(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {_model_table} (
+                            id INTEGER PRIMARY KEY,
+                            org_id INTEGER NOT NULL,
+                            kind VARCHAR(80) NOT NULL DEFAULT '{_model_kind}',
+                            version INTEGER NOT NULL DEFAULT 0,
+                            status VARCHAR(20) NOT NULL DEFAULT 'shadow',
+                            model_json TEXT NOT NULL DEFAULT '{{}}',
+                            n_train INTEGER NOT NULL DEFAULT 0,
+                            {_model_metric} FLOAT NOT NULL DEFAULT 0,
+                            trained_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                            FOREIGN KEY(org_id) REFERENCES byte_organizations (id),
+                            UNIQUE(org_id, kind, version)
+                        )
+                        """
+                    )
+                )
+                await conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{_model_table}_org_id ON {_model_table} (org_id)"))
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS byte_arbitrage_ledger (
+                        id INTEGER PRIMARY KEY,
+                        org_id INTEGER NOT NULL,
+                        canonical_model VARCHAR(120) NOT NULL DEFAULT '',
+                        original_alias VARCHAR(160) NOT NULL DEFAULT '',
+                        selected_alias VARCHAR(160) NOT NULL DEFAULT '',
+                        status VARCHAR(40) NOT NULL DEFAULT '',
+                        savings_pct FLOAT NOT NULL DEFAULT 0,
+                        realized_savings_usd FLOAT NOT NULL DEFAULT 0,
+                        viability_score FLOAT NOT NULL DEFAULT 1,
+                        effective_price FLOAT NOT NULL DEFAULT 0,
+                        original_effective_price FLOAT NOT NULL DEFAULT 0,
+                        quality_drift FLOAT NOT NULL DEFAULT 0,
+                        provider_channel VARCHAR(40) NOT NULL DEFAULT '',
+                        served_latency_ms FLOAT NOT NULL DEFAULT 0,
+                        slo_class VARCHAR(40) NOT NULL DEFAULT '',
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(org_id) REFERENCES byte_organizations (id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_org_id ON byte_arbitrage_ledger (org_id)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_canonical_model ON byte_arbitrage_ledger (canonical_model)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_created_at ON byte_arbitrage_ledger (created_at)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_arbitrage_ledger_org_created ON byte_arbitrage_ledger (org_id, created_at)"))
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS byte_model_equivalence (
+                        id INTEGER PRIMARY KEY,
+                        org_id INTEGER,
+                        canonical_model VARCHAR(120) NOT NULL DEFAULT '',
+                        group_key VARCHAR(120) NOT NULL DEFAULT '',
+                        provider_channel VARCHAR(40) NOT NULL DEFAULT '',
+                        model_id VARCHAR(240) NOT NULL DEFAULT '',
+                        equivalent BOOLEAN NOT NULL DEFAULT 1,
+                        measured_quality_drift FLOAT NOT NULL DEFAULT 0,
+                        sample_count INTEGER NOT NULL DEFAULT 0,
+                        note VARCHAR(240) NOT NULL DEFAULT '',
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(org_id) REFERENCES byte_organizations (id),
+                        UNIQUE(org_id, canonical_model, provider_channel, model_id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_model_equivalence_org_id ON byte_model_equivalence (org_id)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_model_equivalence_canonical_model ON byte_model_equivalence (canonical_model)"))
             await conn.execute(
                 text(
                     """

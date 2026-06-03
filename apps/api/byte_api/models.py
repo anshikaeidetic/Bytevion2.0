@@ -143,6 +143,14 @@ class ByteOptimizationSettings(Base):
     triad_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     adaptive_temperature_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     self_consistency_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Four-component innovation surface — per-org opt-OUT, default ON; each rides its parent phase +
+    # the env mode/flag ceiling. token_economics_learned / output_compiler_learned gate the learned
+    # shadow models; provider_arbitrage_viability gates the best-execution viability layer;
+    # tool_cache_bind gates the binding (full-result tool-turn) tool-cache path.
+    token_economics_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    output_compiler_learned_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    provider_arbitrage_viability_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    tool_cache_bind_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_contract_gate_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     repair_not_retry_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gateway_slo_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -827,6 +835,11 @@ class ByteToolResultCache(Base):
     org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
     tool_name: Mapped[str] = mapped_column(String(120), index=True)
     args_hash: Mapped[str] = mapped_column(String(64), index=True)
+    # Org-scoped sha256 over byte_tool_cache.canonical_args (key-order / number-form / NFC / schema
+    # default-drop normalized). NULL == legacy rows keyed only by the raw args_hash, so a row written
+    # before this column existed reads back identically; the binding path prefers the canonical hash
+    # when present and falls back to args_hash, so it is strictly additive and never-worse.
+    canonical_args_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     result_cipher: Mapped[str] = mapped_column(Text)
     terms_json: Mapped[str] = mapped_column(Text, default="[]")
     token_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -1157,6 +1170,126 @@ class ByteReuseCalibratorState(Base):
     risk_state: Mapped[str] = mapped_column(String(40), default="eligible")
     calibrator_json: Mapped[str] = mapped_column(Text, default="{}")
     observe_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteToolPolicy(Base):
+    """Per-(org, tool) curated cacheability policy for the Byte Tool Result Cache. An operator-set
+    override of the annotation-driven / allowlist cacheability decision (is_cacheable_tool's highest
+    priority). Absent == cold start: the cache falls back to the tool's MCP annotations and then the
+    static allowlist, so an org with no rows is byte-for-byte what it was before tool policies existed."""
+
+    __tablename__ = "byte_tool_policies"
+    __table_args__ = (UniqueConstraint("org_id", "tool_name", name="uq_byte_tool_policies_org_tool"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    tool_name: Mapped[str] = mapped_column(String(120), index=True)
+    cacheable: Mapped[bool] = mapped_column(Boolean, default=True)
+    ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    idempotent: Mapped[bool] = mapped_column(Boolean, default=False)
+    read_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    sensitivity: Mapped[str] = mapped_column(String(40), default="normal")
+    source_version: Mapped[str] = mapped_column(String(80), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteTokenEconomicsModel(Base):
+    """Per-org learned token-economics acceptance model (R5). Mirrors ByteRouterModel; serialized
+    regressor lives in model_json, status gates shadow->active promotion. Inert until
+    BYTE_TOKEN_ECONOMICS_LEARNED_MODE promotes a row to active and the model beats the static
+    0.0625 / 0.2 acceptance ratios on a held-out split (cold-start reproduces them exactly), so a
+    new org is never worse than the heuristic."""
+
+    __tablename__ = "byte_token_economics_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_token_economics")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    r2: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_token_economics_models_org_kind_version"),)
+
+
+class ByteOutputCompilerModel(Base):
+    """Per-org learned output-compiler model (the structured/contract savings predictor). Mirrors
+    ByteCompressorModel; serialized model lives in model_json, status gates shadow->active promotion.
+    Inert until BYTE_OUTPUT_COMPILER_LEARNED_MODE promotes a row to active and the model beats the
+    static contract savings band on a held-out split, so a new org is never worse than the heuristic."""
+
+    __tablename__ = "byte_output_compiler_models"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(80), default="byte_output_compiler")
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="shadow")
+    model_json: Mapped[str] = mapped_column(Text, default="{}")
+    n_train: Mapped[int] = mapped_column(Integer, default=0)
+    savings: Mapped[float] = mapped_column(Float, default=0.0)
+    trained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("org_id", "kind", "version", name="uq_byte_output_compiler_models_org_kind_version"),)
+
+
+class ByteArbitrageLedger(Base):
+    """One row per arbitrage decision (best-execution layer). Records the canonical model, the
+    incumbent vs selected alias, the realized + viability-adjusted economics, and the served SLO so
+    the savings shown are auditable. Additive telemetry: writing a row never changes routing, and the
+    layer only ever writes after find_cheapest_channel has applied the never-worse gate."""
+
+    __tablename__ = "byte_arbitrage_ledger"
+    __table_args__ = (UniqueConstraint("id", name="uq_byte_arbitrage_ledger_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    canonical_model: Mapped[str] = mapped_column(String(120), default="", index=True)
+    original_alias: Mapped[str] = mapped_column(String(160), default="")
+    selected_alias: Mapped[str] = mapped_column(String(160), default="")
+    status: Mapped[str] = mapped_column(String(40), default="")
+    savings_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    realized_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    viability_score: Mapped[float] = mapped_column(Float, default=1.0)
+    effective_price: Mapped[float] = mapped_column(Float, default=0.0)
+    original_effective_price: Mapped[float] = mapped_column(Float, default=0.0)
+    quality_drift: Mapped[float] = mapped_column(Float, default=0.0)
+    provider_channel: Mapped[str] = mapped_column(String(40), default="")
+    served_latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    slo_class: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class ByteModelEquivalence(Base):
+    """Curated provider-channel equivalence + measured quality drift for a canonical model. Feeds the
+    arbitrage layer's equivalence_overrides (true-twin merges / non-equivalent splits) and the
+    measured per-channel quality drift. ``org_id`` NULL == a global default applicable to every org.
+    Absent == today's pattern-only canonicalization (no merges/splits), so an empty table leaves
+    arbitrage byte-for-byte identical."""
+
+    __tablename__ = "byte_model_equivalence"
+    __table_args__ = (
+        UniqueConstraint("org_id", "canonical_model", "provider_channel", "model_id", name="uq_byte_model_equivalence_scope"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("byte_organizations.id"), nullable=True, index=True)
+    canonical_model: Mapped[str] = mapped_column(String(120), default="", index=True)
+    group_key: Mapped[str] = mapped_column(String(120), default="")
+    provider_channel: Mapped[str] = mapped_column(String(40), default="")
+    model_id: Mapped[str] = mapped_column(String(240), default="")
+    equivalent: Mapped[bool] = mapped_column(Boolean, default=True)
+    measured_quality_drift: Mapped[float] = mapped_column(Float, default=0.0)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(String(240), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
