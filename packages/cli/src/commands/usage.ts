@@ -1,7 +1,7 @@
 import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../base'
-import { fmtBucket, fmtNum, fmtUsd, pct, renderTable, sparkline } from '../lib/output'
+import { fmtBucket, fmtNum, fmtUsd, num, pct, renderTable, sparkline, tokensOf } from '../lib/output'
 
 export default class Usage extends BaseCommand {
   static description = 'Show usage and savings over time for the current org.'
@@ -21,12 +21,6 @@ export default class Usage extends BaseCommand {
       this.log('No usage recorded yet. Send a request through your Byte key, then check back.')
       return res
     }
-
-    const num = (v: unknown): number => {
-      const n = typeof v === 'number' ? v : Number(v)
-      return Number.isFinite(n) ? n : 0
-    }
-    const tokensOf = (p: any): number => num(p.tokens_in) + num(p.tokens_out)
 
     const rows = points.map((p) => [
       fmtBucket(p.timestamp ?? p.bucket ?? p.date),

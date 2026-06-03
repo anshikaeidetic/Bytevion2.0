@@ -2,6 +2,7 @@ import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
 import { listBatches, loadBatch } from '../../lib/batch-store'
+import { renderList } from '../../lib/list-helper'
 import { renderTable } from '../../lib/output'
 
 export default class BatchList extends BaseCommand {
@@ -29,20 +30,20 @@ export default class BatchList extends BaseCommand {
       return rows
     }
 
-    this.requireToken(flags)
-    const res: any = await this.api(flags).batchList()
-    const jobs: any[] = res.jobs ?? res ?? []
-    if (this.jsonEnabled()) return jobs
-    if (!jobs.length) {
-      this.log('No batch jobs yet. Submit one with `byte batch submit <file>`.')
-      return jobs
-    }
-    this.log(
-      renderTable(
-        ['Job ID', 'Status', 'Model', 'Created'],
-        jobs.map((j) => [j.id, j.status, j.model, j.created_at ?? '-']),
-      ),
+    return renderList(
+      {
+        requireToken: () => this.requireToken(flags),
+        api: () => this.api(flags),
+        json: () => this.jsonEnabled(),
+        log: (m) => this.log(m),
+      },
+      {
+        fetch: (api) => api.batchList(),
+        key: 'jobs',
+        empty: 'No batch jobs yet. Submit one with `byte batch submit <file>`.',
+        headers: ['Job ID', 'Status', 'Model', 'Created'],
+        row: (j) => [j.id, j.status, j.model, j.created_at ?? '-'],
+      },
     )
-    return jobs
   }
 }
