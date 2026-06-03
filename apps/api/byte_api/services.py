@@ -11513,6 +11513,70 @@ async def _one_arbiter(arbiter_payload: dict[str, Any], timeout_seconds: float) 
         return None
 
 
+_LEDGER_PROBE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _maybe_fire_savings_probe(
+    *,
+    org_id: int,
+    request_id: str,
+    request: ChatRequest,
+    alias: ByteAlias,
+    served_content: str,
+    byte_cost_usd: float,
+    byte_latency_ms: int,
+    baseline_alias_name: str,
+    savings_eligible: bool,
+) -> None:
+    # Byte Orchestration-Brain (Component 5): fire-and-forget live counterfactual probe. Inert unless
+    # ledger_probe_enabled AND a per-request sample fires (ledger_probe_rate, default 0.0 -> never). It
+    # runs the cheap baseline alias in its OWN session, scores equivalence vs the served answer, and
+    # records signed cost/latency deltas + a dominance verdict into byte_request_probe -- proof a
+    # claimed win is real. Fully isolated: never touches/blocks the served request and never raises.
+    settings = get_settings()
+    if not (savings_eligible and settings.ledger_probe_enabled and baseline_alias_name and baseline_alias_name != alias.alias):
+        return
+    try:
+        from byte_api.db import SessionLocal
+
+        from .savings_probe import record_chat_probe, should_probe_request
+
+        if not should_probe_request(settings):
+            return
+
+        async def _run_baseline() -> tuple[str, float, int]:
+            async with SessionLocal() as _bsession:
+                _balias, _ = await resolve_alias(_bsession, baseline_alias_name, org_id=org_id)
+                _bendpoint = await _bsession.get(ByteEndpoint, int(_balias.endpoint_id))
+                if _bendpoint is None:
+                    raise LookupError("BYTE_PROBE_BASELINE_ENDPOINT_MISSING")
+                _bstart = time.perf_counter()
+                _bresult = await native_complete(_direct_payload_for_alias(request, _balias, _bendpoint), settings.request_timeout_seconds)
+                _busage = dict(_bresult.usage)
+                _btin = int(usage_count(_busage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+                _btout = int(usage_count(_busage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(str(_bresult.content or "")))
+                _bquote = await billing_quote_for_alias(_bsession, _btin, _btout, _balias)
+                return str(_bresult.content or ""), float(_bquote["cost_usd"]), int((time.perf_counter() - _bstart) * 1000)
+
+        _task = asyncio.create_task(
+            record_chat_probe(
+                org_id=org_id,
+                request_id=request_id,
+                byte_cost_usd=byte_cost_usd,
+                byte_latency_ms=byte_latency_ms,
+                byte_output=served_content,
+                baseline_alias=baseline_alias_name,
+                run_baseline=_run_baseline,
+                session_factory=SessionLocal,
+                settings=settings,
+            )
+        )
+        _LEDGER_PROBE_TASKS.add(_task)
+        _task.add_done_callback(_LEDGER_PROBE_TASKS.discard)
+    except Exception:
+        return
+
+
 async def _record_chat_metrics(
     session: AsyncSession,
     *,
@@ -12504,6 +12568,17 @@ async def _record_chat_metrics(
     )
     session.add(record)
     await session.flush()
+    _maybe_fire_savings_probe(
+        org_id=int(selected_org_id or 0),
+        request_id=str(record.id or ""),
+        request=request,
+        alias=alias,
+        served_content=output_content,
+        byte_cost_usd=float(billing_summary["byte_cost_usd"]),
+        byte_latency_ms=int(latency_ms),
+        baseline_alias_name=str(billing_summary.get("baseline_alias") or ""),
+        savings_eligible=savings_eligible,
+    )
     session.add(
         ByteTriadLedger(
             org_id=selected_org_id,
