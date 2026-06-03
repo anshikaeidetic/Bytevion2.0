@@ -1,3 +1,17 @@
-from .engine import AttachmentBundleKey, attachment_bundle_key, should_coalesce_attachments
+from .engine import (
+    AttachmentBundleKey,
+    CoalesceResult,
+    attachment_bundle_key,
+    coalesce_media,
+    should_coalesce_attachments,
+    should_coalesce_media,
+)
 
-__all__ = ["AttachmentBundleKey", "attachment_bundle_key", "should_coalesce_attachments"]
+__all__ = [
+    "AttachmentBundleKey",
+    "CoalesceResult",
+    "attachment_bundle_key",
+    "coalesce_media",
+    "should_coalesce_attachments",
+    "should_coalesce_media",
+]

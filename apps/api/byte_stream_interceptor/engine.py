@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,10 +18,53 @@ _FILLER_PATTERNS: list[re.Pattern[str]] = [
 
 _REPETITION_WINDOW = 6
 
+# Fixed mask written in place of any matched secret/PII span. Constant width so
+# the redactor never leaks length information about the original token.
+_REDACTION_MASK = "[REDACTED]"
+
+# Hard upper bound on characters scanned per redact_span call. Redaction runs on
+# a bounded lookahead window before emit, so this is a belt-and-suspenders guard
+# that keeps the pass strictly O(n) even if a caller hands in a huge string.
+_REDACT_SCAN_BUDGET = 65536
+
+# Secret / PII patterns. Ordered most-specific first; each only matches a genuine
+# credential-shaped or contact-shaped span so clean prose is never altered. The
+# generic high-entropy rule (last) requires a digit + length floor + a word
+# boundary so ordinary long English words (no digits) can never match.
+_REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # JWT: three base64url segments separated by dots, header begins "eyJ".
+    re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"),
+    # Bearer / Authorization token: keep the scheme word, mask the credential.
+    re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    # Secret-key tokens: sk- / sk-proj- / rk- followed by a long token body.
+    re.compile(r"\b(?:sk|rk)-(?:proj-)?[A-Za-z0-9_-]{16,}\b"),
+    # AWS access key id: AKIA/ASIA/AGPA/AIDA + 16 uppercase alphanumerics.
+    re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b"),
+    # GitHub-style fine-grained / classic PATs.
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b"),
+    # Email address.
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    # Generic high-entropy credential: a long base64/hex run that contains at
+    # least one digit. The digit requirement plus the length floor keep ordinary
+    # words (and ordinary prose with short numbers) from matching. "=" is treated
+    # only as trailing base64 padding (never interior) so an adjacent label such
+    # as "token=" is not bridged into the value; the lookbehind allows a value to
+    # start right after such a label while still refusing to begin mid-run.
+    re.compile(
+        r"(?<![A-Za-z0-9+/_-])"
+        r"(?=[A-Za-z0-9][A-Za-z0-9+/_-]*[0-9])"
+        r"[A-Za-z0-9][A-Za-z0-9+/_-]{31,}={0,2}"
+    ),
+)
+
 
 @dataclass
 class InterceptorState:
     tokens: list[str] = field(default_factory=list)
+    pending: deque[str] = field(default_factory=deque)
+    max_lookahead: int = 0
+    redactions: int = 0
+    provider_stream_closed: bool = False
     brace_depth: int = 0
     bracket_depth: int = 0
     code_fence_count: int = 0
@@ -57,6 +101,8 @@ class InterceptorResult:
     filler_chars: int
     termination_reason: str
     estimated_tokens_saved: int
+    provider_stream_closed: bool = False
+    redactions: int = 0
 
 
 def create_interceptor(
@@ -144,6 +190,8 @@ def interceptor_result(state: InterceptorState, total_tokens_after: int = 0) -> 
         filler_chars=state.filler_chars,
         termination_reason=state.termination_reason,
         estimated_tokens_saved=saved,
+        provider_stream_closed=state.provider_stream_closed,
+        redactions=state.redactions,
     )
 
 
@@ -153,10 +201,144 @@ def interceptor_metrics(result: InterceptorResult) -> dict[str, Any]:
         "tokens_total": result.tokens_total,
         "tokens_at_termination": result.tokens_at_termination,
         "estimated_tokens_saved": result.estimated_tokens_saved,
+        # $-savings are only real when the upstream was actually cancelled. The
+        # estimate above is the gross potential; this is what the cost ledger
+        # should credit, gated on the integrator confirming the close.
+        "provider_stream_closed": result.provider_stream_closed,
+        "confirmed_tokens_saved": result.estimated_tokens_saved if result.provider_stream_closed else 0,
+        "redactions": result.redactions,
         "termination_reason": result.termination_reason,
         "content_chars": result.content_chars,
         "filler_chars": result.filler_chars,
     }
+
+
+def redact_span(text: str) -> tuple[str, int]:
+    """Mask secret / PII spans in ``text`` and return ``(masked_text, n_redactions)``.
+
+    Only matched credential- or contact-shaped spans are replaced with a fixed
+    mask; every non-matching character is left exactly as-is, so a clean answer
+    round-trips unchanged with ``n_redactions == 0``. Pure regex, no new deps.
+
+    The pass is O(n): each pattern scans once and substitution is linear. A hard
+    scan budget caps the work even on a pathologically large input -- anything
+    past the budget is appended verbatim and never inspected.
+    """
+    if not text:
+        return text, 0
+    if len(text) > _REDACT_SCAN_BUDGET:
+        head, tail = text[:_REDACT_SCAN_BUDGET], text[_REDACT_SCAN_BUDGET:]
+    else:
+        head, tail = text, ""
+
+    total = 0
+    for pattern in _REDACTION_PATTERNS:
+        # Bearer/Authorization keeps its scheme word (group 1) and masks only the
+        # credential; every other pattern masks the whole matched span.
+        if pattern.groups:
+            head, count = pattern.subn(_redact_keep_group1, head)
+        else:
+            head, count = pattern.subn(_REDACTION_MASK, head)
+        total += count
+
+    return head + tail, total
+
+
+def _redact_keep_group1(match: re.Match[str]) -> str:
+    """Replacement that preserves the first capture group (e.g. the ``Bearer``
+    scheme word) and masks the rest of the matched span."""
+    prefix = match.group(1)
+    return f"{prefix} {_REDACTION_MASK}"
+
+
+def _redact_each(tokens: list[str]) -> tuple[list[str], int]:
+    """Redact a list of token strings in order, returning the masked tokens and
+    the total number of redactions made across them."""
+    out: list[str] = []
+    total = 0
+    for tok in tokens:
+        masked, n = redact_span(tok)
+        out.append(masked)
+        total += n
+    return out, total
+
+
+def shape_pending(
+    state: InterceptorState,
+    token: str,
+    signal: InterceptorSignal,
+    *,
+    redact: bool = False,
+) -> list[str]:
+    """Buffer ``token`` in a bounded lookahead window and return the tokens that
+    are now safe to emit (FIFO), so the integrator can emit delta[i-k] only after
+    it has already inspected delta[i].
+
+    With ``max_lookahead == 0`` (the default) this is a pure pass-through: the
+    token just appended is immediately the oldest and is returned right away, so
+    output is byte-identical to emitting the raw token. With ``max_lookahead == k``
+    the window holds up to ``k`` tokens; once it would exceed ``k`` the oldest
+    token is released. Returns ``[]`` while the window is still filling.
+
+    ``signal`` is the :func:`feed_token` result for this token; it is accepted so
+    the integrator always passes its inspection alongside the token, and so future
+    intent-aware holds can be added without changing the call contract. It never
+    alters pass-through (k=0) behavior.
+    """
+    state.pending.append(token)
+    if len(state.pending) > state.max_lookahead:
+        oldest = state.pending.popleft()
+        if redact:
+            masked, n = redact_span(oldest)
+            state.redactions += n
+            return [masked]
+        return [oldest]
+    return []
+
+
+def flush_pending(state: InterceptorState, *, redact: bool = False) -> list[str]:
+    """Drain every token still held in the lookahead window, in FIFO order,
+    redacting each first when ``redact`` is set. Clears the window. Returns ``[]``
+    when nothing is buffered (the k=0 steady state)."""
+    if not state.pending:
+        return []
+    drained = list(state.pending)
+    state.pending.clear()
+    if redact:
+        masked, n = _redact_each(drained)
+        state.redactions += n
+        return masked
+    return drained
+
+
+def interceptor_stop_sequences(state: InterceptorState) -> list[str]:
+    """The interceptor's own predictable terminators for the current intent/format,
+    for the integrator to merge into the provider ``stop[]`` so generation halts
+    server-side instead of streaming tokens we would cut anyway.
+
+    Returns ``[]`` when nothing applies (e.g. plain prose). Bounded to <= 4 and
+    de-duplicated. Only emits a sequence once a format is actually in flight (an
+    open code fence, or detected JSON), so prose is never affected.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(seq: str) -> None:
+        if seq and seq not in seen and len(out) < 4:
+            seen.add(seq)
+            out.append(seq)
+
+    # Inside an open code block, the closing fence is the structural terminator.
+    if state.in_code_block:
+        _add("```")
+        _add("\n```")
+    # When the payload is (or is becoming) JSON, the root closers end the value.
+    if state.json_detected and not state.json_root_closed:
+        if state.bracket_depth > 0 and state.brace_depth == 0:
+            _add("]")
+        else:
+            _add("}")
+    return out[:4]
 
 
 def _accumulated_json_parses(state: InterceptorState) -> bool:
