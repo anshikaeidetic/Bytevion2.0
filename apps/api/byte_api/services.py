@@ -10322,6 +10322,35 @@ def _schema_from_response_format_payload(response_format: Any) -> dict[str, Any]
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
 
+def _byte_health_aware_fallback_order(
+    profiles: list[tuple[ByteEngineProfile, dict[str, Any]]],
+) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
+    # Byte Orchestration-Brain (Component 4): when enabled, DEMOTE channels whose host breaker is
+    # open or whose per-(canonical, channel) failure EWMA has tripped to the back of the configured
+    # fallback order, so a healthy channel is tried first and a known-dead one is only ever a last
+    # resort. This is a stable reorder over the SAME option set (nothing is dropped, nothing is ever
+    # promoted above its configured rank), so the worst case equals today. The breaker + EWMA stores
+    # are already fed by native_adapters and record_channel_outcome; this is a read-only, never-raise
+    # consultation. Flag-off returns the configured order byte-for-byte.
+    if not get_settings().slo_health_aware_fallback_enabled or len(profiles) < 2:
+        return profiles
+    try:
+        from byte_api.arbitrage_health import channel_breaker_signal
+        from byte_api.native_adapters import breaker_is_open
+        from byte_provider_arbitrage.engine import detect_provider_channel
+
+        scored: list[tuple[int, int, tuple[ByteEngineProfile, dict[str, Any]]]] = []
+        for idx, (profile, config) in enumerate(profiles):
+            url = str(config.get("provider_base_url") or "")
+            channel = detect_provider_channel(url, str(config.get("adapter_profile") or ""))
+            signal = channel_breaker_signal(canonical_model_name(str(config.get("model_ref") or "")), channel)
+            unhealthy = 1 if ((bool(url) and breaker_is_open(url)) or bool(signal.get("should_open"))) else 0
+            scored.append((unhealthy, idx, (profile, config)))
+        scored.sort(key=lambda item: (item[0], item[1]))  # healthy first, otherwise stable by configured rank
+        return [entry for _unhealthy, _idx, entry in scored]
+    except Exception:
+        return profiles
+
 async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected_alias: str) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
     await ensure_provider_fallback_from_enabled_alias(session, org_id, exclude_alias=selected_alias)
     result = await session.execute(
@@ -10337,7 +10366,7 @@ async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected
         if not plan["ready"] or plan["alias"] == selected_alias:
             continue
         profiles.append((profile, provider_fallback_config(profile)))
-    return profiles
+    return _byte_health_aware_fallback_order(profiles)
 
 def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     return {
@@ -13475,10 +13504,19 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         tool_cache_get=tool_cache_get if bind_enabled else None,
         tool_cache_put=tool_cache_put if bind_enabled else None,
         tool_policy=tool_policy,
+        # Byte Orchestration-Brain (Component 6): default-inert hardening. With the flags at
+        # their 0/off defaults every kwarg below resolves to None/False, so the loop stays
+        # byte-for-byte identical to today; each is the operator ceiling for later activation.
+        tool_timeout_s=settings.agentic_tool_timeout_s or None,
+        token_budget=settings.agentic_token_budget or None,
+        count_tokens=lambda msgs: sum(approx_tokens(str(m.get("content") or "")) for m in msgs),
+        soft_ratio=settings.agentic_token_soft_ratio,
+        plan_dag=settings.agentic_plan_dag_enabled,
+        replan_after=settings.agentic_replan_after or None,
     )
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
-    metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript, "budget_stopped": bool(getattr(result, "budget_stopped", False))}
     return result.content, metrics
 
 
