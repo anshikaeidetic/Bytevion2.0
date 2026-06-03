@@ -384,6 +384,58 @@ class Settings:
         self.video_max_frames_per_request = max(1, int(os.getenv("BYTE_VIDEO_MAX_FRAMES_PER_REQUEST", "6")))
         self.video_gop_clip_max_seconds = max(5, int(os.getenv("BYTE_VIDEO_GOP_CLIP_MAX_SECONDS", "30")))
 
+        # --- Byte Orchestration-Brain (six-component program) -------------------------------
+        # Every flag below ships INERT (off / shadow / 0 / 0.0) so the request path stays
+        # byte-for-byte identical to today. Each env value is the operator ceiling; a per-org
+        # opt-out toggle in ByteOptimizationSettings is the second gate. Modes are
+        # off | shadow | active: ``shadow`` measures + logs without changing the served result;
+        # ``active`` changes behaviour only in a monotone-safe direction (worst case == today).
+        # Cold-start / empty-data paths reproduce baseline behaviour exactly.
+        # Component 1 - Planner (prepare_chat_payload)
+        self.parallel_prework_enabled = os.getenv("BYTE_PARALLEL_PREWORK_ENABLED", "0") == "1"
+        self.plan_ledger_mode = (os.getenv("BYTE_PLAN_LEDGER_MODE", "off").strip().lower() or "off")
+        self.routing_confidence_mode = (os.getenv("BYTE_ROUTING_CONFIDENCE_MODE", "off").strip().lower() or "off")
+        self.plan_brain_mode = (os.getenv("BYTE_PLAN_BRAIN_MODE", "off").strip().lower() or "off")  # moonshot: shadow only
+        # Component 2 - Runner (execute_chat + streaming)
+        self.probe_race_enabled = os.getenv("BYTE_PROBE_RACE_ENABLED", "0") == "1"
+        self.stream_mend_mode = (os.getenv("BYTE_STREAM_MEND_MODE", "off").strip().lower() or "off")
+        self.fallback_fanout_enabled = os.getenv("BYTE_FALLBACK_FANOUT_ENABLED", "0") == "1"
+        self.stream_repair_tap_enabled = os.getenv("BYTE_STREAM_REPAIR_TAP_ENABLED", "0") == "1"
+        self.speculative_cascade_mode = (os.getenv("BYTE_SPECULATIVE_CASCADE_MODE", "off").strip().lower() or "off")  # moonshot: shadow only
+        # Component 3 - Verified Work Reuse
+        self.freshness_sentinel_enabled = os.getenv("BYTE_FRESHNESS_SENTINEL_ENABLED", "0") == "1"
+        self.stale_sweep_enabled = os.getenv("BYTE_STALE_SWEEP_ENABLED", "0") == "1"
+        self.candidate_ann_mode = (os.getenv("BYTE_CANDIDATE_ANN_MODE", "off").strip().lower() or "off")
+        self.shadow_verify_mode = (os.getenv("BYTE_SHADOW_VERIFY_MODE", "off").strip().lower() or "off")
+        self.reuse_oracle_mode = (os.getenv("BYTE_REUSE_ORACLE_MODE", "off").strip().lower() or "off")  # moonshot: shadow only
+        # Component 4 - SLO Scheduler + Fallback (cold defaults can never fire a hedge or shorten a timeout)
+        self.slo_scheduler_v2_enabled = os.getenv("BYTE_SLO_SCHEDULER_V2_ENABLED", "0") == "1"
+        self.slo_health_aware_fallback_enabled = os.getenv("BYTE_SLO_HEALTH_AWARE_FALLBACK_ENABLED", "0") == "1"
+        self.slo_breaker_feed_enabled = os.getenv("BYTE_SLO_BREAKER_FEED_ENABLED", "0") == "1"
+        self.slo_hedge_enabled = os.getenv("BYTE_SLO_HEDGE_ENABLED", "0") == "1"
+        self.slo_hedge_budget_pct = max(0.0, min(1.0, float(os.getenv("BYTE_SLO_HEDGE_BUDGET_PCT", "0.0"))))
+        self.slo_ttft_guard_enabled = os.getenv("BYTE_SLO_TTFT_GUARD_ENABLED", "0") == "1"
+        self.slo_breaker_consecutive_failures = max(1, int(os.getenv("BYTE_SLO_BREAKER_CONSECUTIVE_FAILURES", "5")))
+        self.slo_predictive_hedge_mode = (os.getenv("BYTE_SLO_PREDICTIVE_HEDGE_MODE", "off").strip().lower() or "off")  # moonshot: shadow only
+        # Component 5 - Savings Ledger (dedup / honesty can only LOWER claimed wins)
+        self.ledger_token_dedup_enabled = os.getenv("BYTE_LEDGER_TOKEN_DEDUP_ENABLED", "0") == "1"
+        self.ledger_projection_honesty_enabled = os.getenv("BYTE_LEDGER_PROJECTION_HONESTY_ENABLED", "0") == "1"
+        self.ledger_signing_enabled = os.getenv("BYTE_LEDGER_SIGNING_ENABLED", "0") == "1"
+        self.ledger_signing_key = os.getenv("BYTE_LEDGER_SIGNING_KEY", "")
+        self.ledger_probe_enabled = os.getenv("BYTE_LEDGER_PROBE_ENABLED", "0") == "1"
+        self.ledger_probe_rate = max(0.0, min(1.0, float(os.getenv("BYTE_LEDGER_PROBE_RATE", "0.0"))))
+        self.ledger_probe_max_concurrency = max(1, int(os.getenv("BYTE_LEDGER_PROBE_MAX_CONCURRENCY", "1")))
+        self.ledger_shapley_mode = (os.getenv("BYTE_LEDGER_SHAPLEY_MODE", "off").strip().lower() or "off")  # moonshot: offline only
+        # Component 6 - Agentic Loop (0 / None kwargs => byte-identical loop)
+        self.agentic_tool_timeout_s = max(0.0, float(os.getenv("BYTE_AGENTIC_TOOL_TIMEOUT_S", "0")))
+        self.agentic_token_budget = max(0, int(os.getenv("BYTE_AGENTIC_TOKEN_BUDGET", "0")))
+        self.agentic_token_soft_ratio = max(0.0, min(1.0, float(os.getenv("BYTE_AGENTIC_TOKEN_SOFT_RATIO", "0.8"))))
+        self.agentic_plan_dag_enabled = os.getenv("BYTE_AGENTIC_PLAN_DAG_ENABLED", "0") == "1"
+        self.agentic_replan_after = max(0, int(os.getenv("BYTE_AGENTIC_REPLAN_AFTER", "0")))
+        self.agentic_stream_steps_enabled = os.getenv("BYTE_AGENTIC_STREAM_STEPS_ENABLED", "0") == "1"
+        self.agentic_obs_compaction_mode = (os.getenv("BYTE_AGENTIC_OBS_COMPACTION_MODE", "off").strip().lower() or "off")  # moonshot: shadow only
+        # --- end Byte Orchestration-Brain ----------------------------------------------------
+
 
 @lru_cache
 def get_settings() -> Settings:

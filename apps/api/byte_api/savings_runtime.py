@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
@@ -356,3 +359,131 @@ async def complete_routing_error_fallback(
     optimizations["routing_status"] = "provider_error_fallback"
     optimizations["decision_reason"] = "efficient route failed provider call; direct baseline used"
     return str(result.content), telemetry, "", fallback, baseline_alias
+
+
+# Known double-count relationships between savings layers. Each pair is
+# (higher, lower): the two labels can credit the same underlying tokens, so the
+# overlap is subtracted ONCE from the naive sum. Dedup can only LOWER the claim.
+LEDGER_OVERLAP_PAIRS: tuple[tuple[str, str], ...] = (
+    ("context_distill", "prompt_module"),
+    ("section_reuse", "context_distill"),
+    ("provider_cached_tokens", "input_tokens_removed"),
+)
+
+
+def _safe_int(value: Any) -> int:
+    """Coerce any value to a non-negative-safe int; never raise on bad input."""
+    try:
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return 0 if value != value else int(value)  # NaN -> 0
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def deduped_token_delta(
+    sources: dict[str, int],
+    overlaps: list[tuple[str, str]] | None = None,
+) -> tuple[int, dict[str, int]]:
+    """Sum per-layer token savings, then remove known double-counts so two layers
+    can never bank the same tokens.
+
+    ``sources`` maps a layer label to its claimed token saving. Negative or
+    non-numeric claims are floored at zero. The naive total is the sum of those
+    floored claims. For each ``(higher, lower)`` overlap pair the shared amount
+    ``min(credit[higher], credit[lower])`` is subtracted once. The returned total
+    is ``max(0, naive - Sigma overlaps)`` and is guaranteed ``<= naive`` so the
+    dedup can only ever lower the claim, never inflate it.
+
+    Returns ``(total, attribution)`` where ``attribution`` is each label's credited
+    contribution after the floored, deduped accounting. Never raises.
+    """
+    if not isinstance(sources, dict):
+        return 0, {}
+    credited: dict[str, int] = {str(label): max(0, _safe_int(value)) for label, value in sources.items()}
+    naive = sum(credited.values())
+    pairs = LEDGER_OVERLAP_PAIRS if overlaps is None else overlaps
+    attribution = dict(credited)
+    overlap_total = 0
+    try:
+        pair_iter = list(pairs)
+    except TypeError:
+        pair_iter = []
+    for pair in pair_iter:
+        try:
+            higher, lower = pair
+        except (TypeError, ValueError):
+            continue
+        shared = min(credited.get(str(higher), 0), credited.get(str(lower), 0))
+        if shared <= 0:
+            continue
+        overlap_total += shared
+        # Charge the removed overlap to the lower-priority layer so the credited
+        # attribution reflects which layer ceded the double-counted tokens.
+        attribution[str(lower)] = max(0, attribution.get(str(lower), 0) - shared)
+    total = max(0, naive - overlap_total)
+    return total, attribution
+
+
+def honest_cache_latency_delta(
+    measured_ms: int,
+    projected_ms: int,
+    response_tokens: int,
+) -> tuple[int, str]:
+    """Credit a defensible, least-generous latency saving for a cache hit.
+
+    Byte must not inflate latency wins with an unvalidated projection. A real
+    measurement (``measured_ms < 0``) is always honored as the truth. Otherwise a
+    projection is credited only up to a conservative ``token_floor`` of
+    ``-(25 + max(0, response_tokens))`` (negative means a saving), and when no
+    signal is trustworthy the floor itself is used.
+
+    Returns ``(credited_ms, basis)`` where ``basis`` is one of ``"measured"``,
+    ``"bounded_projection"`` or ``"token_floor"``. The credit is never more
+    negative (more generous) than ``token_floor`` unless a real measurement
+    justifies it. Never raises.
+    """
+    measured = _safe_int(measured_ms)
+    projected = _safe_int(projected_ms)
+    tokens = max(0, _safe_int(response_tokens))
+    token_floor = -(25 + tokens)
+    if measured < 0:
+        return measured, "measured"
+    if projected < 0:
+        # Honor the projection only up to the floor: never more generous than it.
+        return max(projected, token_floor), "bounded_projection"
+    return token_floor, "token_floor"
+
+
+def sign_ledger_entry(
+    org_id: int,
+    prev_hash: str,
+    fields: dict,
+    key: str,
+) -> tuple[str, str]:
+    """Hash and HMAC-sign one Savings Ledger entry, chaining from ``prev_hash``.
+
+    ``entry_hash`` is the SHA-256 of ``prev_hash`` concatenated with the canonical
+    JSON of ``fields`` (sorted keys, ``default=str`` so any value serializes). The
+    signature is an HMAC-SHA256 of that hash under ``key`` when ``key`` is
+    non-empty, else an empty string. Pure and deterministic: identical inputs
+    always yield the identical pair, and tampering any field changes the hash.
+
+    The org binding is carried via the chained ``prev_hash`` (the first entry seeds
+    it per-org), keeping the hash formula stable and replay-safe.
+
+    Returns ``(entry_hash, signature)``. Never raises.
+    """
+    prev = "" if prev_hash is None else str(prev_hash)
+    try:
+        payload = json.dumps(fields, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        payload = json.dumps(str(fields), default=str)
+    entry_hash = hashlib.sha256((prev + payload).encode()).hexdigest()
+    key_str = "" if key is None else str(key)
+    signature = hmac.new(key_str.encode(), entry_hash.encode(), hashlib.sha256).hexdigest() if key_str else ""
+    return entry_hash, signature
