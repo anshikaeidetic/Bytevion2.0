@@ -675,24 +675,37 @@ def test_apply_structured_decoding_branches() -> None:
         svc._apply_structured_decoding(payload4, {"family": "compatible", "supports_json_object": True}, optimizations4, "structured_output")
         assert payload4.get("response_format", {}).get("type") == "json_object"
         assert optimizations4["constrained_decoding_metrics"]["status"] == "applied"
-        # openai_strict family emits a json_schema strict response_format.
+        # openai_strict requires a STRICT-SHAPED schema; a shapeless default schema falls back to the
+        # json_object floor (never-worse: OpenAI 400s on a non-strict-shaped strict schema).
         optimizations5: dict[str, Any] = {}
         payload5: dict[str, Any] = {}
-        svc._apply_structured_decoding(payload5, {"family": "compatible", "supports_json_schema_strict": True}, optimizations5, "structured_output")
-        assert payload5["response_format"]["type"] == "json_schema"
-        assert payload5["response_format"]["json_schema"]["strict"] is True
-        # anthropic_tool family injects a forced byte_emit tool + tool_choice.
+        svc._apply_structured_decoding(payload5, {"family": "compatible", "supports_json_schema_strict": True, "supports_json_object": True}, optimizations5, "structured_output")
+        assert payload5["response_format"]["type"] == "json_object"
+        # With a strict-shaped schema (via a single tool's parameters) the strict json_schema IS emitted.
+        _shaped = {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"], "additionalProperties": False}
+        _tool = [{"type": "function", "function": {"name": "x", "parameters": _shaped}}]
+        optimizations5b: dict[str, Any] = {}
+        payload5b: dict[str, Any] = {"tools": list(_tool)}
+        svc._apply_structured_decoding(payload5b, {"family": "compatible", "supports_json_schema_strict": True}, optimizations5b, "structured_output")
+        assert payload5b["response_format"]["type"] == "json_schema"
+        assert payload5b["response_format"]["json_schema"]["strict"] is True
+        # anthropic_tool injects a forced byte_emit tool + tool_choice (only with a shaped schema).
         optimizations6: dict[str, Any] = {}
-        payload6: dict[str, Any] = {}
+        payload6: dict[str, Any] = {"tools": list(_tool)}
         svc._apply_structured_decoding(payload6, {"family": "messages"}, optimizations6, "structured_output")
         assert any(t.get("function", {}).get("name") == "byte_emit" for t in payload6.get("tools", []))
         assert payload6["tool_choice"]["function"]["name"] == "byte_emit"
-        # gemini_schema family stages response_schema / response_mime_type.
+        # gemini_schema stages response_schema / response_mime_type (only with a shaped schema).
         optimizations7: dict[str, Any] = {}
-        payload7: dict[str, Any] = {}
+        payload7: dict[str, Any] = {"tools": list(_tool)}
         svc._apply_structured_decoding(payload7, {"family": "generative", "supports_structured_output": True}, optimizations7, "structured_output")
         assert isinstance(payload7.get("response_schema"), dict)
         assert payload7.get("response_mime_type") == "application/json"
+        # A shapeless schema on messages/generative falls back to the instruction-only prompt path.
+        optimizations8: dict[str, Any] = {}
+        payload8: dict[str, Any] = {}
+        svc._apply_structured_decoding(payload8, {"family": "messages"}, optimizations8, "structured_output")
+        assert "tools" not in payload8 and optimizations8["constrained_decoding_metrics"]["status"] == "prompt_only"
     finally:
         os.environ["BYTE_OUTPUT_STRUCTURED_DECODING_MODE"] = "shadow"
         get_settings.cache_clear()

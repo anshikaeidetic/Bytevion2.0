@@ -310,6 +310,16 @@ Resources:
               Value: active
             - Name: BYTE_SELF_CONSISTENCY_LEARNED_MODE
               Value: active
+            # Four-component batch: the two gated layers that have a live consumer, turned on in prod.
+            # token-economics learned acceptance feeds the net-dollar spend planner (promotion-gated to
+            # active status + the planner's <=0 floor only ever removes a strategy -> never-worse);
+            # structured-output decoding emits real per-provider enforcement on structured intents only,
+            # with a strict-shape guard that falls back to json_object/prompt (no 400, no forced empty
+            # tool) -> never-worse. Per-org opt-out + these env vars are the kill-switch.
+            - Name: BYTE_TOKEN_ECONOMICS_LEARNED_MODE
+              Value: active
+            - Name: BYTE_OUTPUT_STRUCTURED_DECODING_MODE
+              Value: active
             - Name: BYTE_ROUTER_NWAY_MODE
               Value: active
             - Name: BYTE_ROUTER_KNN_MODE

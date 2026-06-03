@@ -6383,27 +6383,44 @@ def _apply_structured_decoding(
         metrics["status"] = "shadow"
         return
 
-    # active mode: emit per family.
-    if enforcement == "openai_strict":
+    # active mode: emit per family. Never-worse guard on the schema SHAPE: a hard channel must only
+    # fire on a schema that actually constrains content. A shapeless default object ({"type":"object"}
+    # with no properties) would (a) 400 on OpenAI strict, (b) be an invalid/empty Gemini responseSchema,
+    # (c) force an empty Anthropic tool call. So strict requires a strict-shaped schema (else json_object,
+    # which still guarantees valid JSON with no 400); gemini/anthropic-tool require a real shape (else the
+    # instruction-only prompt path, i.e. today's behaviour). json_object is always safe.
+    _props = schema.get("properties") if isinstance(schema, dict) else None
+    _has_shape = isinstance(_props, dict) and len(_props) > 0
+    _strict_ok = bool(
+        _has_shape
+        and schema.get("additionalProperties") is False
+        and isinstance(schema.get("required"), list)
+        and set(schema.get("required") or []) >= set(_props.keys())
+    )
+    if enforcement == "openai_strict" and _strict_ok:
         payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "byte_output", "schema": schema, "strict": True}}
         metrics["status"] = "applied"
-    elif enforcement == "json_object":
+    elif enforcement in {"openai_strict", "json_object"}:
+        # Strict not satisfiable on this schema -> the json_object floor (valid JSON object, no 400).
         payload["response_format"] = {"type": "json_object"}
         metrics["status"] = "applied"
-    elif enforcement == "anthropic_tool":
+        metrics["enforcement"] = "json_object"
+    elif enforcement == "anthropic_tool" and _has_shape:
         # Inject one forced tool whose input_schema is the contract grammar; force the model to call it.
         existing_tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
         forced_tool = {"type": "function", "function": {"name": "byte_emit", "description": "Emit the structured answer.", "parameters": schema}}
         payload["tools"] = [*existing_tools, forced_tool]
         payload["tool_choice"] = {"type": "function", "function": {"name": "byte_emit"}}
         metrics["status"] = "applied"
-    elif enforcement == "gemini_schema":
+    elif enforcement == "gemini_schema" and _has_shape:
         payload["response_schema"] = schema
         payload["response_mime_type"] = "application/json"
         metrics["status"] = "applied"
     else:
-        # prompt: instruction-only, exactly today's behaviour when the model has no hard channel.
+        # prompt: instruction-only, exactly today's behaviour when there is no hard channel (or the
+        # schema is too shapeless to enforce on this provider without risking a worse result).
         metrics["status"] = "prompt_only"
+        metrics["enforcement"] = "prompt"
     metrics["capability_supports_strict"] = bool(capability.get("supports_json_schema_strict"))
 
 
