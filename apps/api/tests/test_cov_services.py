@@ -563,6 +563,8 @@ def test_compress_tool_schema() -> None:
 
 
 def test_apply_tool_contract_branches() -> None:
+    import os
+
     optimizations: dict[str, Any] = {"tool_contract_gate": False}
     payload: dict[str, Any] = {"tools": [{"function": {"name": "a"}}]}
     svc._apply_tool_contract(payload, _request(), optimizations)
@@ -573,11 +575,32 @@ def test_apply_tool_contract_branches() -> None:
     svc._apply_tool_contract(payload2, _request(), optimizations2)
     assert optimizations2["tool_contract_metrics"]["status"] == "skipped"
 
-    optimizations3: dict[str, Any] = {"tool_contract_gate": True}
     tools = [{"function": {"name": f"tool_{i}", "description": "d" * 50, "parameters": {"properties": {}}}} for i in range(10)]
-    payload3 = {"tools": tools}
-    svc._apply_tool_contract(payload3, _request("use tool_3 now"), optimizations3)
-    assert optimizations3["tool_contract_metrics"]["status"] in {"optimized", "passthrough"}
+    # The default-on agentic carve-out preserves tools verbatim for a default tool_choice; turn it off
+    # here so the legacy gating branch (optimize/passthrough) is the behaviour under test.
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "0"
+    get_settings.cache_clear()
+    try:
+        optimizations3: dict[str, Any] = {"tool_contract_gate": True}
+        payload3 = {"tools": list(tools)}
+        svc._apply_tool_contract(payload3, _request("use tool_3 now"), optimizations3)
+        assert optimizations3["tool_contract_metrics"]["status"] in {"optimized", "passthrough"}
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
+
+    # Default-on carve-out: a tools list with a model-decides choice is preserved verbatim.
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "1"
+    get_settings.cache_clear()
+    try:
+        optimizations4: dict[str, Any] = {"tool_contract_gate": True}
+        payload4 = {"tools": list(tools)}
+        svc._apply_tool_contract(payload4, _request("use tool_3 now"), optimizations4)
+        assert optimizations4["tool_contract_metrics"]["status"] == "agentic_carve_out"
+        assert payload4["tools"] == tools
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
 
 
 def test_apply_code_delta_branches() -> None:

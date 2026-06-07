@@ -290,6 +290,12 @@ class Settings:
         # Max tool definitions kept after semantic gating (the rest are dropped to cut schema
         # tokens and recover tool-selection accuracy). Default 6; raise for tool-heavy agents.
         self.tool_gate_max_k = max(1, int(os.getenv("BYTE_TOOL_GATE_MAX_K", "6")))
+        # Agentic carve-out: when a request carries an explicit tools list and lets the model decide
+        # (tool_choice in {None, auto, required}), every tool definition is preserved verbatim -- no
+        # semantic gating, no schema compression, no cheap-first cascade probe. An agent that needs a
+        # tool dropped by the gate silently loses the ability to call it, so correctness wins here.
+        # Default on; set BYTE_AGENTIC_TOOL_CARVEOUT=0 to revert to the token-saving gate.
+        self.agentic_tool_carveout_enabled = os.getenv("BYTE_AGENTIC_TOOL_CARVEOUT", "1") == "1"
         # MCP host + agentic execution. Both opt-in and independent: with these off the
         # gateway is a pure passthrough. When on (and the org has MCP servers), Byte hosts
         # those servers' tools, lets the model call them, executes the calls, and loops.

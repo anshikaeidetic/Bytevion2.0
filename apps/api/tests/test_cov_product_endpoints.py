@@ -1930,12 +1930,13 @@ def test_serializer_helpers_direct() -> None:
     connection = product._connection_out(
         SimpleNamespace(
             id=5, label="Provider", adapter_profile="byte_compatible", status="ready",
-            last_fetch_at=now, secret_last4="1234", last_error=None, created_at=now,
+            base_url_cipher="", last_fetch_at=now, secret_last4="1234", last_error=None, created_at=now,
         ),
         model_count=4,
     )
     assert connection["models_fetched"] == 4
     assert connection["gateway_label"] == "Byte Compatible"
+    assert connection["base_url"] == ""
 
     session_out = product._chat_session_out(SimpleNamespace(id="s1", title="T", mode="chat", created_at=now, updated_at=now))
     assert session_out["mode"] == "chat"

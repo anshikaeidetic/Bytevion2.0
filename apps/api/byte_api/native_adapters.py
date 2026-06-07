@@ -1166,9 +1166,71 @@ def _messages_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     return ByteNativeDelta(delta=text, usage=usage, finish_reason=str(delta.get("stop_reason") or ""))
 
 
+class _MessagesStreamState:
+    """Stateful Anthropic Messages SSE -> ByteNativeDelta translator (one instance per stream).
+
+    Anthropic streams a tool call across three events: ``content_block_start`` (carries the tool id +
+    name), one or more ``content_block_delta`` with ``input_json_delta`` (the JSON arguments arrive in
+    fragments), and ``content_block_stop``. Text arrives the same way via ``text_delta``. The plain
+    ``_messages_delta`` reads only ``delta.text`` and so silently drops every tool call. This class keeps
+    the per-block {index -> {id, name, partial_json}} map so a complete OpenAI-shape tool_call can be
+    emitted on ``content_block_stop`` while text still flows through unchanged. State is per-instance, so
+    two concurrent streams never cross-contaminate.
+    """
+
+    __slots__ = ("blocks",)
+
+    def __init__(self) -> None:
+        self.blocks: dict[int, dict[str, str]] = {}
+
+    def feed(self, payload: dict[str, Any]) -> ByteNativeDelta:
+        payload_type = str(payload.get("type") or "")
+        usage = _messages_usage(payload)
+        if payload_type == "message_start" and isinstance(payload.get("message"), dict):
+            usage = _messages_usage(payload["message"])
+            return ByteNativeDelta(usage=usage)
+        if payload_type == "content_block_start":
+            block = payload.get("content_block") if isinstance(payload.get("content_block"), dict) else {}
+            if str(block.get("type") or "") == "tool_use":
+                index = int(payload.get("index") or 0)
+                self.blocks[index] = {"id": str(block.get("id") or f"call_{index}"), "name": str(block.get("name") or ""), "partial_json": ""}
+            return ByteNativeDelta(usage=usage)
+        if payload_type == "content_block_delta":
+            index = int(payload.get("index") or 0)
+            delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+            delta_type = str(delta.get("type") or "")
+            if delta_type == "input_json_delta" and index in self.blocks:
+                self.blocks[index]["partial_json"] += str(delta.get("partial_json") or "")
+                return ByteNativeDelta(usage=usage)
+            text = delta.get("text") if isinstance(delta.get("text"), str) else ""
+            return ByteNativeDelta(delta=text, usage=usage)
+        if payload_type == "content_block_stop":
+            index = int(payload.get("index") or 0)
+            recorded = self.blocks.pop(index, None)
+            if recorded is not None:
+                tool_call = {
+                    "index": index,
+                    "id": recorded["id"],
+                    "type": "function",
+                    "function": {"name": recorded["name"], "arguments": recorded["partial_json"]},
+                }
+                return ByteNativeDelta(usage=usage, tool_calls=[tool_call])
+            return ByteNativeDelta(usage=usage)
+        if payload_type == "message_delta":
+            if isinstance(payload.get("usage"), dict):
+                usage = _messages_usage({"usage": payload["usage"]})
+            delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+            return ByteNativeDelta(usage=usage, finish_reason=str(delta.get("stop_reason") or ""))
+        # Unknown / non-streaming-shaped payload: fall back to the stateless reader (e.g. a buffered
+        # final body), so the gateway's non-SSE message bodies still translate correctly.
+        return _messages_delta(payload)
+
+
 def _generate_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     text, finish_reason = _generate_content(payload)
-    return ByteNativeDelta(delta=text, usage=_generate_usage(payload), finish_reason=finish_reason)
+    # Gemini streams each functionCall complete within a chunk's parts[], so the stateless extractor
+    # yields a ready OpenAI-shape tool_call here (no cross-chunk accumulation needed).
+    return ByteNativeDelta(delta=text, usage=_generate_usage(payload), finish_reason=finish_reason, tool_calls=_extract_tool_calls(payload, BYTE_GENERATIVE))
 
 
 def _gateway_execute_url(payload: dict[str, Any]) -> str:
@@ -1280,6 +1342,16 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     gateway_url = _gateway_execute_url(payload)
     allow_empty_fallback = not bool(payload.get("_byte_no_empty_stream_fallback"))
     emitted_content = False
+    # Anthropic Messages needs cross-event state to reassemble streamed tool calls; every other dialect
+    # is stateless. Hold ONE state object per stream (local, so concurrent streams stay independent) and
+    # route Messages SSE frames through it while all other profiles keep the stateless reader.
+    _messages_state = _MessagesStreamState() if profile == BYTE_MESSAGES else None
+
+    def _translate(data: dict[str, Any]) -> ByteNativeDelta:
+        if _messages_state is not None:
+            return _messages_state.feed(data)
+        return _delta_from_payload(profile, data)
+
     if gateway_url and not breaker_is_open(gateway_url):
         buffer = ""
         try:
@@ -1300,7 +1372,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                                 data = json.loads(raw)
                             except json.JSONDecodeError:
                                 continue
-                            event = _delta_from_payload(profile, data)
+                            event = _translate(data)
                             emitted_content = emitted_content or bool(event.delta)
                             yield event
                     if buffer.strip():
@@ -1309,7 +1381,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                         except json.JSONDecodeError:
                             data = {}
                         if isinstance(data, dict):
-                            event = _delta_from_payload(profile, data)
+                            event = _translate(data)
                             emitted_content = emitted_content or bool(event.delta)
                             yield event
                     if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
@@ -1360,7 +1432,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                         data = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
-                    event = _delta_from_payload(profile, data)
+                    event = _translate(data)
                     emitted_content = emitted_content or bool(event.delta)
                     yield event
     except UnicodeEncodeError as exc:
@@ -1374,7 +1446,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
         except json.JSONDecodeError:
             data = {}
         if isinstance(data, dict):
-            event = _delta_from_payload(profile, data)
+            event = _translate(data)
             emitted_content = emitted_content or bool(event.delta)
             yield event
     if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:

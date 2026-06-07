@@ -267,7 +267,7 @@ from .native_adapters import (
 from .native_adapters import (
     stream as native_stream,
 )
-from .provider_capabilities import filter_candidates_by_capability
+from .provider_capabilities import filter_candidates_by_capability, is_non_chat_model
 from .request_metrics import build_layer_deltas, build_optimization_layers
 from .route_repair import attempt_verified_efficient_route_repair
 from .savings_runtime import (
@@ -3674,6 +3674,8 @@ async def update_provider_model(
     enabled: bool | None = None,
     display_label: str | None = None,
     compare_enabled: bool | None = None,
+    input_price_per_million: float | None = None,
+    output_price_per_million: float | None = None,
 ) -> ByteProviderModel:
     item = await session.get(ByteProviderModel, model_id)
     if item is None or item.org_id != org_id:
@@ -3686,7 +3688,43 @@ async def update_provider_model(
                 alias.enabled = enabled
     if display_label is not None:
         item.display_label = display_label
+    # Manual price override: BOTH sides must be present and positive. Writes a verified manual pricing
+    # snapshot (no expiry), pins the model's price columns + status, and mirrors the prices onto the
+    # linked alias so routing/arbitrage and compare all see the same numbers. A zero/one-sided price is
+    # ignored (the public-registry/refresh path still applies).
+    manual_priced = input_price_per_million is not None and output_price_per_million is not None and input_price_per_million > 0 and output_price_per_million > 0
+    if manual_priced:
+        now = datetime.now(UTC)
+        snapshot = BytePricingSnapshot(
+            id=str(uuid4()),
+            org_id=org_id,
+            connection_id=item.connection_id,
+            model_id=item.model_id,
+            input_price_per_million=float(input_price_per_million),
+            output_price_per_million=float(output_price_per_million),
+            currency=item.currency or "USD",
+            source_type="manual",
+            source_label="Byte Manual Pricing",
+            status="verified",
+            confidence=1.0,
+            fetched_at=now,
+            expires_at=None,
+        )
+        session.add(snapshot)
+        await session.flush()
+        item.input_price_per_million = float(input_price_per_million)
+        item.output_price_per_million = float(output_price_per_million)
+        item.pricing_status = "verified"
+        item.price_snapshot_id = snapshot.id
+        item.last_verified_at = now
+        if item.alias_id:
+            alias = await session.get(ByteAlias, int(item.alias_id))
+            if alias is not None:
+                alias.input_price_per_million = item.input_price_per_million
+                alias.output_price_per_million = item.output_price_per_million
     if compare_enabled is not None:
+        # Prices set in THIS request count toward the verified check (the snapshot above already flipped
+        # pricing_status), so a single PATCH can both set manual prices and turn compare on.
         if compare_enabled and item.pricing_status != "verified":
             raise ValueError("BYTE_MODEL_PRICE_PENDING")
         item.compare_enabled = compare_enabled
@@ -8722,10 +8760,24 @@ async def _update_capability_observation(
         )
     return "observed local model capability", score
 
-async def clear_session_memory(session: AsyncSession, org_id: int, user_id: str | None = None) -> dict[str, int]:
+async def clear_session_memory(
+    session: AsyncSession,
+    org_id: int,
+    user_id: str | None = None,
+    *,
+    session_id: str | None = None,
+    all_sessions: bool = False,
+) -> dict[str, int]:
+    # Scoping: clearing one session_id removes only that conversation's memory; all_sessions wipes the
+    # whole org scope (the historic broad delete). With NEITHER a session_id NOR all_sessions this is a
+    # safe no-op -- clearing one chat must never silently nuke every chat's memory.
+    if not session_id and not all_sessions:
+        return {"session_memory": 0}
     query = delete(ByteSessionMemory).where(ByteSessionMemory.org_id == org_id)
     if user_id:
         query = query.where((ByteSessionMemory.user_id == user_id) | (ByteSessionMemory.user_id == ""))
+    if session_id and not all_sessions:
+        query = query.where(ByteSessionMemory.session_id == session_id)
     result = await session.execute(query)
     return {"session_memory": int(result.rowcount or 0)}
 
@@ -9244,6 +9296,12 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
     if not isinstance(tools, list) or not tools:
         optimizations["tool_contract_metrics"] = {"status": "skipped", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
         return
+    # Agentic carve-out: a request that hands the model a tools list and lets it decide which to call
+    # (tool_choice None/auto/required) keeps EVERY tool verbatim -- gating or compressing the schema can
+    # drop the one tool the agent needed, so correctness beats the token saving here. Gated default-on.
+    if get_settings().agentic_tool_carveout_enabled and request.tool_choice in (None, "auto", "required"):
+        optimizations["tool_contract_metrics"] = {"status": "agentic_carve_out", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        return
     if request.tool_choice not in (None, "auto"):
         optimizations["tool_contract_metrics"] = {"status": "preserved", "schema_tokens_avoided": 0, "tools_before": len(tools), "tools_after": len(tools)}
         return
@@ -9532,6 +9590,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
+    # Non-chat preflight: a pinned alias that resolves to an image/audio/embedding-only model cannot
+    # serve a chat completion. Fail fast with a 400 here (before arbitrage) instead of letting the
+    # provider return an opaque error mid-stream. The `auto` route is unaffected -- it never pins a
+    # non-chat alias because capability filtering already excludes those candidates upstream.
+    if is_non_chat_model(model_ref):
+        raise ValueError("BYTE_NON_CHAT_MODEL_NOT_ALLOWED")
     if get_settings().provider_arbitrage_enabled:
         try:
             settings_now = get_settings()
@@ -12757,6 +12821,13 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
     settings = get_settings()
     if not bool(optimizations.get("router_cascade", True)):
         return None  # per-org opt-out (default on)
+    # Agentic carve-out: never run the cheap-first probe for a tool-bearing request that lets the model
+    # decide. The probe model can answer tool-less (or with a weaker tool dialect), so skipping it keeps
+    # the strong model's tool-calling intact. Mirrors the _apply_tool_contract carve-out. Gated default-on.
+    _carve_tools = request.tools if isinstance(request.tools, list) else []
+    if settings.agentic_tool_carveout_enabled and _carve_tools and request.tool_choice in (None, "auto", "required"):
+        optimizations["cascade_state"] = "agentic_carve_out"
+        return None
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     policy = CascadePolicy.for_escalation(
         preset=str(optimizations.get("preset") or "balanced"),
@@ -13947,11 +14018,17 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
         elif event.get("done"):
             metrics = dict(event.get("metrics") or {})
             usage = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}
+            # Truncation honesty: a stream cut off at the token budget reports finish_reason "length"
+            # (not "stop") and flags the usage, so the client knows the answer was clipped. tool_calls win.
+            truncated = str(metrics.get("finish_reason") or "").lower() in {"length", "max_tokens", "max_output_tokens"}
+            finish_reason = "tool_calls" if saw_tool_calls else ("length" if truncated else "stop")
+            if finish_reason == "length":
+                usage["byte_truncated"] = True
             body = {
                 "id": f"byte-stream-{metrics.get('request_id') or uuid4().hex[:12]}",
                 "object": "chat.completion.chunk",
                 "model": request.model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if saw_tool_calls else "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 "usage": usage,
             }
             yield f"data: {json.dumps(body)}\n\n".encode()
@@ -14098,7 +14175,14 @@ async def execute_messages_stream(session: AsyncSession, request: ChatRequest, o
                 text_open = False
             for block_index in tool_blocks.values():
                 yield sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
-            yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": int(metrics.get("tokens_out", 0) or 0)}})
+            # Truncation honesty: a non-tool stream cut off at the token budget reports stop_reason
+            # "max_tokens" (not "end_turn") and flags the usage. A tool_use stop is never overridden.
+            if stop_reason != "tool_use" and str(metrics.get("finish_reason") or "").lower() in {"length", "max_tokens", "max_output_tokens"}:
+                stop_reason = "max_tokens"
+            usage_block: dict[str, Any] = {"output_tokens": int(metrics.get("tokens_out", 0) or 0)}
+            if stop_reason == "max_tokens":
+                usage_block["byte_truncated"] = True
+            yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": usage_block})
             yield sse("message_stop", {"type": "message_stop"})
 
 def _reasoning_governor_should_cap(request: ChatRequest, optimizations: dict[str, Any]) -> bool: return bool(optimizations.get("reasoning_governor")) and not _protected_generation_intent(request)

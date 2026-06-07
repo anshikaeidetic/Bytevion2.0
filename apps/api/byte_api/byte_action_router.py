@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .byte_utils import VOLATILE_CACHE_TERMS, approx_tokens
+from .config import get_settings
 from .schemas import ChatRequest
 
 ACTION_KEYS = (
@@ -178,7 +179,7 @@ def build_action_router_plan(
             budget = 1200
         expected = max(0, chunk_tokens - budget) if chunk_tokens else max(0, (len(chunks) - 4) * 80)
         bids.append(ActionBid("rag_budget_controller", 88, expected, 12, "retrieval budget present"))
-    if bool(flags.get("tool_contract_gate")) and tools_before > 6 and not explicit_tool_choice:
+    if bool(flags.get("tool_contract_gate")) and tools_before > 6 and not explicit_tool_choice and not (tools_before > 0 and get_settings().agentic_tool_carveout_enabled):
         expected = max(0, _expected_schema_tokens(tools) - _expected_schema_tokens(tools[:6]))
         bids.append(ActionBid("tool_contract_gate", 78, expected, 8, "automatic tool list can be narrowed"))
     if bool(flags.get("output_bound")) and structured_output and not full_generation and preset != "reliability_first":

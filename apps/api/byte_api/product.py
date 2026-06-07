@@ -481,6 +481,16 @@ class ProviderModelPatch(BaseModel):
     enabled: bool | None = None
     display_label: str | None = Field(default=None, max_length=240)
     compare_enabled: bool | None = None
+    # Manual price override (USD per million tokens). When BOTH are set and > 0 the model's pricing is
+    # marked verified so it becomes compare/savings eligible without waiting on a public-registry lookup.
+    input_price_per_million: float | None = Field(default=None, ge=0)
+    output_price_per_million: float | None = Field(default=None, ge=0)
+
+class ClearSessionMemoryBody(BaseModel):
+    # Scope a session-memory clear: a single session_id wipes only that chat; all=true wipes every
+    # chat in the org. With neither set the route is a safe no-op (clearing one chat must not nuke all).
+    session_id: str | None = None
+    all: bool = False
 
 def _auth_payload(user: ByteUser, org: Organization, refresh_token: str) -> dict[str, Any]:
     return {
@@ -718,6 +728,7 @@ def _connection_out(item: ByteModelConnection, model_count: int = 0) -> dict[str
         "label": item.label,
         "gateway_mode": _gateway_mode_for_adapter(item.adapter_profile),
         "gateway_label": _gateway_label_for_adapter(item.adapter_profile),
+        "base_url": decrypt_text(item.base_url_cipher) if item.base_url_cipher else "",
         "status": item.status,
         "models_fetched": model_count,
         "last_fetch_at": serialize_dt(item.last_fetch_at) if item.last_fetch_at else None,
@@ -3053,8 +3064,18 @@ def register_product_routes(app: FastAPI) -> None:
         return {"status": "ok", "deleted": deleted, "workspace_seeded": workspace_seeded}
 
     @app.post("/api/v1/session-memory/clear")
-    async def clear_memory(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        deleted = await clear_session_memory(session, current.org_id, current.id)
+    async def clear_memory(
+        body: ClearSessionMemoryBody | None = None,
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        deleted = await clear_session_memory(
+            session,
+            current.org_id,
+            current.id,
+            session_id=(body.session_id if body and not body.all else None),
+            all_sessions=bool(body and body.all),
+        )
         await session.commit()
         return {"status": "ok", "deleted": deleted}
 
@@ -3558,23 +3579,28 @@ def register_product_routes(app: FastAPI) -> None:
             secret_key = normalize_provider_secret(payload.api_key)
             secret_last4 = secret_key[-4:] if len(secret_key) >= 4 else "****"
             label = payload.label or f"{gateway.label} ****{secret_last4}"
-            # Dedup-by-fingerprint on upsert: reuse a matching connection instead of minting a second
-            # one with a random "-<hex>" label suffix. Default (upsert=false) keeps today's behaviour.
-            if payload.upsert:
-                existing = await find_connection_by_fingerprint(
-                    session,
-                    current.org_id,
-                    base_url=gateway.base_url,
-                    secret_last4=secret_last4,
-                    adapter_profile=gateway.adapter_profile,
-                )
-                if existing is not None:
-                    reuse_fetch = {"imported": 0, "updated": 0, "verified": 0, "pending": 0, "status": "ok", "last_error": None} if payload.auto_fetch else None
-                    response = await _model_connection_response(session, current.org_id, existing.id, reuse_fetch)
+            # Dedup-by-fingerprint on EVERY create: a re-post of the same (base_url, secret_last4,
+            # adapter) reuses the existing connection instead of minting a second one with a random
+            # "-<hex>" label suffix. Default (upsert=false) returns the existing connection tagged
+            # replayed; upsert=true keeps the key-rotation/update reuse path. Only a genuinely new
+            # fingerprint creates a row.
+            existing = await find_connection_by_fingerprint(
+                session,
+                current.org_id,
+                base_url=gateway.base_url,
+                secret_last4=secret_last4,
+                adapter_profile=gateway.adapter_profile,
+            )
+            if existing is not None:
+                reuse_fetch = {"imported": 0, "updated": 0, "verified": 0, "pending": 0, "status": "ok", "last_error": None} if payload.auto_fetch else None
+                response = await _model_connection_response(session, current.org_id, existing.id, reuse_fetch)
+                if payload.upsert:
                     response["reused"] = True
-                    if idem_key:
-                        idempotency_store("model_connections", current.org_id, idem_key, fingerprint, response, settings.idempotency_ttl_seconds)
-                    return response
+                else:
+                    response["replayed"] = True
+                if idem_key:
+                    idempotency_store("model_connections", current.org_id, idem_key, fingerprint, response, settings.idempotency_ttl_seconds)
+                return response
             item = await create_model_connection(
                 session,
                 org_id=current.org_id,
@@ -3682,6 +3708,8 @@ def register_product_routes(app: FastAPI) -> None:
                 enabled=payload.enabled,
                 display_label=payload.display_label,
                 compare_enabled=payload.compare_enabled,
+                input_price_per_million=payload.input_price_per_million,
+                output_price_per_million=payload.output_price_per_million,
             )
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_MODEL_NOT_FOUND")

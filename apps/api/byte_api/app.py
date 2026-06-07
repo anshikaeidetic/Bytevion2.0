@@ -292,6 +292,31 @@ def _chat_error_response(metrics: dict[str, Any], *, anthropic: bool = False) ->
     return _openai_error(code, status_code, message=message, upstream_status=upstream_status)
 
 
+_TRUNCATED_FINISH_REASONS = {"length", "max_tokens", "max_output_tokens"}
+
+
+def _finish_reason_is_truncated(metrics: dict[str, Any]) -> bool:
+    """True when the upstream cut the response off at the token budget (vs. a clean stop). The
+    provider's raw reason is carried out on ``metrics['finish_reason']`` (set in _record_chat_metrics)."""
+    return str(metrics.get("finish_reason") or "").lower() in _TRUNCATED_FINISH_REASONS
+
+
+def _normalize_finish_reason_openai(metrics: dict[str, Any], tool_calls: list[Any]) -> str:
+    """OpenAI chat/completions finish_reason: tool_calls wins, then a real truncation surfaces as
+    ``length`` (so a cut-off answer is not mislabelled ``stop``), otherwise ``stop``."""
+    if tool_calls:
+        return "tool_calls"
+    return "length" if _finish_reason_is_truncated(metrics) else "stop"
+
+
+def _normalize_stop_reason_anthropic(metrics: dict[str, Any], tool_calls: list[Any]) -> str:
+    """Anthropic Messages stop_reason: tool_use wins, then a real truncation surfaces as
+    ``max_tokens``, otherwise ``end_turn``."""
+    if tool_calls:
+        return "tool_use"
+    return "max_tokens" if _finish_reason_is_truncated(metrics) else "end_turn"
+
+
 async def _gateway_http_error(request: Request, exc: StarletteHTTPException) -> Response:
     """Shape every gateway (/v1/*) HTTP error into an envelope OpenAI/Anthropic-compatible
     clients and SDKs (opencode, Cursor, Cline, Continue, Zed, Aider, litellm, the OpenAI and
@@ -1440,12 +1465,16 @@ def create_app() -> FastAPI:
         message: dict[str, Any] = {"role": "assistant", "content": content}
         if tool_calls:
             message["tool_calls"] = tool_calls
+        finish_reason = _normalize_finish_reason_openai(metrics, tool_calls)
+        usage: dict[str, Any] = {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]}
+        if finish_reason == "length":
+            usage["byte_truncated"] = True
         return {
             "id": f"byte-{metrics['request_id']}",
             "object": "chat.completion",
             "model": payload.model,
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
-            "usage": {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]},
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": usage,
         }
 
     @app.post("/v1/completions", response_model=None)
@@ -1469,12 +1498,16 @@ def create_app() -> FastAPI:
             return _openai_error(str(exc), 400)
         if metrics.get("status") == "error":
             return _chat_error_response(metrics)
+        finish_reason = _normalize_finish_reason_openai(metrics, [])
+        usage: dict[str, Any] = {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]}
+        if finish_reason == "length":
+            usage["byte_truncated"] = True
         return {
             "id": f"byte-{metrics['request_id']}",
             "object": "text_completion",
             "model": request.model,
-            "choices": [{"index": 0, "text": content, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]},
+            "choices": [{"index": 0, "text": content, "finish_reason": finish_reason}],
+            "usage": usage,
         }
 
     @app.post("/v1/messages", response_model=None)
@@ -1507,15 +1540,19 @@ def create_app() -> FastAPI:
             blocks.append({"type": "tool_use", "id": call.get("id") or "", "name": fn.get("name") or "", "input": arguments})
         if not blocks:
             blocks = [{"type": "text", "text": content}]
+        stop_reason = _normalize_stop_reason_anthropic(metrics, tool_calls)
+        usage: dict[str, Any] = {"input_tokens": metrics["tokens_in"], "output_tokens": metrics["tokens_out"]}
+        if stop_reason == "max_tokens":
+            usage["byte_truncated"] = True
         return {
             "id": f"msg_byte-{metrics['request_id']}",
             "type": "message",
             "role": "assistant",
             "model": payload.get("model") or request.model,
             "content": blocks,
-            "stop_reason": "tool_use" if tool_calls else "end_turn",
+            "stop_reason": stop_reason,
             "stop_sequence": None,
-            "usage": {"input_tokens": metrics["tokens_in"], "output_tokens": metrics["tokens_out"]},
+            "usage": usage,
         }
 
     @app.post("/v1/embeddings", response_model=None)
