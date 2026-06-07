@@ -10,12 +10,13 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any
+from uuid import uuid4
 
 import byte_api.services as svc
 import pytest
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal, engine, init_db
-from byte_api.models import ByteAlias, ByteModelConnection, ByteProviderModel, ByteSessionMemory
+from byte_api.models import ByteAlias, ByteModelConnection, ByteProviderModel, ByteSessionMemory, Organization
 from byte_api.schemas import ChatRequest
 
 
@@ -50,6 +51,15 @@ def _tools(n: int) -> list[dict[str, Any]]:
         }
         for i in range(n)
     ]
+
+
+async def _fresh_org(session: Any) -> Any:
+    # A unique org per test so the org-wide clear-all path stays isolated under -n auto.
+    org = Organization(name=f"rt-org-{uuid4().hex[:8]}")
+    session.add(org)
+    await session.commit()
+    await session.refresh(org)
+    return org
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +223,7 @@ def _seed_memory(session: Any, org_id: int, session_id: str, fact_key: str) -> B
 def test_clear_one_session_only() -> None:
     async def _run() -> tuple[int, int]:
         async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
+            org = await _fresh_org(session)
             _seed_memory(session, org.id, "sess-a", "k1")
             _seed_memory(session, org.id, "sess-b", "k2")
             await session.commit()
@@ -231,7 +241,7 @@ def test_clear_one_session_only() -> None:
 def test_clear_all_sessions() -> None:
     async def _run() -> tuple[int, int]:
         async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
+            org = await _fresh_org(session)
             _seed_memory(session, org.id, "sess-c", "k1")
             _seed_memory(session, org.id, "sess-d", "k2")
             await session.commit()
@@ -249,7 +259,7 @@ def test_clear_all_sessions() -> None:
 def test_clear_neither_is_noop() -> None:
     async def _run() -> tuple[int, int]:
         async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
+            org = await _fresh_org(session)
             _seed_memory(session, org.id, "sess-e", "k1")
             _seed_memory(session, org.id, "sess-f", "k2")
             await session.commit()
@@ -270,8 +280,10 @@ def test_clear_neither_is_noop() -> None:
 
 
 async def _seed_provider_model(session: Any, org_id: int, *, with_alias: bool = True) -> tuple[int, int | None]:
+    suffix = uuid4().hex[:8]
+    alias_name = f"price-alias-{suffix}"
     connection = ByteModelConnection(
-        org_id=org_id, label="price-conn", base_url_cipher="x", secret_cipher="y",
+        org_id=org_id, label=f"price-conn-{suffix}", base_url_cipher="x", secret_cipher="y",
         adapter_profile="byte_compatible", status="connected",
     )
     session.add(connection)
@@ -279,14 +291,14 @@ async def _seed_provider_model(session: Any, org_id: int, *, with_alias: bool = 
     await session.refresh(connection)
     alias_id: int | None = None
     if with_alias:
-        alias = ByteAlias(org_id=org_id, endpoint_id=0, alias="price-alias", model_cipher="m", input_price_per_million=0.0, output_price_per_million=0.0, enabled=True)
+        alias = ByteAlias(org_id=org_id, endpoint_id=0, alias=alias_name, model_cipher="m", input_price_per_million=0.0, output_price_per_million=0.0, enabled=True)
         session.add(alias)
         await session.commit()
         await session.refresh(alias)
         alias_id = alias.id
     model = ByteProviderModel(
         org_id=org_id, connection_id=connection.id, alias_id=alias_id,
-        model_id="some-model", byte_alias="price-alias", display_label="Some Model",
+        model_id="some-model", byte_alias=alias_name, display_label="Some Model",
         enabled=True, compare_enabled=False, pricing_status="pending",
     )
     session.add(model)

@@ -657,7 +657,11 @@ def test_compatible_embeddings_not_configured() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
-        response = client.post("/v1/embeddings", headers={"Authorization": f"Bearer {key}"})
+        response = client.post(
+            "/v1/embeddings",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "byte-default", "input": "hello"},
+        )
         assert response.status_code == 503
         assert response.json()["detail"] == "BYTE_EMBEDDINGS_NOT_CONFIGURED"
 
@@ -1251,13 +1255,25 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
 
     import inspect
 
+    import fastapi.params
+
     async def call(method: str, path: str, **kwargs: Any) -> Any:
         endpoint = routes[(method.upper(), path)]
-        params = set(inspect.signature(endpoint).parameters)
+        signature = inspect.signature(endpoint)
+        params = set(signature.parameters)
         async with SessionLocal() as session:
             passed = {k: v for k, v in kwargs.items() if k in params}
             if "session" in params:
                 passed["session"] = session
+            # Resolve FastAPI parameter markers (Header/Query/Cookie/Path) the test
+            # does not pass to their declared default, so a direct call sees the value
+            # FastAPI would inject (for example idempotency_key -> None) rather than the
+            # raw marker object.
+            for name, parameter in signature.parameters.items():
+                if name in passed or name == "session":
+                    continue
+                if isinstance(parameter.default, fastapi.params.Param):
+                    passed[name] = parameter.default.default
             return await endpoint(**passed)
 
     # --- health + runtime + simple status routes ---
@@ -1318,7 +1334,7 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
 
     key_payload = KeyCreate(name="rt-key", preset="balanced")
     created_key = await call("POST", "/api/v1/keys", payload=key_payload, current=current)
-    new_key_id = created_key.record.id
+    new_key_id = created_key["record"]["id"]
     rotated = await call("POST", "/api/v1/keys/{key_id}/rotate", key_id=new_key_id, current=current)
     assert rotated.record.id == new_key_id
     deleted = await call("DELETE", "/api/v1/keys/{key_id}", key_id=new_key_id, current=current)

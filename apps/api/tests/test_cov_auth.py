@@ -545,10 +545,13 @@ def test_device_authorization_full_approve_and_consume() -> None:
             assert payload["token_type"] == "bearer"
             assert payload["user"]["id"] == user_id
             assert payload["org"]["id"] == org_id
-        # second poll: row consumed -> expired_token.
+            first_token = payload["access_token"]
+        # second poll within the replay window: the same CLI token is replayed
+        # idempotently instead of reporting expired_token.
         async with SessionLocal() as session:
             status, payload = await auth.poll_device_authorization(session, started.device_code)
-            assert status == "expired_token" and payload is None
+            assert status == "approved"
+            assert payload is not None and payload["access_token"] == first_token
 
     asyncio.run(_run())
 

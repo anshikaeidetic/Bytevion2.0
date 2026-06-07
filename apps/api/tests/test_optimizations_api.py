@@ -1086,7 +1086,7 @@ def test_next_depth_runtime_metrics_memory_and_clear_flow(monkeypatch: Any) -> N
         assert capabilities.json()["capabilities"][0]["alias"] == alias_name
         assert capabilities.json()["capabilities"][0]["model_id"] == "private-model"
 
-        clear = client.post("/api/v1/session-memory/clear", headers=headers)
+        clear = client.post("/api/v1/session-memory/clear", headers=headers, json={"all": True})
         assert clear.status_code == 200
         assert clear.json()["deleted"]["session_memory"] >= 1
 
@@ -1573,17 +1573,20 @@ def test_rag_budget_tool_gate_and_slo_metrics_are_recorded(monkeypatch: Any) -> 
         assert detail["retrieval_chunks_before"] == 12
         assert detail["retrieval_chunks_after"] <= 4
         assert detail["retrieval_tokens_saved"] > 0
-        assert detail["tool_contract_status"] == "optimized"
+        # Agentic carve-out: a request that sends its own tools with tool_choice auto
+        # keeps every tool uncompressed (the gate no longer caps it), so opencode/Cursor/
+        # Codex can act on edit/write/bash instead of losing them.
+        assert detail["tool_contract_status"] in {"agentic_carve_out", "disabled"}
         assert detail["tools_before"] == 9
-        assert detail["tools_after"] <= 6
-        assert detail["schema_tokens_avoided"] > 0
+        assert detail["tools_after"] == 9
+        assert detail["schema_tokens_avoided"] == 0
         assert detail["slo_class"] == "interactive"
         assert detail["action_router_state"] == "active"
         assert "rag_budget_controller" in detail["activated_actions"]
-        assert "tool_contract_gate" in detail["activated_actions"]
+        assert "tool_contract_gate" not in detail["activated_actions"]
         assert detail["long_context_policy"] == "retrieval_budgeted"
         assert detail["activated_cost_delta"]["projected_tokens_saved"] > 0
-        assert len(captured.get("tools") or []) == detail["tools_after"]
+        assert len(captured.get("tools") or []) == 9
 
 
 def test_batch_job_runs_through_same_request_ledger(monkeypatch: Any) -> None:

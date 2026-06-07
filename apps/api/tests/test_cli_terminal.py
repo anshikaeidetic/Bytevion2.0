@@ -59,9 +59,11 @@ def test_device_code_flow_issues_usable_cli_token() -> None:
         me = client.get("/api/v1/auth/me", headers=cli_headers)
         assert me.status_code == 200, me.text
 
-        # single use: a second approved poll is now consumed -> expired
+        # a second approved poll within the replay window returns the same CLI token
+        # idempotently instead of reporting expired_token.
         again = client.post("/api/v1/auth/device/token", json={"device_code": data["device_code"]})
-        assert again.status_code == 400 and again.json()["detail"] == "expired_token"
+        assert again.status_code == 200, again.text
+        assert again.json()["access_token"] == cli_token
 
 
 def test_cli_sessions_listing_logout_and_ci_token() -> None:
