@@ -23,7 +23,7 @@ export default class ProvidersAdd extends BaseCommand {
     mode: Flags.string({ description: 'Gateway mode (byte_compatible/byte_messages/byte_generative/byte_embeddings)' }),
     label: Flags.string({ description: 'Label for this connection' }),
     'no-fetch': Flags.boolean({ description: 'Skip auto-importing the model list' }),
-    upsert: Flags.boolean({ description: 'Update the matching connection in place instead of creating a duplicate' }),
+    upsert: Flags.boolean({ description: 'Update the matching connection in place instead of creating a duplicate (now the default; flag kept for clarity)' }),
     'idempotency-key': Flags.string({
       description: 'Idempotency key so a retried add does not create a duplicate connection (auto-generated if omitted)',
     }),
@@ -70,7 +70,10 @@ export default class ProvidersAdd extends BaseCommand {
     // keyless connection rather than rejecting a missing field.
     body.api_key = apiKey ?? ''
     if (flags.label) body.label = flags.label
-    if (flags.upsert) body.upsert = true
+    // Idempotent by default: re-running `providers add` updates the matching connection in
+    // place instead of creating a duplicate. The --upsert flag stays as a documented
+    // affirmation (no-op since this is already the default).
+    body.upsert = true
     const idempotencyKey = flags['idempotency-key'] || randomUUID()
 
     if (interactive() && !this.jsonEnabled()) {

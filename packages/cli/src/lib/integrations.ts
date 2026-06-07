@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+import { BYTE_TOML_UNPATCHABLE, patchCodexToml } from './config-formats'
 import { codexConfigPath, zedSettingsPath } from './paths'
 
 export type Compat = 'openai' | 'anthropic'
@@ -18,6 +19,12 @@ export interface SettingsFile {
   // YAML/dotenv/other surface manual instructions instead of a settingsFile.
   format?: 'json' | 'toml'
   apply: (existing: any) => any
+  // Optional structure-preserving writer that edits the RAW existing text in place instead
+  // of parse → apply → re-serialize. Used by Codex's config.toml so a user's comments,
+  // ordering, and any TOML construct the tiny parser does not model survive verbatim.
+  // Returns the new text plus the parsed view the verifier reads back, or null when the file
+  // cannot be patched unambiguously (the caller then prints manual steps, never clobbering).
+  applyRaw?: (rawText: string) => { text: string; parsed: unknown } | null
 }
 
 export interface IntegrationResult {
@@ -94,6 +101,15 @@ const INTEGRATIONS: Integration[] = [
       settingsFile: {
         path: codexConfigPath(),
         format: 'toml',
+        // Structure-preserving writer: edit the raw config.toml in place so comments,
+        // ordering, arrays, and other tables survive byte-for-byte. Returns null when the
+        // file can't be patched unambiguously, so the caller prints manual steps.
+        applyRaw: (rawText) => {
+          const res = patchCodexToml(rawText, { baseUrl: ctx.baseUrl, alias: ctx.modelAlias })
+          return res === BYTE_TOML_UNPATCHABLE ? null : res
+        },
+        // Retained for the registry contract tests and any non-raw caller. The raw writer
+        // above is what `integrate --write`/--dry-run use for the on-disk file.
         apply: (existing) => {
           const cfg = existing && typeof existing === 'object' ? existing : {}
           const providers = { ...(cfg.model_providers ?? {}) }

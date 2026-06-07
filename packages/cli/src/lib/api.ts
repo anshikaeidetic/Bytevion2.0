@@ -284,6 +284,12 @@ export class ByteApi {
     return this.request('PATCH', `/api/v1/model-connections/${id}`, { body: { api_key: apiKey } })
   }
 
+  // Remove an upstream provider connection (and the models it imported). Mirrors mcpRemove;
+  // DELETE is idempotent so the resilient client retries it safely.
+  providersRemove(id: number) {
+    return this.request('DELETE', `/api/v1/model-connections/${id}`)
+  }
+
   providersTest(id: number) {
     return this.request('POST', `/api/v1/model-connections/${id}/fetch-models`, { body: {} })
   }
@@ -303,6 +309,14 @@ export class ByteApi {
   // form the auto-pair `byte compare` needs; one is enough for `byte compare --model <alias>`.
   modelCompare(id: number, on: boolean) {
     return this.request('PATCH', `/api/v1/models/${id}`, { body: { compare_enabled: on } })
+  }
+
+  // Set verified manual pricing (USD per million tokens) on a model so cost/savings compare
+  // works for custom-provider models the catalog can't price automatically.
+  modelSetPricing(id: number, inputPerMillion: number, outputPerMillion: number) {
+    return this.request('PATCH', `/api/v1/models/${id}`, {
+      body: { input_price_per_million: inputPerMillion, output_price_per_million: outputPerMillion },
+    })
   }
 
   // --- MCP servers (Byte-hosted) ---

@@ -92,3 +92,66 @@ export function presetIds(): string[] {
 export function isLocalPreset(id: string): boolean {
   return Boolean(findPreset(id)?.local)
 }
+
+// ---------------------------------------------------------------------------------------
+// Model modality classification for the default-model picker.
+//
+// The "default model" a tool is wired to must be a CHAT/completion model. Imported model
+// lists also include image/realtime/video/search/embedding endpoints that would silently
+// fail (or do the wrong thing) if wired as a coding-tool default. classifyModel tags those
+// so the picker can deprioritize/flag them; it never HIDES a model (never-worse: an
+// unrecognized model is treated as chat-capable and stays selectable, untagged).
+// ---------------------------------------------------------------------------------------
+export type ModelModality = 'chat' | 'image' | 'realtime' | 'video' | 'search' | 'embedding'
+
+// Non-chat modalities, in the order we test for them. Keyword lists are matched against an
+// explicit modality/kind/type field first, then against the model id/alias as a fallback.
+const NON_CHAT_MODALITIES: Array<{ modality: Exclude<ModelModality, 'chat'>; keywords: string[] }> = [
+  { modality: 'embedding', keywords: ['embedding', 'embed', 'rerank', 'reranker'] },
+  { modality: 'image', keywords: ['image', 'vision-gen', 'dall-e', 'dalle', 'imagen', 'stable-diffusion', 'flux', 'gpt-image'] },
+  { modality: 'realtime', keywords: ['realtime', 'audio', 'transcribe', 'whisper', 'tts', 'speech', 'voice'] },
+  { modality: 'video', keywords: ['video', 'sora', 'veo', 'runway'] },
+  { modality: 'search', keywords: ['search', 'retrieval', 'web-search'] },
+]
+
+// Resolve a model's modality. An explicit field wins; otherwise a keyword scan of the
+// id/alias decides. Defaults to 'chat' when there is no signal.
+export function classifyModel(m: any): ModelModality {
+  const declared = String(m?.modality ?? m?.kind ?? m?.type ?? m?.model_type ?? m?.category ?? '').toLowerCase()
+  const haystacks = [declared, String(m?.model_id ?? '').toLowerCase(), String(m?.byte_alias ?? '').toLowerCase()]
+  // An explicitly declared chat model is chat regardless of a misleading name.
+  if (declared === 'chat' || declared === 'text' || declared === 'completion' || declared === 'language') return 'chat'
+  for (const { modality, keywords } of NON_CHAT_MODALITIES) {
+    if (keywords.some((kw) => haystacks.some((h) => h.includes(kw)))) return modality
+  }
+  return 'chat'
+}
+
+export function isChatModel(m: any): boolean {
+  return classifyModel(m) === 'chat'
+}
+
+export interface ModelPickOption {
+  value: string
+  label: string
+  hint: string
+  chat: boolean
+}
+
+// Build select options for the default-model picker: chat models first, then non-chat
+// models tagged with their modality so a user is never silently steered onto a model that
+// cannot serve completions. Stable within each group (preserves import order).
+export function modelPickOptions(models: any[]): ModelPickOption[] {
+  const decorate = (m: any): ModelPickOption => {
+    const modality = classifyModel(m)
+    const chat = modality === 'chat'
+    return {
+      value: m.byte_alias,
+      label: m.byte_alias,
+      hint: chat ? m.model_id : `${m.model_id} · ${modality}, not a chat model`,
+      chat,
+    }
+  }
+  const decorated = models.map(decorate)
+  return [...decorated.filter((o) => o.chat), ...decorated.filter((o) => !o.chat)]
+}

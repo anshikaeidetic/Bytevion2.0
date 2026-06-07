@@ -352,10 +352,25 @@ export interface RenderedConfig {
 // Compute what `integrate --write` would produce for a tool: parse the existing config,
 // apply the writer, and serialize. Pure (no writes). `error` is true if the existing file
 // cannot be parsed or the writer/serializer throws; callers then avoid clobbering it.
+//
+// When the entry provides a structure-preserving raw writer (applyRaw, used by Codex's
+// config.toml) we edit the existing TEXT in place instead of parse → re-serialize, so a
+// user's comments/ordering/arrays survive verbatim. A null return there means "cannot patch
+// unambiguously" and is surfaced as error:true so the caller prints manual steps, never a
+// clobbered file.
 export function renderConfig(file: SettingsFile): RenderedConfig {
   const format: SettingsFormat = file.format ?? 'json'
   const found = existsSync(file.path)
   const before = found ? safeRead(file.path) : ''
+  if (typeof file.applyRaw === 'function') {
+    try {
+      const res = file.applyRaw(before)
+      if (!res) return { format, found, error: true, before }
+      return { format, found, error: false, parsed: res.parsed, serialized: res.text, before }
+    } catch {
+      return { format, found, error: true, before }
+    }
+  }
   let existing: any = {}
   if (found) {
     try {

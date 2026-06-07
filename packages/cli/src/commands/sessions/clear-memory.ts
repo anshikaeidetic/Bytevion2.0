@@ -44,7 +44,8 @@ export default class SessionsClearMemory extends BaseCommand {
 
     if (this.jsonEnabled()) return res
     const scope = flags.all ? 'all sessions' : `session ${args.session}`
-    const cleared = (res as any)?.cleared
+    // The backend returns {"deleted": {"session_memory": n}}; read the count from there.
+    const cleared = (res as any)?.deleted?.session_memory
     this.log(`Cleared conversation memory for ${scope}${typeof cleared === 'number' ? ` (${cleared} record(s))` : ''}.`)
     return res
   }

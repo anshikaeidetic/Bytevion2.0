@@ -5,7 +5,7 @@ import { deviceLogin } from '../lib/auth'
 import { getByteKey, getToken, setByteKey } from '../lib/credentials'
 import { ByteError } from '../lib/errors'
 import { PRESET_CARDS } from '../lib/presets'
-import { PROVIDER_PRESETS, findPreset } from '../lib/providers'
+import { PROVIDER_PRESETS, findPreset, isChatModel, modelPickOptions } from '../lib/providers'
 import { interactive } from '../lib/tty'
 import type { WizardPorts } from '../lib/tui'
 import * as ui from '../lib/ui'
@@ -195,6 +195,8 @@ export default class Setup extends BaseCommand {
           gateway_mode: flags.mode || a.mode,
           base_url: a.baseUrl,
           auto_fetch: true,
+          // Re-running setup updates the matching connection in place, never a duplicate.
+          upsert: true,
         })
         const fetchResult = res.fetch_result ?? {}
         const models: any[] = res.models ?? fetchResult.models ?? []
@@ -257,7 +259,7 @@ export default class Setup extends BaseCommand {
     spin.start(`Connecting ${preset.label}…`)
     let res: any
     try {
-      res = await api.providersAdd({ api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true })
+      res = await api.providersAdd({ api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true, upsert: true })
     } catch (err: any) {
       spin.stop('Could not save the provider connection.')
       await ui.log.error(err?.message ?? String(err))
@@ -301,13 +303,22 @@ export default class Setup extends BaseCommand {
     }
 
     if (models.length) {
-      const alias = await ui.select<string>({
-        message: 'Default model',
-        options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
-      })
+      // Chat models first; non-chat models (image/realtime/video/search/embedding) are
+      // tagged so a coding-tool default is never silently wired to a model that can't chat.
+      const options = modelPickOptions(models).slice(0, 50)
+      const alias = await ui.select<string>({ message: 'Default model', options: options.map(({ value, label, hint }) => ({ value, label, hint })) })
+      const picked = models.find((m: any) => m.byte_alias === alias)
+      // If a non-chat model was chosen, confirm before wiring it — it would not serve the
+      // chat/completions a coding tool sends.
+      if (picked && !isChatModel(picked)) {
+        const proceed = await ui.confirm({
+          message: `${alias} is not a chat model and will not work as a coding-tool default. Use it anyway?`,
+          initialValue: false,
+        })
+        if (!proceed) return { status: 'saved' }
+      }
       // Enable the chosen model so the gateway can route to it right away. Imported models
       // start disabled; without this the first `byte run` would hit BYTE_ALIAS_NOT_CONFIGURED.
-      const picked = models.find((m: any) => m.byte_alias === alias)
       if (picked?.id) await this.warnStep('Could not enable the selected model', () => api.modelEnable(picked.id))
       return { alias, status: 'connected' }
     }
@@ -334,10 +345,13 @@ export default class Setup extends BaseCommand {
       if (!baseUrl) {
         return this.error('Provide --provider <preset> or --provider-base-url for the upstream provider.', { exit: 2 })
       }
-      const res: any = await api.providersAdd({ api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true })
+      const res: any = await api.providersAdd({ api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true, upsert: true })
       const fetchResult = res.fetch_result ?? {}
       imported = fetchResult.imported ?? res.imported ?? 0
-      const firstModel = res.models?.[0]
+      // Prefer the first CHAT model as the auto-wired default so a non-interactive setup never
+      // silently lands on an image/embedding/realtime endpoint; fall back to the first model.
+      const imatched: any[] = res.models ?? []
+      const firstModel = imatched.find((m: any) => isChatModel(m)) ?? imatched[0]
       chosenAlias = firstModel?.byte_alias
       // Enable the first model so the gateway works immediately (imported models start disabled).
       if (firstModel?.id) await this.warnStep('Could not enable the imported model', () => api.modelEnable(firstModel.id))

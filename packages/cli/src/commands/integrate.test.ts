@@ -71,6 +71,9 @@ function mockFetch(reply: (url: string, init: any) => { status: number; body: un
       ok: status >= 200 && status < 300,
       status,
       statusText: '',
+      // The resilient client reads response.headers.get(...) for the request-id / date /
+      // retry-after; provide a minimal Headers-like stub so the probe path works under mock.
+      headers: { get: () => null },
       text: async () => text,
     } as any
   }) as typeof fetch
