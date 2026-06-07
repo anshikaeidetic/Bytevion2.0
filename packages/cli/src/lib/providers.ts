@@ -1,7 +1,9 @@
 // Preset matrix for the top native LLM providers. Each maps to a Byte gateway mode
 // (byte_compatible = OpenAI /v1/chat/completions, byte_messages = Anthropic /v1/messages,
-// byte_generative = Gemini, byte_embeddings = OpenAI-style /v1/embeddings). Base URLs
-// verified against provider docs (2025–2026).
+// byte_generative = Gemini, byte_embeddings = OpenAI-style /v1/embeddings). The advanced
+// clouds get dedicated adapter profiles on the gateway: byte_azure (Azure OpenAI),
+// byte_bedrock (AWS Bedrock), byte_vertex (Google Vertex AI), byte_cohere (Cohere v2).
+// Base URLs verified against provider docs (2025-2026).
 export interface ProviderPreset {
   id: string
   label: string
@@ -66,14 +68,16 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   { id: 'voyage', label: 'Voyage AI (embeddings)', base_url: 'https://api.voyageai.com/v1', gateway_mode: 'byte_embeddings', keyHint: 'pa-…', caps: ['embeddings', 'rerank'], pricingHint: 'low' },
   { id: 'jina', label: 'Jina AI (embeddings)', base_url: 'https://api.jina.ai/v1', gateway_mode: 'byte_embeddings', keyHint: 'jina_…', caps: ['embeddings', 'rerank'], pricingHint: 'low' },
 
-  // --- advanced: not a simple base_url + bearer key; surfaced with a clear note, not one-click ---
-  { id: 'azure', label: 'Azure OpenAI', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'your key', advanced: true, caps: ['chat', 'tools', 'vision', 'embeddings'], pricingHint: 'standard', note: 'Provide your deployment URL; Azure uses an api-key header.' },
-  { id: 'bedrock', label: 'AWS Bedrock', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'AWS creds', advanced: true, caps: ['chat', 'tools'], pricingHint: 'standard', note: 'Requires AWS SigV4 signing, not yet one-click.' },
-  { id: 'vertex', label: 'Google Vertex AI', base_url: '', gateway_mode: 'byte_generative', keyHint: 'service account', advanced: true, caps: ['chat', 'tools', 'vision'], pricingHint: 'standard', note: 'Requires an OAuth2 service account, not yet one-click.' },
-  { id: 'cohere', label: 'Cohere', base_url: 'https://api.cohere.com/v2', gateway_mode: 'byte_compatible', keyHint: '…', advanced: true, caps: ['chat', 'embeddings', 'rerank'], pricingHint: 'standard', note: 'Cohere v2 API shape may need a bridge.' },
-  { id: 'cloudflare-workers-ai', label: 'Cloudflare Workers AI', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'cf token', advanced: true, caps: ['chat', 'tools'], pricingHint: 'low', note: 'Base URL embeds your account id: https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1.' },
-  { id: 'databricks', label: 'Databricks (Foundation Models)', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'dapi…', advanced: true, caps: ['chat', 'tools', 'embeddings'], pricingHint: 'standard', note: 'Base URL is your workspace serving endpoint: https://<workspace>.cloud.databricks.com/serving-endpoints.' },
-  { id: 'lepton', label: 'Lepton AI', base_url: '', gateway_mode: 'byte_compatible', keyHint: '…', advanced: true, caps: ['chat', 'tools'], pricingHint: 'low', note: 'Base URL is per-deployment: https://<model>.lepton.run/api/v1.' },
+  // --- advanced: dedicated gateway adapter profiles; surfaced with a clear note + base_url
+  // placeholder, not one-click. Azure/Bedrock/Vertex/Cohere route through byte_azure/
+  // byte_bedrock/byte_vertex/byte_cohere; the rest stay OpenAI-compatible (byte_compatible). ---
+  { id: 'azure', label: 'Azure OpenAI', base_url: '', gateway_mode: 'byte_azure', keyHint: 'your key', advanced: true, caps: ['chat', 'tools', 'vision', 'embeddings'], pricingHint: 'standard', note: 'Azure uses an api-key header. Set base_url to https://{resource}.openai.azure.com/openai/deployments/{deployment}.' },
+  { id: 'bedrock', label: 'AWS Bedrock', base_url: '', gateway_mode: 'byte_bedrock', keyHint: 'AWS creds', advanced: true, caps: ['chat', 'tools'], pricingHint: 'standard', note: 'Region-based; set base_url to the region or https://bedrock-runtime.{region}.amazonaws.com (backend-gated by BYTE_BEDROCK_ENABLED).' },
+  { id: 'vertex', label: 'Google Vertex AI', base_url: '', gateway_mode: 'byte_vertex', keyHint: 'service account', advanced: true, caps: ['chat', 'tools', 'vision'], pricingHint: 'standard', note: 'Set base_url to https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region} (backend-gated by BYTE_VERTEX_ENABLED).' },
+  { id: 'cohere', label: 'Cohere', base_url: 'https://api.cohere.com/v2', gateway_mode: 'byte_cohere', keyHint: '…', advanced: true, caps: ['chat', 'embeddings', 'rerank'], pricingHint: 'standard', note: 'Cohere v2 API; default base_url is https://api.cohere.com/v2.' },
+  { id: 'cloudflare-workers-ai', label: 'Cloudflare Workers AI', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'cf token', advanced: true, caps: ['chat', 'tools'], pricingHint: 'low', note: 'OpenAI-compatible. Set base_url to https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1.' },
+  { id: 'databricks', label: 'Databricks (Foundation Models)', base_url: '', gateway_mode: 'byte_compatible', keyHint: 'dapi…', advanced: true, caps: ['chat', 'tools', 'embeddings'], pricingHint: 'standard', note: 'OpenAI-compatible. Set base_url to your workspace endpoint https://{workspace}.cloud.databricks.com/serving-endpoints.' },
+  { id: 'lepton', label: 'Lepton AI', base_url: '', gateway_mode: 'byte_compatible', keyHint: '…', advanced: true, caps: ['chat', 'tools'], pricingHint: 'low', note: 'OpenAI-compatible. Set base_url to your deployment URL, e.g. https://{deployment}.lepton.run/api/v1.' },
 
   // --- catch-all custom OpenAI-compatible endpoint ---
   { id: 'custom', label: 'Custom (OpenAI-compatible)', base_url: '', gateway_mode: 'byte_compatible', keyHint: '…', custom: true },
