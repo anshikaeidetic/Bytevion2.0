@@ -12,8 +12,8 @@ import json
 
 from byte_api.native_adapters import (
     BYTE_GENERATIVE,
-    _MessagesStreamState,
     _generate_delta,
+    _MessagesStreamState,
 )
 
 

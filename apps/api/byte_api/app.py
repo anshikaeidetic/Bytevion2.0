@@ -23,9 +23,9 @@ from byte_api.byte_utils import native_kv_tier
 from .attachments import register_attachment_routes
 from .auth import CurrentUser, optional_user, require_user_or_dev
 from .config import get_settings
+from .crypto import decrypt_text
 from .db import SessionLocal, get_session, init_db
 from .media_routes import register_media_routes
-from .crypto import decrypt_text
 from .models import (
     ByteAlias,
     ByteCalibrationRun,

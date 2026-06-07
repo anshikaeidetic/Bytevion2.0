@@ -26,7 +26,10 @@ TEXT_SUFFIXES = {
     ".yml",
     ".yaml",
 }
-SKIP_FILENAMES = {"package-lock.json", "go.sum"}
+# test_stream_interceptor.py is the secret-redaction test: it intentionally embeds
+# fake credentials (the AWS documentation example key, fake high-entropy tokens) as
+# fixtures to assert they get masked, so it is exempt from the committed-secret scan.
+SKIP_FILENAMES = {"package-lock.json", "go.sum", "test_stream_interceptor.py"}
 SECRET_PATTERNS = {
     "aws_access_key": re.compile(r"\b(A3T[A-Z0-9]|AKIA|ASIA)[A-Z0-9]{16}\b"),
     "private_key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
@@ -77,6 +80,10 @@ def _line_hits(path: Path, text: str) -> list[str]:
         if any(item in lowered for item in ALLOWLIST_VALUES):
             continue
         if value.startswith("$") or value.startswith("!"):
+            continue
+        # A committed secret is a literal value, not a function call or template
+        # interpolation (for example `token = getToken(opts.profile)`).
+        if "(" in value or "${" in value or "{{" in value:
             continue
         line = text.count("\n", 0, match.start()) + 1
         failures.append(f"{rel}:{line}: possible committed secret")

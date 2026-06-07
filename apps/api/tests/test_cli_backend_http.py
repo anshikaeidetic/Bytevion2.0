@@ -15,7 +15,6 @@ from typing import Any
 from uuid import uuid4
 
 from byte_api.app import create_app
-from byte_api.db import engine, init_db
 from fastapi.testclient import TestClient
 
 
