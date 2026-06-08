@@ -2358,3 +2358,177 @@ def test_overview_and_profile_with_rich_rows_direct() -> None:
             "/api/v1/optimizations",
         ):
             assert client.get(route, headers=headers).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Dash accuracy (G4): compare probes are excluded from the headline counts and
+# the recent feed, reported separately, and provider/model counts are emitted.
+# Each test signs up its OWN fresh org so single-process row accumulation across
+# tests can never skew the exact-count assertions.
+# ---------------------------------------------------------------------------
+
+
+def _seed_count_rows(org_id: int, *, billable: int, comparison: int) -> None:
+    """Insert `billable` customer rows + `comparison` internal compare-probe rows."""
+    from byte_api.models import ByteRequest
+
+    async def _run() -> None:
+        async with SessionLocal() as session:
+            for _ in range(billable):
+                session.add(ByteRequest(
+                    org_id=org_id, surface="byte_chat", alias="byte-alpha", selected_alias="byte-alpha",
+                    status="ok", pricing_status="verified", usage_source="provider",
+                    cost_usd=0.01, raw_cost_usd=0.02, byte_cost_usd=0.01, savings_usd=0.01,
+                    tokens_in=100, tokens_out=40, latency_ms=120, is_comparison=False,
+                ))
+            for _ in range(comparison):
+                # is_comparison probes carry compare_side so they would also be dropped from
+                # financial sums; the count guard is independent of compare_side.
+                session.add(ByteRequest(
+                    org_id=org_id, surface="byte_compare", alias="byte-alpha", selected_alias="byte-alpha",
+                    status="ok", pricing_status="verified", usage_source="provider", is_comparison=True,
+                    compare_side="direct", compare_pair_id=str(uuid4()),
+                    cost_usd=0.05, raw_cost_usd=0.05, byte_cost_usd=0.05, savings_usd=0.0,
+                    tokens_in=999, tokens_out=999, latency_ms=9000,
+                ))
+            await session.commit()
+
+    asyncio.run(_run())
+
+
+def test_dashboard_summary_excludes_compare_probes_and_reports_counts() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        org_id = int(client.get("/api/v1/auth/me", headers=headers).json()["org"]["id"])
+        _seed_count_rows(org_id, billable=2, comparison=3)
+
+        summary = client.get("/api/v1/dashboard/summary", headers=headers).json()
+        # Headline count is customer traffic only; probes are reported, not hidden.
+        assert summary["total_requests"] == 2
+        assert summary["comparison_requests"] == 3
+        # tokens/latency aggregates follow the same billable-only guard (the 999/9000 probe
+        # rows must not leak into the averages).
+        assert summary["tokens_in"] == 200
+        assert summary["avg_latency_ms"] == 120
+        # G4-B: provider + enabled-model counts are present (0 here: no connections seeded).
+        assert summary["providers"] == 0
+        assert summary["models"] == 0
+
+        # metrics_summary mirrors the same guard + reports the probe count.
+        metrics = client.get("/api/v1/metrics/summary", headers=headers).json()
+        assert metrics["requests"] == 2
+        assert metrics["comparison_requests"] == 3
+
+        # The recent feed excludes the compare probes by default.
+        feed = client.get("/api/v1/requests", headers=headers).json()
+        assert len(feed) == 2
+        paged = client.get("/api/v1/requests?page=1&limit=50", headers=headers).json()
+        assert paged["total"] == 2
+        assert all(not str(item.get("surface", "")).startswith("byte_compare") for item in paged["requests"])
+
+
+def test_dashboard_summary_provider_and_model_counts_nonzero() -> None:
+    with _ModelServer() as base_url, TestClient(create_app()) as client:
+        headers = _signup(client)
+        created = _connect(client, headers, base_url)
+        assert client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers).status_code == 200
+        models = client.get("/api/v1/models", headers=headers).json()["models"]
+        model = next(item for item in models if item["pricing_status"] == "verified")
+        assert client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True}).status_code == 200
+
+        summary = client.get("/api/v1/dashboard/summary", headers=headers).json()
+        # One connection + at least one enabled model -> the dash panel reads nonzero.
+        assert summary["providers"] >= 1
+        assert summary["models"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Key rotate carries an optional preset (G3-C backend).
+# ---------------------------------------------------------------------------
+
+
+def test_key_rotate_carries_optional_preset() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        created = client.post("/api/v1/keys", headers=headers, json={"name": "rotatable", "preset": "balanced"})
+        assert created.status_code == 200
+        key_id = created.json()["record"]["id"]
+        assert created.json()["record"]["preset"] == "balanced"
+
+        # Rotate WITH a new preset -> carried onto the new key.
+        rotated = client.post(f"/api/v1/keys/{key_id}/rotate", headers=headers, json={"preset": "max_savings"})
+        assert rotated.status_code == 200
+        assert rotated.json()["record"]["id"] == key_id
+        assert rotated.json()["record"]["preset"] == "max_savings"
+
+        # Rotate again with an empty body -> the existing preset is preserved (unchanged behaviour).
+        again = client.post(f"/api/v1/keys/{key_id}/rotate", headers=headers, json={})
+        assert again.status_code == 200
+        assert again.json()["record"]["preset"] == "max_savings"
+
+        # And rotate with no body at all still works (back-compat with existing callers).
+        no_body = client.post(f"/api/v1/keys/{key_id}/rotate", headers=headers)
+        assert no_body.status_code == 200
+        assert no_body.json()["record"]["preset"] == "max_savings"
+
+
+# ---------------------------------------------------------------------------
+# Routing-not-found returns a clear Byte error envelope, not a raw failure (G5-B).
+# A pinned alias on an org with no enabled model surfaces BYTE_ALIAS_NOT_CONFIGURED
+# in the OpenAI- and Anthropic-shaped envelopes every harness can parse.
+# ---------------------------------------------------------------------------
+
+
+def test_pinned_alias_no_enabled_model_returns_byte_error_envelope() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        raw_key = client.post("/api/v1/keys", headers=headers, json={"name": "router-probe"}).json()["key"]
+        auth = {"Authorization": f"Bearer {raw_key}"}
+
+        chat = client.post(
+            "/v1/chat/completions",
+            headers=auth,
+            json={"model": "byte-nonexistent-pin", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert chat.status_code == 503
+        body = chat.json()
+        # OpenAI-shaped envelope (parseable by Cline/Cursor/opencode) + legacy detail key.
+        assert body["error"]["code"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert body["error"]["type"] == "byte_gateway_error"
+        assert body["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
+
+        messages = client.post(
+            "/v1/messages",
+            headers=auth,
+            json={"model": "byte-nonexistent-pin", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert messages.status_code == 503
+        mbody = messages.json()
+        # Anthropic-shaped envelope.
+        assert mbody["type"] == "error"
+        assert mbody["error"]["code"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert mbody["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
+
+
+def test_provider_rotate_preserves_enabled_models() -> None:
+    with _ModelServer() as base_url, TestClient(create_app()) as client:
+        headers = _signup(client)
+        created = _connect(client, headers, base_url)
+        connection_id = created["id"]
+        assert client.post(f"/api/v1/model-connections/{connection_id}/fetch-models", headers=headers).status_code == 200
+        models = client.get("/api/v1/models", headers=headers).json()["models"]
+        model = next(item for item in models if item["pricing_status"] == "verified")
+        assert client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True}).status_code == 200
+
+        before = len(client.get("/api/v1/models?enabled=true", headers=headers).json()["models"])
+        assert before >= 1
+
+        # Rotating the provider connection secret must NOT disable any model.
+        rotated = client.patch(
+            f"/api/v1/model-connections/{connection_id}",
+            headers=headers,
+            json={"api_key": _fake_compatible_key("rotated")},
+        )
+        assert rotated.status_code == 200
+        after = len(client.get("/api/v1/models?enabled=true", headers=headers).json()["models"])
+        assert after == before

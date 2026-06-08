@@ -66,6 +66,7 @@ from .schemas import (
     KeyCreate,
     KeyCreateOut,
     KeyOut,
+    KeyRotate,
     KVCacheEventOut,
     KVCachePlanCreate,
     KVCachePlanOut,
@@ -1223,9 +1224,11 @@ def create_app() -> FastAPI:
         return {"status": "deleted", "id": str(key_id)}
 
     @app.post("/api/v1/keys/{key_id}/rotate", response_model=KeyCreateOut)
-    async def rotate_key(key_id: int, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
+    async def rotate_key(key_id: int, body: KeyRotate | None = None, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
+        # An optional preset on the rotate body (the CLI sends --preset) is carried onto the new
+        # key; an absent/empty body leaves the existing preset untouched (unchanged behaviour).
         try:
-            raw, record = await rotate_client_key(session, key_id, org_id=getattr(current, "org_id", 0) or 0)
+            raw, record = await rotate_client_key(session, key_id, org_id=getattr(current, "org_id", 0) or 0, preset=body.preset if body else None)
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_KEY_NOT_FOUND")
         return KeyCreateOut(key=raw, record=key_out(record))
@@ -1674,6 +1677,9 @@ def create_app() -> FastAPI:
         query = select(ByteRequest)
         if current:
             query = query.where(ByteRequest.org_id == current.org_id)
+        # Internal compare probes (is_comparison rows) never belong in the customer-facing recent
+        # feed; filter them out by default so the list matches the dashboard's request count.
+        query = query.where(ByteRequest.is_comparison.is_(False))
         result = await session.execute(query.order_by(ByteRequest.id.desc()))
         rows = list(result.scalars())
         if status != "all":

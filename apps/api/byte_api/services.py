@@ -3882,7 +3882,7 @@ async def create_client_key(
     await audit(session, "byte.key.created", name)
     return raw, record
 
-async def rotate_client_key(session: AsyncSession, key_id: int, org_id: int) -> tuple[str, ByteClientKey]:
+async def rotate_client_key(session: AsyncSession, key_id: int, org_id: int, preset: str | None = None) -> tuple[str, ByteClientKey]:
     record = await session.get(ByteClientKey, key_id)
     if record is None or record.org_id != org_id:
         raise LookupError("BYTE_KEY_NOT_FOUND")
@@ -3891,6 +3891,9 @@ async def rotate_client_key(session: AsyncSession, key_id: int, org_id: int) -> 
     record.key_prefix = raw[:24]
     record.active = True
     record.last_used_at = None
+    # A supplied preset is carried onto the rotated key; omitting it preserves the existing preset.
+    if preset is not None:
+        record.preset = preset
     await session.commit()
     await session.refresh(record)
     await audit(session, "byte.key.rotated", record.name)
@@ -14191,8 +14194,12 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
     if org_id is not None:
         request_query = request_query.where(ByteRequest.org_id == org_id)
     result = await session.execute(request_query)
-    rows = list(result.scalars())
+    all_rows = list(result.scalars())
+    # Internal compare probes (is_comparison rows) are excluded from the customer-facing request
+    # count and its derived aggregates so metrics mirror real traffic, matching dashboard_summary.
+    rows = [row for row in all_rows if not row.is_comparison]
     requests = len(rows)
+    comparison_requests = len(all_rows) - requests
     total_cost = sum(row.cost_usd for row in rows)
     total_tokens = sum(row.tokens_in + row.tokens_out for row in rows)
     avg_latency = int(sum(row.latency_ms for row in rows) / requests) if requests else 0
@@ -14223,6 +14230,7 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
     original_tokens = sum(row.original_tokens for row in rows)
     return {
         "requests": requests,
+        "comparison_requests": comparison_requests,
         "avg_latency_ms": avg_latency,
         "total_tokens": total_tokens,
         "cost_usd": total_cost,

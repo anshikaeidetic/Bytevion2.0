@@ -3178,26 +3178,40 @@ def register_product_routes(app: FastAPI) -> None:
     async def dashboard_summary(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         rows = await _org_rows(session, current.org_id)
         priced_rows = _financial_rows(rows)
-        total = len(rows)
-        cached = sum(1 for row in rows if row.cache_layer == "hit" or row.provider_call_skipped)
-        errors = sum(1 for row in rows if row.status == "error")
-        tokens_in = sum(row.tokens_in for row in rows)
-        tokens_out = sum(row.tokens_out for row in rows)
+        # Internal compare probes (is_comparison rows) are excluded from the headline request
+        # count so the dash mirrors what the customer actually sent. The probe count is reported
+        # separately under comparison_requests rather than hidden. Financial sums already drop
+        # them via _financial_rows; the remaining count/rate aggregates now follow the same guard.
+        billable_rows = [row for row in rows if not row.is_comparison]
+        total = len(billable_rows)
+        comparison_requests = len(rows) - total
+        cached = sum(1 for row in billable_rows if row.cache_layer == "hit" or row.provider_call_skipped)
+        errors = sum(1 for row in billable_rows if row.status == "error")
+        tokens_in = sum(row.tokens_in for row in billable_rows)
+        tokens_out = sum(row.tokens_out for row in billable_rows)
         tokens_saved = sum(
             max(0, (row.original_tokens or row.tokens_in) - (row.compressed_tokens or row.tokens_in))
             + max(0, int(row.input_tokens_removed or 0))
             + max(0, int(row.deep_context_tokens_saved or 0))
             + max(0, int(row.schema_tokens_avoided or 0))
             + max(0, int(row.output_tokens_avoided or 0))
-            for row in rows
+            for row in billable_rows
         )
         raw_cost = sum(row.raw_cost_usd for row in priced_rows)
         byte_cost = sum(row.byte_cost_usd for row in priced_rows)
         savings = sum(row.savings_usd for row in priced_rows)
-        avg_latency = int(sum(row.latency_ms for row in rows) / total) if total else 0
+        avg_latency = int(sum(row.latency_ms for row in billable_rows) / total) if total else 0
+        # Provider/model counts so the dash's connections + enabled-model panel lights up instead
+        # of reading 0. Reuses the same org-scoped connection/model query the model-connections
+        # route uses; "models" counts only enabled (active) provider models.
+        connections = await list_model_connections(session, current.org_id)
+        enabled_models = await list_provider_models(session, current.org_id, enabled=True)
         return {
             "period": "all",
             "total_requests": total,
+            "comparison_requests": comparison_requests,
+            "providers": len(connections),
+            "models": len(enabled_models),
             "total_requests_delta_pct": 0,
             "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,
             "cache_hit_rate_delta_pct": 0,

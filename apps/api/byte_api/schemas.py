@@ -118,6 +118,12 @@ class KeyCreate(BaseModel):
     optimization_overrides: dict[str, Any] | None = None
 
 
+class KeyRotate(BaseModel):
+    # Optional preset carried onto the rotated key (the CLI sends --preset). When omitted the
+    # rotated key keeps whatever preset it already had, so an empty/absent body is unchanged.
+    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
+
+
 class KeyOut(BaseModel):
     id: int
     name: str
