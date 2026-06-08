@@ -225,7 +225,15 @@ def test_cache_warmer_collects_from_real_byte_requests() -> None:
         from sqlalchemy import select
 
         async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
+            # A fresh org per run so the scoped collector query sees only this test's seeds, never
+            # ByteRequest rows other tests left in the shared org under a single-process suite.
+            from uuid import uuid4
+
+            from byte_api.models import Organization
+            org = Organization(name=f"warm-org-{uuid4().hex[:8]}")
+            session.add(org)
+            await session.commit()
+            await session.refresh(org)
             for _ in range(4):
                 session.add(
                     ByteRequest(
