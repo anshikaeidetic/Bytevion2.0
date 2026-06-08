@@ -19,7 +19,7 @@ export default class Whoami extends BaseCommand {
       this.log(`Profile: ${profile}`)
       this.log(`API:     ${this.baseUrlFrom(flags)}`)
       if (days !== undefined) {
-        this.log(`Session: ${days > 0 ? `expires in ${days} day(s)` : 'expired, run `byte login --renew`'}`)
+        this.log(`Session: ${days > 0 ? `expires in ${days} day(s)` : 'expired, run `bytevion login --renew`'}`)
       }
     }
     return { ...me, session: expiry !== undefined ? { expires_at: expiry, days_remaining: days } : undefined }

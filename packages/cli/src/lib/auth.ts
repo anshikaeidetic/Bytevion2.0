@@ -33,7 +33,7 @@ export function expiryFromPayload(payload: any, now: number = Date.now()): numbe
   return undefined
 }
 
-// Device-code login loop shared by `byte login` and the setup wizard. Prints the
+// Device-code login loop shared by `bytevion login` and the setup wizard. Prints the
 // user code, opens the browser, and polls until approved/denied/expired.
 //
 // The poll fires immediately and then sleeps the server-provided interval before each
@@ -50,10 +50,12 @@ export async function deviceLogin(opts: { baseUrl: string; profile: string; noBr
 
   await ui.note(`${ui.theme.bold(start.user_code)}\n\n${verifyUrl}`, 'Approve this device in your browser')
   if (!opts.noBrowser) {
-    try {
-      await openBrowser(verifyUrl)
-    } catch {
-      // user can open the URL manually
+    // openBrowser never throws now; a false return means no opener worked (common in a
+    // locked-down/headless shell). Tell the user to open the URL manually instead of
+    // silently appearing to hang while we poll.
+    const opened = await openBrowser(verifyUrl).catch(() => false)
+    if (!opened) {
+      await ui.note(verifyUrl, 'Could not open a browser. Open this URL manually')
     }
   }
 
@@ -85,7 +87,7 @@ export async function deviceLogin(opts: { baseUrl: string; profile: string; noBr
         throw new ByteError('Authorization was denied in the dashboard.', 'BYTE_AUTH_DENIED', 3)
       } else if (code === 'expired_token') {
         spin.stop('Code expired.')
-        throw new ByteError('The verification code expired. Run `byte login` again.', 'BYTE_AUTH_EXPIRED', 3)
+        throw new ByteError('The verification code expired. Run `bytevion login` again.', 'BYTE_AUTH_EXPIRED', 3)
       } else {
         spin.stop('Login failed.')
         throw err
@@ -95,7 +97,7 @@ export async function deviceLogin(opts: { baseUrl: string; profile: string; noBr
     await sleep(interval)
   }
   spin.stop('Timed out.')
-  throw new ByteError('Login timed out. Run `byte login` again.', 'BYTE_AUTH_TIMEOUT', 3)
+  throw new ByteError('Login timed out. Run `bytevion login` again.', 'BYTE_AUTH_TIMEOUT', 3)
 }
 
 // Renew the current session in place by exchanging the stored token for a fresh one,
@@ -103,7 +105,7 @@ export async function deviceLogin(opts: { baseUrl: string; profile: string; noBr
 export async function renewLogin(opts: { baseUrl: string; profile: string }): Promise<LoginResult> {
   const token = getToken(opts.profile)
   if (!token) {
-    throw new ByteError('Not signed in. Run `byte login` first.', 'BYTE_AUTH_REQUIRED', 3)
+    throw new ByteError('Not signed in. Run `bytevion login` first.', 'BYTE_AUTH_REQUIRED', 3)
   }
   const api = new ByteApi(opts.baseUrl, token)
   const res: any = await api.cliRefresh()

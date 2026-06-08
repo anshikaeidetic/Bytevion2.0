@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
+import { getByteKeyPrefix } from './credentials'
 import { ByteError, byteErrorFromResponse } from './errors'
 
 // CLI version stamped onto every request via X-Byte-Client. Read lazily from the
@@ -207,7 +208,7 @@ export class ByteApi {
   }
 
   // Last observed server Date header, in epoch ms, or undefined if no successful response
-  // has been seen yet. Used by `byte doctor` style clock-skew checks.
+  // has been seen yet. Used by `bytevion doctor` style clock-skew checks.
   serverTime(): number | undefined {
     return this.lastServerDate
   }
@@ -267,8 +268,11 @@ export class ByteApi {
     return this.request('DELETE', `/api/v1/keys/${id}`)
   }
 
-  keysRotate(id: number) {
-    return this.request('POST', `/api/v1/keys/${id}/rotate`, { body: {} })
+  // Rotate a key. An optional body carries fields the rotate route accepts (e.g. `preset`
+  // to rebind the new key's default optimization preset); omitted callers send `{}` exactly
+  // as before, so the no-arg path is byte-identical to the prior behavior.
+  keysRotate(id: number, body: Record<string, unknown> = {}) {
+    return this.request('POST', `/api/v1/keys/${id}/rotate`, { body })
   }
 
   // --- providers (BYOK) ---
@@ -301,12 +305,18 @@ export class ByteApi {
     return this.request('PATCH', `/api/v1/models/${id}`, { body: { enabled: true } })
   }
 
+  // Toggle an imported model's enabled flag. Powers `providers enable/disable <alias>` so a
+  // user can (de)activate a specific model without re-adding the provider.
+  modelSetEnabled(id: number, on: boolean) {
+    return this.request('PATCH', `/api/v1/models/${id}`, { body: { enabled: on } })
+  }
+
   modelsList() {
     return this.request('GET', '/api/v1/models')
   }
 
   // Toggle direct-vs-Byte comparison eligibility. Two priced models with compare on
-  // form the auto-pair `byte compare` needs; one is enough for `byte compare --model <alias>`.
+  // form the auto-pair `bytevion compare` needs; one is enough for `bytevion compare --model <alias>`.
   modelCompare(id: number, on: boolean) {
     return this.request('PATCH', `/api/v1/models/${id}`, { body: { compare_enabled: on } })
   }
@@ -489,4 +499,32 @@ export class ByteApi {
       }
     }
   }
+}
+
+// The dynamic half of the active profile: the org optimization mode and the preset bound
+// to the currently active key. Both come from the control plane, so this is best-effort:
+// any fetch failure (offline, partial outage) resolves to undefined rather than throwing,
+// so `config`/`env --show` still print the static profile instead of erroring out.
+export async function resolveActiveKeyContext(
+  api: ByteApi,
+  profile: string,
+): Promise<{ preset?: string; mode?: string }> {
+  const out: { preset?: string; mode?: string } = {}
+  try {
+    const opt: any = await api.optShow()
+    out.mode = (opt?.settings ?? opt)?.default_mode ?? undefined
+  } catch {
+    // mode stays undefined; the view renders "-"
+  }
+  try {
+    const activePrefix = getByteKeyPrefix(profile)
+    if (activePrefix) {
+      const rows: any[] = await api.keysList()
+      const match = Array.isArray(rows) ? rows.find((k) => k?.key_prefix === activePrefix) : undefined
+      if (match?.preset) out.preset = String(match.preset)
+    }
+  } catch {
+    // preset stays undefined; the view renders "-"
+  }
+  return out
 }

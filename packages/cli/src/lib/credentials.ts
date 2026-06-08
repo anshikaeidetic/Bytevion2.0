@@ -5,6 +5,11 @@ import { credentialsPath } from './paths'
 interface CredEntry {
   token?: string
   byte_key?: string
+  // Stored prefix of the active byte_key (e.g. the first dozen chars). Recorded alongside
+  // the key so commands that only have the prefix (config view, `keys list` Primary marker)
+  // can identify the active key without ever holding the full secret. Best-effort: absent
+  // for older entries and when the key was injected via BYTE_API_KEY.
+  byte_key_prefix?: string
   // Epoch ms at which the stored CLI token expires, when the server reported it on
   // approval/refresh. Optional and best-effort: absent for older entries and for tokens
   // injected via BYTE_TOKEN, in which case no expiry nudge is shown.
@@ -60,9 +65,27 @@ export function getByteKey(profile: string): string | undefined {
   return process.env.BYTE_API_KEY || load()[profile]?.byte_key
 }
 
-export function setByteKey(profile: string, key: string): void {
+// Non-secret identity for a Byte key: the first 24 chars, matching the server's stored
+// `key_prefix` (`byte_sk_live_` boilerplate + 11 chars of the random tail). 24 is exactly
+// what `keys list` returns per row, so the active key can be matched to its listing row
+// without ever holding or printing the full secret.
+export function keyPrefix(key: string): string {
+  return key.slice(0, 24)
+}
+
+// The active key's prefix for this profile. Prefers the live env/stored key (derived) and
+// falls back to a previously recorded byte_key_prefix when only the prefix was kept.
+export function getByteKeyPrefix(profile: string): string | undefined {
+  const key = getByteKey(profile)
+  if (key) return keyPrefix(key)
+  return load()[profile]?.byte_key_prefix
+}
+
+// Persist the active key (and its derived prefix). When a prefix is supplied explicitly it
+// wins, so `keys use` can record the prefix from a listing even if it lacks the full secret.
+export function setByteKey(profile: string, key: string, prefix?: string): void {
   const store = load()
-  store[profile] = { ...(store[profile] || {}), byte_key: key }
+  store[profile] = { ...(store[profile] || {}), byte_key: key, byte_key_prefix: prefix ?? keyPrefix(key) }
   persist(store)
 }
 
