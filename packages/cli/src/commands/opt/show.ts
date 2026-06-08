@@ -1,7 +1,7 @@
 import pc from 'picocolors'
 
 import { BaseCommand } from '../../base'
-import { presetCard } from '../../lib/presets'
+import { optimizationDescription, presetCard } from '../../lib/presets'
 
 export default class OptShow extends BaseCommand {
   static description = 'Show the current optimization mode and every layer running on your requests.'
@@ -27,7 +27,9 @@ export default class OptShow extends BaseCommand {
       this.log('')
       for (const l of layers) {
         const name = String(l.title ?? l.plain_label ?? l.key ?? 'layer')
+        const desc = optimizationDescription(l.key) ?? (typeof l.plain_label === 'string' ? l.plain_label : undefined)
         this.log(l.enabled ? `  ${pc.green('●')} ${name}` : `  ${pc.dim('○')} ${pc.dim(name)}`)
+        if (desc) this.log(`      ${pc.dim(desc)}`)
       }
     }
     this.log('')
