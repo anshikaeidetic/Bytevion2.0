@@ -46,7 +46,7 @@ export abstract class BaseCommand extends Command {
     const profile = this.profileFrom(flags)
     const stored = getToken(profile)
     if (!stored) {
-      throw new ByteError('Not signed in. Run `byte login` first.', 'BYTE_AUTH_REQUIRED', 3)
+      throw new ByteError('Not signed in. Run `bytevion login` first.', 'BYTE_AUTH_REQUIRED', 3)
     }
     this.nudgeIfExpiringSoon(profile)
     return stored
@@ -61,14 +61,14 @@ export abstract class BaseCommand extends Command {
     const remaining = expiry - Date.now()
     if (remaining > 0 && remaining <= RENEW_WINDOW_MS) {
       const days = Math.max(1, Math.ceil(remaining / (24 * 60 * 60 * 1000)))
-      this.logToStderr(`Your Byte session expires in ${days} day(s). Renew with \`byte login --renew\`.`)
+      this.logToStderr(`Your Byte session expires in ${days} day(s). Renew with \`bytevion login --renew\`.`)
     }
   }
 
   protected requireByteKey(flags: Record<string, any>): string {
     const key = getByteKey(this.profileFrom(flags))
     if (!key) {
-      throw new ByteError('No Byte API key for this profile. Run `byte init` or `byte keys create`.', 'BYTE_KEY_REQUIRED', 4)
+      throw new ByteError('No Byte API key for this profile. Run `bytevion init` or `bytevion keys create`.', 'BYTE_KEY_REQUIRED', 4)
     }
     return key
   }

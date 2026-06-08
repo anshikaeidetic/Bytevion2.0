@@ -11,7 +11,7 @@ export default class McpList extends BaseCommand {
     const servers: any[] = res.servers ?? []
     if (this.jsonEnabled()) return servers
     if (!servers.length) {
-      this.log('No MCP servers registered. Add one with `byte mcp add <name> --url ...`.')
+      this.log('No MCP servers registered. Add one with `bytevion mcp add <name> --url ...`.')
       return servers
     }
     this.log(renderTable(['ID', 'Name', 'URL', 'Transport', 'Enabled'], servers.map((s) => [String(s.id), s.name, s.url, s.transport, s.enabled ? 'yes' : 'no'])))

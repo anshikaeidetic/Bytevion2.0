@@ -36,7 +36,7 @@ export default class ProvidersAdd extends BaseCommand {
 
     let preset = flags.provider ? findPreset(flags.provider) : undefined
     if (flags.provider && !preset) {
-      return this.error(`Unknown provider "${flags.provider}". Run \`byte providers add --help\` for the list.`, { exit: 2 })
+      return this.error(`Unknown provider "${flags.provider}". Run \`bytevion providers add --help\` for the list.`, { exit: 2 })
     }
     let baseUrl = flags['provider-base-url'] || preset?.base_url
     let mode = flags.mode || preset?.gateway_mode || 'byte_compatible'

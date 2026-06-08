@@ -151,14 +151,14 @@ export default class Setup extends BaseCommand {
     }
 
     // Accurate close-out — never claim a provider is wired when it is not.
-    const tips: string[] = [`${ui.theme.accent('byte run "hello from byte"')}`, `${ui.theme.accent('byte usage')}`]
+    const tips: string[] = [`${ui.theme.accent('bytevion run "hello from byte"')}`, `${ui.theme.accent('bytevion usage')}`]
     if (provider.status === 'saved') {
       await ui.note(
-        `Your provider is saved but no model loaded yet. Fix the key/URL, then run ${ui.theme.accent('byte providers test')}.`,
+        `Your provider is saved but no model loaded yet. Fix the key/URL, then run ${ui.theme.accent('bytevion providers test')}.`,
         'One thing left',
       )
     } else if (provider.status === 'skipped' && !flags['skip-provider']) {
-      tips.unshift(`${ui.theme.accent('byte providers add')}`)
+      tips.unshift(`${ui.theme.accent('bytevion providers add')}`)
     }
     await ui.outro(`${ui.theme.ok('Setup complete.')}  Next: ${tips.join(' · ')}`)
     return { status: 'setup_complete', profile, model: provider.alias, provider: provider.status, preset }
@@ -318,7 +318,7 @@ export default class Setup extends BaseCommand {
         if (!proceed) return { status: 'saved' }
       }
       // Enable the chosen model so the gateway can route to it right away. Imported models
-      // start disabled; without this the first `byte run` would hit BYTE_ALIAS_NOT_CONFIGURED.
+      // start disabled; without this the first `bytevion run` would hit BYTE_ALIAS_NOT_CONFIGURED.
       if (picked?.id) await this.warnStep('Could not enable the selected model', () => api.modelEnable(picked.id))
       return { alias, status: 'connected' }
     }
@@ -372,7 +372,7 @@ export default class Setup extends BaseCommand {
     if (!this.jsonEnabled()) {
       this.log(`Byte key: ${keyRes.key}`)
       this.log(`Provider models imported: ${imported}`)
-      if (providerStatus === 'saved') this.log(`Provider saved but models not loaded: ${providerError ?? 'unreachable'}. Run \`byte providers test\`.`)
+      if (providerStatus === 'saved') this.log(`Provider saved but models not loaded: ${providerError ?? 'unreachable'}. Run \`bytevion providers test\`.`)
     }
     return {
       byte_key: keyRes.key,

@@ -8,7 +8,7 @@ export default class ProvidersRotate extends BaseCommand {
   static description = 'Replace the upstream API key on a provider connection (keeps imported models).'
 
   static args = {
-    id: Args.integer({ description: 'Connection id (see `byte providers list`)', required: true }),
+    id: Args.integer({ description: 'Connection id (see `bytevion providers list`)', required: true }),
   }
 
   static flags = {

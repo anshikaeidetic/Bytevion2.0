@@ -37,7 +37,7 @@ export default class McpAdd extends BaseCommand {
     const idempotencyKey = flags['idempotency-key'] || randomUUID()
     const res: any = await this.api(flags).mcpAdd(body, idempotencyKey)
     if (this.jsonEnabled()) return res
-    this.log(`Registered MCP server "${res.name}" (id ${res.id}). Verify it with \`byte mcp test ${res.id}\`.`)
+    this.log(`Registered MCP server "${res.name}" (id ${res.id}). Verify it with \`bytevion mcp test ${res.id}\`.`)
     return res
   }
 }

@@ -145,7 +145,7 @@ export async function renderWizardIsland(props: WizardIslandProps): Promise<Wiza
   }
 }
 
-// --- dense live dashboard (`byte dash`) ---
+// --- dense live dashboard (`bytevion dash`) ---
 export interface DashRequest {
   model: string
   status: string

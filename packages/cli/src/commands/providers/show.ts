@@ -9,7 +9,7 @@ export default class ProvidersShow extends BaseCommand {
   static examples = ['<%= config.bin %> providers show 12']
 
   static args = {
-    id: Args.integer({ description: 'Connection id (see `byte providers list`)', required: true }),
+    id: Args.integer({ description: 'Connection id (see `bytevion providers list`)', required: true }),
   }
 
   async run(): Promise<unknown> {
@@ -21,7 +21,7 @@ export default class ProvidersShow extends BaseCommand {
     const conns: any[] = connRes.connections ?? (Array.isArray(connRes) ? connRes : [])
     const connection = conns.find((c) => c.id === args.id)
     if (!connection) {
-      return this.error(`No provider connection with id ${args.id}. See \`byte providers list\`.`, { exit: 2 })
+      return this.error(`No provider connection with id ${args.id}. See \`bytevion providers list\`.`, { exit: 2 })
     }
 
     const modelsRes: any = await api.modelsList()
@@ -36,7 +36,7 @@ export default class ProvidersShow extends BaseCommand {
     this.log(`  Status:       ${connection.status ?? '-'}`)
     this.log('')
     if (!models.length) {
-      this.log('No models imported for this connection yet. Run `byte providers test` or re-add with a working key.')
+      this.log('No models imported for this connection yet. Run `bytevion providers test` or re-add with a working key.')
       return { connection, models }
     }
     this.log(

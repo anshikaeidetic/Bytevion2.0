@@ -6,7 +6,7 @@ export default class McpTest extends BaseCommand {
   static description = 'Verify a registered MCP server by listing the tools it exposes.'
 
   static args = {
-    id: Args.integer({ description: 'Server id (see `byte mcp list`)', required: true }),
+    id: Args.integer({ description: 'Server id (see `bytevion mcp list`)', required: true }),
   }
 
   async run(): Promise<unknown> {

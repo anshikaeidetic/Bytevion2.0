@@ -12,10 +12,10 @@ import { canServe, compatStatus, nextFor, skewStatus } from './doctor'
 // --- nextFor: actionable remediation from the shared friendly map ----------------------
 
 test('nextFor maps BYTE_* codes to the same next commands the error panels use', () => {
-  assert.equal(nextFor('BYTE_AUTH_REQUIRED'), 'byte login')
-  assert.equal(nextFor('BYTE_KEY_REQUIRED'), 'byte keys create')
-  assert.equal(nextFor('BYTE_API_OFFLINE'), 'byte doctor')
-  assert.match(nextFor('BYTE_ALIAS_NOT_CONFIGURED'), /byte setup/)
+  assert.equal(nextFor('BYTE_AUTH_REQUIRED'), 'bytevion login')
+  assert.equal(nextFor('BYTE_KEY_REQUIRED'), 'bytevion keys create')
+  assert.equal(nextFor('BYTE_API_OFFLINE'), 'bytevion doctor')
+  assert.match(nextFor('BYTE_ALIAS_NOT_CONFIGURED'), /bytevion setup/)
   // Unknown code still yields a non-empty fallback (never leaves the user stuck).
   assert.ok(nextFor('BYTE_TOTALLY_UNKNOWN').length > 0)
 })
@@ -31,7 +31,7 @@ test('compatStatus passes when major versions match', () => {
 test('compatStatus fails on a major mismatch and points at an upgrade', () => {
   const older = compatStatus('1.4.0', '2.0.0')
   assert.equal(older.ok, false)
-  assert.equal(older.next, 'byte upgrade')
+  assert.equal(older.next, 'bytevion upgrade')
   const newer = compatStatus('3.0.0', '2.1.0')
   assert.equal(newer.ok, false)
   assert.match(newer.next ?? '', /gateway|older CLI/)
@@ -90,7 +90,7 @@ test('canServe fails when the listing is only the synthetic auto placeholder', (
   const c = canServe({ object: 'list', data: [{ id: 'byte-router-auto' }] })
   assert.equal(c.ok, false)
   assert.match(c.detail, /no enabled model/)
-  assert.match(c.next ?? '', /byte setup/)
+  assert.match(c.next ?? '', /bytevion setup/)
 })
 
 test('canServe fails on an empty listing', () => {

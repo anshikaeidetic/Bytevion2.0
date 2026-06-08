@@ -8,7 +8,7 @@ export default class BatchList extends BaseCommand {
   static description = 'List recent batch jobs for the current org (or, with --saved, locally-saved resumable batches).'
 
   static flags = {
-    saved: Flags.boolean({ description: 'List locally-saved batch names (from `byte batch submit --batch`) instead of org jobs' }),
+    saved: Flags.boolean({ description: 'List locally-saved batch names (from `bytevion batch submit --batch`) instead of org jobs' }),
   }
 
   async run(): Promise<unknown> {
@@ -22,7 +22,7 @@ export default class BatchList extends BaseCommand {
       })
       if (this.jsonEnabled()) return rows
       if (!rows.length) {
-        this.log('No saved batches. Submit one with `byte batch submit <file> --batch <name>`.')
+        this.log('No saved batches. Submit one with `bytevion batch submit <file> --batch <name>`.')
         return rows
       }
       this.log(renderTable(['Batch', 'Jobs', 'Model', 'Updated'], rows.map((r) => [r.batch, String(r.jobs), r.model, r.updatedAt])))
@@ -34,7 +34,7 @@ export default class BatchList extends BaseCommand {
     const jobs: any[] = res.jobs ?? res ?? []
     if (this.jsonEnabled()) return jobs
     if (!jobs.length) {
-      this.log('No batch jobs yet. Submit one with `byte batch submit <file>`.')
+      this.log('No batch jobs yet. Submit one with `bytevion batch submit <file>`.')
       return jobs
     }
     this.log(

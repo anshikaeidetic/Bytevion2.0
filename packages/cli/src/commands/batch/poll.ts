@@ -34,7 +34,7 @@ export default class BatchPoll extends BaseCommand {
     if (flags.resume) {
       const record = loadBatch(args.id)
       if (!record || !record.jobIds.length) {
-        return this.error(`No saved batch "${args.id}" with recorded jobs. See \`byte batch list\` or submit with --batch.`, { exit: 2 })
+        return this.error(`No saved batch "${args.id}" with recorded jobs. See \`bytevion batch list\` or submit with --batch.`, { exit: 2 })
       }
       return this.resumeBatch(api, record.jobIds, flags)
     }

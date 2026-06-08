@@ -6,7 +6,7 @@ export default class ProvidersTest extends BaseCommand {
   static description = 'Verify a provider connection by re-fetching its model list.'
 
   static args = {
-    id: Args.integer({ description: 'Connection id (see `byte providers list`)', required: true }),
+    id: Args.integer({ description: 'Connection id (see `bytevion providers list`)', required: true }),
   }
 
   async run(): Promise<unknown> {

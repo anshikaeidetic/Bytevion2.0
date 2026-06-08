@@ -147,7 +147,7 @@ export default class Integrate extends BaseCommand {
     return jsonOut
   }
 
-  // Remember what we wired (key, model, path, base-url, checksum) so `byte sync` can
+  // Remember what we wired (key, model, path, base-url, checksum) so `bytevion sync` can
   // reconcile + re-verify on key/model changes instead of blindly re-running.
   private recordWiring(flags: Record<string, any>, key: string, modelAlias: string, detail: { path: string; baseUrl: string; checksum: string }): void {
     const profile = this.profileFrom(flags)

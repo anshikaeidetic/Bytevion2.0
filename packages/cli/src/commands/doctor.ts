@@ -20,7 +20,7 @@ interface Check {
 const SKEW_WARN_MS = 5_000
 
 // Resolve the actionable next command for a failed probe from a BYTE_* code, reusing the
-// same remediation map as the error panels. Falls back to `byte doctor` (never empty).
+// same remediation map as the error panels. Falls back to `bytevion doctor` (never empty).
 export function nextFor(code: string): string {
   return friendlyError(new ByteError('', code)).next
 }
@@ -39,7 +39,7 @@ export function compatStatus(cli: string, server: string | undefined): { ok: boo
   const b = major(server)
   if (a === undefined || b === undefined) return { ok: true, detail: `cli ${cli}; server ${server}` }
   if (a === b) return { ok: true, detail: `cli ${cli} ↔ server ${server} compatible` }
-  const next = a < b ? 'byte upgrade' : 'update the gateway, or pin an older CLI'
+  const next = a < b ? 'bytevion upgrade' : 'update the gateway, or pin an older CLI'
   return { ok: false, detail: `cli ${cli} vs server ${server} (major mismatch)`, next }
 }
 

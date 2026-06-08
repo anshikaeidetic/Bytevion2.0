@@ -6,7 +6,7 @@ export default class McpRemove extends BaseCommand {
   static description = 'Remove a registered MCP server.'
 
   static args = {
-    id: Args.integer({ description: 'Server id (see `byte mcp list`)', required: true }),
+    id: Args.integer({ description: 'Server id (see `bytevion mcp list`)', required: true }),
   }
 
   async run(): Promise<unknown> {

@@ -23,17 +23,17 @@ export function friendlyError(err: ByteError): Friendly {
     BYTE_AUTH_REQUIRED: {
       issue: 'You are not signed in yet.',
       why: 'This command needs your Byte account.',
-      next: 'byte login',
+      next: 'bytevion login',
     },
     BYTE_KEY_REQUIRED: {
       issue: 'This profile has no Byte API key.',
       why: 'Requests run through a Byte key so every optimization applies automatically.',
-      next: 'byte keys create',
+      next: 'bytevion keys create',
     },
     BYTE_API_OFFLINE: {
       issue: 'Could not reach the Byte service.',
       why: 'You may be offline, or the base URL is pointed somewhere unexpected.',
-      next: 'byte doctor',
+      next: 'bytevion doctor',
     },
     BYTE_API_TIMEOUT: {
       issue: 'The request to Byte timed out.',
@@ -43,52 +43,52 @@ export function friendlyError(err: ByteError): Friendly {
     BYTE_MODEL_FETCH_FAILED: {
       issue: 'Your provider was saved, but its model list could not be loaded.',
       why: 'The provider URL or key looks unreachable right now — your connection is still saved.',
-      next: 'byte providers test',
+      next: 'bytevion providers test',
     },
     BYTE_AUTO_PAIR_INCOMPLETE: {
       issue: 'Compare needs a baseline↔Byte model pair.',
       why: 'No two priced models have comparison enabled yet, so there is nothing to compare against.',
-      next: 'byte providers compare --all',
+      next: 'bytevion providers compare --all',
     },
     BYTE_MODEL_COMPARE_DISABLED: {
       issue: 'Comparison is turned off for this model.',
       why: 'A model must have comparison enabled to run the direct-vs-Byte lanes.',
-      next: 'byte providers compare <alias>',
+      next: 'bytevion providers compare <alias>',
     },
     BYTE_DEVICE_DENIED: {
       issue: 'Sign-in was declined in the browser.',
       why: 'The device approval was rejected or closed.',
-      next: 'byte login',
+      next: 'bytevion login',
     },
     BYTE_DEVICE_EXPIRED: {
       issue: 'The sign-in code expired.',
       why: 'It was not approved in time.',
-      next: 'byte login',
+      next: 'bytevion login',
     },
     BYTE_ALIAS_NOT_CONFIGURED: {
       issue: 'No model is wired to your Byte key yet.',
       why: 'A provider model has to be imported and enabled before the gateway can route to it.',
-      next: 'byte setup   (or: byte providers add)',
+      next: 'bytevion setup   (or: bytevion providers add)',
     },
     BYTE_MODEL_KEY_REJECTED: {
       issue: withReason('Your provider rejected the request key.'),
       why: 'The upstream provider returned 401/403 — the saved provider API key is wrong, revoked, or out of scope.',
-      next: 'byte providers rotate',
+      next: 'bytevion providers rotate',
     },
     BYTE_MODEL_KEY_INVALID: {
       issue: 'The saved provider key could not be used.',
       why: 'It contains characters the provider will not accept, so the request never left Byte.',
-      next: 'byte providers rotate',
+      next: 'bytevion providers rotate',
     },
     BYTE_NATIVE_ROUTE_UNAVAILABLE: {
       issue: withReason('The provider does not recognize that model or route.'),
       why: 'The upstream returned 404 — the model name may be wrong for this provider, or the surface is not enabled.',
-      next: 'byte providers test   (then check the model name)',
+      next: 'bytevion providers test   (then check the model name)',
     },
     BYTE_NATIVE_RATE_LIMITED: {
       issue: withReason('The provider is rate-limiting your requests.'),
       why: 'The upstream returned 429 after Byte retried — too many requests, or the account quota is exhausted.',
-      next: 'wait a few seconds and retry, or add a fallback provider (byte providers add)',
+      next: 'wait a few seconds and retry, or add a fallback provider (bytevion providers add)',
     },
     BYTE_NATIVE_BAD_REQUEST: {
       issue: withReason('The provider rejected the request as invalid.'),
@@ -103,27 +103,27 @@ export function friendlyError(err: ByteError): Friendly {
     BYTE_NATIVE_REQUEST_FAILED: {
       issue: withReason('The model provider hit an error finishing your request.'),
       why: 'The upstream returned a 5xx or an unreadable body. This is on the provider side, not your key.',
-      next: 'retry shortly; if it persists, run `byte doctor` or add a fallback provider',
+      next: 'retry shortly; if it persists, run `bytevion doctor` or add a fallback provider',
     },
     BYTE_NATIVE_UNAVAILABLE: {
       issue: 'The model provider is temporarily unreachable.',
       why: 'Byte could not connect, or paused calls after repeated failures (circuit breaker). It recovers on its own.',
-      next: 'retry shortly; run `byte doctor` if it continues',
+      next: 'retry shortly; run `bytevion doctor` if it continues',
     },
   }
   if (byCode[code]) return byCode[code]
 
   if (status === 0) {
-    return { issue: 'Could not reach the Byte service.', why: 'You may be offline.', next: 'byte doctor' }
+    return { issue: 'Could not reach the Byte service.', why: 'You may be offline.', next: 'bytevion doctor' }
   }
   if (status === 401 || status === 403) {
-    return { issue: 'Your session or key was rejected.', why: 'It may have expired, been revoked, or be missing a scope.', next: 'byte login' }
+    return { issue: 'Your session or key was rejected.', why: 'It may have expired, been revoked, or be missing a scope.', next: 'bytevion login' }
   }
   if (status === 404) {
     return {
       issue: 'That route or model was not found.',
       why: 'The model may not be wired to your key, or the surface (e.g. /v1/messages) is not enabled for it.',
-      next: 'byte doctor',
+      next: 'bytevion doctor',
     }
   }
   if (status === 429) {
@@ -133,11 +133,11 @@ export function friendlyError(err: ByteError): Friendly {
     return {
       issue: 'The service hit an error finishing your request.',
       why: 'This is on the Byte side, not your input — your key and provider are fine.',
-      next: 'byte doctor   (then retry shortly)',
+      next: 'bytevion doctor   (then retry shortly)',
     }
   }
 
-  return { issue: err.message || 'Something went wrong.', why: `Error code: ${err.code}`, next: 'byte doctor' }
+  return { issue: err.message || 'Something went wrong.', why: `Error code: ${err.code}`, next: 'bytevion doctor' }
 }
 
 // A compact, left-accent error panel. picocolors auto-disables under NO_COLOR, so this

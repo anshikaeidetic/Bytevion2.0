@@ -39,8 +39,8 @@
     "typescript": "^5.5.0"
   },
   "oclif": {
-    "bin": "byte",
-    "dirname": "byte",
+    "bin": "bytevion",
+    "dirname": "bytevion",
     "hooks": {
       "init": "./dist/hooks/init/home"
     },

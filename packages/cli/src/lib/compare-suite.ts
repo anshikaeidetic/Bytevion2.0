@@ -4,7 +4,7 @@ import { basename, join } from 'node:path'
 
 import { byteDir } from './paths'
 
-// A `byte compare --suite <file>` run: load a prompt set, run direct-vs-Byte on each, and
+// A `bytevion compare --suite <file>` run: load a prompt set, run direct-vs-Byte on each, and
 // flag any prompt whose dominance regresses or whose accuracy lift drops versus a saved
 // baseline. Baselines persist under ~/.byte/compare-baselines/ so the first run records the
 // bar and later runs gate against it (`--json` makes this CI-friendly).

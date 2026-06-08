@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 import { byteDir } from './paths'
 
-// Local record of a submitted batch so `byte batch poll --resume` can pick a run back up
+// Local record of a submitted batch so `bytevion batch poll --resume` can pick a run back up
 // after the terminal closed, without re-listing the whole org. Stored per named batch
 // under ~/.byte/batch/<batch>.json. Purely additive: nothing reads this unless --resume
 // (or save) is used, so default behavior is unchanged.

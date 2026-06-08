@@ -234,7 +234,7 @@ export default class Compare extends BaseCommand {
 
     // Neither lane produced a metrics panel: same guidance as before the refactor.
     if (Object.keys(direct).length === 0 && Object.keys(byte).length === 0) {
-      this.log('No comparison result was produced. Make sure a provider and model alias are configured (`byte setup`).')
+      this.log('No comparison result was produced. Make sure a provider and model alias are configured (`bytevion setup`).')
       return { direct, byte, summary }
     }
 

@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 import { byteDir } from './paths'
 
-// One wired tool, recorded as a manifest entry so `byte sync` can reconcile + re-verify
+// One wired tool, recorded as a manifest entry so `bytevion sync` can reconcile + re-verify
 // instead of blindly re-running every integration. `checksum` is over the bytes Byte last
 // wrote, so drift (a hand-edit or a key/model change) is detectable without re-parsing.
 export interface ToolEntry {
@@ -20,8 +20,8 @@ export interface ToolEntry {
   lastVerifiedAt: string
 }
 
-// Per-profile record of what `byte connect` wired and with which model/preset, so
-// `byte sync` can re-apply the current key/model to every wired tool without re-querying.
+// Per-profile record of what `bytevion connect` wired and with which model/preset, so
+// `bytevion sync` can re-apply the current key/model to every wired tool without re-querying.
 export interface Wiring {
   model?: string
   preset?: string
@@ -126,7 +126,7 @@ export function addWiredTool(profile: string, key: string, detail: Partial<Omit<
 }
 
 // Stamp a tool as verified now and pin the checksum/baseUrl/model it was verified against,
-// so `byte sync` can detect drift against the last known-good state.
+// so `bytevion sync` can detect drift against the last known-good state.
 export function recordVerified(
   profile: string,
   key: string,

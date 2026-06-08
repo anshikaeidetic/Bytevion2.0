@@ -118,7 +118,7 @@ export default class Dash extends BaseCommand {
     const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
     const rate = savingsRatePerReq(d.savedTotal, d.requests)
     const lines = [
-      `byte dash — gateway ${d.gateway}, mode ${d.mode ?? 'maximum'}`,
+      `bytevion dash - gateway ${d.gateway}, mode ${d.mode ?? 'maximum'}`,
       `saved $${d.savedTotal.toFixed(4)} · requests ${d.requests} · cache ${Math.round(d.cacheHitRate * 100)}% · tokens ${d.tokensTotal}`,
       `optimizations ${d.layers.filter((l) => l.active).length}/${d.layers.length} active · providers ${d.providers} · models ${d.models}`,
     ]

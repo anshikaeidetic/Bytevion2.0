@@ -40,7 +40,7 @@ try {
   const mark = `${c.dim('>')}${c.bold(c.cyan('b'))}${c.dim('_')}`
   const lines = ['']
   lines.push(`  ${mark}  ${c.bold('Byte')} is installed.`)
-  lines.push(`  ${c.dim('Get started:')}  ${c.cyan('byte login')}  ${c.dim('then')}  ${c.cyan('byte setup')}`)
+  lines.push(`  ${c.dim('Get started:')}  ${c.cyan('bytevion login')}  ${c.dim('then')}  ${c.cyan('bytevion setup')}`)
 
   const shadow = shadowingExe()
   if (shadow) {

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 
 import { PROVIDER_PRESETS, findPreset, isLocalPreset, presetIds } from './providers'
 
-// The provider preset matrix drives `byte providers add` and setup. It must stay large,
+// The provider preset matrix drives `bytevion providers add` and setup. It must stay large,
 // internally consistent, and never lose the original 24 ids.
 
 test('provider registry has 40+ presets and unique ids', () => {

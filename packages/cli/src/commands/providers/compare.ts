@@ -3,7 +3,7 @@ import { Args, Flags } from '@oclif/core'
 import { BaseCommand } from '../../base'
 
 export default class ProvidersCompare extends BaseCommand {
-  static description = 'Enable (or disable) direct-vs-Byte comparison on imported models. Run with --all so `byte compare` works out of the box.'
+  static description = 'Enable (or disable) direct-vs-Byte comparison on imported models. Run with --all so `bytevion compare` works out of the box.'
 
   static examples = [
     '<%= config.bin %> providers compare --all',
@@ -32,7 +32,7 @@ export default class ProvidersCompare extends BaseCommand {
     let targets: any[]
     if (flags.all) targets = list.filter((m) => m.pricing_status === 'verified' || m.input_price_per_million)
     else if (args.alias) targets = list.filter((m) => m.byte_alias === args.alias)
-    else return this.error('Pass a model alias or --all. See `byte providers list`.', { exit: 2 })
+    else return this.error('Pass a model alias or --all. See `bytevion providers list`.', { exit: 2 })
 
     if (!targets.length) {
       return this.error(args.alias ? `No model with alias "${args.alias}".` : 'No priced models found to enable.', { exit: 2 })
@@ -49,7 +49,7 @@ export default class ProvidersCompare extends BaseCommand {
     if (this.jsonEnabled()) return { compare: verb, models: aliases }
     this.log(`Comparison ${verb} on: ${aliases.join(', ')}`)
     if (on && targets.length < 2 && !flags.all) {
-      this.log('Tip: `byte compare` (auto) needs 2+ models with comparison enabled — re-run with --all.')
+      this.log('Tip: `bytevion compare` (auto) needs 2+ models with comparison enabled - re-run with --all.')
     }
     return { compare: verb, models: aliases }
   }

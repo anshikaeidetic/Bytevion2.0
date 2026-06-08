@@ -13,7 +13,7 @@ export default class ProvidersRemove extends BaseCommand {
   ]
 
   static args = {
-    id: Args.integer({ description: 'Connection id (see `byte providers list`)', required: true }),
+    id: Args.integer({ description: 'Connection id (see `bytevion providers list`)', required: true }),
   }
 
   static flags = {

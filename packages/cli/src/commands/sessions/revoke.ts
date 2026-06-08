@@ -6,7 +6,7 @@ export default class SessionsRevoke extends BaseCommand {
   static description = 'Revoke a terminal session (CLI token) by id.'
 
   static args = {
-    id: Args.string({ description: 'Session id (see `byte sessions`)', required: true }),
+    id: Args.string({ description: 'Session id (see `bytevion sessions`)', required: true }),
   }
 
   async run(): Promise<unknown> {

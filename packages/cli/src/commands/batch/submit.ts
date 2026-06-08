@@ -40,7 +40,7 @@ export default class BatchSubmit extends BaseCommand {
 
   static examples = [
     '<%= config.bin %> batch submit jobs.jsonl --auto-start',
-    '<%= config.bin %> batch submit jobs.jsonl --batch nightly   # then: byte batch poll nightly --resume --watch',
+    '<%= config.bin %> batch submit jobs.jsonl --batch nightly   # then: <%= config.bin %> batch poll nightly --resume --watch',
   ]
 
   static args = {
@@ -50,7 +50,7 @@ export default class BatchSubmit extends BaseCommand {
   static flags = {
     model: Flags.string({ description: 'Default model/alias for jobs that omit one' }),
     'auto-start': Flags.boolean({ description: 'Run jobs immediately after submitting' }),
-    batch: Flags.string({ description: 'Save the submitted job ids under this batch name for `byte batch poll <name> --resume`' }),
+    batch: Flags.string({ description: 'Save the submitted job ids under this batch name for `bytevion batch poll <name> --resume`' }),
   }
 
   async run(): Promise<unknown> {
@@ -84,7 +84,7 @@ export default class BatchSubmit extends BaseCommand {
 
     if (this.jsonEnabled()) return created
     this.log(renderTable(['Job ID', 'Status', 'Model'], created.map((j) => [j.id, j.status, j.model])))
-    if (flags.batch) this.log(`Saved ${created.length} job id(s) as batch "${flags.batch}". Resume with \`byte batch poll ${flags.batch} --resume --watch\`.`)
+    if (flags.batch) this.log(`Saved ${created.length} job id(s) as batch "${flags.batch}". Resume with \`bytevion batch poll ${flags.batch} --resume --watch\`.`)
     return created
   }
 }

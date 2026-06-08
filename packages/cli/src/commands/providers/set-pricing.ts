@@ -11,7 +11,7 @@ export default class ProvidersSetPricing extends BaseCommand {
   ]
 
   static args = {
-    'model-id': Args.integer({ description: 'Model id (see `byte providers show <connection-id>`)', required: true }),
+    'model-id': Args.integer({ description: 'Model id (see `bytevion providers show <connection-id>`)', required: true }),
   }
 
   static flags = {
