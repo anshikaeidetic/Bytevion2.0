@@ -91,6 +91,7 @@ from .services import (
     anthropic_to_chat_request,
     approx_tokens,
     brand_scan_summary,
+    build_workload_plan,
     compress_messages,
     compressor_health,
     create_alias,
@@ -115,6 +116,7 @@ from .services import (
     execute_kv_cache_plan,
     execute_messages_stream,
     execute_sandbox,
+    execute_workload_plan,
     idempotency_fingerprint,
     idempotency_lookup,
     idempotency_store,
@@ -153,6 +155,7 @@ from .services import (
     train_global_models,
     train_reranker_model,
     train_router_model,
+    verify_workload_plan,
 )
 
 
@@ -1310,6 +1313,64 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/router/evaluations", response_model=list[EvaluationOut], dependencies=[Depends(require_user_or_dev)])
     async def get_evaluations(session: AsyncSession = Depends(get_session)) -> list[EvaluationOut]:
         return [evaluation_out(item) for item in await list_evaluation_runs(session)]
+
+    def _planner_enabled_or_404() -> None:
+        # Default-OFF feature gate (BYTE_WORKLOAD_PLANNER). With the flag off the planner endpoints
+        # 404 "feature-off" so production behaviour is exactly today (no plan rows, no surface).
+        if not get_settings().workload_planner_enabled:
+            raise HTTPException(status_code=404, detail="BYTE_WORKLOAD_PLANNER_DISABLED")
+
+    @app.post("/api/v1/plan", response_model=None)
+    async def create_workload_plan(
+        payload: dict[str, Any],
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """BAWP: compile a coding task (or a recorded session) into a NO-EXECUTION costed plan IR.
+        Mutates no live traffic: each node is costed by a dry-run route plus a triad projection."""
+        _planner_enabled_or_404()
+        task = str(payload.get("task") or "").strip()
+        if not task and not payload.get("from_session"):
+            raise HTTPException(status_code=400, detail="BYTE_WORKLOAD_PLAN_TASK_REQUIRED")
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        return await build_workload_plan(
+            session, int(org_id),
+            task=task,
+            model=(str(payload.get("model")) if payload.get("model") else None),
+            preset=(str(payload.get("preset")) if payload.get("preset") else None),
+            from_session=(str(payload.get("from_session")) if payload.get("from_session") else None),
+        )
+
+    @app.post("/api/v1/plan/{plan_id}/execute", response_model=None)
+    async def execute_workload_plan_endpoint(
+        plan_id: int,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """BAWP --execute: run the signed plan + reconcile projected-vs-actual by request_id."""
+        _planner_enabled_or_404()
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            return await execute_workload_plan(session, int(org_id), int(plan_id))
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_WORKLOAD_PLAN_NOT_FOUND")
+
+    @app.post("/api/v1/plan/verify", response_model=None)
+    async def verify_workload_plan_endpoint(
+        payload: dict[str, Any],
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """BAWP plan verify (single observation, no DAG/statistical claim)."""
+        _planner_enabled_or_404()
+        task = str(payload.get("task") or "").strip()
+        if not task:
+            raise HTTPException(status_code=400, detail="BYTE_WORKLOAD_PLAN_TASK_REQUIRED")
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            return await verify_workload_plan(session, int(org_id), task=task)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_ALIAS_NOT_CONFIGURED")
 
     @app.post("/api/v1/router/train", response_model=None)
     async def train_router(

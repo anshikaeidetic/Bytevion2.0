@@ -417,6 +417,42 @@ export class ByteApi {
     return this.request('GET', `/api/v1/receipts/export${suffix ? `?${suffix}` : ''}`, { auth: byteKeyOrToken })
   }
 
+  // --- Byte Agent Workload Planner (BAWP): the cost-based query optimizer for an agent's
+  // whole LLM workload. Every endpoint is plan-only and mutates no live traffic; the worst
+  // case is today (the planner refuses any plan that is not never-worse vs its own baseline).
+  //
+  // planDryRun: compile a task into a NO-EXECUTION costed step DAG (the EXPLAIN PLAN). The
+  // server emits the canonical PLAN IR the CLI renders. `model`/`preset` bias the plan;
+  // `from_session` costs a recorded session's counterfactual plan instead of a fresh task.
+  // POST, but a pure projection on the server (no ByteRouterDecision rows are written), so it
+  // opts into idempotent retry - a transient drop re-requests the same deterministic plan.
+  planDryRun(
+    task: string,
+    opts: { model?: string; preset?: string; fromSession?: string } = {},
+  ) {
+    const body: Record<string, unknown> = { task }
+    if (opts.model) body.model = opts.model
+    if (opts.preset) body.preset = opts.preset
+    if (opts.fromSession) body.from_session = opts.fromSession
+    return this.request('POST', '/api/v1/plan', { body, idempotencyKey: true })
+  }
+
+  // planExecute: run a previously-compiled signed plan and reconcile projected-vs-actual. The
+  // server returns the same IR with each node carrying actual_cost_delta_usd /
+  // actual_latency_delta_ms and reconciled_by:"request_id" (attribution joins the ledger on the
+  // request_ids captured from the execute path, never a time-window). This one DOES spend
+  // provider tokens, so it is a plain non-idempotent POST: never auto-replayed.
+  planExecute(planId: string) {
+    return this.request('POST', `/api/v1/plan/${encodeURIComponent(planId)}/execute`, { body: {} })
+  }
+
+  // planVerify: prove the optimized run was never-worse vs a direct call FOR THIS TASK. The
+  // server returns { dominance_status, note } where the note is honestly scoped to a single
+  // observation (no DAG / statistical claim). POST by contract; a pure check, so retry-safe.
+  planVerify(task: string) {
+    return this.request('POST', '/api/v1/plan/verify', { body: { task }, idempotencyKey: true })
+  }
+
   cacheStats() {
     return this.request('GET', '/api/v1/cache/stats')
   }

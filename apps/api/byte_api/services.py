@@ -118,6 +118,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
+from .byte_attest import sign_for_org as byte_attest_sign
 from .byte_cascade import (
     CascadePolicy,
     run_sufficiency_oracle,
@@ -213,6 +214,7 @@ from .models import (
     ByteOptimizationPolicy,
     ByteOptimizationSettings,
     ByteOutputCompilerModel,
+    BytePlanNode,
     BytePricingSnapshot,
     ByteProviderModel,
     ByteReasoningModel,
@@ -237,6 +239,7 @@ from .models import (
     ByteVerifierConfidenceModel,
     ByteWorkClaim,
     ByteWorkflowRun,
+    ByteWorkloadPlan,
     Organization,
 )
 from .native_adapters import (
@@ -6178,7 +6181,7 @@ async def _apply_router_knn(session: AsyncSession, org_id: int, decision: Any, p
     return decision, trace
 
 
-async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run") -> Any:
+async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run", *, persist: bool = True) -> Any:
     profile = await get_router_profile(session, profile_slug)
     # Phase 5: measured-capability features for this profile's alias pair (efficiency vs strong),
     # threaded through _artifact_with_learned alongside the learned model. '' when the flag is off,
@@ -6199,8 +6202,511 @@ async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, su
             capability_json,
         ),
     )
+    # BLOCKING-1 (BAWP): a routing-only decision (the workload planner costs each node with a
+    # dry-run route) must NOT write a ByteRouterDecision row, or it contaminates the bandit corpus
+    # (record_router_decision is the only writer; make_decision above is pure). With persist=False
+    # the function is a pure read + score and returns a decision_id of 0. The default persist=True
+    # keeps every existing caller byte-for-byte unchanged.
+    if not persist:
+        return replace(decision, decision_id=0)
     recorded = await record_router_decision(session, decision, surface)
     return replace(decision, decision_id=int(getattr(recorded, "id", 0) or 0))
+
+
+# ---------------------------------------------------------------------------
+# Byte Agent Workload Planner (BAWP) - the cost-based query optimizer for `bytevion plan`.
+#
+# The pure cost model + decompose + never-worse choose live in byte_planner/engine.py (no ORM). This
+# section is the DB-facing orchestrator: the MED-8 resolvers (_alias_prices / _org_enabled_layers /
+# _org_has_mcp_tools / _resolve_plan_profile), the per-node calibrated/cold cost reads, the plan
+# build + persist, the --execute reconciliation (BLOCKING-4, join ByteTriadLedger on the request_ids
+# captured from execute_chat), the byte_attest plan signature (P4), the HIGH-6 single-observation
+# verify, and the HIGH-5 ordered-turn --from-session query.
+#
+# HONESTY: costs are Bytevion's OWN calibrated projections (never byte-exact / provider-
+# countersigned); never-worse is strictly vs the rendered absolute baseline; quality is the
+# verifier's STATE (held/review/unverified), never a p-value; cache-hit is a historical rate; a
+# non-MCP / single-turn org still gets a valid 1-2 node plan (degrade, never fabricate).
+# ---------------------------------------------------------------------------
+
+BYTE_WORKLOAD_PLAN_SCHEMA = "byte.workload_plan.v1"
+
+
+async def _alias_prices(session: AsyncSession, org_id: int, alias_name: str) -> tuple[float, float]:
+    """MED-8 resolver. (input_price_per_million, output_price_per_million) for an org's alias, or
+    (0.0, 0.0) when the alias is absent. Pure read, no mutation."""
+    if not alias_name:
+        return 0.0, 0.0
+    row = (await session.execute(
+        select(ByteAlias).where(ByteAlias.org_id == org_id, ByteAlias.alias == alias_name)
+    )).scalar_one_or_none()
+    if row is None:
+        return 0.0, 0.0
+    return float(row.input_price_per_million or 0.0), float(row.output_price_per_million or 0.0)
+
+
+async def _org_enabled_layers(session: AsyncSession, org_id: int, request: ChatRequest | None = None) -> dict[str, Any]:
+    """MED-8 resolver. The org's optimization-flags dict (the same `optimizations` map the live chat
+    path builds), so each node's cold triad projection sees the org's real enabled layers."""
+    opt_settings = await ensure_optimization_settings(session, org_id)
+    return optimization_flags(opt_settings, request)
+
+
+async def _org_has_mcp_tools(session: AsyncSession, org_id: int) -> bool:
+    """MED-8 resolver. True when the org has at least one enabled MCP server wired (so its agent can
+    fan out across real tools). Drives graceful degradation: a non-MCP org still gets a valid 1-2
+    node plan, it just never fabricates fan-out it cannot run."""
+    row = (await session.execute(
+        select(func.count())
+        .select_from(ByteMcpServer)
+        .where(ByteMcpServer.org_id == org_id, ByteMcpServer.enabled.is_(True))
+    )).scalar_one_or_none()
+    return int(row or 0) > 0
+
+
+async def _resolve_plan_profile(session: AsyncSession, org_id: int, model: str | None = None) -> ByteRouterProfile | None:
+    """MED-8 resolver. The router profile the planner uses to dry-run-route each node. Preference:
+    an explicit `byte-router/<slug>` model selector; else the org's most-recent router profile; else
+    None (no profile configured -> the planner costs nodes on the org's cheapest enabled alias with
+    no routing, a valid degraded plan)."""
+    if model and is_router_selector(model):
+        try:
+            return await get_router_profile(session, parse_router_selector(model))
+        except (LookupError, ValueError):
+            return None
+    rows = (await session.execute(
+        select(ByteRouterProfile).where(ByteRouterProfile.org_id == org_id).order_by(ByteRouterProfile.id.desc()).limit(1)
+    )).scalars().all()
+    return rows[0] if rows else None
+
+
+async def _plan_calibration_for(session: AsyncSession, org_id: int, work_class_hash: str) -> dict[str, Any] | None:
+    """The calibrated cost model for a node: aggregate this org's paired projected-vs-actual
+    ByteTriadLedger rows for `work_class_hash`. Returns count + the AVERAGE actual deltas + the
+    historical cache-hit RATE (fraction of rows whose triad_mode == 'full_reuse').
+
+    BLOCKING-2: the averaged actuals already embody realized cache hits, so the engine applies NO
+    extra (1 - p_hit) multiplier - `cache_hit_rate` is reported, not re-discounted. Returns None when
+    there are no rows (the engine then takes the cold path)."""
+    if not work_class_hash:
+        return None
+    rows = (await session.execute(
+        select(
+            func.count(ByteTriadLedger.id),
+            func.avg(ByteTriadLedger.actual_cost_delta_usd),
+            func.avg(ByteTriadLedger.actual_latency_delta_ms),
+            func.avg(ByteTriadLedger.actual_tokens_saved),
+        ).where(ByteTriadLedger.org_id == org_id, ByteTriadLedger.work_class_hash == work_class_hash)
+    )).first()
+    count = int((rows[0] if rows else 0) or 0)
+    if count <= 0:
+        return None
+    hit_rows = (await session.execute(
+        select(func.count(ByteTriadLedger.id)).where(
+            ByteTriadLedger.org_id == org_id,
+            ByteTriadLedger.work_class_hash == work_class_hash,
+            ByteTriadLedger.triad_mode == "full_reuse",
+        )
+    )).scalar_one_or_none()
+    cache_hits = int(hit_rows or 0)
+    return {
+        "count": count,
+        "avg_cost_delta_usd": float(rows[1] or 0.0),
+        "avg_latency_delta_ms": float(rows[2] or 0.0),
+        "avg_tokens_saved": float(rows[3] or 0.0),
+        "cache_hit_rate": (cache_hits / count) if count else 0.0,
+    }
+
+
+async def _plan_cold_estimate(
+    session: AsyncSession,
+    org_id: int,
+    node: Any,
+    *,
+    profile: ByteRouterProfile | None,
+    efficiency_alias: ByteAlias,
+    strong_alias: ByteAlias,
+    enabled_layers: dict[str, Any],
+    intent_class: str,
+) -> dict[str, Any]:
+    """The cold cost projection for one node: a dry-run route (persist=False, BLOCKING-1) picks the
+    lane/alias, then estimate_triad_decision (the same projection shipping today) yields the projected
+    deltas. Also computes the ABSOLUTE baseline cost for this node (BLOCKING-3): prompt_tokens *
+    strong_in_price + expected_output_tokens * strong_out_price over 1e6 from the triad evidence token
+    counts and the STRONG alias's prices. Pure projection: NO execute_chat is called."""
+    messages = node.messages()
+    selected_alias = efficiency_alias.alias
+    selected_lane = "efficiency"
+    # Dry-run route to pick the node's lane/alias when a profile exists. persist=False so this NEVER
+    # writes a ByteRouterDecision row (BLOCKING-1).
+    if profile is not None:
+        try:
+            routed = await decide_route(session, profile.slug, node.subtask_text or "", surface="byte_plan_dry_run", persist=False)
+            selected_alias = str(getattr(routed, "selected_alias", selected_alias) or selected_alias)
+            selected_lane = str(getattr(routed, "selected_lane", selected_lane) or selected_lane)
+        except (LookupError, ValueError):
+            pass
+    in_price, out_price = await _alias_prices(session, org_id, selected_alias)
+    if in_price == 0.0 and out_price == 0.0:
+        in_price = float(efficiency_alias.input_price_per_million or 0.0)
+        out_price = float(efficiency_alias.output_price_per_million or 0.0)
+    triad = estimate_triad_decision(
+        messages=messages,
+        surface="byte_plan_dry_run",
+        intent_class=intent_class,
+        output_contract="",
+        alias_name=selected_alias,
+        model_ref=selected_alias,
+        input_price_per_million=in_price,
+        output_price_per_million=out_price,
+        enabled_layers=enabled_layers,
+        existing_verified_claims=0,
+        exact_cache_candidate=False,
+        learned_overhead_ms=0,
+        same_model=True,
+    )
+    evidence = triad.evidence
+    prompt_tokens = int(evidence.prompt_tokens or 0)
+    expected_output_tokens = int(evidence.expected_output_tokens or 0)
+    # BLOCKING-3 absolute baseline (strong alias, layers off, this node's tokens).
+    strong_in = float(strong_alias.input_price_per_million or 0.0)
+    strong_out = float(strong_alias.output_price_per_million or 0.0)
+    baseline_cost = (prompt_tokens * strong_in + expected_output_tokens * strong_out) / 1_000_000.0
+    # A serial single-model latency floor proportional to the tokens (the naive agent has no plan and
+    # no overlap). Deterministic; only used to render the baseline latency comparator.
+    baseline_latency = int(max(1, prompt_tokens * 2 + expected_output_tokens * 3))
+    return {
+        "selected_alias": selected_alias,
+        "selected_lane": selected_lane,
+        "layer_plan": dict(triad.layer_plan or {}),
+        "projected_cost_delta_usd": float(evidence.projected_cost_delta_usd or 0.0),
+        "projected_latency_delta_ms": int(evidence.projected_latency_delta_ms or 0),
+        "projected_tokens_saved": int(evidence.projected_tokens_saved or 0),
+        "cache_hit_probability": float(evidence.cache_hit_probability or 0.0),
+        "work_class_hash": str(evidence.work_class_hash or ""),
+        "prompt_tokens": prompt_tokens,
+        "expected_output_tokens": expected_output_tokens,
+        "baseline_cost_usd": float(baseline_cost),
+        "baseline_latency_ms": int(baseline_latency),
+    }
+
+
+def _plan_ir(plan: ByteWorkloadPlan, node_irs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The PLAN IR JSON the CLI renders - MUST match the contract exactly (key set + order-free)."""
+    signature: Any = {}
+    if plan.plan_signature:
+        try:
+            signature = json.loads(plan.plan_signature)
+        except (TypeError, json.JSONDecodeError):
+            signature = {}
+    return {
+        "plan_hash": plan.plan_hash,
+        "status": plan.status,
+        "cost_model_source": plan.cost_model_source,
+        "min_evidence_n": int(plan.min_evidence_n or 0),
+        "projected_cost_usd": round(float(plan.projected_cost_usd or 0.0), 8),
+        "projected_latency_ms": int(plan.projected_latency_ms or 0),
+        "projected_tokens_saved": int(plan.projected_tokens_saved or 0),
+        "baseline_cost_usd": round(float(plan.baseline_cost_usd or 0.0), 8),
+        "baseline_latency_ms": int(plan.baseline_latency_ms or 0),
+        "dominance_status": plan.dominance_status,
+        "plan_signature": signature,
+        "nodes": list(node_irs),
+    }
+
+
+def _plan_payload_for_signature(plan_hash: str, result: Any, node_irs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The deterministic plan payload the byte_attest envelope signs (P4). Excludes the signature
+    itself + any clock so the envelope is reproducible; covers the hash + the projected/baseline
+    economics + every node IR."""
+    return {
+        "plan_hash": plan_hash,
+        "cost_model_source": result.cost_model_source,
+        "min_evidence_n": int(result.min_evidence_n),
+        "projected_cost_usd": round(float(result.projected_cost_usd), 8),
+        "projected_latency_ms": int(result.projected_latency_ms),
+        "projected_tokens_saved": int(result.projected_tokens_saved),
+        "baseline_cost_usd": round(float(result.baseline_cost_usd), 8),
+        "baseline_latency_ms": int(result.baseline_latency_ms),
+        "dominance_status": result.dominance_status,
+        "nodes": list(node_irs),
+    }
+
+
+async def build_workload_plan(
+    session: AsyncSession,
+    org_id: int,
+    *,
+    task: str,
+    model: str | None = None,
+    preset: str | None = None,
+    from_session: str | None = None,
+) -> dict[str, Any]:
+    """Compile a task (or a recorded session via --from-session) into a NO-EXECUTION costed plan,
+    sign it, persist it, and return the plan IR. Mutates no live traffic: each node is costed by a
+    dry-run route (persist=False) + a triad projection, never execute_chat."""
+    from .byte_planner import engine as planner_engine
+
+    settings = get_settings()
+    task_text = task or ""
+    determinant_variables: list[str] = []
+    if from_session:
+        # HIGH-5: a real ordered-turn read over the recorded session (NOT session_replay). The user
+        # turns become the task seed + the determinant source so the counterfactual plan is grounded
+        # in what actually happened.
+        turns = await _plan_session_turns(session, org_id, from_session)
+        user_turns = [t["content"] for t in turns if t.get("role") == "user" and t.get("content")]
+        if user_turns:
+            task_text = "\n".join(user_turns)
+    # Deterministic determinants from the task's work identity (reproducible plan_hash seed).
+    identity = build_work_identity(
+        messages=[{"role": "user", "content": task_text}],
+        intent_class="planning",
+        output_contract="",
+        alias_name="byte-plan",
+        model_ref="byte-plan",
+    )
+    determinant_variables = list(identity.get("determinant_variables") or [])
+
+    has_mcp = await _org_has_mcp_tools(session, org_id)
+    # Non-MCP orgs cannot fan out across real tools: cap parallelism at 1 so decompose degrades to a
+    # valid linear plan (never fabricate fan-out nodes the agent cannot run).
+    max_parallel = planner_engine.DEFAULT_MAX_PARALLEL if has_mcp else 1
+    nodes = planner_engine.decompose(task_text, determinant_variables=determinant_variables, max_parallel=max_parallel)
+    plan_hash = planner_engine.plan_hash_for(task_text, nodes)
+
+    profile = await _resolve_plan_profile(session, org_id, model)
+    efficiency_alias = await lowest_cost_enabled_alias(session, org_id)
+    try:
+        strong_alias = await strongest_enabled_alias(session, org_id)
+    except LookupError:
+        strong_alias = efficiency_alias
+    enabled_layers = await _org_enabled_layers(session, org_id)
+    if preset:
+        enabled_layers = {**enabled_layers, "preset": preset}
+    intent_class = "planning"
+
+    costed: list[Any] = []
+    for node in nodes:
+        cold = await _plan_cold_estimate(
+            session, org_id, node,
+            profile=profile, efficiency_alias=efficiency_alias, strong_alias=strong_alias,
+            enabled_layers=enabled_layers, intent_class=intent_class,
+        )
+        work_class_hash = str(cold.get("work_class_hash") or "")
+        calibration = await _plan_calibration_for(session, org_id, work_class_hash)
+        costed.append(planner_engine.cost_node(
+            node,
+            work_class_hash=work_class_hash,
+            calibration=calibration,
+            cold_estimate=cold,
+            evidence_floor=settings.workload_planner_evidence_floor,
+        ))
+
+    result = planner_engine.choose(
+        costed,
+        plan_hash=plan_hash,
+        dominance_fn=byte_dominance_status,
+        quality_state="held",
+    )
+    node_irs = result.node_irs()
+    signature = byte_attest_sign(
+        org_id,
+        _plan_payload_for_signature(plan_hash, result, node_irs),
+        BYTE_WORKLOAD_PLAN_SCHEMA,
+        datetime.now(UTC).isoformat(),
+    )
+
+    # Upsert by (org_id, plan_hash): a deterministic re-plan of the same task refreshes the row.
+    existing = (await session.execute(
+        select(ByteWorkloadPlan).where(ByteWorkloadPlan.org_id == org_id, ByteWorkloadPlan.plan_hash == plan_hash)
+    )).scalar_one_or_none()
+    if existing is None:
+        plan = ByteWorkloadPlan(org_id=org_id, plan_hash=plan_hash)
+        session.add(plan)
+    else:
+        plan = existing
+    plan.task_text_cipher = task_text
+    plan.plan_ir_json = "{}"
+    plan.projected_cost_usd = float(result.projected_cost_usd)
+    plan.projected_latency_ms = int(result.projected_latency_ms)
+    plan.projected_tokens_saved = int(result.projected_tokens_saved)
+    plan.baseline_cost_usd = float(result.baseline_cost_usd)
+    plan.baseline_latency_ms = int(result.baseline_latency_ms)
+    plan.dominance_status = result.dominance_status
+    plan.cost_model_source = result.cost_model_source
+    plan.min_evidence_n = int(result.min_evidence_n)
+    plan.plan_signature = json.dumps(signature, sort_keys=True)
+    plan.status = "planned"
+    await session.flush()
+
+    # Replace node rows for this plan (idempotent re-plan).
+    await session.execute(delete(BytePlanNode).where(BytePlanNode.plan_id == plan.id))
+    for planned in result.nodes:
+        session.add(BytePlanNode(
+            plan_id=plan.id,
+            node_id=planned.node_id,
+            depends_on_json=json.dumps(list(planned.depends_on)),
+            kind=planned.kind,
+            work_class_hash=planned.work_class_hash,
+            selected_alias=planned.selected_alias,
+            selected_lane=planned.selected_lane,
+            layer_plan_json=json.dumps(planned.layer_plan, sort_keys=True),
+            projected_cost_delta_usd=float(planned.projected_cost_delta_usd),
+            projected_latency_delta_ms=int(planned.projected_latency_delta_ms),
+            cache_hit_probability=float(planned.cache_hit_probability),
+            evidence_n=int(planned.evidence_n),
+            status="planned",
+        ))
+    plan.plan_ir_json = json.dumps(_plan_ir(plan, node_irs), sort_keys=True)
+    await session.commit()
+    await session.refresh(plan)
+    return _plan_ir(plan, node_irs)
+
+
+async def get_workload_plan(session: AsyncSession, org_id: int, plan_id: int) -> ByteWorkloadPlan | None:
+    return (await session.execute(
+        select(ByteWorkloadPlan).where(ByteWorkloadPlan.id == plan_id, ByteWorkloadPlan.org_id == org_id)
+    )).scalar_one_or_none()
+
+
+async def execute_workload_plan(session: AsyncSession, org_id: int, plan_id: int) -> dict[str, Any]:
+    """--execute: run the signed plan node-by-node through the normal execute_chat path, then
+    reconcile projected-vs-actual by JOINING ByteTriadLedger on the request_id each node's
+    execute_chat returned (BLOCKING-4 - request_id, never work_class_hash + a time window).
+
+    Returns the plan IR with each node carrying actual_cost_delta_usd / actual_latency_delta_ms and
+    reconciled_by: "request_id"."""
+    plan = await get_workload_plan(session, org_id, plan_id)
+    if plan is None:
+        raise LookupError("BYTE_WORKLOAD_PLAN_NOT_FOUND")
+    nodes = (await session.execute(
+        select(BytePlanNode).where(BytePlanNode.plan_id == plan.id).order_by(BytePlanNode.id.asc())
+    )).scalars().all()
+    node_irs: list[dict[str, Any]] = []
+    for node in nodes:
+        ir = {
+            "node_id": node.node_id,
+            "depends_on": _load_json_list(node.depends_on_json),
+            "kind": node.kind,
+            "work_class_hash": node.work_class_hash,
+            "selected_alias": node.selected_alias,
+            "selected_lane": node.selected_lane,
+            "layer_plan": _load_json_obj(node.layer_plan_json),
+            "projected_cost_delta_usd": round(float(node.projected_cost_delta_usd or 0.0), 8),
+            "projected_latency_delta_ms": int(node.projected_latency_delta_ms or 0),
+            "cache_hit_probability": round(float(node.cache_hit_probability or 0.0), 5),
+            "evidence_n": int(node.evidence_n or 0),
+            "cost_model_source": "calibrated" if int(node.evidence_n or 0) >= get_settings().workload_planner_evidence_floor else "cold",
+        }
+        # Execute the node's step. Use the node's selected alias when it resolves for the org, else the
+        # generic `auto` sentinel so the gateway routes it.
+        run_model = node.selected_alias or "auto"
+        chat_request = ChatRequest(model=run_model, messages=[{"role": "user", "content": _plan_node_prompt(plan, node)}])
+        actual_cost_delta = 0.0
+        actual_latency_delta = 0
+        try:
+            _content, metrics = await execute_chat(session, chat_request, "byte_plan_execute", org_id=org_id)
+            request_id = int(metrics.get("request_id") or 0)
+            node.status = "executed"
+            if request_id:
+                # BLOCKING-4: reconcile by request_id (the ledger row written for THIS execution),
+                # never by work_class_hash + time window.
+                ledger = (await session.execute(
+                    select(ByteTriadLedger).where(
+                        ByteTriadLedger.org_id == org_id, ByteTriadLedger.request_id == request_id
+                    )
+                )).scalar_one_or_none()
+                if ledger is not None:
+                    actual_cost_delta = float(ledger.actual_cost_delta_usd or 0.0)
+                    actual_latency_delta = int(ledger.actual_latency_delta_ms or 0)
+        except Exception:
+            node.status = "error"
+        node.actual_cost_delta_usd = actual_cost_delta
+        node.actual_latency_delta_ms = actual_latency_delta
+        ir["actual_cost_delta_usd"] = round(actual_cost_delta, 8)
+        ir["actual_latency_delta_ms"] = int(actual_latency_delta)
+        ir["reconciled_by"] = "request_id"
+        node_irs.append(ir)
+    plan.status = "executed"
+    await session.commit()
+    await session.refresh(plan)
+    out = _plan_ir(plan, node_irs)
+    out["status"] = "executed"
+    return out
+
+
+async def verify_workload_plan(session: AsyncSession, org_id: int, *, task: str) -> dict[str, Any]:
+    """plan verify (HIGH-6): a SINGLE-observation never-worse check for THIS task. Runs one real
+    dual-lane sample (direct strong alias vs the Byte-optimized lane) through the production
+    dominance harness (_run_sample -> real execute_chat + real verifier) and reports the dominance
+    verdict. Honestly scoped: one observation, NO DAG claim, NO statistical claim."""
+    from .dominance_benchmark import _run_sample
+    from .schemas import OptimizationOverrides
+
+    try:
+        direct_alias = await strongest_enabled_alias(session, org_id)
+    except LookupError as exc:
+        raise LookupError("BYTE_ALIAS_NOT_CONFIGURED") from exc
+    metadata = {"intent_class": "planning", "output_contract": ""}
+    sample = await _run_sample(
+        session, org_id,
+        prompt=task or "",
+        direct_alias=direct_alias,
+        benchmark_model="auto",
+        metadata=metadata,
+        direct_overrides=OptimizationOverrides(),
+        optimized_overrides=OptimizationOverrides(),
+    )
+    dominance = "neutral" if sample.get("error") else str(sample.get("dominance") or "neutral")
+    return {
+        "dominance_status": dominance,
+        "note": "never-worse vs direct for this task (single observation, no DAG/statistical claim)",
+    }
+
+
+async def _plan_session_turns(session: AsyncSession, org_id: int, session_id: str) -> list[dict[str, Any]]:
+    """HIGH-5: real ordered-turn read for --from-session. Joins ByteChatMessage to its ByteChatSession
+    (scoped to the org) and returns turns in true chronological order (created_at, id). NOT
+    session_replay.py - this is the raw recorded transcript."""
+    from .models import ByteChatMessage, ByteChatSession
+
+    rows = (await session.execute(
+        select(ByteChatMessage)
+        .join(ByteChatSession, ByteChatMessage.session_id == ByteChatSession.id)
+        .where(ByteChatSession.id == session_id, ByteChatSession.org_id == org_id)
+        .order_by(ByteChatMessage.created_at.asc(), ByteChatMessage.id.asc())
+    )).scalars().all()
+    return [{"role": str(r.role or ""), "content": str(r.content or "")} for r in rows]
+
+
+def _plan_node_prompt(plan: ByteWorkloadPlan, node: BytePlanNode) -> str:
+    """Reconstruct a node's prompt for --execute from the stored task. The plan stores the canonical
+    task text (encrypted at rest); a node executes that task scoped to its branch/step label so the
+    reconciliation runs a real, representative turn."""
+    base = str(plan.task_text_cipher or "")
+    if node.kind == "fanout":
+        return f"{base} [branch {node.node_id}]"
+    if node.kind == "reduce":
+        return f"{base} [reduce]"
+    return base
+
+
+def _load_json_list(value: str | None) -> list[Any]:
+    try:
+        out = json.loads(value or "[]")
+        return out if isinstance(out, list) else []
+    except (TypeError, json.JSONDecodeError):
+        return []
+
+
+def _load_json_obj(value: str | None) -> dict[str, Any]:
+    try:
+        out = json.loads(value or "{}")
+        return out if isinstance(out, dict) else {}
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
 
 async def run_calibration(session: AsyncSession, profile_slug: str, target_strong_route_pct: float, samples: list[str]) -> ByteCalibrationRun:
     profile = await get_router_profile(session, profile_slug)

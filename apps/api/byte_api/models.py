@@ -1684,6 +1684,61 @@ class ByteTriadLedger(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ByteWorkloadPlan(Base):
+    """Byte Agent Workload Planner (BAWP) - a NO-EXECUTION costed step plan for an agent's whole LLM
+    workload. One row per compiled plan: the signed plan IR, the projected vs baseline economics, the
+    proven-never-worse dominance verdict, and the calibration provenance (calibrated|cold|mixed +
+    min_evidence_n). Additive and inert: rows only appear when ``bytevion plan`` is run with the
+    BYTE_WORKLOAD_PLANNER flag on. ``task_text_cipher`` is the encrypted task at rest."""
+
+    __tablename__ = "byte_workload_plans"
+    __table_args__ = (UniqueConstraint("org_id", "plan_hash", name="uq_byte_workload_plans_org_hash"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    plan_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    task_text_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    plan_ir_json: Mapped[str] = mapped_column(Text, default="{}")
+    projected_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    projected_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    projected_tokens_saved: Mapped[int] = mapped_column(Integer, default=0)
+    baseline_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    baseline_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    cost_model_source: Mapped[str] = mapped_column(String(20), default="cold")
+    min_evidence_n: Mapped[int] = mapped_column(Integer, default=0)
+    plan_signature: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(40), default="planned")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class BytePlanNode(Base):
+    """A single node of a ByteWorkloadPlan - one costed step (kind=route|fanout|reduce) over a
+    deterministic work_class_hash. Carries the projected per-node deltas + the per-node layer plan +
+    the calibration evidence count, and (after ``--execute``) the reconciled actual deltas joined back
+    by request_id. No telemetry change: this table is only read/written by the planner surface."""
+
+    __tablename__ = "byte_plan_nodes"
+    __table_args__ = (UniqueConstraint("plan_id", "node_id", name="uq_byte_plan_nodes_plan_node"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("byte_workload_plans.id"), index=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="")
+    depends_on_json: Mapped[str] = mapped_column(Text, default="[]")
+    kind: Mapped[str] = mapped_column(String(40), default="route")
+    work_class_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    selected_alias: Mapped[str] = mapped_column(String(120), default="")
+    selected_lane: Mapped[str] = mapped_column(String(40), default="efficiency")
+    layer_plan_json: Mapped[str] = mapped_column(Text, default="{}")
+    projected_cost_delta_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    projected_latency_delta_ms: Mapped[int] = mapped_column(Integer, default=0)
+    cache_hit_probability: Mapped[float] = mapped_column(Float, default=0.0)
+    evidence_n: Mapped[int] = mapped_column(Integer, default=0)
+    actual_cost_delta_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    actual_latency_delta_ms: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(40), default="planned")
+
+
 class ByteAttachment(Base):
     __tablename__ = "byte_attachments"
     __table_args__ = (UniqueConstraint("org_id", "content_sha256", name="uq_byte_attachment_content"),)

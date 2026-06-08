@@ -82,6 +82,9 @@
       },
       "receipt": {
         "description": "Export, verify, and share the signed economic receipt for your org"
+      },
+      "plan": {
+        "description": "Compile an agent workload into a costed, signed, never-worse step DAG (EXPLAIN PLAN)"
       }
     }
   },

@@ -410,6 +410,15 @@ class Settings:
         ]
         self.video_max_frames_per_request = max(1, int(os.getenv("BYTE_VIDEO_MAX_FRAMES_PER_REQUEST", "6")))
         self.video_gop_clip_max_seconds = max(5, int(os.getenv("BYTE_VIDEO_GOP_CLIP_MAX_SECONDS", "30")))
+        # Byte Agent Workload Planner (BAWP) for `bytevion plan`. Default OFF: with it off the plan
+        # endpoints 404 ("feature-off") and production behaviour is byte-for-byte today. The plan-only
+        # path mutates no live traffic (a dry-run route + a triad projection per node, no execute_chat);
+        # only `plan --execute` runs the signed plan, reusing the normal execute_chat path. Enable
+        # per-deployment after review.
+        self.workload_planner_enabled = os.getenv("BYTE_WORKLOAD_PLANNER", "0").strip().lower() in {"1", "true", "on", "yes"}
+        # Per-(org, work_class_hash) ByteTriadLedger sample floor below which a node falls back from the
+        # calibrated average to the cold estimate_triad_decision projection (labelled `estimated`).
+        self.workload_planner_evidence_floor = max(1, int(os.getenv("BYTE_WORKLOAD_PLANNER_EVIDENCE_FLOOR", "5")))
 
 
 @lru_cache
