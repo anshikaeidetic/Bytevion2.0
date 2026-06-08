@@ -2062,3 +2062,71 @@ class ByteImageQualityProbe(Base):
     accuracy_state: Mapped[str] = mapped_column(String(40), default="")
     dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteReceiptEntry(Base):
+    """One link in an org's append-only savings-receipt hash chain (F-receipts).
+
+    Each row is an immutable snapshot of the economic fields of one finalized
+    ``ByteRequest`` (the raw/byte/savings split + the dominance verdict + the
+    price-snapshot id + the usage source), sealed into a tamper-evident chain:
+    ``entry_hash = sha256-hex(prev_hash + canonical_json(<entry fields excluding
+    entry_hash>))``. ``prev_hash`` of the first entry in a chain is the empty
+    string. The chain proves the INTEGRITY and internal CONSISTENCY of Byte's own
+    record (no row was inserted, removed, or edited after sealing) - it does NOT
+    prove the provider-countersigned ground truth of any single number.
+
+    Rows are scoped per org and ordered by the monotonic ``seq`` within the org.
+    The economic fields are copied (not referenced) so the chain stays verifiable
+    even if a future migration reshapes ``byte_requests``.
+    """
+
+    __tablename__ = "byte_receipt_entries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    request_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    prev_hash: Mapped[str] = mapped_column(String(64), default="")
+    entry_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    # Frozen snapshot of the request's economic record at seal time.
+    raw_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
+    price_snapshot_id: Mapped[str] = mapped_column(String(36), default="")
+    usage_source: Mapped[str] = mapped_column(String(40), default="estimated")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("org_id", "seq", name="uq_byte_receipt_entry_org_seq"),
+        Index("ix_byte_receipt_entries_org_seq", "org_id", "seq"),
+    )
+
+
+class ByteReceiptCheckpoint(Base):
+    """A signed checkpoint sealing the head of an org's savings-receipt chain.
+
+    Records the chain ``head_hash`` and ``count`` at seal time alongside the
+    aggregated economic totals over the sealed window, plus the per-org HMAC
+    ``signature`` from ``byte_attest.sign_for_org`` over the checkpoint payload.
+    A skeptic re-derives the same per-org key and verifies the checkpoint OFFLINE
+    via the CLI, then walks the chain to confirm ``head_hash`` matches. Proves
+    integrity + internal consistency, NOT provider-countersigned ground truth.
+    """
+
+    __tablename__ = "byte_receipt_checkpoints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    head_hash: Mapped[str] = mapped_column(String(64), default="")
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    total_raw_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    total_byte_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    total_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    regressed_count: Mapped[int] = mapped_column(Integer, default=0)
+    schema_version: Mapped[str] = mapped_column(String(40), default="")
+    signature: Mapped[str] = mapped_column(String(64), default="")
+    signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

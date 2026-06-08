@@ -79,6 +79,9 @@
       },
       "profiles": {
         "description": "List configured profiles and switch the active one"
+      },
+      "receipt": {
+        "description": "Export, verify, and share the signed economic receipt for your org"
       }
     }
   },

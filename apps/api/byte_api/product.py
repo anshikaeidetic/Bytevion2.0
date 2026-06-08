@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import services
+from . import byte_receipts, services
 from .attachments import expand_request_attachments_full
 from .auth import (
     ASSIGNABLE_ROLES,
@@ -546,6 +546,21 @@ def _row_time(row: ByteRequest) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value
+
+def _parse_window_bound(value: str, field: str) -> datetime | None:
+    """Parse an optional ISO-8601 window bound from a query string.
+
+    Empty -> None (the bound is omitted). A trailing ``Z`` is normalized to a UTC
+    offset so ``datetime.fromisoformat`` accepts it. A bad value is a 400 rather
+    than a silent no-op, so a malformed window never returns an unfiltered receipt.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"BYTE_RECEIPT_BAD_WINDOW:{field}") from exc
 
 def _p95(values: list[int]) -> int:
     if not values:
@@ -3380,6 +3395,33 @@ def register_product_routes(app: FastAPI) -> None:
                 for item in receipts.scalars()
             ],
         }
+
+    @app.get("/api/v1/receipts/export")
+    async def receipts_export(
+        current: CurrentUser = Depends(require_user),
+        session: AsyncSession = Depends(get_session),
+        window_start: str = Query(default="", max_length=40),
+        window_end: str = Query(default="", max_length=40),
+    ) -> dict[str, Any]:
+        # Tamper-evident savings receipt: extend this org's append-only hash chain over its
+        # real economic record (raw/byte/savings + dominance verdict + price-snapshot id),
+        # then seal a per-org HMAC-signed checkpoint over the chain head. A skeptic verifies
+        # the returned envelope + walks the chain OFFLINE with only the per-org key.
+        #
+        # HONESTY: the receipt proves the INTEGRITY and internal CONSISTENCY of Byte's OWN
+        # record (no entry inserted, removed, reordered, or edited after sealing; the totals
+        # equal the sum of the sealed entries). It is NOT provider-countersigned ground truth.
+        start = _parse_window_bound(window_start, "window_start")
+        end = _parse_window_bound(window_end, "window_end")
+        receipt = await byte_receipts.build_signed_receipt(
+            session,
+            current.org_id,
+            signed_at=datetime.now(tz=UTC).isoformat(),
+            window_start=start,
+            window_end=end,
+        )
+        await session.commit()
+        return receipt
 
     @app.get("/api/v1/routing/breakdown")
     async def routing_breakdown(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:

@@ -402,6 +402,21 @@ export class ByteApi {
     return this.request('GET', `/api/v1/requests/${encodeURIComponent(String(id))}`)
   }
 
+  // --- receipts (F-receipts): the signed, append-only economic hash chain ---
+  // Export the org's receipt document: the entry chain + a single signed checkpoint
+  // envelope, scoped to an optional [since, until) window. The server emits the canonical
+  // shape `receipt verify` recomputes offline. `byteKeyOrToken` authenticates: a byte key
+  // (byte_sk_live_) OR the control token both resolve the same org server-side, so either
+  // works as the `auth` override. GET is idempotent, so the resilient client retries it
+  // safely; `since`/`until` are only appended when present so the no-window call is clean.
+  receiptExport(byteKeyOrToken: string, opts: { since?: string; until?: string } = {}) {
+    const qs = new URLSearchParams()
+    if (opts.since) qs.set('since', opts.since)
+    if (opts.until) qs.set('until', opts.until)
+    const suffix = qs.toString()
+    return this.request('GET', `/api/v1/receipts/export${suffix ? `?${suffix}` : ''}`, { auth: byteKeyOrToken })
+  }
+
   cacheStats() {
     return this.request('GET', '/api/v1/cache/stats')
   }
