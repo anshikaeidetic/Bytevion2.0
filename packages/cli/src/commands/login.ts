@@ -41,7 +41,7 @@ export default class Login extends BaseCommand {
     const phrase = expiryPhrase(res.expiresAt)
     if (!this.jsonEnabled()) {
       await ui.log.success(
-        `Signed in as ${res.email} (org: ${res.org})${phrase ? `, session expires ${phrase}` : ''}. Next: byte setup`,
+        `Signed in as ${res.email} (org: ${res.org})${phrase ? `, session expires ${phrase}` : ''}. Next: bytevion setup`,
       )
     }
     return { status: 'signed_in', email: res.email, org: res.org, profile, expires_at: res.expiresAt }

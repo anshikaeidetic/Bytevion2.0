@@ -76,7 +76,7 @@ export function Dash({ data: initial, ports, ascii, plainColor, version, onDone 
   return (
     <Box flexDirection="column" paddingX={1}>
       <Box>
-        <Text color={t.brandMid} bold>{g.brand.join('')} byte dash </Text>
+        <Text color={t.brandMid} bold>{g.brand.join('')} bytevion dash</Text>
         <Text color={t.muted}>v{version}  </Text>
         <Text color={dot}>{g.filled} {data.gateway}</Text>
         <Text color={t.muted}>   {data.email ?? ''}{data.org ? ` (${data.org})` : ''}</Text>

@@ -400,7 +400,7 @@ function IntegrateStep({
       <Text color={accent} bold>
         Connect a coding tool
       </Text>
-      <Text color={muted}>Wire a harness now, or skip and do it later with `byte integrate`.</Text>
+      <Text color={muted}>Wire a harness now, or skip and do it later with `bytevion integrate`.</Text>
       <Box marginTop={1}>
         <Picker items={tools} onSelect={onPick} ascii={ascii} plainColor={plainColor} initialValue="skip" />
       </Box>

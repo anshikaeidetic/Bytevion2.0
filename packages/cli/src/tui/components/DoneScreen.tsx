@@ -29,14 +29,14 @@ export function DoneScreen({ summary, ascii, plainColor, version, onClose }: Don
     summary.provider === 'connected'
       ? { color: tone.ok, text: summary.model ? `connected · ${summary.model}` : 'connected' }
       : summary.provider === 'saved'
-        ? { color: tone.warn, text: 'saved (finish the key/URL, then `byte providers test`)' }
+        ? { color: tone.warn, text: 'saved (finish the key/URL, then `bytevion providers test`)' }
         : summary.provider === 'failed'
           ? { color: tone.bad, text: 'failed' }
           : { color: tone.muted, text: 'skipped' }
 
-  const tips: string[] = ['byte run "hello from byte"', 'byte usage']
-  if (summary.provider === 'skipped') tips.unshift('byte providers add')
-  if (summary.provider === 'saved') tips.unshift('byte providers test')
+  const tips: string[] = ['bytevion run "hello from byte"', 'bytevion usage']
+  if (summary.provider === 'skipped') tips.unshift('bytevion providers add')
+  if (summary.provider === 'saved') tips.unshift('bytevion providers test')
 
   const Line = ({ label, children }: { label: string; children: React.ReactNode }): React.ReactElement => (
     <Box flexDirection="row">
