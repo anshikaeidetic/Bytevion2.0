@@ -22,8 +22,17 @@ BYTE_REASONING = "byte_reasoning"
 BYTE_MESSAGES = "byte_messages"
 BYTE_GENERATIVE = "byte_generative"
 BYTE_PRIVATE = "byte_private"
+# Advanced provider profiles. byte_azure / byte_cohere are OpenAI-shape transports with a
+# different header/route + (for cohere) a translated body and response, so they ship live.
+# byte_vertex / byte_bedrock need signed/OAuth crypto and an extra dependency; they stay behind
+# a default-off kill-switch (dark rollout) and normalize to byte_compatible when off so an
+# unconfigured deploy behaves exactly as today (never-worse).
+BYTE_AZURE = "byte_azure"
+BYTE_COHERE = "byte_cohere"
+BYTE_VERTEX = "byte_vertex"
+BYTE_BEDROCK = "byte_bedrock"
 
-_CHAT_PROFILES = {BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}
+_CHAT_PROFILES = {BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE, BYTE_AZURE, BYTE_COHERE, BYTE_VERTEX, BYTE_BEDROCK}
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 # Transient upstream statuses (rate-limits, gateway hiccups) get more attempts than
 # permanent 4xx so a brief throttle clears instead of surfacing a hard failure. The
@@ -315,6 +324,16 @@ def _from_codes(codes: list[int]) -> str:
     return "".join(chr(code) for code in codes)
 
 
+def _vertex_enabled() -> bool:
+    """Vertex kill-switch (dark rollout). Default off -> byte_vertex is inert."""
+    return os.getenv("BYTE_VERTEX_ENABLED", "0") == "1"
+
+
+def _bedrock_enabled() -> bool:
+    """Bedrock kill-switch (dark rollout). Default off -> byte_bedrock is inert."""
+    return os.getenv("BYTE_BEDROCK_ENABLED", "0") == "1"
+
+
 def normalize_adapter_profile(adapter_profile: str | None) -> str:
     profile = (adapter_profile or BYTE_AUTO).strip()
     legacy = {
@@ -326,7 +345,24 @@ def normalize_adapter_profile(adapter_profile: str | None) -> str:
         "byte_gateway": BYTE_PRIVATE,
     }
     profile = legacy.get(profile, profile)
-    if profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_MESSAGES, BYTE_GENERATIVE, BYTE_PRIVATE}:
+    # Heavy providers are inert until their env kill-switch is set: an unconfigured deploy treats
+    # them as the OpenAI-compatible profile so nothing changes until an operator opts in.
+    if profile == BYTE_VERTEX and not _vertex_enabled():
+        return BYTE_COMPATIBLE
+    if profile == BYTE_BEDROCK and not _bedrock_enabled():
+        return BYTE_COMPATIBLE
+    if profile in {
+        BYTE_AUTO,
+        BYTE_COMPATIBLE,
+        BYTE_REASONING,
+        BYTE_MESSAGES,
+        BYTE_GENERATIVE,
+        BYTE_PRIVATE,
+        BYTE_AZURE,
+        BYTE_COHERE,
+        BYTE_VERTEX,
+        BYTE_BEDROCK,
+    }:
         return profile
     return BYTE_COMPATIBLE
 
@@ -341,6 +377,8 @@ def default_base_url(adapter_profile: str | None) -> str:
         return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 100, 101, 101, 112, 115, 101, 101, 107, 46, 99, 111, 109])
     if profile == BYTE_COMPATIBLE:
         return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 111, 112, 101, 110, 97, 105, 46, 99, 111, 109, 47, 118, 49])
+    if profile == BYTE_COHERE:
+        return _from_codes([104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 99, 111, 104, 101, 114, 101, 46, 99, 111, 109])
     return ""
 
 
@@ -376,7 +414,20 @@ def _headers(adapter_profile: str, secret_key: str) -> dict[str, str]:
         }
     if profile == BYTE_GENERATIVE:
         return {"content-type": "application/json"}
+    if profile == BYTE_AZURE:
+        # Azure OpenAI authenticates with an api-key header, not a Bearer token.
+        return {"api-key": secret_key, "content-type": "application/json"}
+    if profile == BYTE_VERTEX:
+        # Vertex uses a short-lived OAuth2 access token minted from the service-account JSON
+        # rather than the raw key. Mint/refresh it here so the standard transport carries the
+        # right Bearer header; a failure to mint surfaces as a key error.
+        return {"Authorization": f"Bearer {_vertex_access_token(secret_key)}", "content-type": "application/json"}
     return {"Authorization": f"Bearer {secret_key}", "content-type": "application/json"}
+
+
+def _azure_api_version() -> str:
+    """Azure OpenAI data-plane API version. Overridable so a deploy can pin a newer GA window."""
+    return os.getenv("BYTE_AZURE_API_VERSION", "2024-10-21").strip() or "2024-10-21"
 
 
 def _models_url(base_url: str, adapter_profile: str, secret_key: str) -> str:
@@ -385,6 +436,11 @@ def _models_url(base_url: str, adapter_profile: str, secret_key: str) -> str:
     if profile == BYTE_GENERATIVE:
         separator = "&" if "?" in root else "?"
         return f"{root}/models{separator}key={secret_key}"
+    if profile == BYTE_AZURE:
+        separator = "&" if "?" in root else "?"
+        return f"{root}/models{separator}api-version={_azure_api_version()}"
+    if profile == BYTE_COHERE:
+        return f"{root}/v1/models"
     return f"{root}/models"
 
 
@@ -399,7 +455,170 @@ def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: s
         separator = "&" if "?" in root else "?"
         suffix = "&alt=sse" if stream else ""
         return f"{root}/{safe_model}:{action}{separator}key={secret_key}{suffix}"
+    if profile == BYTE_AZURE:
+        # The base_url already carries /openai/deployments/{deployment}; we only append the
+        # data-plane action plus the required api-version query string.
+        separator = "&" if "?" in root else "?"
+        return f"{root}/chat/completions{separator}api-version={_azure_api_version()}"
+    if profile == BYTE_COHERE:
+        return f"{root}/v2/chat"
+    if profile == BYTE_VERTEX:
+        project, region = _vertex_project_region(root)
+        action = "streamGenerateContent" if stream else "generateContent"
+        suffix = "?alt=sse" if stream else ""
+        return (
+            f"https://{region}-aiplatform.googleapis.com/v1/projects/{project}"
+            f"/locations/{region}/publishers/google/models/{model_ref}:{action}{suffix}"
+        )
     return f"{root}/chat/completions"
+
+
+# --- Vertex (OAuth2 service-account) ----------------------------------------------
+# The publisher-model endpoint lives at a regional host derived from the project + region the
+# operator configured in the base_url. We accept the documented base shapes:
+#   https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}
+#   https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/...
+# and fall back to env (BYTE_VERTEX_PROJECT / BYTE_VERTEX_REGION) when the base omits them.
+_VERTEX_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_VERTEX_TOKEN_SKEW_SECONDS = 60.0
+
+
+def _vertex_project_region(base_url: str) -> tuple[str, str]:
+    project = ""
+    region = ""
+    parsed = urllib.parse.urlsplit(base_url or "")
+    host = parsed.netloc or ""
+    if host.endswith("-aiplatform.googleapis.com"):
+        region = host[: -len("-aiplatform.googleapis.com")]
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    for index, seg in enumerate(segments):
+        if seg == "projects" and index + 1 < len(segments):
+            project = segments[index + 1]
+        if seg == "locations" and index + 1 < len(segments):
+            region = segments[index + 1]
+    project = project or os.getenv("BYTE_VERTEX_PROJECT", "").strip()
+    region = region or os.getenv("BYTE_VERTEX_REGION", "").strip() or "us-central1"
+    if not project:
+        raise ByteNativeError("BYTE_VERTEX_PROJECT_REQUIRED", "configure projects/{id} in the base url")
+    return project, region
+
+
+def _vertex_access_token(secret_key: str) -> str:
+    """Mint (and cache) an OAuth2 access token from a service-account JSON key.
+
+    ``secret_key`` is the full service-account JSON. We use the canonical google-auth library to
+    sign the JWT and exchange it for an access token; the token is cached per service-account
+    client_email until ~60s before expiry so we do not re-mint on every call. A malformed key or a
+    minting failure surfaces as BYTE_MODEL_KEY_INVALID / BYTE_MODEL_KEY_REJECTED so the gateway can
+    show the real reason."""
+    try:
+        info = json.loads(secret_key)
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise ByteNativeError("BYTE_MODEL_KEY_INVALID", "vertex service account must be json") from exc
+    cache_key = str(info.get("client_email") or info.get("private_key_id") or "")
+    now = time.time()
+    cached = _VERTEX_TOKEN_CACHE.get(cache_key)
+    if cached is not None and cached[1] - _VERTEX_TOKEN_SKEW_SECONDS > now:
+        return cached[0]
+    try:
+        from google.auth.transport.requests import Request as _GoogleAuthRequest
+        from google.oauth2 import service_account as _service_account
+    except ImportError as exc:  # pragma: no cover - dependency missing in a minimal install
+        raise ByteNativeError("BYTE_VERTEX_DEPENDENCY_MISSING", "install google-auth to use vertex") from exc
+    try:
+        credentials = _service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        credentials.refresh(_GoogleAuthRequest())
+    except Exception as exc:
+        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", str(exc)[:300]) from exc
+    token = str(credentials.token or "")
+    expiry = credentials.expiry
+    expiry_ts = expiry.timestamp() if expiry is not None else now + 3600.0
+    if cache_key:
+        _VERTEX_TOKEN_CACHE[cache_key] = (token, expiry_ts)
+    return token
+
+
+def reset_vertex_token_cache() -> None:
+    """Test helper -- drop any cached Vertex access tokens."""
+    _VERTEX_TOKEN_CACHE.clear()
+
+
+# --- Bedrock (AWS SigV4, Converse API) --------------------------------------------
+# SigV4 signs the whole request (method, host, headers, body), so byte_bedrock cannot ride the
+# unsigned _headers path. ``_bedrock_signed_request`` builds the canonical request with botocore,
+# signs it for the "bedrock" service, and sends it through the same cached httpx client/transport so
+# it inherits the pool. Credentials are packed into secret_key as
+# "access_key:secret_key" or "access_key:secret_key:session_token"; region comes from the base_url
+# host (bedrock-runtime.{region}.amazonaws.com) or BYTE_BEDROCK_REGION.
+def _bedrock_region(base_url: str) -> str:
+    host = urllib.parse.urlsplit(base_url or "").netloc or ""
+    parts = host.split(".")
+    if len(parts) >= 3 and parts[0] == "bedrock-runtime":
+        return parts[1]
+    return os.getenv("BYTE_BEDROCK_REGION", "").strip() or "us-east-1"
+
+
+def _bedrock_credentials(secret_key: str) -> tuple[str, str, str | None]:
+    pieces = (secret_key or "").split(":")
+    if len(pieces) < 2 or not pieces[0] or not pieces[1]:
+        raise ByteNativeError("BYTE_MODEL_KEY_INVALID", "bedrock key must be access:secret[:token]")
+    access_key = pieces[0]
+    secret = pieces[1]
+    session_token = pieces[2] if len(pieces) >= 3 and pieces[2] else None
+    return access_key, secret, session_token
+
+
+def _bedrock_url(base_url: str, model_id: str, *, stream: bool = False) -> str:
+    region = _bedrock_region(base_url)
+    action = "converse-stream" if stream else "converse"
+    return f"https://bedrock-runtime.{region}.amazonaws.com/model/{urllib.parse.quote(model_id)}/{action}"
+
+
+async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any], *, stream: bool, timeout_seconds: float) -> httpx.Response:
+    """Sign a Converse request with SigV4 and send it over the shared httpx transport."""
+    try:
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+    except ImportError as exc:  # pragma: no cover - dependency missing in a minimal install
+        raise ByteNativeError("BYTE_BEDROCK_DEPENDENCY_MISSING", "install botocore to use bedrock") from exc
+    base_url = str(payload.get("endpoint_url") or "")
+    model_id = str(payload.get("model_ref") or "")
+    region = _bedrock_region(base_url)
+    access_key, secret, session_token = _bedrock_credentials(str(payload.get("secret_key") or ""))
+    url = _bedrock_url(base_url, model_id, stream=stream)
+    data = json.dumps(body)
+    aws_request = AWSRequest(method="POST", url=url, data=data, headers={"content-type": "application/json"})
+    SigV4Auth(Credentials(access_key, secret, session_token), "bedrock", region).add_auth(aws_request)
+    signed_headers = dict(aws_request.headers.items())
+    if breaker_is_open(url):
+        raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
+    timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
+    client = await _get_client(url)
+    sem, host = await _provider_semaphore(url)
+    async with sem:
+        try:
+            response = await client.request("POST", url, headers=signed_headers, content=data, timeout=timeout)
+        except httpx.RequestError as exc:
+            breaker_record_failure(url)
+            raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", str(exc)[:300]) from exc
+    if response.status_code == 429:
+        _on_provider_429(host)
+        breaker_record_failure(url)
+        raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text[:500], status=429)
+    if response.status_code in {401, 403}:
+        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
+    if response.status_code == 404:
+        raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE", response.text[:500], status=404)
+    if response.status_code >= 500:
+        breaker_record_failure(url)
+        raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
+    if response.status_code >= 400:
+        raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text[:500], status=response.status_code)
+    breaker_record_success(url)
+    return response
 
 
 async def _request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0) -> Any:
@@ -710,8 +929,19 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
             logger.debug("dropped metadata for openai chat (store not enabled): keys=%s", sorted((dropped or {}).keys()) if isinstance(dropped, dict) else type(dropped).__name__)
     if stream:
         body["stream"] = True
-        body.setdefault("stream_options", {"include_usage": True})
+        # The Cloudflare Workers inference endpoint is OpenAI-compatible but 400s on
+        # stream_options.include_usage. Suppress that one line ONLY for the Cloudflare host so every
+        # other provider keeps usage streaming. The host is read off the configured endpoint_url so
+        # no caller plumbing changes.
+        if not _host_rejects_stream_options(str(payload.get("endpoint_url") or "")):
+            body.setdefault("stream_options", {"include_usage": True})
     return body
+
+
+def _host_rejects_stream_options(base_url: str) -> bool:
+    """True for hosts that reject OpenAI ``stream_options`` (currently the Cloudflare Workers host)."""
+    host = urllib.parse.urlsplit(base_url or "").netloc.lower()
+    return "cloudflare" in host or host.endswith(".workers.ai") or ".workers.ai" in host
 
 
 _VISION_MODEL_MARKERS = (
@@ -855,6 +1085,63 @@ def _attach_voice_audio(body: dict[str, Any], profile: str, audio: dict[str, Any
     target["content"] = audio_content
 
 
+def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], model_ref: str, *, stream: bool = False) -> dict[str, Any]:
+    """Cohere v2 /chat body. The v2 surface speaks {model, messages:[{role, content}], ...} with the
+    same role vocabulary as OpenAI (system/user/assistant), so we pass messages through with the text
+    flattened and map the standard sampling knobs."""
+    body_messages: list[dict[str, Any]] = []
+    for item in messages:
+        role = str(item.get("role") or "user")
+        if role not in {"system", "user", "assistant"}:
+            role = "user"
+        body_messages.append({"role": role, "content": _message_text(item.get("content"))})
+    body: dict[str, Any] = {
+        "model": model_ref,
+        "messages": body_messages or [{"role": "user", "content": ""}],
+    }
+    if generation.get("max_tokens") is not None:
+        body["max_tokens"] = int(generation["max_tokens"])
+    if generation.get("temperature") is not None:
+        body["temperature"] = generation["temperature"]
+    if generation.get("top_p") is not None:
+        body["p"] = generation["top_p"]
+    if generation.get("stop") is not None:
+        body["stop_sequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
+    if stream:
+        body["stream"] = True
+    return body
+
+
+def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any]) -> dict[str, Any]:
+    """AWS Bedrock Converse body translated from OpenAI messages. System turns are hoisted into the
+    top-level ``system`` array; user/assistant turns become content blocks of ``{"text": ...}``;
+    sampling knobs land in ``inferenceConfig``."""
+    system_parts: list[str] = []
+    body_messages: list[dict[str, Any]] = []
+    for item in messages:
+        role = str(item.get("role") or "user")
+        text = _message_text(item.get("content"))
+        if role == "system":
+            system_parts.append(text)
+            continue
+        body_messages.append({"role": "assistant" if role == "assistant" else "user", "content": [{"text": text}]})
+    body: dict[str, Any] = {"messages": body_messages or [{"role": "user", "content": [{"text": ""}]}]}
+    if system_parts:
+        body["system"] = [{"text": part} for part in system_parts if part]
+    inference: dict[str, Any] = {}
+    if generation.get("max_tokens") is not None:
+        inference["maxTokens"] = int(generation["max_tokens"])
+    if generation.get("temperature") is not None:
+        inference["temperature"] = generation["temperature"]
+    if generation.get("top_p") is not None:
+        inference["topP"] = generation["top_p"]
+    if generation.get("stop") is not None:
+        inference["stopSequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
+    if inference:
+        body["inferenceConfig"] = inference
+    return body
+
+
 def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
@@ -864,6 +1151,13 @@ def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         body = _messages_payload(messages, generation, model_ref, stream=stream)
     elif profile == BYTE_GENERATIVE:
         body = _generate_payload(messages, generation)
+    elif profile == BYTE_VERTEX:
+        # Vertex publisher-model generateContent reuses the Gemini generative body verbatim.
+        body = _generate_payload(messages, generation)
+    elif profile == BYTE_COHERE:
+        body = _cohere_payload(messages, generation, model_ref, stream=stream)
+    elif profile == BYTE_BEDROCK:
+        body = _bedrock_payload(messages, generation)
     else:
         body = _chat_payload(payload, stream=stream)
     images = payload.get("byte_vision_images")
@@ -1032,6 +1326,70 @@ def _generate_content(payload: dict[str, Any]) -> tuple[str, str]:
     return text, str(first.get("finishReason") or "")
 
 
+def _cohere_content(payload: dict[str, Any]) -> tuple[str, str]:
+    """Cohere v2 returns {"message": {"content": [{"type": "text", "text": ...}]}, "finish_reason": ...}."""
+    message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+    content = message.get("content") if isinstance(message.get("content"), list) else []
+    text = "".join(
+        str(item.get("text") or "")
+        for item in content
+        if isinstance(item, dict) and item.get("type") in (None, "text")
+    )
+    return text, str(payload.get("finish_reason") or "")
+
+
+def _cohere_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """Cohere v2 usage is {"usage": {"tokens": {"input_tokens", "output_tokens"}, ...}}."""
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    tokens = usage.get("tokens") if isinstance(usage.get("tokens"), dict) else {}
+    input_tokens = tokens.get("input_tokens")
+    output_tokens = tokens.get("output_tokens")
+    total = (int(input_tokens or 0) + int(output_tokens or 0)) if (input_tokens is not None or output_tokens is not None) else None
+    return _merge_usage(
+        dict(usage),
+        {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+            "total_tokens": total,
+        },
+    )
+
+
+def _bedrock_content(payload: dict[str, Any]) -> tuple[str, str]:
+    """Bedrock Converse returns {"output": {"message": {"content": [{"text": ...}]}}, "stopReason": ...}."""
+    output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
+    message = output.get("message") if isinstance(output.get("message"), dict) else {}
+    content = message.get("content") if isinstance(message.get("content"), list) else []
+    text = "".join(str(item.get("text") or "") for item in content if isinstance(item, dict))
+    return text, str(payload.get("stopReason") or "")
+
+
+def _bedrock_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """Bedrock Converse usage is {"usage": {"inputTokens", "outputTokens", "totalTokens"}}."""
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    input_tokens = usage.get("inputTokens")
+    output_tokens = usage.get("outputTokens")
+    total = usage.get("totalTokens")
+    if total is None and (input_tokens is not None or output_tokens is not None):
+        total = int(input_tokens or 0) + int(output_tokens or 0)
+    return _merge_usage(
+        dict(usage),
+        {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+            "total_tokens": total,
+        },
+    )
+
+
 def _extract_tool_calls(payload: dict[str, Any], profile: str) -> list[dict[str, Any]]:
     """Surface upstream tool/function calls in the OpenAI tool_calls shape, regardless of provider dialect."""
     if profile == BYTE_MESSAGES:
@@ -1077,6 +1435,19 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
     gateway_result = await _gateway_complete(payload, timeout_seconds)
     if gateway_result is not None:
         return gateway_result
+    if profile == BYTE_BEDROCK:
+        # SigV4 signs the whole request, so Bedrock takes the dedicated signed transport instead of
+        # the unsigned _request_json/_headers path.
+        signed = await _bedrock_signed_request(payload, _request_body(payload), stream=False, timeout_seconds=timeout_seconds)
+        try:
+            response = signed.json()
+        except Exception as exc:
+            raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
+        if not isinstance(response, dict):
+            raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
+        content, finish_reason = _bedrock_content(response)
+        usage = _bedrock_usage(response)
+        return ByteNativeResult(content=content, usage=usage, model=model_ref, finish_reason=finish_reason, raw=response)
     url = _chat_url(base_url, profile, model_ref, secret_key)
     response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds)
     if not isinstance(response, dict):
@@ -1084,9 +1455,12 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
     if profile == BYTE_MESSAGES:
         content, finish_reason = _messages_content(response)
         usage = _messages_usage(response)
-    elif profile == BYTE_GENERATIVE:
+    elif profile in {BYTE_GENERATIVE, BYTE_VERTEX}:
         content, finish_reason = _generate_content(response)
         usage = _generate_usage(response)
+    elif profile == BYTE_COHERE:
+        content, finish_reason = _cohere_content(response)
+        usage = _cohere_usage(response)
     else:
         content, finish_reason = _compatible_content(response)
         usage = _compatible_usage(response)
@@ -1233,6 +1607,27 @@ def _generate_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     return ByteNativeDelta(delta=text, usage=_generate_usage(payload), finish_reason=finish_reason, tool_calls=_extract_tool_calls(payload, BYTE_GENERATIVE))
 
 
+def _cohere_delta(payload: dict[str, Any]) -> ByteNativeDelta:
+    """Translate one Cohere v2 SSE event into a gateway delta.
+
+    Cohere streams text as ``content-delta`` events shaped
+    {"type": "content-delta", "delta": {"message": {"content": {"text": ...}}}} and closes with a
+    ``message-end`` event carrying the finish_reason + usage. Other event types (message-start,
+    content-start/stop) carry no text and yield an empty delta."""
+    event_type = str(payload.get("type") or "")
+    delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+    if event_type == "content-delta":
+        message = delta.get("message") if isinstance(delta.get("message"), dict) else {}
+        content = message.get("content") if isinstance(message.get("content"), dict) else {}
+        text = content.get("text") if isinstance(content.get("text"), str) else ""
+        return ByteNativeDelta(delta=str(text or ""))
+    if event_type == "message-end":
+        finish_reason = str(delta.get("finish_reason") or payload.get("finish_reason") or "")
+        usage_source = payload if isinstance(payload.get("usage"), dict) else delta
+        return ByteNativeDelta(usage=_cohere_usage(usage_source), finish_reason=finish_reason)
+    return ByteNativeDelta()
+
+
 def _gateway_execute_url(payload: dict[str, Any]) -> str:
     root = str(payload.get("byte_gateway_url") or "").strip().rstrip("/")
     return f"{root}/byte/execute" if root else ""
@@ -1263,8 +1658,10 @@ def _delta_from_payload(profile: str, payload: dict[str, Any]) -> ByteNativeDelt
             return event
         text, finish_reason = _messages_content(payload)
         return ByteNativeDelta(delta=text, usage=_messages_usage(payload), finish_reason=finish_reason)
-    if profile == BYTE_GENERATIVE:
+    if profile in {BYTE_GENERATIVE, BYTE_VERTEX}:
         return _generate_delta(payload)
+    if profile == BYTE_COHERE:
+        return _cohere_delta(payload)
     return _compatible_delta(payload)
 
 
@@ -1394,6 +1791,14 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
             raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
         except httpx.RequestError:
             breaker_record_failure(gateway_url)
+    if profile == BYTE_BEDROCK:
+        # AWS streams Converse over the binary vnd.amazon.eventstream framing, which is materially
+        # more complex than SSE. Rather than ship a fragile partial parser, we run one full
+        # non-streamed Converse turn and emit it as a single delta. The text is identical to a
+        # streamed run; only the incremental cadence differs (documented fallback, never-worse).
+        async for event in _single_completion_delta(payload, timeout_seconds):
+            yield event
+        return
     url = _chat_url(base_url, profile, model_ref, secret_key, stream=True)
     body = _request_body(payload, stream=True)
     buffer = ""

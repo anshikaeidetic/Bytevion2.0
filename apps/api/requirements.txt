@@ -22,3 +22,8 @@ coverage[toml]==7.6.10
 ruff==0.8.4
 tiktoken==0.8.0
 h2==4.3.0
+# Advanced-provider signing libraries. botocore signs AWS Bedrock requests (SigV4); google-auth
+# mints the OAuth2 access token for Vertex. Both are imported lazily only on the matching provider
+# path, which stays behind a default-off kill-switch, so a minimal install never loads them.
+botocore==1.43.24
+google-auth==2.53.0

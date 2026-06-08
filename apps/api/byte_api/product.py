@@ -101,11 +101,15 @@ from .models import (
 )
 from .native_adapters import (
     BYTE_AUTO,
+    BYTE_AZURE,
+    BYTE_BEDROCK,
+    BYTE_COHERE,
     BYTE_COMPATIBLE,
     BYTE_GENERATIVE,
     BYTE_MESSAGES,
     BYTE_PRIVATE,
     BYTE_REASONING,
+    BYTE_VERTEX,
     ByteNativeError,
     normalize_adapter_profile,
 )
@@ -411,6 +415,26 @@ GATEWAY_PROFILES: dict[str, dict[str, str]] = {
         "adapter_profile": BYTE_PRIVATE,
         "settings_key": "model_gateway_private_url",
     },
+    "byte_azure": {
+        "label": "Byte Azure",
+        "adapter_profile": BYTE_AZURE,
+        "settings_key": "model_gateway_azure_url",
+    },
+    "byte_cohere": {
+        "label": "Byte Cohere",
+        "adapter_profile": BYTE_COHERE,
+        "settings_key": "model_gateway_cohere_url",
+    },
+    "byte_vertex": {
+        "label": "Byte Vertex",
+        "adapter_profile": BYTE_VERTEX,
+        "settings_key": "model_gateway_vertex_url",
+    },
+    "byte_bedrock": {
+        "label": "Byte Bedrock",
+        "adapter_profile": BYTE_BEDROCK,
+        "settings_key": "model_gateway_bedrock_url",
+    },
 }
 
 LEGACY_GATEWAY_MODES = {
@@ -458,6 +482,14 @@ def _gateway_label_for_adapter(adapter_profile: str) -> str:
         return "Byte Reasoning"
     if profile == BYTE_PRIVATE:
         return "Byte Private"
+    if profile == BYTE_AZURE:
+        return "Byte Azure"
+    if profile == BYTE_COHERE:
+        return "Byte Cohere"
+    if profile == BYTE_VERTEX:
+        return "Byte Vertex"
+    if profile == BYTE_BEDROCK:
+        return "Byte Bedrock"
     if profile == BYTE_COMPATIBLE:
         return "Byte Compatible"
     return "Byte Auto"
@@ -472,6 +504,14 @@ def _gateway_mode_for_adapter(adapter_profile: str) -> str:
         return "byte_reasoning"
     if profile == BYTE_PRIVATE:
         return "byte_private"
+    if profile == BYTE_AZURE:
+        return "byte_azure"
+    if profile == BYTE_COHERE:
+        return "byte_cohere"
+    if profile == BYTE_VERTEX:
+        return "byte_vertex"
+    if profile == BYTE_BEDROCK:
+        return "byte_bedrock"
     if profile == BYTE_COMPATIBLE:
         return "byte_compatible"
     return "byte_auto"
@@ -872,6 +912,10 @@ _COMPARE_PROVIDER_BY_ADAPTER: dict[str, str] = {
     BYTE_MESSAGES: "anthropic_messages",
     BYTE_GENERATIVE: "google_generative",
     BYTE_PRIVATE: "byte_private",
+    BYTE_AZURE: "azure_openai",
+    BYTE_COHERE: "cohere_chat",
+    BYTE_VERTEX: "google_vertex",
+    BYTE_BEDROCK: "aws_bedrock",
     BYTE_AUTO: "byte_auto",
 }
 

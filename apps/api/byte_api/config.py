@@ -50,6 +50,19 @@ class Settings:
         self.model_gateway_messages_url = os.getenv("BYTE_MODEL_GATEWAY_MESSAGES_URL", "").strip().rstrip("/")
         self.model_gateway_generative_url = os.getenv("BYTE_MODEL_GATEWAY_GENERATIVE_URL", "").strip().rstrip("/")
         self.model_gateway_private_url = os.getenv("BYTE_MODEL_GATEWAY_PRIVATE_URL", "").strip().rstrip("/")
+        # Advanced-provider base URLs. Each is host-specific (Azure deployment endpoint, Cohere host,
+        # Vertex project endpoint, Bedrock regional runtime), so they have no shared default and stay
+        # empty until an operator configures the connection.
+        self.model_gateway_azure_url = os.getenv("BYTE_MODEL_GATEWAY_AZURE_URL", "").strip().rstrip("/")
+        self.model_gateway_cohere_url = os.getenv("BYTE_MODEL_GATEWAY_COHERE_URL", "").strip().rstrip("/")
+        self.model_gateway_vertex_url = os.getenv("BYTE_MODEL_GATEWAY_VERTEX_URL", "").strip().rstrip("/")
+        self.model_gateway_bedrock_url = os.getenv("BYTE_MODEL_GATEWAY_BEDROCK_URL", "").strip().rstrip("/")
+        # Advanced-provider controls. azure_api_version pins the Azure data-plane window; the two
+        # *_enabled kill-switches default OFF so Vertex/Bedrock stay inert (mapped to byte_compatible)
+        # until an operator opts in (dark rollout).
+        self.azure_api_version = os.getenv("BYTE_AZURE_API_VERSION", "2024-10-21").strip() or "2024-10-21"
+        self.vertex_enabled = os.getenv("BYTE_VERTEX_ENABLED", "0") == "1"
+        self.bedrock_enabled = os.getenv("BYTE_BEDROCK_ENABLED", "0") == "1"
         self.model_gateway_public_probe_enabled = os.getenv("BYTE_MODEL_GATEWAY_PUBLIC_PROBE", "1") == "1"
         self.model_gateway_public_bases = [value.strip().rstrip("/") for value in os.getenv("BYTE_MODEL_GATEWAY_PUBLIC_BASES", "").split(",") if value.strip()]
         self.model_pricing_public_lookup_enabled = os.getenv("BYTE_MODEL_PRICING_PUBLIC_LOOKUP", "1") == "1"
