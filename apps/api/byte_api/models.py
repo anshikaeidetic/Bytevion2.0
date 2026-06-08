@@ -181,6 +181,10 @@ class ByteOptimizationSettings(Base):
     video_token_compactor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     av_provider_arbitrage_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     av_dominance_probe_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Turn-level run recorder (F-proof). Per-org opt-OUT, default ON: the env flag BYTE_RUN_RECORDER is
+    # the operator ceiling, this is the per-tenant switch. A turn is teed into an encrypted run bundle
+    # only when BOTH the env permits it AND the org keeps this enabled (privacy/storage opt-out).
+    run_recorder_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -1737,6 +1741,58 @@ class BytePlanNode(Base):
     actual_cost_delta_usd: Mapped[float] = mapped_column(Float, default=0.0)
     actual_latency_delta_ms: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(40), default="planned")
+
+
+class ByteRunBundle(Base):
+    """A turn-level RECORDING of an agent<->LLM session (F-proof recorder). One row per recorded
+    agentic session: the gateway already records the economic/decision ledger, but not the prompt /
+    response / streaming-delta / tool I/O - this bundle is that missing primitive. The recorder tees
+    the LLM I/O into the bundle NON-BLOCKINGLY (deltas are buffered after they are yielded to the
+    client and flushed after the turn closes), so it never perturbs TTFT or inter-token timing. It is
+    the substrate ``run-diff`` replays counterfactually with the recorded tool results PINNED.
+
+    ``bundle_id`` is an opaque per-bundle id (indexed) surfaced to the CLI; the raw I/O lives encrypted
+    in the child ``ByteRunTurn`` rows. Additive + opt-out: rows appear only when the recorder is on
+    (env ``BYTE_RUN_RECORDER`` default TRUE) AND the org keeps ``run_recorder_enabled``."""
+
+    __tablename__ = "byte_run_bundles"
+    __table_args__ = (UniqueConstraint("org_id", "bundle_id", name="uq_byte_run_bundles_org_bundle"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    bundle_id: Mapped[str] = mapped_column(String(36), index=True)
+    session_id: Mapped[str] = mapped_column(String(64), default="")
+    label: Mapped[str] = mapped_column(String(160), default="")
+    turn_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(40), default="recording")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteRunTurn(Base):
+    """One recorded LLM turn of a ``ByteRunBundle``. Each agentic model turn (one ``execute_chat``
+    call in the loop) is recorded ONCE here, correlated by ``request_id`` so the ``execute_chat``
+    recursion never double-records a nested call. The request, response, and ORDERED streaming deltas
+    (each carrying its wall-clock arrival offset in ms so replay reconstructs the timing from data) are
+    encrypted at rest with the Byte data key, exactly like ``ByteChatMessage.content``. ``tool_calls``
+    and ``tool_results`` capture the agent's observed environment for the pinned-tool replay."""
+
+    __tablename__ = "byte_run_turns"
+    __table_args__ = (UniqueConstraint("bundle_id", "turn_index", name="uq_byte_run_turns_bundle_turn"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bundle_id: Mapped[int] = mapped_column(ForeignKey("byte_run_bundles.id"), index=True)
+    turn_index: Mapped[int] = mapped_column(Integer, default=0)
+    depends_on_json: Mapped[str] = mapped_column(Text, default="[]")
+    request_json_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    response_json_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    deltas_json_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    tool_calls_json: Mapped[str] = mapped_column(Text, default="[]")
+    tool_results_json: Mapped[str] = mapped_column(Text, default="[]")
+    request_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    finish_reason: Mapped[str] = mapped_column(String(40), default="")
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ByteAttachment(Base):

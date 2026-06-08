@@ -20,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from byte_api.byte_utils import native_kv_tier
 
+from . import byte_recorder, byte_run_diff
 from .attachments import register_attachment_routes
 from .auth import CurrentUser, optional_user, require_user_or_dev
 from .config import get_settings
@@ -1371,6 +1372,61 @@ def create_app() -> FastAPI:
             return await verify_workload_plan(session, int(org_id), task=task)
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_ALIAS_NOT_CONFIGURED")
+
+    @app.get("/api/v1/runs", response_model=None)
+    async def list_run_bundles(
+        limit: int = 50,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """F-proof recorder: list the org's recorded run bundles (newest first). The recorder
+        is ON by default, so this returns the bundles teed from the org's agentic / streamed
+        sessions. Each entry is the rendered bundle contract the CLI lists from."""
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        bundles = await byte_recorder.list_bundles(session, int(org_id), limit=max(1, min(int(limit or 50), 200)))
+        return {"object": "list", "data": bundles}
+
+    @app.get("/api/v1/runs/{bundle_id}", response_model=None)
+    async def get_run_bundle(
+        bundle_id: str,
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """F-proof recorder: fetch ONE recorded run bundle (org-scoped) in the rendered contract."""
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            return await byte_recorder.get_bundle(session, int(org_id), str(bundle_id))
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_RUN_BUNDLE_NOT_FOUND")
+
+    @app.post("/api/v1/run-diff", response_model=None)
+    async def run_diff_endpoint(
+        payload: dict[str, Any],
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser | None = Depends(require_user_or_dev),
+    ) -> dict[str, Any]:
+        """F-proof run-diff: counterfactually replay a recorded bundle against a different
+        model/preset with the recorded TOOL RESULTS PINNED, then diff cost / latency /
+        tool-call-sequence / output-similarity over N samples (mean +/- 95% CI, never
+        byte-exact). Returns a signed run-diff envelope."""
+        bundle_id = str(payload.get("bundle_id") or "").strip()
+        if not bundle_id:
+            raise HTTPException(status_code=400, detail="BYTE_RUN_DIFF_BUNDLE_REQUIRED")
+        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
+        try:
+            return await byte_run_diff.run_diff(
+                session,
+                int(org_id),
+                bundle_id=bundle_id,
+                to_model=(str(payload.get("to_model")) if payload.get("to_model") else None),
+                to_preset=(str(payload.get("to_preset")) if payload.get("to_preset") else None),
+                samples=(int(payload["samples"]) if str(payload.get("samples") or "").strip().isdigit() else None),
+                generated_at=datetime.now(UTC).isoformat(),
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="BYTE_RUN_BUNDLE_NOT_FOUND")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/v1/router/train", response_model=None)
     async def train_router(

@@ -419,6 +419,17 @@ class Settings:
         # Per-(org, work_class_hash) ByteTriadLedger sample floor below which a node falls back from the
         # calibrated average to the cold estimate_triad_decision projection (labelled `estimated`).
         self.workload_planner_evidence_floor = max(1, int(os.getenv("BYTE_WORKLOAD_PLANNER_EVIDENCE_FLOOR", "5")))
+        # Turn-level run RECORDER (F-proof). ON by default: the recorder tees the agent<->LLM I/O of an
+        # agentic session into an encrypted run bundle so `bytevion run-diff` can replay it. The tee is
+        # NON-BLOCKING (deltas are buffered after they reach the client and flushed after the turn
+        # closes), so it never perturbs TTFT or inter-token timing. The env flag is the operator
+        # ceiling; each org can opt out via byte_optimization_settings.run_recorder_enabled. A retention
+        # cap bounds storage by keeping only the most recent N bundles per org (older ones are pruned).
+        self.run_recorder_enabled = os.getenv("BYTE_RUN_RECORDER", "1").strip().lower() in {"1", "true", "on", "yes"}
+        self.run_recorder_retention_bundles = max(1, int(os.getenv("BYTE_RUN_RECORDER_RETENTION_BUNDLES", "200")))
+        # Default N-sample replicate count for a `run-diff` counterfactual replay (each replicate is a
+        # full re-run of every turn through the candidate config; CIs come from these replicates).
+        self.run_diff_samples = max(1, min(int(os.getenv("BYTE_RUN_DIFF_SAMPLES", "3")), 10))
 
 
 @lru_cache

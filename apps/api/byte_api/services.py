@@ -116,6 +116,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import byte_recorder
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
 from .byte_attest import sign_for_org as byte_attest_sign
@@ -14112,6 +14113,14 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         annotations = annotations_by_tool.get(name)
         return bool(_is_cacheable_tool(name, annotations, _agentic_tool_policy(name)))
 
+    # Turn-level run RECORDER (F-proof). Opened ONCE here at the outermost agentic-session level
+    # (a nested execute_chat sees the same active recorder via the contextvar and opens no second
+    # bundle); on by default, per-org opt-out + env ceiling enforced inside open_session_recorder.
+    # Recording is non-perturbing: a turn is buffered in memory and flushed once the session closes.
+    recorder = await byte_recorder.open_session_recorder(
+        session, org_id, session_id=str((request.metadata or {}).get("session_id") or ""), label="agentic"
+    )
+
     async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         turn = ChatRequest(
             model=request.model,
@@ -14122,16 +14131,40 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
             max_tokens=request.max_tokens,
             metadata=request.metadata or {},
         )
+        # Open a recorded turn BEFORE the model call so its I/O is captured; the recorder is the
+        # outermost session's, so each loop turn becomes one turn in the SAME bundle.
+        if recorder is not None:
+            recorder.begin_turn({"model": turn.model, "messages": messages, "tools": tools, "tool_choice": request.tool_choice, "metadata": request.metadata or {}})
         content, metrics = await execute_chat(session, turn, surface, org_id=org_id)
         captured["metrics"] = metrics
-        return {"content": content, "tool_calls": metrics.get("tool_calls") or []}
+        tool_calls = metrics.get("tool_calls") or []
+        if recorder is not None:
+            # Stamp the turn output (correlated by the request_id the gateway minted -- the de-dup key
+            # so the execute_chat recursion can never double-record) but keep the turn open so the tool
+            # calls it requested attach their results to THIS turn. Best-effort; never fail the turn.
+            with contextlib.suppress(Exception):
+                recorder.set_turn_output(
+                    request_id=int(metrics.get("request_id") or 0),
+                    response_text=content,
+                    tool_calls=list(tool_calls),
+                    finish_reason=str(metrics.get("finish_reason") or ""),
+                    cost_usd=float(metrics.get("cost_usd") or 0.0),
+                    latency_ms=int(metrics.get("latency_ms") or 0),
+                )
+        return {"content": content, "tool_calls": tool_calls}
 
     async def tool_exec(name: str, arguments: dict[str, Any]) -> str:
         # Warm the per-tool policy cache before the loop consults the sync policy/cache callbacks.
         await _agentic_policy_for(name)
         if McpManager.is_mcp_tool(name):
-            return await manager.call(name, arguments, org_id=org_id)
-        return f"Byte does not host a tool named '{name}'."
+            result = await manager.call(name, arguments, org_id=org_id)
+        else:
+            result = f"Byte does not host a tool named '{name}'."
+        # Capture the tool observation for the PINNED environment a run-diff replays (best-effort).
+        if recorder is not None:
+            with contextlib.suppress(Exception):
+                recorder.record_tool_result(name=name, arguments=arguments, result=str(result), ok=True, cached=False)
+        return result
 
     # Pre-warm the policy cache for every advertised tool so the synchronous cache/policy callbacks the
     # loop calls (before tool_exec) see the curated override on the first turn too.
@@ -14141,19 +14174,29 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
             await _agentic_policy_for(str(fn["name"]))
 
     base_messages = [message.model_dump(exclude_none=True) for message in request.messages]
-    result = await run_agentic_loop(
-        messages=base_messages,
-        tools=merged_tools,
-        model_call=model_call,
-        tool_exec=tool_exec,
-        max_iterations=settings.agentic_max_iterations,
-        tool_cache_get=tool_cache_get if bind_enabled else None,
-        tool_cache_put=tool_cache_put if bind_enabled else None,
-        tool_policy=tool_policy,
-    )
+    try:
+        result = await run_agentic_loop(
+            messages=base_messages,
+            tools=merged_tools,
+            model_call=model_call,
+            tool_exec=tool_exec,
+            max_iterations=settings.agentic_max_iterations,
+            tool_cache_get=tool_cache_get if bind_enabled else None,
+            tool_cache_put=tool_cache_put if bind_enabled else None,
+            tool_policy=tool_policy,
+        )
+    finally:
+        # Flush the recorded bundle AFTER the session closes (off the token path) and always clear the
+        # active recorder. The whole tee is best-effort: a recorder failure never fails the request.
+        if recorder is not None:
+            with contextlib.suppress(Exception):
+                recorder.finalize()
+                await byte_recorder.persist_bundle(session, recorder, status="complete")
+            byte_recorder.close_active_recorder()
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
     metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    metrics["run_bundle_id"] = recorder.bundle_id if recorder is not None else ""
     return result.content, metrics
 
 
@@ -14584,59 +14627,111 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
 
 async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surface: str = "byte_compatible", org_id: int | None = None) -> AsyncIterator[bytes]:
+    # Turn-level run RECORDER tee (F-proof, the single SSE tee point). Opened here only when no
+    # recorder is already active (a nested call opens no second bundle) and on by default per org.
+    # CRITICAL non-perturbance invariant: each delta is buffered AFTER it is yielded to the client and
+    # the bundle is flushed AFTER the stream closes -- the recorder never sits on the token path, never
+    # awaits a DB write before forwarding a delta, and any failure is swallowed. Replay reconstructs the
+    # original inter-token timing from the recorded arrival offsets, so TTFT is never moved.
+    recorder = (
+        await byte_recorder.open_session_recorder(
+            session, int(org_id or 0), session_id=str((request.metadata or {}).get("session_id") or ""), label="stream"
+        )
+        if org_id is not None
+        else None
+    )
+    if recorder is not None:
+        recorder.begin_turn({
+            "model": request.model,
+            "messages": [m.model_dump(exclude_none=True) for m in request.messages],
+            "tools": request.tools,
+            "tool_choice": request.tool_choice,
+            "metadata": request.metadata or {},
+        })
     saw_tool_calls = False
-    async for event in execute_chat_stream_events(session, request, surface, org_id=org_id):
-        if event.get("tool_calls"):
-            saw_tool_calls = True
-            body = {
-                "id": f"byte-stream-{uuid4().hex[:12]}",
-                "object": "chat.completion.chunk",
-                "model": request.model,
-                "choices": [{"index": 0, "delta": {"tool_calls": event["tool_calls"]}, "finish_reason": None}],
-            }
-            yield f"data: {json.dumps(body)}\n\n".encode()
-        elif event.get("delta"):
-            body = {
-                "id": f"byte-stream-{uuid4().hex[:12]}",
-                "object": "chat.completion.chunk",
-                "model": request.model,
-                "choices": [{"index": 0, "delta": {"content": event["delta"]}, "finish_reason": None}],
-            }
-            yield f"data: {json.dumps(body)}\n\n".encode()
-        elif event.get("error"):
-            # OpenAI-compatible error frame: clients (Cline, Cursor, opencode, litellm)
-            # parse a union of {choices:[...]} | {error:{message,type,code}}. A bare string
-            # error breaks that union, so always emit the object shape and a terminal [DONE].
-            # ``message`` carries the real upstream reason (e.g. the provider's "model not
-            # found" / "context_length_exceeded") so users see why it failed, not just the
-            # opaque code; ``code`` keeps the machine-readable Byte code for tooling.
-            code = str(event["error"] or "BYTE_GATEWAY_ERROR")
-            detail = str(event.get("error_detail") or "").strip()
-            upstream_status = int(event.get("error_status") or 0)
-            message = f"{code}: {detail}" if detail else code
-            error_obj: dict[str, Any] = {"message": message, "type": "byte_gateway_error", "code": code}
-            if upstream_status:
-                error_obj["param"] = f"upstream_status={upstream_status}"
-            yield f"data: {json.dumps({'error': error_obj})}\n\n".encode()
-            yield b"data: [DONE]\n\n"
-        elif event.get("done"):
-            metrics = dict(event.get("metrics") or {})
-            usage = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}
-            # Truncation honesty: a stream cut off at the token budget reports finish_reason "length"
-            # (not "stop") and flags the usage, so the client knows the answer was clipped. tool_calls win.
-            truncated = str(metrics.get("finish_reason") or "").lower() in {"length", "max_tokens", "max_output_tokens"}
-            finish_reason = "tool_calls" if saw_tool_calls else ("length" if truncated else "stop")
-            if finish_reason == "length":
-                usage["byte_truncated"] = True
-            body = {
-                "id": f"byte-stream-{metrics.get('request_id') or uuid4().hex[:12]}",
-                "object": "chat.completion.chunk",
-                "model": request.model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                "usage": usage,
-            }
-            yield f"data: {json.dumps(body)}\n\n".encode()
-            yield b"data: [DONE]\n\n"
+    streamed_tool_calls: list[dict[str, Any]] = []
+    done_metrics: dict[str, Any] = {}
+    final_finish_reason = ""
+    try:
+        async for event in execute_chat_stream_events(session, request, surface, org_id=org_id):
+            if event.get("tool_calls"):
+                saw_tool_calls = True
+                body = {
+                    "id": f"byte-stream-{uuid4().hex[:12]}",
+                    "object": "chat.completion.chunk",
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {"tool_calls": event["tool_calls"]}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(body)}\n\n".encode()
+                # Capture the streamed tool-call fragments AFTER forwarding (off the token path).
+                if recorder is not None:
+                    streamed_tool_calls.extend(tc for tc in (event.get("tool_calls") or []) if isinstance(tc, dict))
+            elif event.get("delta"):
+                body = {
+                    "id": f"byte-stream-{uuid4().hex[:12]}",
+                    "object": "chat.completion.chunk",
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {"content": event["delta"]}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(body)}\n\n".encode()
+                # Buffer the delta + its wall-clock arrival offset AFTER it has reached the client, so the
+                # tee can never delay token delivery; replay reconstructs the timing from these offsets.
+                if recorder is not None:
+                    recorder.record_delta(str(event["delta"]))
+            elif event.get("error"):
+                # OpenAI-compatible error frame: clients (Cline, Cursor, opencode, litellm)
+                # parse a union of {choices:[...]} | {error:{message,type,code}}. A bare string
+                # error breaks that union, so always emit the object shape and a terminal [DONE].
+                # ``message`` carries the real upstream reason (e.g. the provider's "model not
+                # found" / "context_length_exceeded") so users see why it failed, not just the
+                # opaque code; ``code`` keeps the machine-readable Byte code for tooling.
+                code = str(event["error"] or "BYTE_GATEWAY_ERROR")
+                detail = str(event.get("error_detail") or "").strip()
+                upstream_status = int(event.get("error_status") or 0)
+                message = f"{code}: {detail}" if detail else code
+                error_obj: dict[str, Any] = {"message": message, "type": "byte_gateway_error", "code": code}
+                if upstream_status:
+                    error_obj["param"] = f"upstream_status={upstream_status}"
+                yield f"data: {json.dumps({'error': error_obj})}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            elif event.get("done"):
+                done_metrics = dict(event.get("metrics") or {})
+                usage = {"prompt_tokens": done_metrics.get("tokens_in", 0), "completion_tokens": done_metrics.get("tokens_out", 0), "total_tokens": int(done_metrics.get("tokens_in", 0) or 0) + int(done_metrics.get("tokens_out", 0) or 0)}
+                # Truncation honesty: a stream cut off at the token budget reports finish_reason "length"
+                # (not "stop") and flags the usage, so the client knows the answer was clipped. tool_calls win.
+                truncated = str(done_metrics.get("finish_reason") or "").lower() in {"length", "max_tokens", "max_output_tokens"}
+                finish_reason = "tool_calls" if saw_tool_calls else ("length" if truncated else "stop")
+                final_finish_reason = finish_reason
+                if finish_reason == "length":
+                    usage["byte_truncated"] = True
+                body = {
+                    "id": f"byte-stream-{done_metrics.get('request_id') or uuid4().hex[:12]}",
+                    "object": "chat.completion.chunk",
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    "usage": usage,
+                }
+                yield f"data: {json.dumps(body)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+                # Stamp the recorded turn from the terminal metrics AFTER the client got [DONE].
+                if recorder is not None:
+                    with contextlib.suppress(Exception):
+                        recorder.set_turn_output(
+                            request_id=int(done_metrics.get("request_id") or 0),
+                            response_text=str(event.get("content") or ""),
+                            tool_calls=list(streamed_tool_calls),
+                            finish_reason=final_finish_reason,
+                            cost_usd=float(done_metrics.get("cost_usd") or 0.0),
+                            latency_ms=int(done_metrics.get("latency_ms") or 0),
+                        )
+    finally:
+        # Flush the recorded bundle AFTER the stream closes (off the token path) and always clear the
+        # active recorder. Best-effort: a recorder failure never affects the already-delivered stream.
+        if recorder is not None:
+            with contextlib.suppress(Exception):
+                recorder.finalize()
+                await byte_recorder.persist_bundle(session, recorder, status="complete")
+            byte_recorder.close_active_recorder()
 
 def _anthropic_flatten_content(content: Any) -> str:
     if isinstance(content, str):

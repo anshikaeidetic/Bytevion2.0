@@ -289,6 +289,11 @@ Resources:
             # bandit corpus) and cold-start falls back to the heuristic projection, so it is never-worse.
             - Name: BYTE_WORKLOAD_PLANNER
               Value: "1"
+            # Byte run recorder + run-diff: a non-blocking, encrypted, recursion-safe capture of agent
+            # turn I/O (default-on, retention-capped, per-org opt-out) that powers bytevion run-diff
+            # (counterfactual replay with pinned tool results). The tee never perturbs stream latency.
+            - Name: BYTE_RUN_RECORDER
+              Value: "1"
             # Byte Router phases — prod permits active so default-ON engages. Each is still
             # per-org opt-out (byte_optimization_settings, default on); effective = env AND org.
             # cascade stays the code default (cost = cheap-first savings). Safety guards keep

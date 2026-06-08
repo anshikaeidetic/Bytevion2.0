@@ -474,6 +474,47 @@ export class ByteApi {
     return this.request('POST', '/api/v1/prove', { body })
   }
 
+  // --- F-proof recorder (`bytevion runs` / `record` / `run-diff`): the turn-level tool-I/O
+  // RECORDER + counterfactual run-diff. Recording is server-side and ON by default, so these
+  // are read/replay surfaces over the bundles the gateway already captures - the CLI never
+  // records anything itself, it scopes/labels (record) and renders (runs / run-diff).
+  //
+  // runsList: the recorded run bundles for the org, newest first (the server applies its own
+  // page default). GET is idempotent, so the resilient client retries it safely. `label` filters
+  // to the bundles a `bytevion record --label <name>` run produced, which is how `record` finds
+  // the bundle it just scoped without guessing on a time-window.
+  runsList(opts: { label?: string; limit?: number } = {}) {
+    const qs = new URLSearchParams()
+    if (opts.label) qs.set('label', opts.label)
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) qs.set('limit', String(opts.limit))
+    const suffix = qs.toString()
+    return this.request('GET', `/api/v1/runs${suffix ? `?${suffix}` : ''}`)
+  }
+
+  // runDetail: one recorded bundle by id, with its ordered turns (each turn's selected alias,
+  // finish reason, cost, latency, tool calls, and whether the tool results were captured so a
+  // counterfactual replay can PIN them). GET, idempotent, retry-safe.
+  runDetail(id: string) {
+    return this.request('GET', `/api/v1/runs/${encodeURIComponent(id)}`)
+  }
+
+  // runDiff: a COUNTERFACTUAL replay of a recorded bundle under a different model / preset, with
+  // the recorded tool results PINNED so the trajectory is held fixed and only the model/route
+  // varies. The server returns the cost/latency deltas (with N-sample 95% CIs), the per-turn
+  // breakdown, the tool-call-sequence divergence (0 = identical order + names), an output
+  // similarity in 0..1, and the dominance verdict - plus the honest note that this is never
+  // byte-exact. `samples` repeats the replay to tighten the CIs. This re-executes through the
+  // real path (it spends provider tokens), so it is a plain non-idempotent POST: never replayed.
+  // Exactly one of toModel / toPreset is the target; both are forwarded when present so the
+  // server can decide precedence, and `samples` is only sent when supplied.
+  runDiff(opts: { bundleId: string; toModel?: string; toPreset?: string; samples?: number }) {
+    const body: Record<string, unknown> = { bundle_id: opts.bundleId }
+    if (opts.toModel) body.to_model = opts.toModel
+    if (opts.toPreset) body.to_preset = opts.toPreset
+    if (typeof opts.samples === 'number' && Number.isFinite(opts.samples)) body.samples = opts.samples
+    return this.request('POST', '/api/v1/run-diff', { body })
+  }
+
   cacheStats() {
     return this.request('GET', '/api/v1/cache/stats')
   }
