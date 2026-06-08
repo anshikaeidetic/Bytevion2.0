@@ -27,3 +27,7 @@ h2==4.3.0
 # path, which stays behind a default-off kill-switch, so a minimal install never loads them.
 botocore==1.43.24
 google-auth==2.53.0
+# PyAV decodes audio and video for the media intake pipeline. Without it the audio/video preflight
+# raises ModuleNotFoundError and silently falls back to the legacy path, so the built intake stages
+# never run. The manylinux wheel bundles ffmpeg, so no system ffmpeg package is required.
+av==13.1.0

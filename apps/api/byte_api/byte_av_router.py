@@ -45,6 +45,11 @@ async def gate(session: AsyncSession, *, org: Organization, settings_row: ByteOp
         return True, "org_override_on"
     if not runtime.media_pipeline_enabled:
         return False, "kill_switch_off"
+    if runtime.media_override_bootstrap:
+        # Deployment-wide opt-out default: with the bootstrap on, an org that has not set its
+        # override runs the pipeline (layered on the env kill-switch above), and any org can still
+        # turn it off per-org. Off by default so this is strictly never-worse.
+        return True, "bootstrap_default_on"
     if settings_row is None:
         return False, "settings_missing"
     flags = [

@@ -368,6 +368,10 @@ class Settings:
         # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
         # the kill switch defaults to off in any environment unless explicitly enabled.
         self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"
+        # Deployment-wide media default. With the kill switch on, this makes an org that has not set a
+        # per-org override run the pipeline by default (opt-out per-org). Default off (never-worse): media
+        # stays feature-flag gated unless an operator turns this on for a media-focused deployment.
+        self.media_override_bootstrap = os.getenv("BYTE_MEDIA_OVERRIDE_BOOTSTRAP", "0") == "1"
         # Within-request media coalescing (image / video-frame dedup). Default ON because its cold path is
         # byte-identical to today: a turn with <2 tiles, an order-sensitive intent, or no redundant tile
         # is a no-op. Shadow (default OFF) computes + measures the saving without reassigning the staged
