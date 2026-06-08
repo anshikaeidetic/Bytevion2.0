@@ -19,6 +19,10 @@ interface Check {
 // warn loudly and point at the fix (sync the system clock).
 const SKEW_WARN_MS = 5_000
 
+// A runnable upgrade instruction. There is no `bytevion upgrade` subcommand, so the
+// compatibility check points at the real global-reinstall line (the CLI ships on npm).
+export const UPGRADE_INSTRUCTION = 'npm i -g @bytevion/cli@latest'
+
 // Resolve the actionable next command for a failed probe from a BYTE_* code, reusing the
 // same remediation map as the error panels. Falls back to `bytevion doctor` (never empty).
 export function nextFor(code: string): string {
@@ -39,7 +43,9 @@ export function compatStatus(cli: string, server: string | undefined): { ok: boo
   const b = major(server)
   if (a === undefined || b === undefined) return { ok: true, detail: `cli ${cli}; server ${server}` }
   if (a === b) return { ok: true, detail: `cli ${cli} ↔ server ${server} compatible` }
-  const next = a < b ? 'bytevion upgrade' : 'update the gateway, or pin an older CLI'
+  // There is no `bytevion upgrade` subcommand; point at the real install line so the
+  // remediation is runnable. The CLI ships on npm; a global reinstall pulls the latest.
+  const next = a < b ? UPGRADE_INSTRUCTION : 'update the gateway, or pin an older CLI'
   return { ok: false, detail: `cli ${cli} vs server ${server} (major mismatch)`, next }
 }
 

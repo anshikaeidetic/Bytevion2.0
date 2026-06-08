@@ -14,7 +14,7 @@ export default class ProvidersDisable extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersDisable)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     // Same alias resolution as `providers enable`, so an unknown alias fails identically.
     const model = await resolveModelByAlias(api, args.alias)

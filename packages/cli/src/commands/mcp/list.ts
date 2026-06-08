@@ -6,7 +6,7 @@ export default class McpList extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(McpList)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const res: any = await this.api(flags).mcpServers()
     const servers: any[] = res.servers ?? []
     if (this.jsonEnabled()) return servers

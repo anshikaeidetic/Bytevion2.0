@@ -6,7 +6,7 @@ export default class Whoami extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Whoami)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const profile = this.profileFrom(flags)
     const me: any = await this.api(flags).me()
 

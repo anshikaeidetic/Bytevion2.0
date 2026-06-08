@@ -9,6 +9,7 @@ import { ByteError } from '../lib/errors'
 import { parseConfig, stringifyConfig, type SettingsFormat } from '../lib/config-formats'
 import { detectTools } from '../lib/detect'
 import { findIntegration, listIntegrations, type Integration, type SettingsFile } from '../lib/integrations'
+import { classifyModel, type ModelModality } from '../lib/providers'
 import { detectShell, formatEnvBlock } from '../lib/shell'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
@@ -45,6 +46,22 @@ export interface VerifyOutcome {
   code?: string
 }
 
+// Outcome of the M agentic probe: did the model stream a tool call that reassembled to valid
+// JSON and reach a terminal finish_reason. ms is the round-trip; toolName/arguments are the
+// reassembled call when ok.
+export interface AgenticVerifyOutcome {
+  ok: boolean
+  model?: string
+  ms?: number
+  reason?: string
+  code?: string
+  // The tool the model chose + its reassembled JSON arguments object (when ok).
+  toolName?: string
+  arguments?: unknown
+  // The terminal finish_reason the stream ended on (e.g. tool_calls / stop / length).
+  finishReason?: string
+}
+
 export default class Integrate extends BaseCommand {
   static description = 'Wire a coding harness or SDK to Byte (Claude Code, Codex, opencode, Cursor, Cline, Aider, …).'
 
@@ -66,6 +83,10 @@ export default class Integrate extends BaseCommand {
     write: Flags.boolean({ description: 'Write tool config files (a timestamped .bak is kept)' }),
     'dry-run': Flags.boolean({ description: 'Show the new config and a diff vs the existing file, but write nothing' }),
     'no-verify': Flags.boolean({ description: 'Skip the post-write 1-token probe through the wired endpoint' }),
+    'verify-agentic': Flags.boolean({
+      description:
+        'Run a fuller agentic probe after wiring: a streaming completion with a tiny tool schema (tool_choice auto) that asserts the tool-call delta reassembles to valid JSON and the stream reaches a terminal finish_reason. Catches a non-chat / reasoning_effort / max_tokens-broken model at setup, not in the editor.',
+    }),
     yes: Flags.boolean({ char: 'y', description: 'Skip confirmation prompts' }),
     key: Flags.string({ description: 'Byte API key to use (defaults to the saved profile key)' }),
     model: Flags.string({ description: 'Model to wire (default: auto, Byte routes to your enabled model)' }),
@@ -101,8 +122,17 @@ export default class Integrate extends BaseCommand {
     const modelAlias = flags.model || 'auto'
     const dryRun = Boolean(flags['dry-run'])
 
+    // P: validate the requested model before wiring. A non-chat alias (image/embedding/
+    // realtime/…) cannot serve the completions a coding tool sends, and the BYTE-2/3 quirk
+    // families (gpt-5 reasoning_effort floor, small output-token caps) silently reshape a
+    // request server-side. Surface both as warnings (never block: an unknown alias defaults
+    // to chat and `auto` is always fine), so a broken default is caught here, not in the editor.
+    if (!this.jsonEnabled() && modelAlias && modelAlias !== 'auto') {
+      for (const w of modelWiringWarnings(modelAlias)) this.warn(w)
+    }
+
     if (flags.preset && !dryRun) {
-      this.requireToken(flags)
+      await this.requireToken(flags)
       await this.api(flags).optPatch({ default_mode: flags.preset })
     }
 
@@ -144,7 +174,38 @@ export default class Integrate extends BaseCommand {
       }
     }
 
+    // M: a fuller agentic round-trip through Byte's OpenAI-compatible endpoint. Streams a
+    // completion with a tiny tool schema (tool_choice auto) and asserts the model returns a
+    // tool_calls delta that reassembles to valid JSON and the stream reaches a terminal
+    // finish_reason. This is the contract a coding harness actually depends on, so a model
+    // that can't stream tool calls (or a reasoning_effort/max_tokens-broken family) is caught
+    // here rather than failing silently the first time the editor calls a tool.
+    if (flags['verify-agentic'] && !dryRun) {
+      const agentic = await this.verifyAgentic(flags, base, byteKey, modelAlias)
+      jsonOut.verifyAgentic = agentic
+    }
+
     return jsonOut
+  }
+
+  // Drive one streaming tool-call probe and render its verdict. The endpoint mirrors the
+  // gateway base (openai-compatible /v1/chat/completions, the path every wired tool uses).
+  private async verifyAgentic(flags: Record<string, any>, base: string, byteKey: string, modelAlias: string): Promise<AgenticVerifyOutcome> {
+    const api = this.api(flags)
+    const outcome = await probeAgentic(api, byteKey, modelAlias)
+    if (this.jsonEnabled()) return outcome
+    if (outcome.ok) {
+      const bits = [
+        `tool ${ui.theme.ok(outcome.toolName ?? 'call')} reassembled`,
+        `finish_reason ${outcome.finishReason}`,
+        `${outcome.ms}ms`,
+      ]
+      this.log(`  ${ui.theme.ok('✓')} agentic round-trip ok through ${base} (model: ${outcome.model ?? modelAlias}; ${bits.join(', ')})`)
+    } else {
+      this.log(`  ${ui.theme.bad('✗')} agentic verify failed through ${base}: ${outcome.reason}`)
+      this.log(`     This model may not support streaming tool calls as a coding-tool default. Pick a chat model with tool support, or re-run \`${this.config.bin} doctor\`.`)
+    }
+    return outcome
   }
 
   // Remember what we wired (key, model, path, base-url, checksum) so `bytevion sync` can
@@ -497,6 +558,214 @@ function safeRead(path: string): string {
   } catch {
     return ''
   }
+}
+
+// --- M: agentic (streaming tool-call) verification --------------------------------------
+
+// The one tiny tool we ask the model to call. A single required string arg keeps the schema
+// trivial while still exercising the full tool-call delta path (name + streamed JSON args).
+export const AGENTIC_PROBE_TOOL = {
+  type: 'function',
+  function: {
+    name: 'byte_echo',
+    description: 'Echo a short status string back. Used only to verify tool calling works.',
+    parameters: {
+      type: 'object',
+      properties: { status: { type: 'string', description: 'A one-word status, e.g. "ok".' } },
+      required: ['status'],
+    },
+  },
+} as const
+
+// Minimal slice of a streaming tool-call accumulator: the chosen function name and the
+// concatenated argument fragments, keyed by the delta index so parallel tool calls stay
+// separate. OpenAI-style streaming sends the name once then streams `arguments` in pieces.
+interface ToolCallAccumulator {
+  index: number
+  name: string
+  args: string
+}
+
+// Reassemble the streamed tool_calls deltas across SSE chunks. Each chunk's
+// choices[].delta.tool_calls[] carries an index, an optional function.name, and an optional
+// function.arguments fragment; we concatenate fragments per index. Returns the per-index
+// accumulators in index order. Pure so it is unit-testable without a live stream.
+export function accumulateToolCalls(chunks: any[]): ToolCallAccumulator[] {
+  const byIndex = new Map<number, ToolCallAccumulator>()
+  for (const chunk of chunks) {
+    const choices = Array.isArray(chunk?.choices) ? chunk.choices : []
+    for (const choice of choices) {
+      const calls = choice?.delta?.tool_calls
+      if (!Array.isArray(calls)) continue
+      for (const tc of calls) {
+        const index = typeof tc?.index === 'number' ? tc.index : 0
+        const acc = byIndex.get(index) ?? { index, name: '', args: '' }
+        const fn = tc?.function ?? {}
+        if (typeof fn.name === 'string' && fn.name) acc.name = fn.name
+        if (typeof fn.arguments === 'string') acc.args += fn.arguments
+        byIndex.set(index, acc)
+      }
+    }
+  }
+  return [...byIndex.values()].sort((a, b) => a.index - b.index)
+}
+
+// Pull the terminal finish_reason from the collected chunks (the last non-empty one wins).
+export function terminalFinishReason(chunks: any[]): string | undefined {
+  let reason: string | undefined
+  for (const chunk of chunks) {
+    const choices = Array.isArray(chunk?.choices) ? chunk.choices : []
+    for (const choice of choices) {
+      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) reason = choice.finish_reason
+    }
+  }
+  return reason
+}
+
+// The minimal streamChat contract this command depends on (provided by CLI-INFRA on ByteApi):
+// an async SSE generator over /v1/chat/completions that yields parsed chat-completion chunks.
+interface StreamChatCapable {
+  streamChat(byteKey: string, body: Record<string, unknown>): AsyncGenerator<any>
+}
+
+// Drive ONE streaming completion that offers the probe tool with tool_choice auto, collect
+// the chunks, and decide the verdict: the stream must (a) reassemble at least one tool call
+// whose arguments parse as a JSON object and (b) end on a terminal finish_reason. A model
+// that streams no tool call, emits unparsable argument JSON, or never terminates fails the
+// probe with an actionable reason. Any transport/gateway error is surfaced as the reason.
+export async function probeAgentic(api: StreamChatCapable, byteKey: string, modelAlias: string): Promise<AgenticVerifyOutcome> {
+  const model = modelAlias && modelAlias !== 'auto' ? modelAlias : 'auto'
+  const body: Record<string, unknown> = {
+    model,
+    stream: true,
+    max_tokens: 256,
+    messages: [
+      { role: 'system', content: 'You are a tool-calling agent. When asked to report status, call the byte_echo tool with status "ok".' },
+      { role: 'user', content: 'Report your status by calling the byte_echo tool.' },
+    ],
+    tools: [AGENTIC_PROBE_TOOL],
+    tool_choice: 'auto',
+  }
+  const started = Date.now()
+  const chunks: any[] = []
+  let streamedModel: string | undefined
+  try {
+    for await (const chunk of api.streamChat(byteKey, body)) {
+      chunks.push(chunk)
+      if (typeof chunk?.model === 'string' && chunk.model) streamedModel = chunk.model
+    }
+  } catch (err) {
+    return { ok: false, reason: verifyReason(err), code: BYTE_INTEGRATION_VERIFY_FAILED, ms: Date.now() - started }
+  }
+  const ms = Date.now() - started
+  const finishReason = terminalFinishReason(chunks)
+  const calls = accumulateToolCalls(chunks)
+  if (calls.length === 0) {
+    return {
+      ok: false,
+      model: streamedModel,
+      ms,
+      finishReason,
+      reason: 'the model returned no tool call (it may not support tool calling, or chose not to call one)',
+      code: BYTE_INTEGRATION_VERIFY_FAILED,
+    }
+  }
+  // The first tool call must reassemble to a valid JSON object. An empty args string is valid
+  // JSON-wise only if the model sent `{}`; a partial/garbled stream fails here.
+  const first = calls[0]
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(first.args === '' ? '{}' : first.args)
+  } catch {
+    return {
+      ok: false,
+      model: streamedModel,
+      ms,
+      finishReason,
+      toolName: first.name || undefined,
+      reason: `the tool-call arguments did not reassemble to valid JSON (got ${truncateForReason(first.args)})`,
+      code: BYTE_INTEGRATION_VERIFY_FAILED,
+    }
+  }
+  if (!finishReason) {
+    return {
+      ok: false,
+      model: streamedModel,
+      ms,
+      toolName: first.name || undefined,
+      arguments: parsed,
+      reason: 'the stream ended without a terminal finish_reason (it may have been truncated mid-flight)',
+      code: BYTE_INTEGRATION_VERIFY_FAILED,
+    }
+  }
+  return { ok: true, model: streamedModel, ms, toolName: first.name || undefined, arguments: parsed, finishReason }
+}
+
+function truncateForReason(s: string): string {
+  const t = s.replace(/\s+/g, ' ').trim()
+  return t.length > 60 ? `${t.slice(0, 60)}…` : t || '<empty>'
+}
+
+// --- P: model-modality + quirk-family warnings ------------------------------------------
+
+// Reasoning families whose accepted reasoning_effort vocabulary is restricted by the
+// provider. gpt-5* rejects `minimal` (Byte clamps it to `low`); o-series keeps `minimal`.
+// Matching is on the alias/model id substring after stripping a leading byte alias prefix.
+const REASONING_EFFORT_QUIRK = [
+  { test: (id: string) => /\bgpt-5\b|gpt-5[-.]/.test(id), note: 'gpt-5 rejects reasoning_effort "minimal"; Byte clamps it to "low" so requests still succeed.' },
+]
+
+// Output-token caps that are small enough that a large max_tokens will be clamped by the
+// gateway (BYTE-3). Informational only: the call still succeeds at the capped length.
+const OUTPUT_CAP_QUIRK: Array<{ test: (id: string) => boolean; cap: number }> = [
+  { test: (id: string) => /gpt-4o(-mini)?\b/.test(id), cap: 16384 },
+  { test: (id: string) => /gpt-4\.1\b/.test(id), cap: 32768 },
+  { test: (id: string) => /gpt-4-turbo\b/.test(id), cap: 4096 },
+  { test: (id: string) => /gpt-3\.5\b/.test(id), cap: 4096 },
+  { test: (id: string) => /\bgpt-4\b/.test(id), cap: 8192 },
+]
+
+// Normalize a Byte alias / model ref to the underlying model id for family matching: drop a
+// leading `byte-<n>-` or `byte-` prefix so `byte-2-gpt-5-mini` matches the gpt-5 family.
+function bareModelId(modelRef: string): string {
+  return String(modelRef)
+    .toLowerCase()
+    .replace(/^byte-\d+-/, '')
+    .replace(/^byte-/, '')
+}
+
+// Classify a Byte alias / model ref the way the picker does, so integrate/add can flag a
+// non-chat default before wiring. The alias is all we have at wire time, so we classify on
+// it (and on the bare model id); never-worse: an unrecognized id resolves to chat.
+export function modalityOfRef(modelRef: string): ModelModality {
+  return classifyModel({ byte_alias: modelRef, model_id: bareModelId(modelRef) })
+}
+
+// The BYTE-2/3 quirk-family advisories for a model ref (reasoning_effort vocab + output-token
+// cap). Pure + exported so it is unit-testable and shared by integrate + providers add.
+export function modelQuirkWarnings(modelRef: string): string[] {
+  const id = bareModelId(modelRef)
+  const out: string[] = []
+  for (const q of REASONING_EFFORT_QUIRK) if (q.test(id)) out.push(q.note)
+  for (const q of OUTPUT_CAP_QUIRK) {
+    if (q.test(id)) {
+      out.push(`${modelRef} caps output at ~${q.cap} tokens; Byte clamps a larger max_tokens to that cap (the call still succeeds).`)
+      break
+    }
+  }
+  return out
+}
+
+// All wire-time advisories for a model ref: a non-chat modality warning (it can't serve the
+// completions a coding tool sends) plus the quirk-family notes. Used by integrate + add.
+export function modelWiringWarnings(modelRef: string): string[] {
+  const out: string[] = []
+  const modality = modalityOfRef(modelRef)
+  if (modality !== 'chat') {
+    out.push(`${modelRef} looks like a ${modality} model, not a chat model; it will not serve the chat completions a coding tool sends.`)
+  }
+  out.push(...modelQuirkWarnings(modelRef))
+  return out
 }
 
 // A minimal unified diff (line granularity, full context). Enough to show a human exactly

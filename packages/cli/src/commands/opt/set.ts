@@ -15,7 +15,7 @@ export default class OptSet extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(OptSet)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const enabled = args.value === 'on' || args.value === 'true'
 
     // Read the active mode first so we can warn when a locking preset will override this toggle.

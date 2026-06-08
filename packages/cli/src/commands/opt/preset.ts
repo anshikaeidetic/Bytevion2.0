@@ -16,7 +16,7 @@ export default class OptPreset extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(OptPreset)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const res = await this.api(flags).optPatch({ default_mode: args.preset })
     if (!this.jsonEnabled()) {
       const card = presetCard(args.preset)

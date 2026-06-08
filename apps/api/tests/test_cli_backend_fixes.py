@@ -138,6 +138,148 @@ def test_carveout_disabled_reverts_to_gating() -> None:
         get_settings.cache_clear()
 
 
+# ---------------------------------------------------------------------------
+# 1.pdf #1b agentic tool-contract telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_tool_contract_telemetry_fields_on_agentic_carveout() -> None:
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "1"
+    get_settings.cache_clear()
+    try:
+        tools = _tools(10)
+        payload = {"tools": list(tools)}
+        request = ChatRequest(model="byte-default", messages=[{"role": "user", "content": "pick a tool"}], tools=tools, tool_choice="auto")
+        optimizations: dict[str, Any] = {}
+        svc._apply_tool_contract(payload, request, optimizations)
+        m = optimizations["tool_contract_metrics"]
+        assert m["status"] == "agentic_carve_out"
+        # The four new telemetry keys are present and coherent on the carve-out path.
+        assert m["tools_received"] == 10
+        assert m["tools_forwarded"] == 10
+        assert m["agentic_passthrough"] is True
+        assert m["tool_gate_skipped"] is True
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
+
+
+def test_tool_contract_telemetry_fields_when_gate_optimizes() -> None:
+    # With the carve-out OFF, a large verbose tools list is actively gated: agentic_passthrough is
+    # False and tool_gate_skipped is False (the gate did real work), and tools_forwarded shrinks.
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "0"
+    get_settings.cache_clear()
+    try:
+        tools = _tools(12)
+        payload = {"tools": list(tools)}
+        request = ChatRequest(model="byte-default", messages=[{"role": "user", "content": "use tool_0 for the alpha operation"}], tools=tools, tool_choice="auto")
+        optimizations: dict[str, Any] = {}
+        svc._apply_tool_contract(payload, request, optimizations)
+        m = optimizations["tool_contract_metrics"]
+        assert m["agentic_passthrough"] is False
+        assert m["tools_received"] == 12
+        if m["status"] == "optimized":
+            assert m["tool_gate_skipped"] is False
+            assert m["tools_forwarded"] <= 12
+        else:
+            # passthrough/preserved still expose the keys with tool_gate_skipped True.
+            assert m["tool_gate_skipped"] is True
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
+
+
+def test_tool_contract_telemetry_fields_when_no_tools() -> None:
+    payload: dict[str, Any] = {}
+    request = ChatRequest(model="byte-default", messages=[{"role": "user", "content": "no tools"}])
+    optimizations: dict[str, Any] = {}
+    svc._apply_tool_contract(payload, request, optimizations)
+    m = optimizations["tool_contract_metrics"]
+    assert m["status"] == "skipped"
+    assert m["tools_received"] == 0
+    assert m["tools_forwarded"] == 0
+    assert m["agentic_passthrough"] is False
+    assert m["tool_gate_skipped"] is True
+
+
+# ---------------------------------------------------------------------------
+# 1.pdf #1a agentic output-cap carve (savings cap skipped, hard cap still applies)
+# ---------------------------------------------------------------------------
+
+
+def test_agentic_output_budget_skips_savings_cap() -> None:
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "1"
+    get_settings.cache_clear()
+    try:
+        # short_answer + max_savings would normally cap max_tokens to 160. With tools + auto choice the
+        # savings cap is skipped so a large tool-call JSON response is not truncated.
+        request = ChatRequest(
+            model="byte-default",
+            messages=[{"role": "user", "content": "look up the weather"}],
+            tools=_tools(2),
+            tool_choice="auto",
+            max_tokens=8000,
+        )
+        payload: dict[str, Any] = {"model_ref": "gpt-4o", "max_tokens": 8000}
+        optimizations: dict[str, Any] = {"preset": "max_savings", "intent_class": "short_answer", "output_bound": True, "output_contract_compiler": True}
+        svc._apply_output_budget_shaping(payload, request, optimizations)
+        assert optimizations["output_governor_metrics"]["status"] == "agentic_carve_out"
+        assert optimizations["output_budget_state"] == "agentic_carve_out"
+        # max_tokens is NOT lowered to the savings cap (160); it stays at the requested value.
+        assert payload["max_tokens"] == 8000
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
+
+
+def test_agentic_output_budget_hard_cap_still_applies() -> None:
+    # The BYTE-3 model HARD cap is independent of the savings carve-out: an over-cap max_tokens on a
+    # tool turn is still clamped to the model's output cap (the savings cap is skipped, the hard cap is not).
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "1"
+    get_settings.cache_clear()
+    try:
+        request = ChatRequest(
+            model="byte-default",
+            messages=[{"role": "user", "content": "call a tool"}],
+            tools=_tools(2),
+            tool_choice="auto",
+            max_tokens=50000,
+        )
+        payload: dict[str, Any] = {"model_ref": "gpt-4o", "max_tokens": 50000}
+        optimizations: dict[str, Any] = {"preset": "max_savings", "intent_class": "short_answer", "output_bound": True, "output_contract_compiler": True}
+        # Savings shaping is skipped (carve-out)...
+        svc._apply_output_budget_shaping(payload, request, optimizations)
+        assert payload["max_tokens"] == 50000
+        # ...but the hard cap still clamps the over-cap value to the model's output ceiling.
+        svc._clamp_max_tokens_to_model_cap(payload, optimizations)
+        assert payload["max_tokens"] == 16_384
+        assert optimizations["max_tokens_clamp_metrics"]["status"] == "clamped"
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
+
+
+def test_non_agentic_output_budget_still_caps() -> None:
+    # Never-worse the other direction: a NON-tool short-answer request is still savings-capped as before.
+    os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "1"
+    get_settings.cache_clear()
+    try:
+        request = ChatRequest(
+            model="byte-default",
+            messages=[{"role": "user", "content": "what is 2+2"}],
+            max_tokens=8000,
+        )
+        payload: dict[str, Any] = {"model_ref": "gpt-4o", "max_tokens": 8000}
+        optimizations: dict[str, Any] = {"preset": "max_savings", "intent_class": "short_answer", "output_bound": True, "output_contract_compiler": True}
+        svc._apply_output_budget_shaping(payload, request, optimizations)
+        assert optimizations["output_governor_metrics"]["status"] != "agentic_carve_out"
+        # short_answer + max_savings caps to 160.
+        assert payload["max_tokens"] == 160
+    finally:
+        os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        get_settings.cache_clear()
+
+
 def test_carveout_skips_cascade_probe() -> None:
     os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "1"
     get_settings.cache_clear()

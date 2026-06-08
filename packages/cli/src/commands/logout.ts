@@ -12,6 +12,7 @@ export default class Logout extends BaseCommand {
   static flags = {
     force: Flags.boolean({ description: 'Clear local credentials even if the server revoke fails' }),
     all: Flags.boolean({ description: 'Revoke every active session for this account, not just this terminal' }),
+    yes: Flags.boolean({ char: 'y', description: 'Skip the confirmation prompt (only the --all path prompts)' }),
   }
 
   async run(): Promise<unknown> {
@@ -22,6 +23,17 @@ export default class Logout extends BaseCommand {
     if (!getToken(profile)) {
       if (!this.jsonEnabled()) this.log(`Signed out of profile "${profile}".`)
       return { status: 'signed_out', profile, revoked: 'none' }
+    }
+
+    // `--all` signs out every other terminal too, so confirm that wide blast radius. Plain
+    // logout only affects this terminal (expected), so it never prompts. Machines (--json /
+    // non-TTY) and an explicit --yes/--force skip the prompt.
+    if (flags.all) {
+      const ok = await this.confirmDestructive('Revoke every active session for this account? All your other signed-in terminals will be logged out.', flags)
+      if (!ok) {
+        if (!this.jsonEnabled()) this.log('Aborted. No changes made.')
+        return { status: 'aborted', profile }
+      }
     }
 
     const api = this.api(flags)

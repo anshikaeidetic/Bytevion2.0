@@ -26,7 +26,7 @@ export default class McpAdd extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(McpAdd)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const headers: Record<string, string> = {}
     for (const entry of flags.header ?? []) {
       const idx = entry.indexOf(':')

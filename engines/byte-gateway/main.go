@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -53,9 +54,10 @@ type byteExecuteRequest struct {
 }
 
 type byteExecuteResponse struct {
-	Content string         `json:"content"`
-	Usage   map[string]any `json:"usage,omitempty"`
-	Byte    map[string]any `json:"byte,omitempty"`
+	Content   string           `json:"content"`
+	Usage     map[string]any   `json:"usage,omitempty"`
+	Byte      map[string]any   `json:"byte,omitempty"`
+	ToolCalls []map[string]any `json:"tool_calls,omitempty"`
 }
 
 func main() {
@@ -65,6 +67,14 @@ func main() {
 
 	runtime := byteruntime.Start()
 	defer runtime.Shutdown()
+
+	// Default OFF: a streaming request copies upstream bytes through verbatim and the
+	// API layer parses the provider's native SSE (its tool-call reassembler reads the
+	// raw events). When BYTE_GATEWAY_NORMALIZE_STREAM=1 the sidecar instead parses the
+	// upstream SSE itself and re-emits normalized gateway-shape frames (text +
+	// OpenAI-shape tool_calls) -- opt-in for a consumer that wants the gateway to do
+	// the normalization. The flag never changes the default verbatim behaviour.
+	normalizeStream := os.Getenv("BYTE_GATEWAY_NORMALIZE_STREAM") == "1"
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +86,9 @@ func main() {
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		compatibleChat(w, r, runtime)
 	})
-	mux.HandleFunc("/byte/execute", execute)
+	mux.HandleFunc("/byte/execute", func(w http.ResponseWriter, r *http.Request) {
+		execute(w, r, normalizeStream)
+	})
 
 	server := &http.Server{
 		Addr:              *host + ":" + *port,
@@ -129,7 +141,7 @@ func compatibleChat(w http.ResponseWriter, r *http.Request, runtime *byteruntime
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "BYTE_GATEWAY_PROVIDER_ROUTE_UNCONFIGURED"})
 }
 
-func execute(w http.ResponseWriter, r *http.Request) {
+func execute(w http.ResponseWriter, r *http.Request, normalizeStream bool) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "BYTE_METHOD_NOT_ALLOWED"})
 		return
@@ -173,6 +185,12 @@ func execute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if streamResponse {
+		if normalizeStream {
+			// Opt-in: parse the upstream SSE and re-emit normalized gateway-shape
+			// frames (text + OpenAI-shape tool_calls reassembled across events).
+			streamNormalized(w, response.Body, adapter, streamCancel)
+			return
+		}
 		streamPassThrough(w, response.Body, response.Header.Get("Content-Type"), streamCancel)
 		return
 	}
@@ -181,11 +199,14 @@ func execute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_TRUNCATED"})
 		return
 	}
-	content, usage, byteMeta := extractNativeContent(raw, adapter)
-	if content == "" {
+	content, usage, byteMeta, toolCalls := extractNativeContent(raw, adapter)
+	// Only fall back to the raw body when there is no usable structured output at
+	// all. A tool-only turn legitimately carries no text content, so the raw JSON
+	// must not clobber the parsed tool calls.
+	if content == "" && len(toolCalls) == 0 {
 		content = string(raw)
 	}
-	writeJSON(w, http.StatusOK, byteExecuteResponse{Content: content, Usage: usage, Byte: byteMeta})
+	writeJSON(w, http.StatusOK, byteExecuteResponse{Content: content, Usage: usage, Byte: byteMeta, ToolCalls: toolCalls})
 }
 
 // streamPassThrough forwards upstream chunks to the client with per-chunk
@@ -228,6 +249,116 @@ func streamPassThrough(w http.ResponseWriter, body io.Reader, upstreamContentTyp
 			return
 		}
 	}
+}
+
+// streamNormalized parses the upstream SSE stream and re-emits normalized
+// gateway-shape SSE frames (OpenAI delta shape with reassembled tool_calls). It
+// keeps the same idle watchdog and per-frame flush as streamPassThrough so a
+// stalled upstream cannot leak the goroutine. One streamExtractor instance is held
+// for the whole stream so Anthropic tool-call reassembly state stays consistent.
+func streamNormalized(w http.ResponseWriter, body io.Reader, adapter string, cancel context.CancelFunc) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	var idle *time.Timer
+	if cancel != nil {
+		idle = time.AfterFunc(streamIdleTimeout, cancel)
+		defer idle.Stop()
+	}
+	extractor := newStreamExtractor()
+	emit := func(delta streamDelta) bool {
+		if delta.Text == "" && delta.Usage == nil && delta.FinishReason == "" && len(delta.ToolCalls) == 0 {
+			return true
+		}
+		if !writeNormalizedFrame(w, delta) {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
+	}
+	buf := make([]byte, 4096)
+	buffer := ""
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if idle != nil {
+				idle.Reset(streamIdleTimeout)
+			}
+			buffer += string(buf[:n])
+			var payloads []string
+			payloads, buffer = sseFrames(buffer)
+			// Gemini streams bare JSON objects rather than data: frames; when no SSE
+			// frame parsed but a complete-looking object is buffered, treat it as one.
+			if len(payloads) == 0 && adapter == "byte_native_generate" {
+				trimmed := strings.TrimSpace(buffer)
+				if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+					payloads = []string{trimmed}
+					buffer = ""
+				}
+			}
+			for _, raw := range payloads {
+				if raw == "[DONE]" {
+					continue
+				}
+				var payload map[string]any
+				if jsonErr := json.Unmarshal([]byte(raw), &payload); jsonErr != nil {
+					continue
+				}
+				if !emit(extractor.feed(adapter, payload)) {
+					return
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if trimmed := strings.TrimSpace(buffer); trimmed != "" {
+		var payload map[string]any
+		if json.Unmarshal([]byte(trimmed), &payload) == nil {
+			emit(extractor.feed(adapter, payload))
+		}
+	}
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// writeNormalizedFrame serializes one normalized delta as a single gateway-shape
+// SSE data frame (OpenAI streaming choice shape). Returns false if the write to
+// the client failed so the caller can stop.
+func writeNormalizedFrame(w http.ResponseWriter, delta streamDelta) bool {
+	choice := map[string]any{"index": 0, "delta": map[string]any{}}
+	deltaObj := choice["delta"].(map[string]any)
+	if delta.Text != "" {
+		deltaObj["content"] = delta.Text
+	}
+	if len(delta.ToolCalls) > 0 {
+		deltaObj["tool_calls"] = delta.ToolCalls
+	}
+	if delta.FinishReason != "" {
+		choice["finish_reason"] = delta.FinishReason
+	} else {
+		choice["finish_reason"] = nil
+	}
+	frame := map[string]any{"choices": []map[string]any{choice}}
+	if delta.Usage != nil {
+		frame["usage"] = delta.Usage
+	}
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		return true
+	}
+	if _, werr := fmt.Fprintf(w, "data: %s\n\n", raw); werr != nil {
+		return false
+	}
+	return true
 }
 
 func normalizeAdapter(value string) string {
@@ -356,6 +487,12 @@ func buildMessagesOutbound(request byteExecuteRequest) (*http.Request, error) {
 	if request.AdaptiveEffort != "" {
 		body["output_config"] = map[string]any{"effort": request.AdaptiveEffort}
 	}
+	if tools := anthropicToolDefs(request.Tools); len(tools) > 0 {
+		body["tools"] = tools
+		if choice := anthropicToolChoice(request.ToolChoice); choice != nil {
+			body["tool_choice"] = choice
+		}
+	}
 	outbound, err := jsonRequest(strings.TrimRight(request.EndpointURL, "/")+"/messages", body)
 	if err != nil {
 		return nil, err
@@ -415,9 +552,163 @@ func buildGenerateOutbound(request byteExecuteRequest) (*http.Request, error) {
 	if request.CachedContentName != "" {
 		body["cachedContent"] = request.CachedContentName
 	}
+	if declarations := geminiFunctionDeclarations(request.Tools); len(declarations) > 0 {
+		body["tools"] = []map[string]any{{"functionDeclarations": declarations}}
+		body["toolConfig"] = map[string]any{"functionCallingConfig": map[string]any{"mode": geminiToolMode(request.ToolChoice)}}
+	}
 	model := strings.TrimPrefix(strings.TrimSpace(request.ModelRef), "models/")
 	target := strings.TrimRight(request.EndpointURL, "/") + "/models/" + url.PathEscape(model) + ":generateContent?key=" + url.QueryEscape(request.SecretKey)
 	return jsonRequest(target, body)
+}
+
+// asObject narrows a decoded JSON value to an object, returning false when the
+// value is absent or a different type. Used throughout the tool translators so a
+// malformed entry is skipped rather than panicking.
+func asObject(value any) (map[string]any, bool) {
+	obj, ok := value.(map[string]any)
+	return obj, ok
+}
+
+// asString returns the string form of a JSON value, with an empty string for a
+// missing or non-string value. Provider names/descriptions are always strings.
+func asString(value any) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return ""
+}
+
+// anthropicToolDefs translates the OpenAI-shape tool list into Anthropic's
+// Messages tool schema ({name, description, input_schema}). It accepts a tool
+// that is already in the Anthropic shape (carries input_schema) and the standard
+// OpenAI {function: {name, description, parameters}} wrapper, mirroring the
+// API-layer _messages_payload translation so the sidecar and the in-process path
+// emit an identical request.
+func anthropicToolDefs(tools []any) []map[string]any {
+	converted := []map[string]any{}
+	for _, raw := range tools {
+		tool, ok := asObject(raw)
+		if !ok {
+			continue
+		}
+		if schema, ok := asObject(tool["input_schema"]); ok {
+			entry := map[string]any{"input_schema": schema}
+			if name := asString(tool["name"]); name != "" {
+				entry["name"] = name
+			}
+			if description, ok := tool["description"]; ok {
+				entry["description"] = description
+			}
+			converted = append(converted, entry)
+			continue
+		}
+		fn, ok := asObject(tool["function"])
+		if !ok {
+			continue
+		}
+		name := asString(fn["name"])
+		if name == "" {
+			continue
+		}
+		schema, ok := asObject(fn["parameters"])
+		if !ok {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		converted = append(converted, map[string]any{
+			"name":         name,
+			"description":  asString(fn["description"]),
+			"input_schema": schema,
+		})
+	}
+	return converted
+}
+
+// anthropicToolChoice maps the OpenAI tool_choice into Anthropic's tool_choice
+// object, mirroring the API-layer _anthropic_tool_choice mapping: "required" ->
+// any, "none" -> none, a named function -> that tool, anything else -> auto.
+func anthropicToolChoice(choice any) map[string]any {
+	if choice == nil {
+		return nil
+	}
+	switch typed := choice.(type) {
+	case string:
+		switch typed {
+		case "required":
+			return map[string]any{"type": "any"}
+		case "none":
+			return map[string]any{"type": "none"}
+		default:
+			return map[string]any{"type": "auto"}
+		}
+	case map[string]any:
+		name := ""
+		if fn, ok := asObject(typed["function"]); ok {
+			name = asString(fn["name"])
+		}
+		if name == "" {
+			name = asString(typed["name"])
+		}
+		if name != "" {
+			return map[string]any{"type": "tool", "name": name}
+		}
+		return map[string]any{"type": "auto"}
+	default:
+		return map[string]any{"type": "auto"}
+	}
+}
+
+// geminiFunctionDeclarations translates the OpenAI-shape tool list into Gemini
+// functionDeclarations ({name, description, parameters}). It accepts both the
+// {function: {...}} wrapper and a bare {name, ...} tool, mirroring the API-layer
+// _generate_payload translation.
+func geminiFunctionDeclarations(tools []any) []map[string]any {
+	declarations := []map[string]any{}
+	for _, raw := range tools {
+		tool, ok := asObject(raw)
+		if !ok {
+			continue
+		}
+		fn, ok := asObject(tool["function"])
+		if !ok {
+			if asString(tool["name"]) != "" {
+				fn = tool
+			} else {
+				continue
+			}
+		}
+		name := asString(fn["name"])
+		if name == "" {
+			continue
+		}
+		parameters, ok := asObject(fn["parameters"])
+		if !ok {
+			parameters = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		declarations = append(declarations, map[string]any{
+			"name":        name,
+			"description": asString(fn["description"]),
+			"parameters":  parameters,
+		})
+	}
+	return declarations
+}
+
+// geminiToolMode maps the OpenAI tool_choice into Gemini's functionCallingConfig
+// mode, mirroring the API-layer _gemini_tool_mode mapping: "required" -> ANY,
+// "none" -> NONE, a named-function object -> ANY, anything else -> AUTO.
+func geminiToolMode(choice any) string {
+	switch typed := choice.(type) {
+	case string:
+		switch typed {
+		case "required":
+			return "ANY"
+		case "none":
+			return "NONE"
+		}
+	case map[string]any:
+		return "ANY"
+	}
+	return "AUTO"
 }
 
 func jsonRequest(target string, body map[string]any) (*http.Request, error) {
@@ -453,33 +744,237 @@ func writeCompletionSSE(w http.ResponseWriter, content string, usage map[string]
 	}
 }
 
-func extractContent(raw []byte) (string, map[string]any, map[string]any) {
+// streamDelta is the gateway's normalized shape for one streamed event: the
+// incremental text, any usage carried on the frame, a terminal finish reason, and
+// any tool calls that completed on the frame (already in the OpenAI tool_calls
+// shape). It is the streaming counterpart of the non-stream extractor's return.
+type streamDelta struct {
+	Text         string
+	Usage        map[string]any
+	FinishReason string
+	ToolCalls    []map[string]any
+}
+
+// sseFrames splits an SSE byte buffer into complete event payloads plus the
+// trailing partial remainder, mirroring the API-layer _sse_payloads helper: it
+// breaks on the blank-line frame separator and concatenates the data: lines
+// of each complete frame. The remainder is fed back in with the next chunk.
+func sseFrames(buffer string) ([]string, string) {
+	frames := strings.Split(buffer, "\n\n")
+	remainder := ""
+	if len(frames) > 0 {
+		remainder = frames[len(frames)-1]
+		frames = frames[:len(frames)-1]
+	}
+	payloads := []string{}
+	for _, frame := range frames {
+		lines := []string{}
+		for _, line := range strings.Split(frame, "\n") {
+			line = strings.TrimRight(line, "\r")
+			if strings.HasPrefix(line, "data:") {
+				lines = append(lines, strings.TrimSpace(line[5:]))
+			}
+		}
+		if len(lines) > 0 {
+			payloads = append(payloads, strings.Join(lines, "\n"))
+		}
+	}
+	return payloads, remainder
+}
+
+// streamExtractor turns an upstream SSE stream into normalized gateway deltas,
+// parsing provider tool calls into the OpenAI tool_calls shape. Anthropic streams
+// a tool call across content_block_start / content_block_delta (input_json_delta)
+// / content_block_stop events, so the Messages path keeps a per-block id/name/
+// partial-JSON map and emits the complete call on stop; Gemini and the OpenAI-
+// compatible dialects are stateless. One instance is held per stream so concurrent
+// streams never cross-contaminate. This mirrors the API-layer _MessagesStreamState
+// / _generate_delta / _compatible_delta translators.
+type streamExtractor struct {
+	blocks map[int]*toolUseBlock
+}
+
+type toolUseBlock struct {
+	id          string
+	name        string
+	partialJSON string
+}
+
+func newStreamExtractor() *streamExtractor {
+	return &streamExtractor{blocks: map[int]*toolUseBlock{}}
+}
+
+// feed parses one decoded SSE payload for the given adapter into a streamDelta.
+func (s *streamExtractor) feed(adapter string, payload map[string]any) streamDelta {
+	switch adapter {
+	case "byte_native_messages":
+		return s.feedMessages(payload)
+	case "byte_native_generate":
+		return feedGenerate(payload)
+	default:
+		return feedCompatible(payload)
+	}
+}
+
+// feedMessages translates one Anthropic Messages SSE event, accumulating tool_use
+// input fragments and emitting the completed OpenAI-shape call on block stop.
+func (s *streamExtractor) feedMessages(payload map[string]any) streamDelta {
+	switch asString(payload["type"]) {
+	case "content_block_start":
+		block, _ := asObject(payload["content_block"])
+		if asString(block["type"]) == "tool_use" {
+			index := intValue(payload["index"])
+			id := asString(block["id"])
+			if id == "" {
+				id = fmt.Sprintf("call_%d", index)
+			}
+			s.blocks[index] = &toolUseBlock{id: id, name: asString(block["name"])}
+		}
+		return streamDelta{}
+	case "content_block_delta":
+		index := intValue(payload["index"])
+		delta, _ := asObject(payload["delta"])
+		if asString(delta["type"]) == "input_json_delta" {
+			if block, ok := s.blocks[index]; ok {
+				block.partialJSON += asString(delta["partial_json"])
+				return streamDelta{}
+			}
+		}
+		return streamDelta{Text: asString(delta["text"])}
+	case "content_block_stop":
+		index := intValue(payload["index"])
+		block, ok := s.blocks[index]
+		if !ok {
+			return streamDelta{}
+		}
+		delete(s.blocks, index)
+		arguments := block.partialJSON
+		if arguments == "" {
+			arguments = "{}"
+		}
+		return streamDelta{ToolCalls: []map[string]any{{
+			"index": index,
+			"id":    block.id,
+			"type":  "function",
+			"function": map[string]any{
+				"name":      block.name,
+				"arguments": arguments,
+			},
+		}}}
+	case "message_delta":
+		delta, _ := asObject(payload["delta"])
+		return streamDelta{FinishReason: asString(delta["stop_reason"])}
+	default:
+		return streamDelta{}
+	}
+}
+
+// feedGenerate translates one Gemini stream chunk. Gemini streams each
+// functionCall complete within a chunk's parts[], so a ready OpenAI-shape call is
+// emitted with no cross-chunk accumulation.
+func feedGenerate(payload map[string]any) streamDelta {
+	text, usage, _, toolCalls := extractGenerateFromPayload(payload)
+	finishReason := ""
+	if candidates, ok := payload["candidates"].([]any); ok && len(candidates) > 0 {
+		if first, ok := asObject(candidates[0]); ok {
+			finishReason = asString(first["finishReason"])
+		}
+	}
+	return streamDelta{Text: text, Usage: usage, FinishReason: finishReason, ToolCalls: toolCalls}
+}
+
+// feedCompatible translates one OpenAI-compatible stream chunk, reading the
+// incremental text and any tool_calls fragments from the delta (or message).
+func feedCompatible(payload map[string]any) streamDelta {
+	usage, _ := payload["usage"].(map[string]any)
+	choices, ok := payload["choices"].([]any)
+	if !ok || len(choices) == 0 {
+		return streamDelta{Usage: usage}
+	}
+	first, ok := asObject(choices[0])
+	if !ok {
+		return streamDelta{Usage: usage}
+	}
+	delta, _ := asObject(first["delta"])
+	message, _ := asObject(first["message"])
+	text := asString(delta["content"])
+	if text == "" {
+		text = asString(message["content"])
+	}
+	toolCalls := compatibleToolCalls(delta["tool_calls"])
+	if toolCalls == nil {
+		toolCalls = compatibleToolCalls(message["tool_calls"])
+	}
+	return streamDelta{Text: text, Usage: usage, FinishReason: asString(first["finish_reason"]), ToolCalls: toolCalls}
+}
+
+// intValue coerces a decoded JSON number (always float64 from encoding/json) or a
+// numeric string into an int, returning 0 for anything else. SSE block indices
+// arrive as JSON numbers.
+func intValue(value any) int {
+	switch typed := value.(type) {
+	case float64:
+		return int(typed)
+	case int:
+		return typed
+	case json.Number:
+		if parsed, err := typed.Int64(); err == nil {
+			return int(parsed)
+		}
+	}
+	return 0
+}
+
+func extractContent(raw []byte) (string, map[string]any, map[string]any, []map[string]any) {
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 	usage, _ := payload["usage"].(map[string]any)
 	byteMeta := byteMetadata(payload, usage)
 	choices, ok := payload["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		return "", usage, byteMeta
+		return "", usage, byteMeta, nil
 	}
 	first, ok := choices[0].(map[string]any)
 	if !ok {
-		return "", usage, byteMeta
+		return "", usage, byteMeta, nil
 	}
 	if text, ok := first["text"].(string); ok {
-		return text, usage, byteMeta
+		return text, usage, byteMeta, nil
 	}
 	message, ok := first["message"].(map[string]any)
 	if !ok {
-		return "", usage, byteMeta
+		return "", usage, byteMeta, nil
 	}
 	content, _ := message["content"].(string)
-	return content, usage, byteMeta
+	// The provider already speaks the OpenAI tool_calls shape, so surface the
+	// well-formed entries unchanged (this is the gateway's normalized shape).
+	toolCalls := compatibleToolCalls(message["tool_calls"])
+	return content, usage, byteMeta, toolCalls
 }
 
-func extractNativeContent(raw []byte, adapter string) (string, map[string]any, map[string]any) {
+// compatibleToolCalls keeps the well-formed object entries of an OpenAI
+// tool_calls array, dropping anything malformed. The OpenAI shape is already the
+// gateway's normalized tool-call shape so no field translation is needed.
+func compatibleToolCalls(raw any) []map[string]any {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	calls := []map[string]any{}
+	for _, entry := range list {
+		if call, ok := asObject(entry); ok {
+			calls = append(calls, call)
+		}
+	}
+	if len(calls) == 0 {
+		return nil
+	}
+	return calls
+}
+
+func extractNativeContent(raw []byte, adapter string) (string, map[string]any, map[string]any, []map[string]any) {
 	switch adapter {
 	case "byte_native_messages":
 		return extractMessagesContent(raw)
@@ -490,31 +985,79 @@ func extractNativeContent(raw []byte, adapter string) (string, map[string]any, m
 	}
 }
 
-func extractMessagesContent(raw []byte) (string, map[string]any, map[string]any) {
+func extractMessagesContent(raw []byte) (string, map[string]any, map[string]any, []map[string]any) {
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 	usage, _ := payload["usage"].(map[string]any)
 	parts, _ := payload["content"].([]any)
 	textParts := []string{}
-	for _, part := range parts {
+	toolCalls := []map[string]any{}
+	for index, part := range parts {
 		item, ok := part.(map[string]any)
 		if !ok {
+			continue
+		}
+		if asString(item["type"]) == "tool_use" {
+			toolCalls = append(toolCalls, anthropicToolUseCall(item, index))
 			continue
 		}
 		if text, ok := item["text"].(string); ok {
 			textParts = append(textParts, text)
 		}
 	}
-	return strings.Join(textParts, ""), usage, byteMetadata(payload, usage)
+	if len(toolCalls) == 0 {
+		toolCalls = nil
+	}
+	return strings.Join(textParts, ""), usage, byteMetadata(payload, usage), toolCalls
 }
 
-func extractGenerateContent(raw []byte) (string, map[string]any, map[string]any) {
+// anthropicToolUseCall normalizes a single Anthropic tool_use block into the
+// gateway's OpenAI tool_calls shape ({id, type:function, function:{name,
+// arguments}}), JSON-encoding the block's input object into the arguments
+// string. Mirrors the API-layer _extract_tool_calls translation.
+func anthropicToolUseCall(block map[string]any, index int) map[string]any {
+	id := asString(block["id"])
+	if id == "" {
+		id = fmt.Sprintf("call_%d", index)
+	}
+	return map[string]any{
+		"id":   id,
+		"type": "function",
+		"function": map[string]any{
+			"name":      asString(block["name"]),
+			"arguments": encodeArguments(block["input"]),
+		},
+	}
+}
+
+// encodeArguments JSON-encodes a tool-call argument object into the string form
+// the OpenAI tool_calls shape expects. A nil/absent value becomes "{}" and an
+// unmarshalable value degrades to "{}" rather than failing the whole response.
+func encodeArguments(value any) string {
+	if value == nil {
+		return "{}"
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
+}
+
+func extractGenerateContent(raw []byte) (string, map[string]any, map[string]any, []map[string]any) {
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
+	return extractGenerateFromPayload(payload)
+}
+
+// extractGenerateFromPayload parses an already-decoded Gemini payload into the
+// gateway shape. Shared by the non-stream extractor and the streaming extractor
+// so both translate functionCall parts identically.
+func extractGenerateFromPayload(payload map[string]any) (string, map[string]any, map[string]any, []map[string]any) {
 	usage := map[string]any{}
 	if rawUsage, ok := payload["usageMetadata"].(map[string]any); ok {
 		usage["prompt_tokens"] = rawUsage["promptTokenCount"]
@@ -523,13 +1066,18 @@ func extractGenerateContent(raw []byte) (string, map[string]any, map[string]any)
 	}
 	candidates, _ := payload["candidates"].([]any)
 	textParts := []string{}
+	toolCalls := []map[string]any{}
 	if len(candidates) > 0 {
 		first, _ := candidates[0].(map[string]any)
 		content, _ := first["content"].(map[string]any)
 		parts, _ := content["parts"].([]any)
-		for _, part := range parts {
+		for index, part := range parts {
 			item, ok := part.(map[string]any)
 			if !ok {
+				continue
+			}
+			if fc, ok := asObject(item["functionCall"]); ok {
+				toolCalls = append(toolCalls, geminiFunctionCall(fc, index))
 				continue
 			}
 			if text, ok := item["text"].(string); ok {
@@ -540,7 +1088,24 @@ func extractGenerateContent(raw []byte) (string, map[string]any, map[string]any)
 	if len(usage) == 0 {
 		usage = nil
 	}
-	return strings.Join(textParts, ""), usage, byteMetadata(payload, usage)
+	if len(toolCalls) == 0 {
+		toolCalls = nil
+	}
+	return strings.Join(textParts, ""), usage, byteMetadata(payload, usage), toolCalls
+}
+
+// geminiFunctionCall normalizes a single Gemini functionCall part into the
+// gateway's OpenAI tool_calls shape, JSON-encoding the call's args object into
+// the arguments string. Mirrors the API-layer _extract_tool_calls translation.
+func geminiFunctionCall(fc map[string]any, index int) map[string]any {
+	return map[string]any{
+		"id":   fmt.Sprintf("call_%d", index),
+		"type": "function",
+		"function": map[string]any{
+			"name":      asString(fc["name"]),
+			"arguments": encodeArguments(fc["args"]),
+		},
+	}
 }
 
 func byteMetadata(payload map[string]any, usage map[string]any) map[string]any {

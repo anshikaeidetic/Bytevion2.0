@@ -21,12 +21,19 @@ export default class ProvidersSetPricing extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersSetPricing)
-    this.requireToken(flags)
+    await this.requireToken(flags)
 
     const input = Number(flags.input)
     const output = Number(flags.output)
     if (!Number.isFinite(input) || input < 0) return this.error('--input must be a non-negative number (USD per million tokens).', { exit: 2 })
     if (!Number.isFinite(output) || output < 0) return this.error('--output must be a non-negative number (USD per million tokens).', { exit: 2 })
+
+    // Almost every provider prices output tokens at or above input tokens. input > output is
+    // usually a swapped --input/--output, which would skew every savings calculation, so warn
+    // (to stderr; never under --json) without blocking — a few models genuinely invert this.
+    if (input > output && !this.jsonEnabled()) {
+      this.logToStderr(`Warning: input price ($${input}/M) is higher than output ($${output}/M). Most providers charge more for output. Did you swap --input and --output?`)
+    }
 
     const id = args['model-id']
     const res: any = await this.api(flags).modelSetPricing(id, input, output)

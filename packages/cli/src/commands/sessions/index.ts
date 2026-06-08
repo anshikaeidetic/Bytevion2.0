@@ -6,7 +6,7 @@ export default class Sessions extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Sessions)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const rows: any[] = await this.api(flags).sessions()
     if (this.jsonEnabled()) return rows
     if (!rows.length) {

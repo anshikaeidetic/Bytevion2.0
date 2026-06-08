@@ -2,7 +2,8 @@ import { Flags } from '@oclif/core'
 import { randomUUID } from 'node:crypto'
 
 import { BaseCommand } from '../../base'
-import { PROVIDER_PRESETS, findPreset, isLocalPreset } from '../../lib/providers'
+import { modelWiringWarnings } from '../integrate'
+import { PROVIDER_PRESETS, findPreset, isChatModel, isLocalPreset, modelPickOptions } from '../../lib/providers'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -31,7 +32,7 @@ export default class ProvidersAdd extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(ProvidersAdd)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
 
     let preset = flags.provider ? findPreset(flags.provider) : undefined
@@ -89,12 +90,27 @@ export default class ProvidersAdd extends BaseCommand {
       const models: any[] = res.fetch_result?.models ?? res.models ?? []
       spin.stop(`Connected. ${models.length} model(s) imported.`)
       if (models.length) {
+        // BYTE-1: chat models first, each tagged with its modality; no slice cap (clack
+        // windows via maxItems and searches as you type), so a chat model past index 50 is
+        // still selectable. value stays the byte alias.
+        const options = modelPickOptions(models)
         const alias = await ui.select<string>({
           message: 'Model id to use in your tools',
-          options: models.slice(0, 50).map((m: any) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
+          options: options.map(({ value, label, hint }) => ({ value, label, hint })),
+          maxItems: 12,
         })
-        // Enable the chosen model so the gateway can serve it immediately.
         const picked = models.find((m: any) => m.byte_alias === alias)
+        // P: a non-chat pick can't serve a coding tool's completions; confirm before enabling.
+        if (picked && !isChatModel(picked)) {
+          const proceed = await ui.confirm({
+            message: `${alias} is not a chat model and will not serve chat completions. Use it anyway?`,
+            initialValue: false,
+          })
+          if (!proceed) return res
+        }
+        // P: surface the BYTE-2/3 quirk-family advisories for the chosen alias.
+        for (const w of modelWiringWarnings(alias)) await ui.log.warn(w)
+        // Enable the chosen model so the gateway can serve it immediately.
         if (picked?.id) await api.modelEnable(picked.id).catch(() => undefined)
         await ui.note(`${alias}\n\n${ui.theme.muted('Enabled and ready. Use this id in your tools.')}`, 'Model id')
       }
@@ -109,6 +125,9 @@ export default class ProvidersAdd extends BaseCommand {
     const id = res.id ?? res.connection?.id
     const imported = res.fetch_result?.imported ?? res.imported ?? 0
     this.log(`Provider connection added (id ${id}). Models imported: ${imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)
+    // P: warn on the auto-enabled model's quirk families (BYTE-2/3) so the user knows a large
+    // max_tokens / reasoning_effort=minimal will be reshaped by the gateway. Non-json only.
+    if (firstModel?.byte_alias) for (const w of modelWiringWarnings(firstModel.byte_alias)) this.warn(w)
     return res
   }
 }

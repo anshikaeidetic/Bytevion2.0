@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { canServe, compatStatus, nextFor, skewStatus } from './doctor'
+import { canServe, compatStatus, nextFor, skewStatus, UPGRADE_INSTRUCTION } from './doctor'
 
 // Doctor's deep-health additions are pure decision functions over the probe results, so they
 // test without a server. The command wires the api client to feed these; here we assert the
@@ -28,10 +28,13 @@ test('compatStatus passes when major versions match', () => {
   assert.match(c.detail, /compatible/)
 })
 
-test('compatStatus fails on a major mismatch and points at an upgrade', () => {
+test('compatStatus fails on a major mismatch and points at a real install line', () => {
   const older = compatStatus('1.4.0', '2.0.0')
   assert.equal(older.ok, false)
-  assert.equal(older.next, 'bytevion upgrade')
+  // The remediation must be a runnable command, not the dead `bytevion upgrade` subcommand.
+  assert.equal(older.next, UPGRADE_INSTRUCTION)
+  assert.match(older.next ?? '', /npm i -g @bytevion\/cli/)
+  assert.ok(!/bytevion upgrade/.test(older.next ?? ''))
   const newer = compatStatus('3.0.0', '2.1.0')
   assert.equal(newer.ok, false)
   assert.match(newer.next ?? '', /gateway|older CLI/)

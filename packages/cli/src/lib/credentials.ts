@@ -1,5 +1,6 @@
 import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
+import { backupCorruptFile } from './config'
 import { credentialsPath } from './paths'
 
 interface CredEntry {
@@ -19,9 +20,25 @@ interface CredEntry {
 type CredStore = Record<string, CredEntry>
 
 function load(): CredStore {
+  const path = credentialsPath()
+  let raw: string
   try {
-    return JSON.parse(readFileSync(credentialsPath(), 'utf8')) as CredStore
+    raw = readFileSync(path, 'utf8')
   } catch {
+    // No credentials file yet (signed out / first run) is the normal empty case.
+    return {}
+  }
+  try {
+    const data = JSON.parse(raw) as CredStore
+    if (!data || typeof data !== 'object') {
+      backupCorruptFile(path, 'credentials')
+      return {}
+    }
+    return data
+  } catch {
+    // A present-but-unparseable credentials file is quarantined (never clobbered) so the user
+    // can recover it; persist() then writes a fresh store via temp-file + atomic rename.
+    backupCorruptFile(path, 'credentials')
     return {}
   }
 }

@@ -135,6 +135,21 @@ export function recordVerified(
   addWiredTool(profile, key, { ...detail, lastVerifiedAt: new Date().toISOString() })
 }
 
+// Drop a wired tool from the manifest (used by `bytevion disconnect`). Returns the removed
+// entry so the caller can act on its recorded path/baseUrl, or undefined when the tool was
+// not wired for this profile. Persists only when something actually changed.
+export function removeWiredTool(profile: string, key: string): ToolEntry | undefined {
+  const store = load()
+  const current = store[profile]
+  if (!current) return undefined
+  const idx = current.tools.findIndex((t) => t.key === key)
+  if (idx === -1) return undefined
+  const [removed] = current.tools.splice(idx, 1)
+  store[profile] = current
+  persist(store)
+  return removed
+}
+
 export function setSelectedModel(profile: string, model: string): void {
   if (model) setWiring(profile, { model })
 }

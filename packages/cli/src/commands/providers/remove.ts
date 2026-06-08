@@ -23,7 +23,7 @@ export default class ProvidersRemove extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersRemove)
-    this.requireToken(flags)
+    await this.requireToken(flags)
 
     // Confirm before a destructive delete. Machines (--json / non-TTY) and an explicit
     // --yes/--force skip the prompt; a declined prompt aborts without touching anything.

@@ -82,7 +82,7 @@ export default class Connect extends BaseCommand {
       // must apply the preset here. The non-atomic path passes --preset through to integrate,
       // which applies it, so don't double-apply.
       if (flags.preset) {
-        this.requireToken(flags)
+        await this.requireToken(flags)
         await this.api(flags).optPatch({ default_mode: flags.preset })
       }
       return this.runAtomic(flags, targets.map((t) => t.key), model, byteKey, manual)

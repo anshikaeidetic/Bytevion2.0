@@ -17,7 +17,7 @@ export default class ProvidersRotate extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersRotate)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     let apiKey = flags['api-key']
     if (!apiKey && interactive() && !this.jsonEnabled()) {
       apiKey = await ui.password({ message: 'New upstream provider API key', validate: (v) => (v.trim() ? undefined : 'Required') })

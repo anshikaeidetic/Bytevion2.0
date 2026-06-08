@@ -6454,6 +6454,42 @@ def _enforce_window_budget(
     return trimmed
 
 
+def _clamp_max_tokens_to_model_cap(payload: dict[str, Any], optimizations: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Clamp an outbound ``max_tokens`` down to the model's published MAXIMUM output cap.
+
+    Providers reject (or silently truncate) a ``max_tokens`` above the model's per-response output
+    ceiling (BYTE-3): e.g. a request asking for 32000 output tokens against a gpt-4o (16,384-cap)
+    model is invalid. This is the LAST safety clamp on the answer-length field -- it runs after the
+    window budget and the savings-cap shaping. It is strictly a CEILING: it never raises ``max_tokens``
+    (a high-output model like gpt-5 / claude-4 is never throttled), only lowers a value that exceeds
+    the cap. A model with no known output cap, an absent/unparseable ``max_tokens``, or a value already
+    within the cap is left untouched (never-worse). Records ``max_tokens_clamp_metrics`` telemetry."""
+    from .byte_tokenizer import model_output_cap
+
+    model_ref = str(payload.get("model_ref") or "")
+    cap = model_output_cap(model_ref)
+    current = payload.get("max_tokens")
+    metrics: dict[str, Any]
+    if cap is None:
+        metrics = {"status": "no_cap", "cap": None, "clamped_from": None, "clamped_to": None, "reason": "model_has_no_output_cap"}
+    elif current is None:
+        metrics = {"status": "skipped", "cap": int(cap), "clamped_from": None, "clamped_to": None, "reason": "no_max_tokens"}
+    else:
+        try:
+            numeric = int(current)
+        except (TypeError, ValueError):
+            metrics = {"status": "skipped", "cap": int(cap), "clamped_from": None, "clamped_to": None, "reason": "non_numeric_max_tokens"}
+        else:
+            if numeric <= int(cap):
+                metrics = {"status": "within_cap", "cap": int(cap), "clamped_from": numeric, "clamped_to": numeric, "reason": "within_model_output_cap"}
+            else:
+                payload["max_tokens"] = int(cap)
+                metrics = {"status": "clamped", "cap": int(cap), "clamped_from": numeric, "clamped_to": int(cap), "reason": "max_tokens_exceeds_model_output_cap"}
+    if optimizations is not None:
+        optimizations["max_tokens_clamp_metrics"] = metrics
+    return metrics
+
+
 def _structured_output_answer(content: str, contract: Any, telemetry: dict[str, Any] | None, optimizations: dict[str, Any]) -> str:
     """Post-generation structured-output finalize: (1) when enforcement was a forced tool / strict
     schema and the provider returned the answer as a ``byte_emit`` tool-call's arguments, prefer those
@@ -7118,8 +7154,29 @@ def _byte_output_contract_message(intent_class: str) -> str:
         return base + " Preserve the requested structure and schema; avoid prose outside the structure unless requested."
     return base
 
+def _is_agentic_tool_request(request: ChatRequest) -> bool:
+    """True when this is a tool-bearing turn that lets the model decide which tool to call
+    (tool_choice None/auto/none/required) and the agentic carve-out is enabled. Mirrors the
+    tool-contract carve-out (services.py:9305) and the cascade-probe carve-out (services.py:12831)
+    so the agentic carve-outs all key off the same condition."""
+    tools = request.tools if isinstance(request.tools, list) else []
+    return bool(get_settings().agentic_tool_carveout_enabled) and bool(tools) and request.tool_choice in (None, "auto", "none", "required")
+
+
 def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
     preset = str(optimizations.get("preset") or "balanced")
+    # Agentic output-cap carve-out (1.pdf #1a): a tool-call turn streams structured tool-call JSON,
+    # and the SAVINGS cap (160-1536 tokens) can truncate that JSON mid-argument and break the
+    # contract. So skip the savings cap for an agentic request entirely -- correctness beats the token
+    # saving here, mirroring the tool-contract / cascade-probe carve-outs. The BYTE-3 model HARD cap
+    # still runs later (it only ever lowers an over-cap value, never below the tool JSON the model
+    # needs), so this never removes the provider-rejection safety. Gated default-on.
+    if _is_agentic_tool_request(request):
+        optimizations["output_governor_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0}
+        optimizations["output_budget_state"] = "agentic_carve_out"
+        optimizations["output_contract_state"] = "agentic_carve_out"
+        optimizations["output_contract_compiler_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0, "cap": 0}
+        return
     governed, metrics = govern_output_payload(
         payload,
         prompt=request_prompt(request),
@@ -9290,23 +9347,52 @@ def _compress_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
             pdef["enum"] = enum[:6]
     return tool
 
+def _tool_contract_metrics(
+    *,
+    status: str,
+    tools_before: int,
+    tools_after: int,
+    schema_tokens_avoided: int,
+    agentic_passthrough: bool,
+    tool_gate_skipped: bool,
+) -> dict[str, Any]:
+    """Build the tool-contract telemetry (1.pdf #1b). Adds the agentic-contract observability the
+    contract review asked for on top of the legacy status/tokens/before/after fields:
+      - tools_received: tool count on the inbound request.
+      - tools_forwarded: tool count left on the outbound payload (== tools_received unless the gate pruned).
+      - agentic_passthrough: True when the agentic carve-out forwarded every tool untouched.
+      - tool_gate_skipped: True whenever the gate did NOT actively prune/compress the schema
+        (disabled, no tools, carve-out, preserved, or net-negative passthrough); False only when it optimized.
+    """
+    return {
+        "status": status,
+        "schema_tokens_avoided": int(schema_tokens_avoided),
+        "tools_before": int(tools_before),
+        "tools_after": int(tools_after),
+        "tools_received": int(tools_before),
+        "tools_forwarded": int(tools_after),
+        "agentic_passthrough": bool(agentic_passthrough),
+        "tool_gate_skipped": bool(tool_gate_skipped),
+    }
+
+
 def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
     tools = payload.get("tools")
     tools_before = len(tools) if isinstance(tools, list) else 0
     if not bool(optimizations.get("tool_contract_gate", True)):
-        optimizations["tool_contract_metrics"] = {"status": "disabled", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="disabled", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
         return
     if not isinstance(tools, list) or not tools:
-        optimizations["tool_contract_metrics"] = {"status": "skipped", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="skipped", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
         return
     # Agentic carve-out: a request that hands the model a tools list and lets it decide which to call
     # (tool_choice None/auto/required) keeps EVERY tool verbatim -- gating or compressing the schema can
     # drop the one tool the agent needed, so correctness beats the token saving here. Gated default-on.
     if get_settings().agentic_tool_carveout_enabled and request.tool_choice in (None, "auto", "required"):
-        optimizations["tool_contract_metrics"] = {"status": "agentic_carve_out", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="agentic_carve_out", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=True, tool_gate_skipped=True)
         return
     if request.tool_choice not in (None, "auto"):
-        optimizations["tool_contract_metrics"] = {"status": "preserved", "schema_tokens_avoided": 0, "tools_before": len(tools), "tools_after": len(tools)}
+        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="preserved", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
         return
     before = approx_tokens(json.dumps(tools, ensure_ascii=False, default=str))
     max_k = get_settings().tool_gate_max_k
@@ -9320,10 +9406,10 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
     kept = [_compress_tool_schema(t) for t in kept]
     after = approx_tokens(json.dumps(kept, ensure_ascii=False, default=str))
     if after >= before:
-        optimizations["tool_contract_metrics"] = {"status": "passthrough", "schema_tokens_avoided": 0, "tools_before": tools_before, "tools_after": tools_before}
+        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="passthrough", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
         return
     payload["tools"] = kept
-    optimizations["tool_contract_metrics"] = {"status": "optimized", "schema_tokens_avoided": max(0, before - after), "tools_before": tools_before, "tools_after": len(kept)}
+    optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="optimized", tools_before=tools_before, tools_after=len(kept), schema_tokens_avoided=max(0, before - after), agentic_passthrough=False, tool_gate_skipped=False)
 
 def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any], context_kind: str) -> None:
     """Resolve the code-edit prediction SOURCE (the active file/buffer) and stage it for the single
@@ -10081,6 +10167,11 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     )
     _apply_adaptive_temperature(payload, optimizations, intent_class, capability_profile)
     compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
+    # BYTE-3: clamp max_tokens down to the model's published output cap (the hard safety ceiling that
+    # also still applies to agentic tool turns). Runs after the window budget + savings-cap shaping so
+    # it is the final word on answer length; it only ever lowers an over-cap value (never throttles a
+    # high-output model), so it is never-worse. Nothing below this raises max_tokens again.
+    _clamp_max_tokens_to_model_cap(payload, optimizations)
     _reasoning_effort_override: int | None = None
     if get_settings().reasoning_learned_mode == "active":
         # Learned reasoning-effort policy (active): a trained, promotion-gated per-org or global model
@@ -10681,6 +10772,10 @@ def _direct_payload_for_alias(request: ChatRequest, alias: ByteAlias, endpoint: 
         "adapter_profile": _normalize_native_adapter(endpoint.adapter_profile),
     }
     _append_generation_fields(payload, request)
+    # BYTE-3: the direct/baseline payload bypasses prepare_chat_payload, so apply the same hard
+    # output-cap clamp here. Only ever lowers an over-cap max_tokens (the cascade probe / quality
+    # baseline must not 4xx on an over-cap request); never raises it (never-worse).
+    _clamp_max_tokens_to_model_cap(payload)
     return payload
 
 def _quality_gate_preview(

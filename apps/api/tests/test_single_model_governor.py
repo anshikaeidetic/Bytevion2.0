@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from byte_api.native_adapters import provider_request_body
 from byte_api.single_model_governor import (
+    _clamp_reasoning_effort_to_family,
     _difficulty_score,
     _difficulty_score_from_prompt,
     apply_prompt_hints,
@@ -11,6 +12,7 @@ from byte_api.single_model_governor import (
     govern_reasoning_payload,
     model_capability_profile,
     provider_temperature_max,
+    reasoning_effort_vocab,
     verifier_receipts_v3,
 )
 from byte_reasoning.engine import byte_reasoning_difficulty
@@ -41,9 +43,10 @@ def test_single_model_governor_compiles_prompt_cache_and_minimal_reasoning() -> 
     assert compiled.metrics["cacheable_prefix_tokens"] >= 1024
     assert payload["prompt_cache_key"].startswith("byte_")
     assert payload["prompt_cache_retention"] == "24h"
-    assert reasoning["applied"] == "reasoning_effort:minimal"
+    # BYTE-2: gpt-5* rejects reasoning_effort="minimal"; the lowest tier is clamped to "low".
+    assert reasoning["applied"] == "reasoning_effort:low"
     assert body["prompt_cache_key"] == payload["prompt_cache_key"]
-    assert body["reasoning_effort"] == "minimal"
+    assert body["reasoning_effort"] == "low"
 
 
 def test_gateway_native_payload_shapes_preserve_provider_specific_controls() -> None:
@@ -168,7 +171,8 @@ def test_govern_reasoning_payload_contract_unchanged_after_unification() -> None
         preset="max_savings",
     )
     assert reasoning["status"] == "applied"
-    assert reasoning["applied"] == "reasoning_effort:minimal"
+    # BYTE-2: gpt-5-mini's lowest tier clamps to "low" (its API rejects "minimal").
+    assert reasoning["applied"] == "reasoning_effort:low"
     assert 1 <= reasoning["difficulty_level"] <= 10
 
 
@@ -199,6 +203,70 @@ def test_govern_reasoning_payload_effort_override_drives_tier_none_is_unchanged(
     assert m_hi["difficulty_level"] == 10
     assert p_hi["reasoning_effort"] == "high"          # override lifted the emitted tier
     assert m_clamp["difficulty_level"] == 10           # out-of-range override clamps into [1,10]
+
+
+def test_byte2_gpt5_never_emits_minimal_reasoning_effort() -> None:
+    # BYTE-2: the GPT-5 API rejects reasoning_effort="minimal". The lowest heuristic tier
+    # (which would be "minimal" for a trivially-easy prompt under an aggressive preset) must be
+    # clamped to "low", and no gpt-5* variant / preset / difficulty may ever emit "minimal".
+    messages = [{"role": "user", "content": "hi"}]  # trivially easy -> lowest tier
+    for model in ("gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1"):
+        capability = model_capability_profile("byte_compatible", model)
+        assert capability["supports_reasoning_effort"] is True
+        for preset in ("max_savings", "lowest_latency", "maximum", "balanced", "reliability_first"):
+            _payload, reasoning = govern_reasoning_payload(
+                {"model_ref": model, "adapter_profile": "byte_compatible", "messages": messages},
+                capability=capability, messages=messages, intent_class="short_answer", preset=preset,
+            )
+            assert reasoning["applied"] != "reasoning_effort:minimal", (model, preset)
+            assert _payload["reasoning_effort"] in ("low", "medium", "high"), (model, preset)
+    # The easy/aggressive corner specifically lands on "low" (clamped up from "minimal").
+    cap = model_capability_profile("byte_compatible", "gpt-5-mini")
+    _p, r = govern_reasoning_payload(
+        {"model_ref": "gpt-5-mini", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=cap, messages=messages, intent_class="short_answer", preset="max_savings",
+    )
+    assert r["applied"] == "reasoning_effort:low"
+
+
+def test_byte2_o_series_keeps_minimal_reasoning_effort() -> None:
+    # BYTE-2 never-worse guard: the o-series (o1/o3/o4) DOES accept "minimal", so the clamp must
+    # NOT regress it -- an easy prompt under an aggressive preset still emits "minimal".
+    messages = [{"role": "user", "content": "hi"}]
+    for model in ("o1", "o1-mini", "o3", "o3-mini", "o4-mini"):
+        capability = model_capability_profile("byte_compatible", model)
+        assert capability["supports_reasoning_effort"] is True
+        _payload, reasoning = govern_reasoning_payload(
+            {"model_ref": model, "adapter_profile": "byte_compatible", "messages": messages},
+            capability=capability, messages=messages, intent_class="short_answer", preset="max_savings",
+        )
+        assert reasoning["applied"] == "reasoning_effort:minimal", model
+        assert _payload["reasoning_effort"] == "minimal", model
+
+
+def test_byte2_emitted_effort_is_always_in_family_vocab() -> None:
+    # The emitted reasoning_effort is always a member of the model family's accepted vocabulary,
+    # and an unknown reasoning model never emits "minimal".
+    assert reasoning_effort_vocab("gpt-5-mini") == ("low", "medium", "high")
+    assert reasoning_effort_vocab("o3") == ("minimal", "low", "medium", "high")
+    assert reasoning_effort_vocab("some-custom-reasoner") == ("low", "medium", "high")
+    # The clamp is order-preserving (rounds an unaccepted tier UP, never below the family floor).
+    assert _clamp_reasoning_effort_to_family("minimal", "gpt-5") == "low"
+    assert _clamp_reasoning_effort_to_family("minimal", "o3") == "minimal"
+    assert _clamp_reasoning_effort_to_family("medium", "gpt-5") == "medium"
+    assert _clamp_reasoning_effort_to_family("high", "gpt-5-nano") == "high"
+    # An unknown reasoning model (modern-compatible + matched by the "reason" substring, but
+    # neither gpt-5 nor o-series) never emits "minimal" -- it falls to the conservative default set.
+    messages = [{"role": "user", "content": "hi"}]
+    cap = model_capability_profile("byte_compatible", "gpt-reasoner-house")
+    assert cap["supports_reasoning_effort"] is True
+    assert reasoning_effort_vocab("gpt-reasoner-house") == ("low", "medium", "high")
+    _p, r = govern_reasoning_payload(
+        {"model_ref": "gpt-reasoner-house", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=cap, messages=messages, intent_class="short_answer", preset="max_savings",
+    )
+    assert r["applied"] != "reasoning_effort:minimal"
+    assert _p["reasoning_effort"] in ("low", "medium", "high")
 
 
 def test_provider_temperature_max_anthropic_vs_openai_compatible() -> None:

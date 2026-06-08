@@ -4,6 +4,7 @@ import { BaseCommand } from '../base'
 import { deviceLogin } from '../lib/auth'
 import { getByteKey, getToken, setByteKey } from '../lib/credentials'
 import { ByteError } from '../lib/errors'
+import { maskKey } from '../lib/output'
 import { PRESET_CARDS } from '../lib/presets'
 import { PROVIDER_PRESETS, findPreset, isChatModel, modelPickOptions } from '../lib/providers'
 import { interactive } from '../lib/tty'
@@ -32,6 +33,10 @@ export default class Setup extends BaseCommand {
     'key-name': Flags.string({ description: 'Name for the Byte key', default: 'cli' }),
     'skip-provider': Flags.boolean({ description: 'Skip connecting a provider' }),
     connect: Flags.string({ description: 'Tool to wire after setup (e.g. opencode, codex)' }),
+    'show-secret': Flags.boolean({
+      description: 'Print the full Byte key in --json output (default: redacted to a prefix). The key is still saved to your profile.',
+      default: false,
+    }),
   }
 
   async run(): Promise<unknown> {
@@ -305,8 +310,10 @@ export default class Setup extends BaseCommand {
     if (models.length) {
       // Chat models first; non-chat models (image/realtime/video/search/embedding) are
       // tagged so a coding-tool default is never silently wired to a model that can't chat.
-      const options = modelPickOptions(models).slice(0, 50)
-      const alias = await ui.select<string>({ message: 'Default model', options: options.map(({ value, label, hint }) => ({ value, label, hint })) })
+      // No slice cap (BYTE-1): clack windows the list via maxItems and searches as you type,
+      // so a chat model past index 50 stays selectable.
+      const options = modelPickOptions(models)
+      const alias = await ui.select<string>({ message: 'Default model', options: options.map(({ value, label, hint }) => ({ value, label, hint })), maxItems: 12 })
       const picked = models.find((m: any) => m.byte_alias === alias)
       // If a non-chat model was chosen, confirm before wiring it — it would not serve the
       // chat/completions a coding tool sends.
@@ -326,7 +333,7 @@ export default class Setup extends BaseCommand {
   }
 
   private async runNonInteractive(flags: any, profile: string, base: string): Promise<unknown> {
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     let imported = 0
     let providerStatus: ProviderResult['status'] = flags['skip-provider'] ? 'skipped' : 'skipped'
@@ -374,8 +381,13 @@ export default class Setup extends BaseCommand {
       this.log(`Provider models imported: ${imported}`)
       if (providerStatus === 'saved') this.log(`Provider saved but models not loaded: ${providerError ?? 'unreachable'}. Run \`bytevion providers test\`.`)
     }
+    // L (setup half): the key is always persisted to the profile, but --json redacts it to a
+    // prefix by default so it does not leak into CI logs / process output. --show-secret opts
+    // back into the full value for the one-shot capture flows that need it.
+    const showSecret = Boolean(flags['show-secret'])
     return {
-      byte_key: keyRes.key,
+      byte_key: showSecret ? keyRes.key : maskKey(keyRes.key),
+      byte_key_redacted: !showSecret,
       provider_models_imported: imported,
       provider: providerStatus,
       provider_error: providerError,

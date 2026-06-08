@@ -15,7 +15,7 @@ export default class KeysList extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(KeysList)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     const rows: any[] = await api.keysList()
     if (this.jsonEnabled()) return rows

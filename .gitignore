@@ -36,3 +36,6 @@ engines/byte-gateway/byte-gateway.exe
 engines/byte-gateway/byte-gateway
 engines/*/vendor/source/
 .byte-brand-denylist
+
+# Claude Code local state (settings, plans, memory, workflow worktrees)
+.claude/

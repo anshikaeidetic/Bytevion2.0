@@ -1,20 +1,27 @@
 // Read/write the small config files Byte wires into coding tools. JSON is native; TOML
-// (Codex/gptme) is a deliberately tiny subset: top-level scalars + [section]/[a.b] tables of
-// scalars. Anything it can't faithfully round-trip throws, so the caller falls back to
-// printing manual steps instead of clobbering a config it doesn't fully understand.
+// (Codex/gptme) and YAML (Continue/Goose/aider/mods/aichat) are deliberately tiny subsets:
+// nested maps of scalars (+ lists for YAML). Anything they can't faithfully round-trip throws,
+// so the caller falls back to printing manual steps instead of clobbering a config it doesn't
+// fully understand.
 //
 // Codex's config.toml is patched by a STRUCTURE-PRESERVING surgical writer (patchCodexToml)
 // that edits the raw text in place rather than parse → re-emit, so a user's comments, key
 // ordering, arrays, and any TOML construct this tiny parser does not model are preserved
-// verbatim. parseConfig keeps a round-trip safety guard (BYTE_TOML_LOSSY) for the remaining
-// whole-file TOML writers (gptme): if a parse → re-stringify is not byte-stable the writer
-// refuses, so the legacy rewrite path falls back to manual instead of corrupting the file.
-export type SettingsFormat = 'json' | 'toml'
+// verbatim. parseConfig keeps a round-trip safety guard (BYTE_TOML_LOSSY / BYTE_YAML_LOSSY) for
+// the whole-file TOML/YAML writers: if a parse → re-stringify is not byte-stable the writer
+// refuses, so the rewrite path falls back to manual instead of corrupting the file.
+export type SettingsFormat = 'json' | 'toml' | 'yaml'
 
 // Thrown by parseConfig('toml', …) when a parse → re-stringify would not reproduce the
 // original text (a post-section root key the parser would misfile, an array/inline-table the
 // emitter cannot represent, etc.). renderConfig catches it and surfaces manual steps.
 export const BYTE_TOML_LOSSY = 'BYTE_TOML_LOSSY'
+
+// The YAML twin of BYTE_TOML_LOSSY: thrown by parseConfig('yaml', …) when a parse →
+// re-stringify is not byte-stable (a comment, anchor, flow-style map/list, multi-doc, block
+// scalar, or any construct this tiny subset does not model). The caller prints manual steps
+// rather than rewrite a YAML file it cannot reproduce faithfully.
+export const BYTE_YAML_LOSSY = 'BYTE_YAML_LOSSY'
 
 // Sentinel returned by patchCodexToml when the existing file cannot be patched unambiguously
 // (e.g. a [model_providers] parent table, or an existing byte table whose end can't be
@@ -23,11 +30,13 @@ export const BYTE_TOML_UNPATCHABLE = 'BYTE_TOML_UNPATCHABLE'
 
 export function parseConfig(format: SettingsFormat, text: string): any {
   if (format === 'toml') return parseTomlGuarded(text)
+  if (format === 'yaml') return parseYamlGuarded(text)
   return text.trim() ? JSON.parse(text) : {}
 }
 
 export function stringifyConfig(format: SettingsFormat, value: any): string {
   if (format === 'toml') return stringifyToml(value)
+  if (format === 'yaml') return stringifyYaml(value)
   return `${JSON.stringify(value, null, 2)}\n`
 }
 
@@ -124,6 +133,270 @@ function stringifyToml(obj: any): string {
   if (scalars.length && tables.length) parts.push('')
   parts.push(...tables)
   return `${parts.join('\n')}\n`
+}
+
+// ---------------------------------------------------------------------------------------
+// Minimal YAML subset (Continue/Goose/aider/mods/aichat). Block style only: nested mappings
+// at a fixed 2-space indent, scalar values (string/number/boolean/null), and block lists of
+// scalars or of mappings. Flow style ({}, []), anchors, comments, multi-doc, block scalars,
+// and tags are intentionally NOT modeled; a file using any of them trips the lossy guard so
+// the writer refuses rather than clobber. Mirrors the TOML lossy-guard contract exactly.
+// ---------------------------------------------------------------------------------------
+
+const YAML_INDENT = '  '
+
+// A scalar is rendered plain when it is unambiguous; otherwise it is double-quoted. We quote
+// only what genuinely needs it so common values (model ids like `gpt-4o`, hyphenated aliases)
+// stay readable while the round-trip stays exact: anything that could be mis-read as a
+// number/bool/null, that begins with a YAML indicator, that embeds a flow/comment/colon
+// construct, or that has surrounding whitespace.
+function needsYamlQuote(s: string): boolean {
+  if (s === '') return true
+  if (s !== s.trim()) return true
+  if (/^(true|false|null|~|yes|no|on|off)$/i.test(s)) return true
+  if (/^[-+]?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(s)) return true // looks numeric
+  if (/^[-+]?\.(inf|nan)$/i.test(s)) return true
+  // A leading YAML indicator character makes a plain scalar ambiguous with a list item, an
+  // anchor/alias/tag, a flow collection, a directive, a quote, or a block scalar.
+  if (/^[-?:,[\]{}#&*!|>'"%@`]/.test(s)) return true
+  // ": " (key/value sep) or " #" (comment) anywhere, or a trailing colon, would re-parse wrong.
+  if (/:(\s|$)/.test(s) || /\s#/.test(s)) return true
+  // Control / structural whitespace inside the value.
+  if (/[\t\r\n]/.test(s)) return true
+  return false
+}
+
+function formatYamlScalar(value: any): string {
+  if (value === null || value === undefined) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : String(value)
+  const s = String(value)
+  return needsYamlQuote(s) ? `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : s
+}
+
+function isPlainObject(v: any): boolean {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+// Emit a mapping/array at the given indent depth, returning the block's lines. Empty maps emit
+// `{}` and empty arrays `[]` inline at the key so the structure survives a round-trip.
+function emitYamlBlock(value: any, depth: number): string[] {
+  const pad = YAML_INDENT.repeat(depth)
+  const lines: string[] = []
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (isPlainObject(item)) {
+        // A list item that is a mapping: the first key sits on the `- ` line, the rest are
+        // indented one level deeper so the item's keys align under it.
+        const entries = Object.entries(item)
+        if (entries.length === 0) {
+          lines.push(`${pad}- {}`)
+          continue
+        }
+        entries.forEach(([k, v], i) => {
+          const prefix = i === 0 ? `${pad}- ` : `${pad}${YAML_INDENT}`
+          if (isPlainObject(v) || Array.isArray(v)) {
+            const child = emitYamlBlock(v, 0)
+            if (child.length === 0) {
+              lines.push(`${prefix}${k}: ${Array.isArray(v) ? '[]' : '{}'}`)
+            } else {
+              lines.push(`${prefix}${k}:`)
+              const childPad = `${pad}${YAML_INDENT}${YAML_INDENT}`
+              for (const c of child) lines.push(`${childPad}${c}`)
+            }
+          } else {
+            lines.push(`${prefix}${k}: ${formatYamlScalar(v)}`)
+          }
+        })
+      } else if (Array.isArray(item)) {
+        // A nested list under a list item is beyond this subset; signal lossy.
+        throw new Error(BYTE_YAML_LOSSY)
+      } else {
+        lines.push(`${pad}- ${formatYamlScalar(item)}`)
+      }
+    }
+    return lines
+  }
+  // Mapping.
+  for (const [key, v] of Object.entries(value as Record<string, any>)) {
+    if (isPlainObject(v)) {
+      const child = emitYamlBlock(v, depth + 1)
+      if (child.length === 0) lines.push(`${pad}${key}: {}`)
+      else {
+        lines.push(`${pad}${key}:`)
+        lines.push(...child)
+      }
+    } else if (Array.isArray(v)) {
+      if (v.length === 0) lines.push(`${pad}${key}: []`)
+      else {
+        lines.push(`${pad}${key}:`)
+        // Block lists sit at the SAME indent as their key (standard YAML); items carry `- `.
+        lines.push(...emitYamlBlock(v, depth))
+      }
+    } else {
+      lines.push(`${pad}${key}: ${formatYamlScalar(v)}`)
+    }
+  }
+  return lines
+}
+
+function stringifyYaml(value: any): string {
+  if (value === null || value === undefined) return 'null\n'
+  if (!isPlainObject(value) && !Array.isArray(value)) return `${formatYamlScalar(value)}\n`
+  const lines = emitYamlBlock(value, 0)
+  return lines.length ? `${lines.join('\n')}\n` : '{}\n'
+}
+
+// Parse a single scalar token to its JS value, inverse of formatYamlScalar.
+function parseYamlScalar(raw: string): string | number | boolean | null {
+  const v = raw.trim()
+  if (v === '' || v === '~' || v.toLowerCase() === 'null') return null
+  if (v === 'true') return true
+  if (v === 'false') return false
+  if ((v.startsWith('"') && v.endsWith('"') && v.length >= 2)) {
+    return v.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+  }
+  if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) return v.slice(1, -1).replace(/''/g, "'")
+  if (/^[-+]?\d+$/.test(v)) return Number(v)
+  if (/^[-+]?\d*\.\d+([eE][-+]?\d+)?$/.test(v) || /^[-+]?\d+[eE][-+]?\d+$/.test(v)) return Number(v)
+  // Flow collections are out of subset.
+  if (v.startsWith('[') || v.startsWith('{')) {
+    if (v === '[]') return [] as any
+    if (v === '{}') return {} as any
+    throw new Error(BYTE_YAML_LOSSY)
+  }
+  return v
+}
+
+interface YamlLine {
+  indent: number
+  isItem: boolean // begins with "- "
+  text: string // remainder after stripping indent and an optional leading "- "
+}
+
+// Tokenize into structurally meaningful lines, refusing anything outside the subset early
+// (comments, document markers, block scalars, tabs-as-indent, anchors/tags).
+function tokenizeYaml(text: string): YamlLine[] {
+  const out: YamlLine[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (rawLine.trim() === '') continue
+    if (/^\s*#/.test(rawLine) || /\s#/.test(rawLine)) throw new Error(BYTE_YAML_LOSSY) // comments not modeled
+    if (/^---|^\.\.\./.test(rawLine.trim())) throw new Error(BYTE_YAML_LOSSY) // multi-doc
+    if (/\t/.test(rawLine.replace(/[^\t].*$/, ''))) throw new Error(BYTE_YAML_LOSSY) // tab indent
+    if (/[&*!]|[|>][-+]?\s*$/.test(rawLine)) throw new Error(BYTE_YAML_LOSSY) // anchors/tags/block scalars
+    const indentMatch = rawLine.match(/^( *)/)
+    const indent = indentMatch ? indentMatch[1].length : 0
+    let rest = rawLine.slice(indent)
+    let isItem = false
+    if (rest === '-' || rest.startsWith('- ')) {
+      isItem = true
+      rest = rest === '-' ? '' : rest.slice(2)
+    }
+    out.push({ indent, isItem, text: rest })
+  }
+  return out
+}
+
+// Recursive-descent parse of the tokenized lines. `lines[i].indent` defines block nesting at a
+// fixed 2-space step; mixed/odd indentation that this subset cannot reproduce throws lossy.
+function parseYamlBlock(lines: YamlLine[], start: number, indent: number): { value: any; next: number } {
+  // A block list when the first line at this indent is a list item.
+  if (start < lines.length && lines[start].indent === indent && lines[start].isItem) {
+    const arr: any[] = []
+    let i = start
+    while (i < lines.length && lines[i].indent === indent && lines[i].isItem) {
+      const line = lines[i]
+      if (line.text === '') {
+        // `-` with the item body on following deeper lines (a nested map/list under the item).
+        const inner = parseYamlBlock(lines, i + 1, indent + 2)
+        arr.push(inner.value)
+        i = inner.next
+      } else if (isInlineKey(line.text)) {
+        // `- key: value` (+ possibly more keys/blocks indented under the item at indent+2).
+        const { key, value, hasValue } = splitInlineKey(line.text)
+        const map: Record<string, any> = {}
+        let j = i + 1
+        if (!hasValue) {
+          const child = parseYamlBlock(lines, j, indent + 4)
+          map[key] = child.value
+          j = child.next
+        } else {
+          map[key] = value
+        }
+        // Continuation keys of the same list item sit at indent+2 (aligned under the first key).
+        while (j < lines.length && lines[j].indent === indent + 2 && !lines[j].isItem) {
+          const k = splitInlineKey(lines[j].text)
+          if (!k.hasValue) {
+            const child = parseYamlBlock(lines, j + 1, indent + 4)
+            map[k.key] = child.value
+            j = child.next
+          } else {
+            map[k.key] = k.value
+            j += 1
+          }
+        }
+        arr.push(map)
+        i = j
+      } else {
+        arr.push(parseYamlScalar(line.text))
+        i += 1
+      }
+    }
+    return { value: arr, next: i }
+  }
+
+  // Otherwise a mapping at this indent.
+  const map: Record<string, any> = {}
+  let i = start
+  while (i < lines.length && lines[i].indent === indent && !lines[i].isItem) {
+    const { key, value, hasValue } = splitInlineKey(lines[i].text)
+    if (hasValue) {
+      map[key] = value
+      i += 1
+    } else {
+      // The value is the deeper block (a map, or a list which sits at the SAME indent as its
+      // key in standard block YAML, so probe both indent and indent+2).
+      const childIndent = i + 1 < lines.length && lines[i + 1].isItem && lines[i + 1].indent === indent ? indent : indent + 2
+      const child = parseYamlBlock(lines, i + 1, childIndent)
+      map[key] = child.value
+      i = child.next
+    }
+  }
+  return { value: map, next: i }
+}
+
+function isInlineKey(text: string): boolean {
+  return /^[^:\s][^:]*:(\s|$)/.test(text) || /^"[^"]*":/.test(text) || /^'[^']*':/.test(text)
+}
+
+function splitInlineKey(text: string): { key: string; value: any; hasValue: boolean } {
+  const idx = text.indexOf(':')
+  if (idx === -1) throw new Error(BYTE_YAML_LOSSY)
+  let key = text.slice(0, idx).trim()
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) key = key.slice(1, -1)
+  const rhs = text.slice(idx + 1).trim()
+  if (rhs === '') return { key, value: undefined, hasValue: false }
+  return { key, value: parseYamlScalar(rhs), hasValue: true }
+}
+
+function parseYaml(text: string): any {
+  const lines = tokenizeYaml(text)
+  if (lines.length === 0) return {}
+  const baseIndent = lines[0].indent
+  if (baseIndent !== 0) throw new Error(BYTE_YAML_LOSSY) // a non-zero root indent is not our shape
+  const { value, next } = parseYamlBlock(lines, 0, 0)
+  if (next !== lines.length) throw new Error(BYTE_YAML_LOSSY) // dangling lines we could not place
+  return value
+}
+
+// Parse YAML, then assert the parse → re-stringify is byte-stable (modulo trailing blank
+// lines). If it is not, this tiny subset would silently drop or relocate data, so throw
+// BYTE_YAML_LOSSY and the caller prints manual steps rather than write a clobbered file.
+function parseYamlGuarded(text: string): any {
+  if (text.trim() === '') return {}
+  const parsed = parseYaml(text)
+  if (normalizeToml(stringifyYaml(parsed)) !== normalizeToml(text)) throw new Error(BYTE_YAML_LOSSY)
+  return parsed
 }
 
 // ---------------------------------------------------------------------------------------

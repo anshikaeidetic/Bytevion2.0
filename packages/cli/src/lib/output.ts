@@ -1,9 +1,40 @@
 import Table from 'cli-table3'
 
-export function renderTable(head: string[], rows: Array<Array<string | number | null | undefined>>): string {
+// True when output should drop the box-drawing table for a machine/legacy-friendly plain
+// rendering: NO_COLOR or BYTE_PLAIN set, or stdout is not a TTY (piped/redirected). Pipes are
+// the common case `keys list | grep …` / `> file`, where a TSV is far easier to consume than
+// the unicode-bordered grid. Mirrors the plain-mode gate used by the banner/sparkline.
+function plainOutput(): boolean {
+  return Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1' || !process.stdout.isTTY
+}
+
+// One cell, stringified for any renderer: null/undefined collapse to ''.
+function cellText(cell: string | number | null | undefined): string {
+  return cell === null || cell === undefined ? '' : String(cell)
+}
+
+// Tab-separated header + rows. Tabs/newlines inside a cell are flattened to spaces so a single
+// record never spills across lines or columns when piped into awk/cut/grep.
+function renderTsv(head: string[], rows: Array<Array<string | number | null | undefined>>): string {
+  const sanitize = (s: string): string => s.replace(/[\t\r\n]+/g, ' ')
+  const lines = [head.map(sanitize).join('\t')]
+  for (const row of rows) lines.push(row.map((c) => sanitize(cellText(c))).join('\t'))
+  return lines.join('\n')
+}
+
+// Render a table. In an interactive, colour-capable terminal this is the cli-table3 grid as
+// before; under NO_COLOR / BYTE_PLAIN / a non-TTY stdout it falls back to a tab-separated
+// layout that pipes and greps cleanly. Pass `plain` explicitly to force one mode in a test
+// or a caller that already knows its context.
+export function renderTable(
+  head: string[],
+  rows: Array<Array<string | number | null | undefined>>,
+  plain: boolean = plainOutput(),
+): string {
+  if (plain) return renderTsv(head, rows)
   const table = new Table({ head })
   for (const row of rows) {
-    table.push(row.map((cell) => (cell === null || cell === undefined ? '' : String(cell))))
+    table.push(row.map(cellText))
   }
   return table.toString()
 }

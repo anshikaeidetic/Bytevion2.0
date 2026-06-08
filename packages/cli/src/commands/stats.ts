@@ -6,7 +6,7 @@ export default class Stats extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Stats)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     const [summary, cache] = await Promise.all([
       api.dashboard().catch(() => ({})),

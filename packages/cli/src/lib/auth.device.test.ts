@@ -256,6 +256,38 @@ test('renewLogin without a stored token throws BYTE_AUTH_REQUIRED', async () => 
   assert.equal(fetchCalls.length, 0)
 })
 
+// --- K: silentRefresh (headless renewal used by BaseCommand) --------------------------
+
+test('silentRefresh exchanges the stored token, persists it, and returns the fresh token', async () => {
+  storedToken = 'stale-token'
+  fetchScript = [{ status: 200, body: { access_token: 'renewed-token', token_expires_at: '2026-12-01T00:00:00Z' } }]
+  const { silentRefresh } = loadAuth()
+  const tok = await silentRefresh({ baseUrl: 'https://api.test', profile: 'pk' })
+  assert.equal(tok, 'renewed-token')
+  assert.equal(savedTokens[0].token, 'renewed-token')
+  assert.equal(savedTokens[0].expiresAt, Date.parse('2026-12-01T00:00:00Z'))
+  assert.match(fetchCalls[0].url, /\/api\/v1\/auth\/cli\/refresh$/)
+  assert.equal(fetchCalls[0].headers.authorization, 'Bearer stale-token')
+})
+
+test('silentRefresh with no stored token resolves to undefined and makes no call (fall-through)', async () => {
+  storedToken = undefined
+  const { silentRefresh } = loadAuth()
+  const tok = await silentRefresh({ baseUrl: 'https://api.test', profile: 'pk2' })
+  assert.equal(tok, undefined)
+  assert.equal(fetchCalls.length, 0, 'nothing to refresh, so no network call')
+})
+
+test('silentRefresh propagates a hard refresh failure (caller swallows it)', async () => {
+  storedToken = 'stale-token'
+  // A 401 on the refresh itself is non-retryable for a POST without idempotency: it throws,
+  // and BaseCommand.attemptSilentRefresh catches it so the original error still surfaces.
+  fetchScript = [{ status: 401, body: { error: { code: 'BYTE_AUTH', message: 'token revoked' } } }]
+  const { silentRefresh } = loadAuth()
+  await assert.rejects(() => silentRefresh({ baseUrl: 'https://api.test', profile: 'pk3' }), (e: any) => e.code === 'BYTE_AUTH')
+  assert.equal(savedTokens.length, 0, 'a failed refresh persists nothing')
+})
+
 test('expiryFromPayload handles epoch seconds, epoch ms, ISO strings, and missing values', () => {
   const { expiryFromPayload } = loadAuth()
   const now = 1_000_000_000_000

@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 import { configPath } from './paths'
 
@@ -31,12 +31,45 @@ function blankConfig(): ByteConfig {
   return { version: 1, current_profile: 'default', profiles: { default: blankProfile() } }
 }
 
-export function loadConfig(): ByteConfig {
+// Side-channel a corrupt config out of the way before the caller falls back to defaults, so a
+// later saveConfig never silently overwrites a file the user might still want to recover. The
+// original is renamed to `<path>.corrupt-<ISO-ts>` (best-effort: a rename failure must not
+// crash the CLI) and a one-line warning is printed to stderr. Returns true when a file was
+// present to quarantine. Shared by loadConfig and the credentials loader's twin.
+export function backupCorruptFile(path: string, kind: string): boolean {
+  if (!existsSync(path)) return false
   try {
-    const data = JSON.parse(readFileSync(configPath(), 'utf8')) as ByteConfig
-    if (!data || typeof data !== 'object' || !data.profiles) return blankConfig()
+    const dest = `${path}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    renameSync(path, dest)
+    process.stderr.write(`Warning: ${kind} at ${path} was unreadable; moved it to ${dest} and started fresh.\n`)
+  } catch {
+    // Could not move it (locked/permission). Leave it in place; we still fall back to
+    // defaults, and saveConfig writes via a temp file + atomic rename, so we never read the
+    // bad bytes again this run; the next successful save replaces it.
+    process.stderr.write(`Warning: ${kind} at ${path} was unreadable and could not be moved aside.\n`)
+  }
+  return true
+}
+
+export function loadConfig(): ByteConfig {
+  const path = configPath()
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    // No file yet (first run) is normal: start from defaults without warning or backup.
+    return blankConfig()
+  }
+  try {
+    const data = JSON.parse(raw) as ByteConfig
+    if (!data || typeof data !== 'object' || !data.profiles) {
+      backupCorruptFile(path, 'config')
+      return blankConfig()
+    }
     return data
   } catch {
+    // The file exists but is not valid JSON: quarantine it (never clobber) then fall back.
+    backupCorruptFile(path, 'config')
     return blankConfig()
   }
 }
@@ -63,6 +96,52 @@ export function setProfile(name: string, patch: Partial<Profile>): void {
   cfg.profiles[name] = { ...(cfg.profiles[name] || blankProfile()), ...patch }
   cfg.current_profile = name
   saveConfig(cfg)
+}
+
+// Outcome of resetConfig, so the `config reset` command can report what it did.
+export interface ResetResult {
+  // 'all' wiped the whole config back to a single blank default profile; 'profile' reset just
+  // the named profile to defaults, keeping the others.
+  scope: 'all' | 'profile'
+  profile?: string
+  // Absolute path of the backup copy taken before the reset, when an existing config was found.
+  backup?: string
+}
+
+// Recover from a wedged config by reinitializing it, ALWAYS taking a timestamped backup first
+// so nothing is lost (the user can diff/restore). With no `profile` the whole config is reset
+// to a single blank default profile. With a `profile` only that profile is reset to defaults;
+// if it was the active profile and is the last one, the active profile falls back to default.
+// The backup is a side copy (`<path>.bak-<ISO-ts>`); the live file is then rewritten atomically.
+export function resetConfig(profile?: string): ResetResult {
+  const path = configPath()
+  let backup: string | undefined
+  if (existsSync(path)) {
+    backup = `${path}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    try {
+      writeFileSync(backup, readFileSync(path), { mode: 0o600 })
+    } catch {
+      // If we cannot read/copy the old file (e.g. it is corrupt or locked) proceed with the
+      // reset anyway (the goal is to get back to a working config) but report no backup.
+      backup = undefined
+    }
+  }
+
+  if (!profile) {
+    saveConfig(blankConfig())
+    return { scope: 'all', backup }
+  }
+
+  // Per-profile reset: read whatever we can, replace just this profile with a blank one, and
+  // keep the active-profile pointer valid.
+  const cfg = loadConfig()
+  cfg.profiles[profile] = blankProfile()
+  if (cfg.current_profile === profile && !cfg.profiles[cfg.current_profile]) {
+    cfg.current_profile = 'default'
+  }
+  if (!cfg.profiles.default) cfg.profiles.default = blankProfile()
+  saveConfig(cfg)
+  return { scope: 'profile', profile, backup }
 }
 
 // The fully resolved view of the active profile, shared by `config`, `env --show`, and

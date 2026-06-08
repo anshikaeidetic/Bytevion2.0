@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 
 import { BaseCommand } from '../../base'
 import { ByteError } from '../../lib/errors'
+import { maskKey } from '../../lib/output'
 
 // Parse a single `key=on|off` token into a [key, boolean] pair. Accepts the common
 // truthy/falsey spellings so `--opt routing=on,prefix_cache=off` is forgiving; anything
@@ -55,11 +56,14 @@ export default class KeysCreate extends BaseCommand {
     'idempotency-key': Flags.string({
       description: 'Idempotency key so a retried create returns the same key instead of a duplicate (auto-generated if omitted)',
     }),
+    'show-secret': Flags.boolean({
+      description: 'Include the full secret in --json output (redacted by default so it cannot leak into logs)',
+    }),
   }
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(KeysCreate)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const body: Record<string, unknown> = { name: args.name }
     if (flags.preset) body.preset = flags.preset
     // Per-key layer toggles are stored as their own override object; the backend validates
@@ -70,12 +74,30 @@ export default class KeysCreate extends BaseCommand {
     const idempotencyKey = flags['idempotency-key'] || randomUUID()
     const res: any = await this.api(flags).keysCreate(body, idempotencyKey)
     if (!this.jsonEnabled()) {
+      // The human, interactive path always shows the secret once: a person at a terminal
+      // asked for it and it is never persisted to a log file.
       this.log(`Created key "${res.record?.name}" (id ${res.record?.id}).`)
       this.log('')
       this.log(`  ${res.key}`)
       this.log('')
       this.log('Copy it now; it will not be shown again.')
+      return res
     }
-    return res
+    // --json is commonly captured into files/CI logs, so redact the secret by default. The
+    // caller can opt in with --show-secret (and gets a one-line stderr reminder that the
+    // machine-readable output now contains a live key).
+    return this.redactSecret(res, Boolean(flags['show-secret']))
+  }
+
+  // Return a --json-safe copy of the create response. By default the live secret in `key`
+  // is masked (and the masked form mirrored into `key_redacted`) so it cannot slip into a
+  // log; with --show-secret the secret is left intact and a stderr note flags that.
+  private redactSecret(res: any, showSecret: boolean): unknown {
+    if (!res || typeof res !== 'object' || typeof res.key !== 'string') return res
+    if (showSecret) {
+      this.logToStderr('Note: --json output contains the live key secret. Handle it like a password.')
+      return res
+    }
+    return { ...res, key: maskKey(res.key), key_redacted: true }
   }
 }

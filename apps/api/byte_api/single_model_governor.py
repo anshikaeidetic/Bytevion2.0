@@ -90,6 +90,58 @@ def model_capability_profile(adapter_profile: str | None, model_ref: str) -> dic
     }
 
 
+# Per-family accepted reasoning_effort vocabulary. GPT-5 rejects "minimal" on the Chat
+# Completions / Responses API (only low|medium|high are valid there), so the global effort
+# tier (which can emit "minimal" at the lowest levels) MUST be clamped into the target
+# family's accepted set before it is sent. The o-series (o1/o3/o4) is the one family that
+# does accept "minimal", so it keeps the full vocabulary. Any other reasoning model whose
+# family we cannot positively identify drops to the conservative low|medium|high set, so an
+# unknown reasoning model can never emit "minimal" and 4xx the request. The clamp is order-
+# preserving on the shared tier scale (minimal < low < medium < high): when the chosen tier
+# is not in the family set we round UP to the nearest accepted tier (never below "low"), so a
+# clamp never reduces effort below what the family supports -- never-worse on quality.
+_REASONING_EFFORT_ORDER = ("minimal", "low", "medium", "high")
+_GPT5_REASONING_EFFORTS = ("low", "medium", "high")
+_O_SERIES_REASONING_EFFORTS = ("minimal", "low", "medium", "high")
+_DEFAULT_REASONING_EFFORTS = ("low", "medium", "high")
+
+
+def reasoning_effort_vocab(model_ref: str) -> tuple[str, ...]:
+    """Return the ordered tuple of reasoning_effort values the model's provider family accepts.
+
+    gpt-5* -> (low, medium, high)  -- the GPT-5 API rejects "minimal".
+    o1/o3/o4 -> (minimal, low, medium, high) -- the o-series accepts the full vocabulary.
+    any other reasoning model -> (low, medium, high) -- conservative; never emits "minimal".
+    """
+    lowered = str(model_ref or "").lower()
+    if lowered.startswith("gpt-5"):
+        return _GPT5_REASONING_EFFORTS
+    if lowered.startswith(("o1", "o3", "o4")):
+        return _O_SERIES_REASONING_EFFORTS
+    return _DEFAULT_REASONING_EFFORTS
+
+
+def _clamp_reasoning_effort_to_family(effort: str, model_ref: str) -> str:
+    """Clamp a globally-chosen reasoning_effort tier into the model family's accepted set.
+
+    Order-preserving on the minimal<low<medium<high scale: an accepted tier is returned
+    unchanged; a rejected tier (e.g. "minimal" for gpt-5) is lifted to the nearest accepted
+    tier at or above it (so it never drops effort below the family floor), falling back to the
+    family's strongest tier if nothing at-or-above is accepted."""
+    vocab = reasoning_effort_vocab(model_ref)
+    if effort in vocab:
+        return effort
+    try:
+        idx = _REASONING_EFFORT_ORDER.index(effort)
+    except ValueError:
+        # Unrecognized tier string: hand back the family's first (lowest) accepted tier.
+        return vocab[0]
+    for candidate in _REASONING_EFFORT_ORDER[idx:]:
+        if candidate in vocab:
+            return candidate
+    return vocab[-1]
+
+
 def _unsupported_params(profile: str, lowered_model: str) -> list[str]:
     unsupported: list[str] = []
     if profile == BYTE_GENERATIVE:
@@ -273,7 +325,11 @@ def govern_reasoning_payload(
                       6: "medium", 7: "medium", 8: "medium", 9: "high", 10: "high"}
         if preset in {"max_savings", "lowest_latency", "maximum"}:
             effort_map.update({3: "minimal", 4: "minimal", 5: "low", 6: "low", 7: "medium"})
-        effort = effort_map.get(level, "medium")
+        # Clamp the globally-chosen tier into the target family's accepted reasoning_effort
+        # vocabulary: gpt-5* never emits "minimal" (its API 4xxes on it), the o-series keeps the
+        # full set, and an unknown reasoning model drops to low|medium|high. The clamp only ever
+        # rounds an unaccepted tier UP to the nearest accepted one, so it is never-worse on quality.
+        effort = _clamp_reasoning_effort_to_family(effort_map.get(level, "medium"), str(capability.get("model_ref") or ""))
         next_payload["reasoning_effort"] = effort
         applied = f"reasoning_effort:{effort}"
     elif capability.get("supports_thinking_budget"):

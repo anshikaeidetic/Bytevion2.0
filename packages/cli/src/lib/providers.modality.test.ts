@@ -41,13 +41,25 @@ test('modelPickOptions lists chat models first and tags non-chat ones', () => {
     { byte_alias: 'byte-img', model_id: 'dall-e-3' },
     { byte_alias: 'byte-chat-2', model_id: 'gpt-4o' },
   ])
-  // Chat models come first, preserving their relative order.
+  // Chat models come first, preserving their relative order. The selectable VALUE stays the
+  // byte_alias (what the gateway routes on); BYTE-1 only changed what the user reads.
   assert.deepEqual(opts.map((o) => o.value), ['byte-chat', 'byte-chat-2', 'byte-embed', 'byte-img'])
-  // Chat options carry the plain model id; non-chat options are tagged with the modality.
+  // BYTE-1: the LABEL is now the readable upstream model id, not the opaque alias.
+  assert.deepEqual(opts.map((o) => o.label), ['deepseek-chat', 'gpt-4o', 'text-embedding-3-large', 'dall-e-3'])
+  // The hint carries the alias the value resolves to; non-chat options also tag the modality.
   const chat = opts.find((o) => o.value === 'byte-chat')!
   assert.equal(chat.chat, true)
-  assert.equal(chat.hint, 'deepseek-chat')
+  assert.equal(chat.label, 'deepseek-chat')
+  assert.equal(chat.hint, 'byte-chat')
   const embed = opts.find((o) => o.value === 'byte-embed')!
   assert.equal(embed.chat, false)
+  assert.equal(embed.label, 'text-embedding-3-large')
   assert.match(embed.hint, /embedding, not a chat model/)
+  assert.match(embed.hint, /byte-embed/)
+})
+
+test('modelPickOptions falls back to the alias as the label when model_id is absent', () => {
+  const opts = modelPickOptions([{ byte_alias: 'byte-only' }])
+  assert.equal(opts[0].value, 'byte-only')
+  assert.equal(opts[0].label, 'byte-only')
 })

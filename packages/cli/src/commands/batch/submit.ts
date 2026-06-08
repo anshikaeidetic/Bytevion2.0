@@ -55,7 +55,7 @@ export default class BatchSubmit extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(BatchSubmit)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     let specs: JobSpec[]
     try {
       specs = parseSpecs(readFileSync(args.file, 'utf8'))

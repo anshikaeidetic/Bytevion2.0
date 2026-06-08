@@ -32,7 +32,7 @@ export default class ProvidersEnable extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersEnable)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     const model = await resolveModelByAlias(api, args.alias)
     const res: any = await api.modelSetEnabled(model.id, true)

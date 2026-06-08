@@ -33,7 +33,7 @@ export default class ProvidersList extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(ProvidersList)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     const res: any = await api.providersList()
     const rows: any[] = res.connections ?? res ?? []

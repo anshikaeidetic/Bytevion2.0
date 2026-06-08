@@ -203,7 +203,7 @@ export default class Compare extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(Compare)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     const runner: SuiteRunner = (body) => runCompareOnce(api, body)
 

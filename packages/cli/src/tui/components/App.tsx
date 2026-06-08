@@ -363,8 +363,12 @@ function ModelStep({
   muted: string | undefined
   onPick: (model: string) => void
 }): React.ReactElement {
+  // BYTE-1: no slice cap. The Ink Picker windows + searches the full list, so a chat model
+  // past index 50 stays selectable (the old `.slice(0, 50)` silently hid it). value stays the
+  // byte alias. Chat-first ordering / modality tagging lives in the clack path (setup.ts),
+  // which can reach lib/providers; this island is a separate build that must not import it.
   const items: PickItem[] = React.useMemo(
-    () => models.slice(0, 50).map((m) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
+    () => models.map((m) => ({ value: m.byte_alias, label: m.byte_alias, hint: m.model_id })),
     [models],
   )
   return (

@@ -11,7 +11,7 @@ export default class ProvidersTest extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersTest)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const res: any = await this.api(flags).providersTest(args.id)
     if (!this.jsonEnabled()) {
       const imported = res.imported ?? 0

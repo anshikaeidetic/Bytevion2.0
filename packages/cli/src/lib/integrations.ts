@@ -14,10 +14,12 @@ export interface IntegrationContext {
 
 export interface SettingsFile {
   path: string
-  // Native format of the target config. Defaults to JSON; Codex/gptme use TOML.
-  // Only json and toml round-trip through the writer today; entries whose config is
-  // YAML/dotenv/other surface manual instructions instead of a settingsFile.
-  format?: 'json' | 'toml'
+  // Native format of the target config. Defaults to JSON; Codex/gptme use TOML; Continue/
+  // Goose/aider/mods/aichat use YAML. Each format round-trips through config-formats with a
+  // lossy guard: when a parse → re-emit of the existing file is not byte-stable (e.g. it has
+  // comments the writer would drop), the writer refuses and the caller prints manual steps,
+  // never clobbering. dotenv/other configs still surface manual instructions (no settingsFile).
+  format?: 'json' | 'toml' | 'yaml'
   apply: (existing: any) => any
   // Optional structure-preserving writer that edits the RAW existing text in place instead
   // of parse → apply → re-serialize. Used by Codex's config.toml so a user's comments,
@@ -175,9 +177,22 @@ const INTEGRATIONS: Integration[] = [
     aliases: [],
     title: 'Aider',
     compat: 'openai',
+    verifyPath: ['openai-api-base'],
+    endpointFrom: (cfg) => cfg?.['openai-api-base'],
     build: (ctx) => ({
       env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
-      instructions: ['Aider honors OPENAI_API_BASE + OPENAI_API_KEY (or ~/.aider.conf.yml openai-api-base).', `Run e.g. aider --model openai/${ctx.modelAlias}`],
+      instructions: [
+        `Wires ${join(homedir(), '.aider.conf.yml')} (openai-api-base + openai-api-key, model openai/${ctx.modelAlias}).`,
+        'Or export OPENAI_API_BASE + OPENAI_API_KEY (below) and run aider --model openai/' + ctx.modelAlias,
+      ],
+      settingsFile: {
+        path: join(homedir(), '.aider.conf.yml'),
+        format: 'yaml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          return { ...cfg, 'openai-api-base': `${ctx.baseUrl}/v1`, 'openai-api-key': ctx.byteKey, model: `openai/${ctx.modelAlias}` }
+        },
+      },
     }),
   },
   {
@@ -185,9 +200,27 @@ const INTEGRATIONS: Integration[] = [
     aliases: ['continue-dev'],
     title: 'Continue.dev',
     compat: 'openai',
+    verifyPath: ['models'],
+    endpointFrom: (cfg) => (Array.isArray(cfg?.models) ? cfg.models.find((m: any) => m?.provider === 'openai' && typeof m?.apiBase === 'string')?.apiBase : undefined),
     build: (ctx) => ({
       env: [],
-      instructions: ['Continue → ~/.continue/config.yaml add a model:', `  - provider: openai`, `    apiBase: ${ctx.baseUrl}/v1`, `    apiKey: ${ctx.byteKey}`, `    model: ${ctx.modelAlias}`],
+      instructions: [
+        `Adds a Byte model to ${join(homedir(), '.continue', 'config.yaml')} (provider openai, model ${ctx.modelAlias}).`,
+        'Open Continue afterwards and select the Byte model.',
+      ],
+      settingsFile: {
+        path: join(homedir(), '.continue', 'config.yaml'),
+        format: 'yaml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const models = Array.isArray(cfg.models) ? cfg.models.slice() : []
+          const entry = { name: `Byte ${ctx.modelAlias}`, provider: 'openai', model: ctx.modelAlias, apiBase: `${ctx.baseUrl}/v1`, apiKey: ctx.byteKey }
+          const idx = models.findIndex((m: any) => m?.name === entry.name)
+          if (idx >= 0) models[idx] = { ...models[idx], ...entry }
+          else models.push(entry)
+          return { ...cfg, models }
+        },
+      },
     }),
   },
   {
@@ -242,9 +275,24 @@ const INTEGRATIONS: Integration[] = [
     aliases: [],
     title: 'Goose (Block)',
     compat: 'openai',
+    verifyPath: ['OPENAI_HOST'],
+    endpointFrom: (cfg) => cfg?.OPENAI_HOST,
     build: (ctx) => ({
-      env: openaiEnv(ctx),
-      instructions: ['Goose → configure an OpenAI-compatible provider (BYOM) using the env vars below.'],
+      // Goose reads the API key from its keyring or OPENAI_API_KEY; the host/provider/model
+      // live in config.yaml. Goose appends the /v1 path itself, so OPENAI_HOST is the base.
+      env: [['OPENAI_API_KEY', ctx.byteKey]],
+      instructions: [
+        `Wires ${xdgJoin('goose', 'config.yaml')} (provider openai, model ${ctx.modelAlias}, OPENAI_HOST=${ctx.baseUrl}).`,
+        'Export OPENAI_API_KEY (below) or store it via `goose configure`, then run goose.',
+      ],
+      settingsFile: {
+        path: xdgJoin('goose', 'config.yaml'),
+        format: 'yaml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          return { ...cfg, GOOSE_PROVIDER: 'openai', GOOSE_MODEL: ctx.modelAlias, OPENAI_HOST: ctx.baseUrl }
+        },
+      },
     }),
   },
   {
@@ -453,16 +501,25 @@ const INTEGRATIONS: Integration[] = [
     build: (ctx) => ({
       env: [['BYTE_API_KEY', ctx.byteKey]],
       instructions: [
-        `Add a "byte" API to ${xdgJoin('mods', 'mods.yml')}:`,
-        '  apis:',
-        '    byte:',
-        `      base-url: ${ctx.baseUrl}/v1`,
-        '      api-key-env: BYTE_API_KEY',
-        '      models:',
-        `        ${ctx.modelAlias}:`,
-        '          aliases: ["byte"]',
+        `Wires the "byte" API in ${xdgJoin('mods', 'mods.yml')} (base-url ${ctx.baseUrl}/v1, model ${ctx.modelAlias}).`,
         'Export BYTE_API_KEY (below) and run: mods -a byte -m ' + ctx.modelAlias,
       ],
+      settingsFile: {
+        path: xdgJoin('mods', 'mods.yml'),
+        format: 'yaml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const apis = { ...(cfg.apis ?? {}) }
+          const byte = apis.byte ?? {}
+          apis.byte = {
+            ...byte,
+            'base-url': `${ctx.baseUrl}/v1`,
+            'api-key-env': 'BYTE_API_KEY',
+            models: { ...(byte.models ?? {}), [ctx.modelAlias]: { aliases: ['byte'] } },
+          }
+          return { ...cfg, apis }
+        },
+      },
     }),
   },
   {
@@ -770,15 +827,22 @@ const INTEGRATIONS: Integration[] = [
     build: (ctx) => ({
       env: [],
       instructions: [
-        `AIChat → add a client to ${xdgJoin('aichat', 'config.yaml')}:`,
-        '  clients:',
-        '    - type: openai-compatible',
-        '      name: byte',
-        `      api_base: ${ctx.baseUrl}/v1`,
-        `      api_key: ${ctx.byteKey}`,
-        '      models:',
-        `        - name: ${ctx.modelAlias}`,
+        `Wires an "openai-compatible" byte client in ${xdgJoin('aichat', 'config.yaml')} (api_base ${ctx.baseUrl}/v1, model ${ctx.modelAlias}).`,
+        'Then run: aichat -m byte:' + ctx.modelAlias,
       ],
+      settingsFile: {
+        path: xdgJoin('aichat', 'config.yaml'),
+        format: 'yaml',
+        apply: (existing) => {
+          const cfg = existing && typeof existing === 'object' ? existing : {}
+          const clients = Array.isArray(cfg.clients) ? cfg.clients.slice() : []
+          const entry = { type: 'openai-compatible', name: 'byte', api_base: `${ctx.baseUrl}/v1`, api_key: ctx.byteKey, models: [{ name: ctx.modelAlias }] }
+          const idx = clients.findIndex((c: any) => c?.type === 'openai-compatible' && c?.name === 'byte')
+          if (idx >= 0) clients[idx] = { ...clients[idx], ...entry }
+          else clients.push(entry)
+          return { ...cfg, clients }
+        },
+      },
     }),
   },
   {

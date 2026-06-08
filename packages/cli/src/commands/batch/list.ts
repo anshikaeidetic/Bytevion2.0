@@ -29,7 +29,7 @@ export default class BatchList extends BaseCommand {
       return rows
     }
 
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const res: any = await this.api(flags).batchList()
     const jobs: any[] = res.jobs ?? res ?? []
     if (this.jsonEnabled()) return jobs

@@ -17,6 +17,8 @@ export default class SessionsClearMemory extends BaseCommand {
 
   static flags = {
     all: Flags.boolean({ description: 'Clear memory for every session in the org' }),
+    yes: Flags.boolean({ char: 'y', description: 'Skip the confirmation prompt (only the --all path prompts)' }),
+    force: Flags.boolean({ char: 'f', description: 'Alias for --yes' }),
     'idempotency-key': Flags.string({
       description: 'Idempotency key so a retried clear is a no-op the second time (auto-generated if omitted)',
     }),
@@ -24,9 +26,20 @@ export default class SessionsClearMemory extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(SessionsClearMemory)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     if (!args.session && !flags.all) {
       return this.error('Pass a session id or --all.', { exit: 2 })
+    }
+
+    // Clearing memory for a single session is scoped and expected, so it does not prompt.
+    // `--all` wipes cross-request context for the WHOLE org, so confirm that blast radius.
+    // Machines (--json / non-TTY) and an explicit --yes/--force skip the prompt.
+    if (flags.all) {
+      const ok = await this.confirmDestructive('Clear conversation memory for EVERY session in the org? This cannot be undone.', flags)
+      if (!ok) {
+        if (!this.jsonEnabled()) this.log('Aborted. No changes made.')
+        return { status: 'aborted' }
+      }
     }
 
     const body: Record<string, unknown> = {}

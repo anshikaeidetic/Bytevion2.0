@@ -6,14 +6,29 @@ import { fmtBucket, fmtNum, fmtUsd, pct, renderTable, sparkline } from '../lib/o
 export default class Usage extends BaseCommand {
   static description = 'Show usage and savings over time for the current org.'
 
+  static examples = [
+    '<%= config.bin %> usage',
+    '<%= config.bin %> usage --granularity hour --since 2026-06-01',
+    '<%= config.bin %> usage --since 2026-06-01 --until 2026-06-08 --limit 7',
+  ]
+
   static flags = {
     granularity: Flags.string({ description: 'Bucket size', options: ['day', 'hour'], default: 'day' }),
+    since: Flags.string({ description: 'Only count usage at or after this ISO date/time (e.g. 2026-06-01)' }),
+    until: Flags.string({ description: 'Only count usage strictly before this ISO date/time' }),
+    limit: Flags.integer({ description: 'Cap the number of buckets returned (most recent first)', min: 1 }),
   }
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Usage)
-    this.requireToken(flags)
-    const res: any = await this.api(flags).usage(flags.granularity)
+    await this.requireToken(flags)
+    // The since/until/limit window is forwarded so the server scopes the timeseries; the
+    // bucket size still comes from --granularity. (api.usage() takes the options object.)
+    const res: any = await this.api(flags).usage(flags.granularity, {
+      since: flags.since,
+      until: flags.until,
+      limit: flags.limit,
+    })
     if (this.jsonEnabled()) return res
 
     const points: any[] = res.series ?? res.points ?? (Array.isArray(res) ? res : [])

@@ -17,7 +17,7 @@ export default class Metrics extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(Metrics)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const d: any = await this.api(flags).requestDetail(args.id)
     if (this.jsonEnabled()) return d
 

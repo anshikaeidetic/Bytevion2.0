@@ -8,7 +8,7 @@ export default class OptShow extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(OptShow)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const res: any = await this.api(flags).optShow()
     if (this.jsonEnabled()) return res
 

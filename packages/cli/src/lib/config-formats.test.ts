@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { BYTE_TOML_LOSSY, BYTE_TOML_UNPATCHABLE, parseConfig, patchCodexToml, stringifyConfig } from './config-formats'
+import { BYTE_TOML_LOSSY, BYTE_TOML_UNPATCHABLE, BYTE_YAML_LOSSY, parseConfig, patchCodexToml, stringifyConfig } from './config-formats'
 
 // The Codex config.toml writer must NEVER clobber a user's file. These exercise the
 // structure-preserving raw patcher (patchCodexToml) and the round-trip lossy guard in
@@ -158,4 +158,88 @@ test('toml round-trip guard accepts a scalars-before-table file that already mat
   const raw = ['model_provider = "byte"', 'model = "auto"', '', '[model_providers.byte]', 'name = "Byte"', ''].join('\n')
   const parsed = parseConfig('toml', raw)
   assert.equal(parsed.model, 'auto')
+})
+
+// ======================================================================================
+// S: the YAML arm (Continue/Goose/aider/mods/aichat). Same lossy-guard contract as TOML:
+// it round-trips the tiny block subset and REFUSES (never clobbers) anything richer.
+// ======================================================================================
+
+test('yaml: stringify → parse round-trips a nested map of scalars', () => {
+  const obj = { model: 'byte-2-deepseek-chat', api_base: 'https://gw.example.test/v1', stream: true, max_tokens: 4096 }
+  const text = stringifyConfig('yaml', obj)
+  // A hyphenated alias and a url both stay readable plain scalars (a `://` is not a key/value
+  // separator, so no quotes are needed); typed scalars keep their type.
+  assert.match(text, /^model: byte-2-deepseek-chat$/m)
+  assert.match(text, /^api_base: https:\/\/gw\.example\.test\/v1$/m)
+  assert.match(text, /^stream: true$/m)
+  assert.match(text, /^max_tokens: 4096$/m)
+  // The exact value round-trip is the real contract.
+  assert.deepEqual(parseConfig('yaml', text), obj)
+})
+
+test('yaml: stringify → parse round-trips a list of mappings (Continue-style models:)', () => {
+  const obj = {
+    models: [
+      { provider: 'openai', apiBase: 'https://gw.example.test/v1', apiKey: 'byte_sk_live_x', model: 'byte-2-deepseek-chat' },
+      { provider: 'openai', model: 'byte-3-gpt-4o' },
+    ],
+  }
+  const text = stringifyConfig('yaml', obj)
+  // Block list: items sit at the key's indent (standard YAML), first key on the `- ` line and
+  // the rest aligned under it. The exact value round-trip is the contract that matters.
+  assert.match(text, /^models:$/m)
+  assert.match(text, /^- provider: openai$/m)
+  assert.match(text, /^ {2}apiBase: https:\/\/gw\.example\.test\/v1$/m)
+  assert.deepEqual(parseConfig('yaml', text), obj)
+})
+
+test('yaml: round-trips nested maps two levels deep', () => {
+  const obj = { providers: { byte: { base_url: 'https://gw.example.test/v1', api_key: 'byte_sk_live_x' } }, default: 'byte' }
+  const text = stringifyConfig('yaml', obj)
+  assert.deepEqual(parseConfig('yaml', text), obj)
+})
+
+test('yaml: a value that truly needs quoting (a leading-colon mapping-like string) round-trips', () => {
+  // A value that begins with a YAML indicator (`:`) or embeds a `key: value` separator must be
+  // quoted to survive a re-parse; a plain url (`://`) does not. Both must round-trip exactly.
+  const obj = { weird: ': starts with colon', joined: 'a: b', url: 'https://gw.example.test/v1' }
+  const text = stringifyConfig('yaml', obj)
+  assert.match(text, /^weird: ": starts with colon"$/m)
+  assert.match(text, /^joined: "a: b"$/m)
+  assert.match(text, /^url: https:\/\/gw\.example\.test\/v1$/m)
+  assert.deepEqual(parseConfig('yaml', text), obj)
+})
+
+test('yaml: a config with a comment trips the lossy guard (legacy path falls back to manual)', () => {
+  const raw = ['# my continue config', 'model: o3', ''].join('\n')
+  assert.throws(() => parseConfig('yaml', raw), (e: Error) => e.message === BYTE_YAML_LOSSY)
+})
+
+test('yaml: a flow-style mapping is out of subset and trips the lossy guard', () => {
+  const raw = ['model: { name: o3 }', ''].join('\n')
+  assert.throws(() => parseConfig('yaml', raw), (e: Error) => e.message === BYTE_YAML_LOSSY)
+})
+
+test('yaml: an anchor/alias is out of subset and trips the lossy guard', () => {
+  const raw = ['base: &b https://x/v1', 'alias: *b', ''].join('\n')
+  assert.throws(() => parseConfig('yaml', raw), (e: Error) => e.message === BYTE_YAML_LOSSY)
+})
+
+test('yaml: an empty document parses to an empty object', () => {
+  assert.deepEqual(parseConfig('yaml', ''), {})
+  assert.deepEqual(parseConfig('yaml', '\n\n'), {})
+})
+
+test('yaml: a list of scalars round-trips', () => {
+  const obj = { stop: ['END', 'STOP'], temperature: 0.2 }
+  const text = stringifyConfig('yaml', obj)
+  assert.deepEqual(parseConfig('yaml', text), obj)
+})
+
+test('yaml: the guard does NOT fire on a clean config our own writer emits (never-worse)', () => {
+  const clean = stringifyConfig('yaml', { clients: [{ type: 'openai-compatible', api_base: 'https://gw.example.test/v1', api_key: 'byte_sk_live_x' }] })
+  // No throw: a config our emitter produced parses back without the lossy guard tripping.
+  const parsed = parseConfig('yaml', clean)
+  assert.equal(parsed.clients[0].type, 'openai-compatible')
 })

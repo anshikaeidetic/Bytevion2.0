@@ -73,6 +73,12 @@
       },
       "integrate": {
         "description": "Wire a coding harness or SDK to Byte"
+      },
+      "config": {
+        "description": "Inspect and reset the active configuration profile"
+      },
+      "profiles": {
+        "description": "List configured profiles and switch the active one"
       }
     }
   },

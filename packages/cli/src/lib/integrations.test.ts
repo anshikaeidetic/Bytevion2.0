@@ -59,7 +59,7 @@ test('every settingsFile writer round-trips and only uses supported formats', ()
     if (!file) continue
     writers++
     const fmt = file.format ?? 'json'
-    assert.ok(fmt === 'json' || fmt === 'toml', `${i.key}: writer format ${fmt} is not supported by config-formats`)
+    assert.ok(fmt === 'json' || fmt === 'toml' || fmt === 'yaml', `${i.key}: writer format ${fmt} is not supported by config-formats`)
     const serialized = stringifyConfig(fmt, file.apply({}))
     const reparsed = parseConfig(fmt, serialized)
     assert.equal(typeof reparsed, 'object', `${i.key}: writer output did not reparse`)

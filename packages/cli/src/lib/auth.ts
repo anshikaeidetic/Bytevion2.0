@@ -115,3 +115,19 @@ export async function renewLogin(opts: { baseUrl: string; profile: string }): Pr
   const profile = getProfile(opts.profile)
   return { email: res.user?.email ?? profile.email, org: res.org?.name ?? profile.org_name, expiresAt }
 }
+
+// Headless, side-effect-only session refresh used by BaseCommand for transparent renewal
+// (inside the expiry window, or on a 401 rejection). Exchanges the stored token via the
+// retry-safe cliRefresh route and persists the new token + expiry, returning the fresh token.
+// Unlike renewLogin it prints nothing and resolves to undefined when there is no stored token
+// to renew, so the caller can fall through to the current credential. The cliRefresh() error
+// (e.g. a hard 401 on the refresh itself) propagates so the caller can swallow it explicitly.
+export async function silentRefresh(opts: { baseUrl: string; profile: string }): Promise<string | undefined> {
+  const token = getToken(opts.profile)
+  if (!token) return undefined
+  const api = new ByteApi(opts.baseUrl, token)
+  const res: any = await api.cliRefresh()
+  const newToken: string = res.access_token || token
+  setToken(opts.profile, newToken, expiryFromPayload(res))
+  return newToken
+}

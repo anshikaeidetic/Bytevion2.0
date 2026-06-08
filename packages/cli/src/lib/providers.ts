@@ -145,16 +145,21 @@ export interface ModelPickOption {
 // Build select options for the default-model picker: chat models first, then non-chat
 // models tagged with their modality so a user is never silently steered onto a model that
 // cannot serve completions. Stable within each group (preserves import order).
+//
+// BYTE-1: the LABEL is the human-readable upstream model id (e.g. `gpt-4o-mini`) so the list
+// reads like the provider's own catalog instead of opaque byte aliases. The selectable VALUE
+// stays the byte_alias (what the gateway routes on), and the hint carries the alias plus a
+// non-chat tag, so nothing the picker returns changes, only what the user reads.
 export function modelPickOptions(models: any[]): ModelPickOption[] {
   const decorate = (m: any): ModelPickOption => {
     const modality = classifyModel(m)
     const chat = modality === 'chat'
-    return {
-      value: m.byte_alias,
-      label: m.byte_alias,
-      hint: chat ? m.model_id : `${m.model_id} · ${modality}, not a chat model`,
-      chat,
-    }
+    const alias = m.byte_alias
+    const label = m.model_id ?? alias
+    // Hint shows the alias the value resolves to; non-chat models also flag their modality so
+    // the user understands why a familiar-looking name is deprioritized.
+    const hint = chat ? alias : `${alias} · ${modality}, not a chat model`
+    return { value: alias, label, hint, chat }
   }
   const decorated = models.map(decorate)
   return [...decorated.filter((o) => o.chat), ...decorated.filter((o) => !o.chat)]

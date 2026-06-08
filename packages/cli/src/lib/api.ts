@@ -356,16 +356,28 @@ export class ByteApi {
   }
 
   // --- observability ---
-  usage(granularity: string) {
-    return this.request('GET', `/api/v1/usage/timeseries?granularity=${encodeURIComponent(granularity)}`)
+  // Usage timeseries. `granularity` keeps the original positional contract (day/hour); the
+  // optional window/cap come from `usage --since/--until/--limit` and are only appended when
+  // present, so the no-arg call is byte-identical to the prior single-param behavior.
+  usage(granularity: string, opts: { since?: string; until?: string; limit?: number } = {}) {
+    const qs = new URLSearchParams({ granularity })
+    if (opts.since) qs.set('since', opts.since)
+    if (opts.until) qs.set('until', opts.until)
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) qs.set('limit', String(opts.limit))
+    return this.request('GET', `/api/v1/usage/timeseries?${qs.toString()}`)
   }
 
   dashboard() {
     return this.request('GET', '/api/v1/dashboard/summary')
   }
 
-  requests() {
-    return this.request('GET', '/api/v1/requests')
+  // Recent request ledger. Passthrough with an optional `limit` so `bytevion requests --limit`
+  // can cap the page without changing the no-arg behavior (the server applies its default).
+  requests(opts: { limit?: number } = {}) {
+    const qs = new URLSearchParams()
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) qs.set('limit', String(opts.limit))
+    const suffix = qs.toString()
+    return this.request('GET', `/api/v1/requests${suffix ? `?${suffix}` : ''}`)
   }
 
   requestDetail(id: string | number) {
@@ -423,12 +435,17 @@ export class ByteApi {
     })
   }
 
-  // --- compare (direct vs Byte): Server-Sent Events ---
+  // --- Server-Sent Events transport (shared by compare + the gateway streamers) ---
   // The connect phase goes through _send so it inherits the standard headers, abort
   // timeout, and a bounded retry on connect-only failures. Once the body starts
   // streaming we never replay: a partial stream cannot be safely re-requested, so any
-  // mid-stream drop surfaces to the caller as-is.
-  async *compareStream(body: Record<string, unknown>, opts: ByteApiOptions = {}): AsyncGenerator<any> {
+  // mid-stream drop surfaces to the caller as-is. `auth` overrides the control token so
+  // gateway streams authenticate with a byte_sk_live_ key instead.
+  private async *_streamSse(
+    path: string,
+    body: Record<string, unknown>,
+    opts: ByteApiOptions & { auth?: string } = {},
+  ): AsyncGenerator<any> {
     const maxAttempts = Math.max(1, opts.maxRetries ?? this.defaults.maxRetries)
 
     // Connect phase: retry the open only. The POST has no idempotency key because a
@@ -437,8 +454,9 @@ export class ByteApi {
     let res: Response | undefined
     let lastError: ByteError | undefined
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const { res: got, error } = await this._send('POST', '/api/v1/compare/chat', {
+      const { res: got, error } = await this._send('POST', path, {
         body,
+        auth: opts.auth,
         timeoutMs: opts.timeoutMs,
         accept: 'text/event-stream',
       })
@@ -498,6 +516,27 @@ export class ByteApi {
         }
       }
     }
+  }
+
+  // --- compare (direct vs Byte): Server-Sent Events ---
+  compareStream(body: Record<string, unknown>, opts: ByteApiOptions = {}): AsyncGenerator<any> {
+    return this._streamSse('/api/v1/compare/chat', body, opts)
+  }
+
+  // --- gateway streaming (authenticated with a byte_sk_live_ key, not the control token) ---
+  // Open a streaming chat completion on /v1/chat/completions and yield each parsed SSE
+  // `data:` chunk (the OpenAI delta shape; the gateway emits `[DONE]` to terminate, which the
+  // shared loop swallows). Command callers (run/integrate --verify-agentic) reassemble the
+  // content + tool_calls deltas. The byte key authenticates; the control token is not used.
+  streamChat(byteKey: string, body: Record<string, unknown>, opts: ByteApiOptions = {}): AsyncGenerator<any> {
+    return this._streamSse('/v1/chat/completions', { ...body, stream: true }, { ...opts, auth: byteKey })
+  }
+
+  // Anthropic-style streaming variant on /v1/messages. Yields each parsed SSE event the
+  // Messages API emits (message_start / content_block_delta / message_delta / message_stop).
+  // Same byte-key auth; same never-replay-once-streaming contract.
+  streamMessages(byteKey: string, body: Record<string, unknown>, opts: ByteApiOptions = {}): AsyncGenerator<any> {
+    return this._streamSse('/v1/messages', { ...body, stream: true }, { ...opts, auth: byteKey })
   }
 }
 

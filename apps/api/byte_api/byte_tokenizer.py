@@ -157,8 +157,57 @@ def effective_window(model_ref: str, *, max_tokens_reserved: int = 1024) -> int:
     return max(1, model_window(model_ref) - max_tokens_reserved)
 
 
+# Published MAXIMUM output (completion) token caps per model family. These are the hard ceilings
+# the provider enforces on a single response; a `max_tokens` above the cap is rejected (or silently
+# clamped) by the provider, so Byte clamps the outbound value down to the cap as a safety floor. This
+# is the model's OUTPUT cap (distinct from the input-context window in `_MODEL_WINDOWS` above): e.g.
+# gpt-4o has a 128k input window but a 16,384-token max output. Families without a documented, stable
+# output cap (and any model we cannot positively identify) return None -> no clamp (today's behaviour).
+# Order matters: longer, more specific prefixes (e.g. "gpt-4o-mini") are checked before their shorter
+# parents (e.g. "gpt-4o") so the most specific family wins.
+_MODEL_OUTPUT_CAPS: tuple[tuple[str, int], ...] = (
+    ("gpt-4o-mini", 16_384),
+    ("gpt-4o", 16_384),
+    ("gpt-4.1", 32_768),
+    ("gpt-4-turbo", 4_096),
+    ("gpt-4", 8_192),
+    ("gpt-3.5", 4_096),
+    ("gpt-5", 128_000),
+    ("o1", 100_000),
+    ("o3", 100_000),
+    ("o4", 100_000),
+    # Anthropic Claude families: the 3.x line caps at 8,192 output tokens; the 4.x line at 64,000.
+    ("claude-3-5-sonnet", 8_192),
+    ("claude-3-5-haiku", 8_192),
+    ("claude-3-opus", 4_096),
+    ("claude-3-sonnet", 4_096),
+    ("claude-3-haiku", 4_096),
+    ("claude-4.7", 64_000),
+    ("claude-4.5", 64_000),
+    ("claude-4", 64_000),
+    # Gemini families: 2.5 and 1.5 lines both cap a single response at 8,192 output tokens.
+    ("gemini-2.5", 8_192),
+    ("gemini-1.5", 8_192),
+)
+
+
+def model_output_cap(model_ref: str) -> int | None:
+    """Return the published MAXIMUM output (completion) token cap for the model, or None when the
+    model has no documented/stable output cap (then the caller applies no clamp -- never-worse).
+
+    This is the per-response output ceiling the provider enforces, NOT the input-context window
+    (`model_window`). The longest matching family prefix wins so a specific variant (gpt-4o-mini)
+    is not shadowed by its parent (gpt-4o)."""
+    lowered = (model_ref or "").lower()
+    for prefix, cap in _MODEL_OUTPUT_CAPS:
+        if prefix in lowered:
+            return cap
+    return None
+
+
 __all__ = [
     "count_tokens",
     "effective_window",
+    "model_output_cap",
     "model_window",
 ]

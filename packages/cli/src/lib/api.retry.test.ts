@@ -34,6 +34,38 @@ function abortError(): Error {
   return e
 }
 
+// An SSE response whose body streams the given chunks (already-formatted text). Used to drive
+// the streaming generators (streamChat/compareStream) through the shared connect+parse loop.
+function sseResponse(chunks: string[], status = 200, headers: Record<string, string> = {}): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const enc = new TextEncoder()
+      for (const c of chunks) controller.enqueue(enc.encode(c))
+      controller.close()
+    },
+  })
+  return new Response(stream, { status, headers: { 'content-type': 'text/event-stream', ...headers } })
+}
+
+// A response that streams the given chunks one per reader pull and then errors (a dropped
+// connection), proving a partial stream surfaces what it got and is never replayed. Using
+// pull() (rather than enqueue+error in start) models a real drop: the buffered chunks are
+// delivered to the consumer before the error lands on the next read.
+function sseDropResponse(chunks: string[]): Response {
+  const enc = new TextEncoder()
+  let i = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (i < chunks.length) {
+        controller.enqueue(enc.encode(chunks[i++]))
+      } else {
+        controller.error(new Error('connection reset mid-stream'))
+      }
+    },
+  })
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
 beforeEach(() => {
   calls = []
   script = []
@@ -270,4 +302,149 @@ test('requestId from the X-Request-ID response header is attached to the error',
   script = [jsonResponse(400, { error: { code: 'BYTE_BAD' } }, { 'x-request-id': 'req-789' })]
   const api = new ByteApi('https://x.test')
   await assert.rejects(() => api.request('GET', '/a'), (err: ByteError) => err.requestId === 'req-789')
+})
+
+// --- streamChat / streamMessages (gateway SSE) ----------------------------------------
+
+test('streamChat POSTs /v1/chat/completions with the byte key, stream:true, and yields parsed chunks', async () => {
+  instantTimers()
+  script = [
+    sseResponse([
+      'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ]),
+  ]
+  const api = new ByteApi('https://x.test')
+  const out: any[] = []
+  for await (const ev of api.streamChat('byte_sk_live_x', { model: 'auto', messages: [{ role: 'user', content: 'hi' }] })) out.push(ev)
+  assert.equal(out.length, 2, '[DONE] is swallowed, two content deltas yielded')
+  assert.equal(out[0].choices[0].delta.content, 'Hel')
+  assert.equal(out[1].choices[0].delta.content, 'lo')
+  // Targets the gateway path with the byte key as the bearer, and forced stream:true.
+  assert.match(calls[0].url, /\/v1\/chat\/completions$/)
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[0].headers.authorization, 'Bearer byte_sk_live_x')
+  assert.equal(calls[0].headers.accept, 'text/event-stream')
+  const body = JSON.parse(calls[0].body as string)
+  assert.equal(body.stream, true)
+  assert.equal(body.model, 'auto')
+})
+
+test('streamChat reassembles a tool_calls delta sequence the caller can parse to valid JSON', async () => {
+  instantTimers()
+  // The OpenAI streaming shape splits a tool call's arguments across deltas; the caller
+  // concatenates them. Prove the generator faithfully yields each fragment in order.
+  script = [
+    sseResponse([
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather","arguments":"{\\"ci"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ty\\":\\"SF\\"}"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]),
+  ]
+  const api = new ByteApi('https://x.test')
+  let args = ''
+  let finish = ''
+  for await (const ev of api.streamChat('byte_sk_live_x', { model: 'auto', tools: [] })) {
+    const d = ev.choices?.[0]?.delta
+    const fr = ev.choices?.[0]?.finish_reason
+    if (d?.tool_calls?.[0]?.function?.arguments) args += d.tool_calls[0].function.arguments
+    if (fr) finish = fr
+  }
+  assert.equal(finish, 'tool_calls')
+  assert.deepEqual(JSON.parse(args), { city: 'SF' }, 'the reassembled tool arguments are valid JSON')
+})
+
+test('streamChat retries the CONNECT on a transient 503, then streams', async () => {
+  instantTimers()
+  script = [jsonResponse(503, { error: { code: 'BYTE_BUSY' } }), sseResponse(['data: {"ok":true}\n\n', 'data: [DONE]\n\n'])]
+  const api = new ByteApi('https://x.test')
+  const out: any[] = []
+  for await (const ev of api.streamChat('byte_sk_live_x', { model: 'auto' })) out.push(ev)
+  assert.equal(calls.length, 2, 'connect retried once then streamed')
+  assert.deepEqual(out, [{ ok: true }])
+})
+
+test('streamChat surfaces a non-retryable connect error (401) without streaming', async () => {
+  instantTimers()
+  script = [jsonResponse(401, { error: { code: 'BYTE_AUTH', message: 'bad key' } })]
+  const api = new ByteApi('https://x.test')
+  await assert.rejects(
+    async () => {
+      for await (const _ of api.streamChat('byte_sk_live_x', { model: 'auto' })) void _
+    },
+    (err: ByteError) => err.code === 'BYTE_AUTH' && err.status === 401,
+  )
+  assert.equal(calls.length, 1, 'a 401 connect is not retried')
+})
+
+test('streamChat surfaces a mid-stream drop to the caller (never replays a partial stream)', async () => {
+  instantTimers()
+  // First chunk arrives, then the body errors. The already-yielded chunk is seen and the throw
+  // propagates; the request is NOT re-sent.
+  script = [sseDropResponse(['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'])]
+  const api = new ByteApi('https://x.test')
+  const out: any[] = []
+  await assert.rejects(async () => {
+    for await (const ev of api.streamChat('byte_sk_live_x', { model: 'auto' })) out.push(ev)
+  })
+  assert.equal(out.length, 1, 'the pre-drop chunk was delivered')
+  assert.equal(out[0].choices[0].delta.content, 'partial')
+  assert.equal(calls.length, 1, 'a partial stream is never replayed')
+})
+
+test('streamMessages targets /v1/messages with the byte key and stream:true', async () => {
+  instantTimers()
+  script = [sseResponse(['data: {"type":"content_block_delta","delta":{"text":"hi"}}\n\n', 'data: [DONE]\n\n'])]
+  const api = new ByteApi('https://x.test')
+  const out: any[] = []
+  for await (const ev of api.streamMessages('byte_sk_live_x', { model: 'byte-default', messages: [] })) out.push(ev)
+  assert.match(calls[0].url, /\/v1\/messages$/)
+  assert.equal(calls[0].headers.authorization, 'Bearer byte_sk_live_x')
+  assert.equal(JSON.parse(calls[0].body as string).stream, true)
+  assert.equal(out[0].delta.text, 'hi')
+})
+
+// --- usage()/requests() query params (W) ----------------------------------------------
+
+test('usage() with no window is byte-identical to the prior single-param call', async () => {
+  instantTimers()
+  script = [jsonResponse(200, { series: [] })]
+  const api = new ByteApi('https://x.test')
+  await api.usage('day')
+  assert.match(calls[0].url, /\/api\/v1\/usage\/timeseries\?granularity=day$/)
+})
+
+test('usage() appends since/until/limit when provided', async () => {
+  instantTimers()
+  script = [jsonResponse(200, { series: [] })]
+  const api = new ByteApi('https://x.test')
+  await api.usage('hour', { since: '2026-06-01', until: '2026-06-08', limit: 50 })
+  const u = new URL(calls[0].url)
+  assert.equal(u.searchParams.get('granularity'), 'hour')
+  assert.equal(u.searchParams.get('since'), '2026-06-01')
+  assert.equal(u.searchParams.get('until'), '2026-06-08')
+  assert.equal(u.searchParams.get('limit'), '50')
+})
+
+test('requests() is a plain passthrough, with an optional limit', async () => {
+  instantTimers()
+  script = [jsonResponse(200, []), jsonResponse(200, [])]
+  const api = new ByteApi('https://x.test')
+  await api.requests()
+  assert.match(calls[0].url, /\/api\/v1\/requests$/)
+  await api.requests({ limit: 25 })
+  assert.match(calls[1].url, /\/api\/v1\/requests\?limit=25$/)
+})
+
+test('compareStream still works after the SSE loop was factored out (no behavior change)', async () => {
+  instantTimers()
+  script = [sseResponse(['data: {"panel":"byte","metrics":{"cost_usd":0.1}}\n\n', 'data: [DONE]\n\n'])]
+  const api = new ByteApi('https://x.test')
+  const out: any[] = []
+  for await (const ev of api.compareStream({ messages: [], model: 'auto' })) out.push(ev)
+  assert.match(calls[0].url, /\/api\/v1\/compare\/chat$/)
+  assert.equal(out[0].panel, 'byte')
+  assert.equal(out[0].metrics.cost_usd, 0.1)
 })

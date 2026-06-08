@@ -11,7 +11,7 @@ export default class McpTest extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(McpTest)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const res: any = await this.api(flags).mcpTest(args.id)
     if (this.jsonEnabled()) return res
     this.log(`MCP server ${args.id} reachable — ${res.tools} tool(s): ${(res.tool_names ?? []).join(', ')}`)

@@ -10,7 +10,7 @@ export default class Config extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Config)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const profile = this.profileFrom(flags)
     // The full secret is preferred for the suffix; fall back to the stored 24-char prefix
     // when only that was kept (e.g. a key set via `keys use` without the secret).

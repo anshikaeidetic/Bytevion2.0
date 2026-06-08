@@ -22,7 +22,7 @@ export default class ProvidersCompare extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProvidersCompare)
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const api = this.api(flags)
     const on = !flags.off
 
