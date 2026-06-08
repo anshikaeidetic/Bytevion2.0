@@ -13,11 +13,13 @@ _LEGAL_ALLOWLIST = {
     "legal/byte_compressor.requirements.txt",
     "docs/legal/THIRD_PARTY_NOTICES.md",
 }
-# Interop/security docs that must name providers and identity providers as integration
-# targets (the same necessity that keeps packages/cli/src on the code allowlist).
+# Interop/security docs and the backend dependency manifest, which must name provider
+# and identity SDK packages by necessity (the same rationale that keeps packages/cli/src
+# on the code allowlist; the manifest pins the SDKs the advanced-provider adapters import).
 _DOC_ALLOWLIST = {
     "SECURITY.md",
     "packages/cli/README.md",
+    "apps/api/requirements.txt",
 }
 _CODE_ALLOWLIST = {
     "apps/api",
