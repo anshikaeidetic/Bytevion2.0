@@ -85,6 +85,9 @@
       },
       "plan": {
         "description": "Compile an agent workload into a costed, signed, never-worse step DAG (EXPLAIN PLAN)"
+      },
+      "prove": {
+        "description": "Sign and offline-verify a cost+quality proof on your own tasks (per-task + overall reduction, n, 95% CIs, never-worse)"
       }
     }
   },

@@ -453,6 +453,27 @@ export class ByteApi {
     return this.request('POST', '/api/v1/plan/verify', { body: { task }, idempotencyKey: true })
   }
 
+  // --- F-proof (`bytevion prove`): a signed cost+quality proof on the user's OWN tasks ---
+  // Run a dominance proof over a suite of prompts (a file the user supplies) or the last
+  // `from_history` recorded requests, with `samples` repetitions per task, through the real
+  // production dual-lane path (real execute_chat + the real verifier). The server returns a
+  // byte_attest envelope whose payload is the PROOF document (per-task direct-vs-byte
+  // cost/latency + the verifier quality STATE, the dominance pass-rate, never-worse count, n,
+  // and the 95% CIs) and a `passed` flag the server sets false when n is below the floor or a
+  // CI is too wide (with a `refusal_reason`). The CLI renders + verifies it; it never computes
+  // the numbers itself. This DOES spend provider tokens (it really runs each task), so it is a
+  // plain non-idempotent POST: never auto-replayed. At least one of `suite`/`fromHistory` is
+  // sent; both are forwarded when present so the server can decide its source precedence.
+  prove(opts: { suite?: unknown; fromHistory?: number; samples?: number } = {}) {
+    const body: Record<string, unknown> = {}
+    if (opts.suite !== undefined) body.suite = opts.suite
+    if (typeof opts.fromHistory === 'number' && Number.isFinite(opts.fromHistory)) {
+      body.from_history = opts.fromHistory
+    }
+    if (typeof opts.samples === 'number' && Number.isFinite(opts.samples)) body.samples = opts.samples
+    return this.request('POST', '/api/v1/prove', { body })
+  }
+
   cacheStats() {
     return this.request('GET', '/api/v1/cache/stats')
   }

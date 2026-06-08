@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import byte_receipts, services
+from . import byte_prove, byte_receipts, services
 from .attachments import expand_request_attachments_full
 from .auth import (
     ASSIGNABLE_ROLES,
@@ -345,6 +345,23 @@ class OptimizationBenchmarkCreate(BaseModel):
     preset: str | None = Field(default=None, max_length=40)
     cache_mode: str | None = Field(default=None, max_length=40)
     same_model: bool = True
+
+class ProveCreate(BaseModel):
+    # An explicit suite of prompts to prove on, OR from_history_n to sample the org's
+    # most recent user prompts. suite wins when both are given. samples_per_task is the
+    # number of paired real-call replicates per task (capped at MAX_SAMPLES_PER_TASK).
+    suite: list[str] = Field(default_factory=list, max_length=byte_prove.MAX_SYNC_TASKS)
+    from_history_n: int | None = Field(default=None, ge=1, le=byte_prove.MAX_SYNC_TASKS)
+    samples_per_task: int = Field(default=1, ge=1, le=byte_prove.MAX_SAMPLES_PER_TASK)
+
+    @field_validator("suite")
+    @classmethod
+    def _strip_blank_prompts(cls, value: list[str]) -> list[str]:
+        cleaned = [str(item).strip() for item in value if str(item).strip()]
+        if len(cleaned) > byte_prove.MAX_SYNC_TASKS:
+            raise ValueError(f"prove runs at most {byte_prove.MAX_SYNC_TASKS} tasks synchronously")
+        return cleaned
+
 
 class OptimizationSetupCreate(BaseModel):
     key: str = Field(min_length=1, max_length=80)
@@ -3422,6 +3439,38 @@ def register_product_routes(app: FastAPI) -> None:
         )
         await session.commit()
         return receipt
+
+    @app.post("/api/v1/prove")
+    async def prove(payload: ProveCreate, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        # Signed cost+quality PROOF on THIS org's OWN tasks: run each prompt through both
+        # lanes (direct vs Byte-optimized) on the SAME production substrate the dominance
+        # benchmark uses (real execute_chat + the real evaluate_answer_quality verifier),
+        # aggregate cost/latency reductions with n + 95% CIs and the never-worse oracle,
+        # REFUSE a passed=true headline when n is below the floor or a CI is too wide, and
+        # sign the payload with the per-org key (offline-verifiable by the CLI).
+        #
+        # SYNCHRONOUS + CAPPED: each task is real provider calls on both lanes, so the
+        # run is bounded to MAX_SYNC_TASKS prompts (the schema caps suite + from_history_n
+        # accordingly); a larger ask must wait for an async/background path.
+        #
+        # HONESTY: quality is the verifier's STATE only (held/review/unverified), never a
+        # number; the proof is on the user's OWN distribution and signed for INTEGRITY, not
+        # provider-countersigned ground truth.
+        try:
+            envelope = await byte_prove.run_proof(
+                session,
+                current.org_id,
+                suite=payload.suite or None,
+                from_history_n=payload.from_history_n,
+                samples_per_task=payload.samples_per_task,
+                generated_at=datetime.now(tz=UTC).isoformat(),
+            )
+        except LookupError:
+            raise HTTPException(status_code=400, detail="BYTE_PROVE_NEEDS_MODEL: connect and enable at least one priced model before proving")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await session.commit()
+        return envelope
 
     @app.get("/api/v1/routing/breakdown")
     async def routing_breakdown(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
