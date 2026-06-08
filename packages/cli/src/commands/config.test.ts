@@ -26,7 +26,7 @@ function setEnv(k: string, v: string | undefined): void {
   else process.env[k] = v
 }
 
-const SECRET = 'byte_sk_live_aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbb'
+const SECRET = 'byte_sk_test_aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbb'
 const PFX = SECRET.slice(0, 24)
 
 function seedProfileAndKey(): void {

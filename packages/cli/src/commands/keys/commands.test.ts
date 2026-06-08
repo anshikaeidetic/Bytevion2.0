@@ -68,11 +68,11 @@ afterEach(() => {
   for (const k of Object.keys(savedEnv)) delete savedEnv[k]
 })
 
-// The server stores key_prefix = raw[:24]. "byte_sk_live_" is 13 chars, so the prefix keeps
+// The server stores key_prefix = raw[:24]. "byte_sk_test_" is 13 chars, so the prefix keeps
 // 11 chars of the random tail. PFX must equal SECRET.slice(0, 24) exactly for the match.
-const SECRET = 'byte_sk_live_aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbb' // 13 + 32 = 45 chars
-const PFX = SECRET.slice(0, 24) // "byte_sk_live_aaaaaaaaaaa" (13 + 11)
-const OTHER_PFX = 'byte_sk_live_zzzzzzzzzzz' // 24 chars, distinct tail
+const SECRET = 'byte_sk_test_aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbb' // 13 + 32 = 45 chars
+const PFX = SECRET.slice(0, 24) // "byte_sk_test_aaaaaaaaaaa" (13 + 11)
+const OTHER_PFX = 'byte_sk_test_zzzzzzzzzzz' // 24 chars, distinct tail
 
 // ======================================================================================
 // G3-A  keys list: Suffix (last 4 of key_prefix) + Primary marker on the active key
@@ -188,7 +188,7 @@ test('parseOptOverrides throws on a malformed token', () => {
 })
 
 test('keys create accepts --preset maximum and sends optimization_overrides from --opt', async () => {
-  reply = () => ({ status: 200, body: { key: 'byte_sk_live_new', record: { id: 5, name: 'edge' } } })
+  reply = () => ({ status: 200, body: { key: 'byte_sk_test_new', record: { id: 5, name: 'edge' } } })
   await (KeysCreate as any).run(['edge', '--preset', 'maximum', '--opt', 'routing=on,prefix_cache=off', '--idempotency-key', 'fixed', '--json'])
   const post = calls.find((c) => c.method === 'POST' && c.url.endsWith('/api/v1/keys'))
   assert.ok(post)
@@ -200,7 +200,7 @@ test('keys create accepts --preset maximum and sends optimization_overrides from
 // G3-C  keys rotate: --preset is carried in the rotate body
 // ======================================================================================
 test('keys rotate sends an empty body by default (behavior unchanged)', async () => {
-  reply = () => ({ status: 200, body: { key: 'byte_sk_live_rot' } })
+  reply = () => ({ status: 200, body: { key: 'byte_sk_test_rot' } })
   await (KeysRotate as any).run(['12', '--json'])
   const post = calls.find((c) => c.method === 'POST' && c.url.endsWith('/api/v1/keys/12/rotate'))
   assert.ok(post)
@@ -208,7 +208,7 @@ test('keys rotate sends an empty body by default (behavior unchanged)', async ()
 })
 
 test('keys rotate --preset carries the preset in the rotate body', async () => {
-  reply = () => ({ status: 200, body: { key: 'byte_sk_live_rot' } })
+  reply = () => ({ status: 200, body: { key: 'byte_sk_test_rot' } })
   await (KeysRotate as any).run(['12', '--preset', 'maximum', '--json'])
   const post = calls.find((c) => c.method === 'POST' && c.url.endsWith('/api/v1/keys/12/rotate'))
   assert.ok(post)
