@@ -264,6 +264,24 @@ export class ByteApi {
     return this.request('POST', '/api/v1/keys', { body, idempotencyKeyValue: idempotencyKey })
   }
 
+  // Mint a Byte client key whose stored optimization profile carries a per-scope identity
+  // (e.g. {tool, workspace}). The key-create route persists the overrides object as the
+  // key's optimization_overrides_json, which the gateway's _apply_key_profile injects on
+  // /v1/chat/completions + /v1/completions for env-only harnesses. `scope` is merged into
+  // the overrides so the same call can also bind a preset / layer toggles. Thin wrapper
+  // over keysCreate so the resilient transport + idempotency path is shared.
+  createClientKey(
+    args: { name: string; preset?: string; scope?: Record<string, unknown>; overrides?: Record<string, unknown> },
+    idempotencyKey?: string,
+  ) {
+    const overrides: Record<string, unknown> = { ...(args.overrides ?? {}) }
+    if (args.scope && Object.keys(args.scope).length) overrides.scope = args.scope
+    const body: Record<string, unknown> = { name: args.name }
+    if (args.preset) body.preset = args.preset
+    if (Object.keys(overrides).length) body.optimization_overrides = overrides
+    return this.keysCreate(body, idempotencyKey)
+  }
+
   keysRevoke(id: number) {
     return this.request('DELETE', `/api/v1/keys/${id}`)
   }

@@ -1,7 +1,28 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
+
+# Layers whose ``build_layer_deltas`` value is a signed USD cost delta (everything
+# else is a token count or a status string). Used to split the per-layer delta into
+# the right axis for the explain forensic and to feed the residual reconciliation.
+_USD_DELTA_LAYERS = frozenset(
+    {
+        "verified_reuse",
+        "savings_ledger",
+        "multi_model_routing",
+        "claim_level_cascade",
+        "provider_arbitrage",
+    }
+)
+# Layers whose delta is best read as a latency delta (ms).
+_LATENCY_DELTA_LAYERS = frozenset({"gateway_slo_scheduler"})
+
+# Statuses that mean the layer never fired / had no effect on this request. A
+# forensic view hides these by default so the explain shows only what acted.
+_INERT_LAYER_STATUSES = frozenset(
+    {"", "disabled", "skipped", "miss", "single_model", "not_reported", "observed", "standard"}
+)
 
 
 def _dict(values: Mapping[str, Any], key: str) -> dict[str, Any]:
@@ -264,4 +285,83 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "prefix_immutability": _nested_int(optimizations, "prefix_immutability_metrics", "stable_tokens"),
         "token_economics": _nested_int(optimizations, "token_economics_metrics", "prefill_tokens") + _nested_int(optimizations, "token_economics_metrics", "predicted_tokens"),
         "byte_multimodal_coalesce": _nested_int(optimizations, "media_coalesce_metrics", "tokens_saved_est"),
+    }
+
+
+def _coerce_number(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, int | float):
+        return float(value)
+    return 0.0
+
+
+def build_layer_attribution(values: Mapping[str, Any], *, include_inert: bool = False) -> list[dict[str, Any]]:
+    """Per-layer forensic rows for the explain view.
+
+    Joins the layer status (``build_optimization_layers``) with the layer delta
+    (``build_layer_deltas``) into one row per layer:
+    ``{label, status, cost_delta_usd, latency_delta_ms, tokens_delta}``. The
+    single heterogeneous delta is routed to whichever axis the layer reports on
+    (USD cost, latency ms, or token count); the other axes stay 0 so the row is
+    honest about what was actually measured for that layer. Each row also carries
+    legacy ``layer``/``savings_usd`` aliases for back-compat with older readers.
+
+    By default only layers that actually acted are returned (a layer is kept when
+    it has any non-zero delta or a non-inert status); pass ``include_inert=True``
+    to get the full set. Rows are returned in a stable (alphabetical) order so the
+    render is deterministic.
+    """
+    statuses = build_optimization_layers(values)
+    deltas = build_layer_deltas(values)
+    rows: list[dict[str, Any]] = []
+    for label in sorted(set(statuses) | set(deltas)):
+        delta = deltas.get(label)
+        status = str(statuses.get(label, ""))
+        cost_delta_usd = 0.0
+        latency_delta_ms = 0
+        tokens_delta = 0
+        if label in _USD_DELTA_LAYERS:
+            cost_delta_usd = _coerce_number(delta)
+        elif label in _LATENCY_DELTA_LAYERS:
+            latency_delta_ms = int(_coerce_number(delta))
+        elif isinstance(delta, bool):
+            tokens_delta = 0
+        elif isinstance(delta, int | float):
+            tokens_delta = int(delta)
+        acted = bool(cost_delta_usd) or bool(latency_delta_ms) or bool(tokens_delta) or status not in _INERT_LAYER_STATUSES
+        if not include_inert and not acted:
+            continue
+        cost_delta_usd = round(cost_delta_usd, 10)
+        rows.append(
+            {
+                "label": label,
+                "status": status,
+                "cost_delta_usd": cost_delta_usd,
+                "latency_delta_ms": latency_delta_ms,
+                "tokens_delta": tokens_delta,
+                # Back-compat aliases for readers that predate the forensic shape.
+                "layer": label,
+                "savings_usd": cost_delta_usd,
+            }
+        )
+    return rows
+
+
+def reconcile_layer_residual(layer_deltas: Iterable[Any], measured_total_usd: Any) -> dict[str, float]:
+    """Reconcile attributed per-layer cost deltas against the measured total.
+
+    ``layer_deltas`` is an iterable of signed per-layer cost deltas in USD (e.g.
+    the ``cost_delta_usd`` field of each :func:`build_layer_attribution` row, or a
+    billing savings split). The sum is the attributed total; the honest gap to the
+    independently measured total is surfaced as ``unattributed_usd``. The math is
+    never forced to 100% — a positive residual means savings we could not pin to a
+    specific layer, a negative one means the layers over-claim versus the meter.
+    """
+    attributed_total = round(sum(_coerce_number(item) for item in layer_deltas), 10)
+    measured_total = round(_coerce_number(measured_total_usd), 10)
+    return {
+        "attributed_total_usd": attributed_total,
+        "measured_total_usd": measured_total,
+        "unattributed_usd": round(measured_total - attributed_total, 10),
     }

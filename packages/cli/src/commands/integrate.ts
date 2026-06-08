@@ -10,6 +10,7 @@ import { parseConfig, stringifyConfig, type SettingsFormat } from '../lib/config
 import { detectTools } from '../lib/detect'
 import { findIntegration, listIntegrations, type Integration, type SettingsFile } from '../lib/integrations'
 import { classifyModel, type ModelModality } from '../lib/providers'
+import { deriveScope, type ScopeIdentity } from '../lib/scope'
 import { detectShell, formatEnvBlock } from '../lib/shell'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
@@ -62,6 +63,15 @@ export interface AgenticVerifyOutcome {
   finishReason?: string
 }
 
+// A freshly minted per-(tool, workspace) Byte key (K2 scope-identity). `key` is the
+// secret used to wire the tool; the prefix/id/scope are surfaced for the manifest + JSON.
+interface MintedScopedKey {
+  key: string
+  keyId?: number
+  keyPrefix: string
+  scope: ScopeIdentity
+}
+
 export default class Integrate extends BaseCommand {
   static description = 'Wire a coding harness or SDK to Byte (Claude Code, Codex, opencode, Cursor, Cline, Aider, …).'
 
@@ -89,6 +99,10 @@ export default class Integrate extends BaseCommand {
     }),
     yes: Flags.boolean({ char: 'y', description: 'Skip confirmation prompts' }),
     key: Flags.string({ description: 'Byte API key to use (defaults to the saved profile key)' }),
+    'scoped-key': Flags.boolean({
+      description:
+        'Mint a fresh per-(tool, workspace) Byte key for this integration and wire that key, so the gateway can attribute usage to this exact tool + repo. Requires --write and being signed in. Ignored when --key is given.',
+    }),
     model: Flags.string({ description: 'Model to wire (default: auto, Byte routes to your enabled model)' }),
     preset: Flags.string({
       description: 'Apply this optimization preset to the org before wiring',
@@ -116,7 +130,6 @@ export default class Integrate extends BaseCommand {
     const integ = findIntegration(target) as RegistryEntry | undefined
     if (!integ) return this.error(`Unknown target "${target}". Run \`${this.config.bin} integrate --list\`.`, { exit: 2 })
 
-    const byteKey = flags.key || this.requireByteKey(flags)
     const base = this.baseUrlFrom(flags)
     const shell = detectShell(flags.shell)
     const modelAlias = flags.model || 'auto'
@@ -136,6 +149,18 @@ export default class Integrate extends BaseCommand {
       await this.api(flags).optPatch({ default_mode: flags.preset })
     }
 
+    // Resolve the key to wire. An explicit --key always wins. Otherwise, with
+    // --scoped-key + --write, mint a fresh per-(tool, workspace) key whose stored profile
+    // carries the {tool, workspace} scope so the gateway can attribute this tool's traffic
+    // precisely; without --scoped-key (or in dry-run) we reuse the saved profile key
+    // exactly as before, so the default path is byte-identical to today (never-worse).
+    let byteKey = flags.key || this.requireByteKey(flags)
+    let minted: MintedScopedKey | undefined
+    if (!flags.key && flags['scoped-key'] && flags.write && !dryRun) {
+      minted = await this.mintScopedKey(flags, integ.key, modelAlias)
+      byteKey = minted.key
+    }
+
     if (integ.compat === 'anthropic' && !dryRun) {
       const exists = await this.messagesEndpointExists(base, byteKey)
       if (!exists) {
@@ -145,10 +170,19 @@ export default class Integrate extends BaseCommand {
 
     const result = integ.build({ baseUrl: base, byteKey, modelAlias })
     const jsonOut: Record<string, unknown> = { target: integ.key, compat: integ.compat, model: modelAlias, env: Object.fromEntries(result.env) }
+    if (minted) {
+      // Report the scope + the new key's prefix (never the secret) so a machine consumer
+      // can record which scoped key now backs this tool.
+      jsonOut.scoped_key = { scope: minted.scope, key_prefix: minted.keyPrefix, key_id: minted.keyId }
+    }
 
     if (!this.jsonEnabled()) {
       this.log(`Integrating ${integ.title} (${integ.compat}-compatible):`)
       this.log('')
+      if (minted) {
+        this.log(`  Minted a scoped key for this tool + workspace (${minted.scope.tool} @ ${minted.scope.workspace}); the values below use it.`)
+        this.log('')
+      }
       for (const line of result.instructions) this.log(`  ${line}`)
       if (result.env.length) {
         this.log('')
@@ -214,6 +248,41 @@ export default class Integrate extends BaseCommand {
     const profile = this.profileFrom(flags)
     addWiredTool(profile, key, { model: modelAlias, ...detail })
     setSelectedModel(profile, modelAlias)
+  }
+
+  // K2 scope-identity: mint a per-(tool, workspace) Byte key and stamp the {tool,
+  // workspace} scope into its optimization_overrides_json (via createClientKey), so the
+  // gateway's _apply_key_profile injects the scope on this tool's requests. Requires a
+  // control token (key creation is a control-plane call); the preset carries onto the new
+  // key too. The idempotency key is derived from the scope so a retried integrate returns
+  // the same key instead of minting duplicates for the same tool + repo.
+  private async mintScopedKey(flags: Record<string, any>, tool: string, modelAlias: string): Promise<MintedScopedKey> {
+    this.requireToken(flags)
+    const scope = deriveScope(tool)
+    const name = `${tool}@${scope.workspace}`
+    const idem = createHash('sha256').update(`scoped-key:${this.profileFrom(flags)}:${name}`).digest('hex')
+    let res: any
+    try {
+      res = await this.api(flags).createClientKey(
+        { name, preset: flags.preset, scope: { ...scope, model: modelAlias } },
+        idem,
+      )
+    } catch (err) {
+      // Never fail the whole integration on a mint hiccup; surface a precise reason and
+      // let the caller fall back to the saved profile key (handled by the thrown error).
+      const reason = err instanceof ByteError ? err.message : err instanceof Error ? err.message : 'unknown error'
+      throw new ByteError(`Could not mint a scoped key (${reason}). Re-run without --scoped-key to wire your saved key.`, 'BYTE_SCOPED_KEY_MINT_FAILED', 5)
+    }
+    const secret = typeof res?.key === 'string' ? res.key : ''
+    if (!secret) {
+      throw new ByteError('The server did not return a key secret for the scoped key.', 'BYTE_SCOPED_KEY_MINT_FAILED', 5)
+    }
+    return {
+      key: secret,
+      keyId: res?.record?.id,
+      keyPrefix: typeof res?.record?.key_prefix === 'string' ? res.record.key_prefix : '',
+      scope,
+    }
   }
 
   // --- write path -----------------------------------------------------------------------

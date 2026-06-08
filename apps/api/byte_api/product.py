@@ -128,6 +128,7 @@ from .optimization_overview import (
     optimization_activation_conditions,
     optimization_setup_fields,
 )
+from .request_metrics import reconcile_layer_residual
 from .schemas import (
     ChatRequest,
     OptimizationOverrides,
@@ -3309,12 +3310,48 @@ def register_product_routes(app: FastAPI) -> None:
         detail["tokens"] = {"in": tokens_in, "out": tokens_out, "total": tokens_in + tokens_out, "cached_in": int(row.cached_input_tokens or 0)}
         detail["latency"] = {"total_ms": int(row.latency_ms or 0), "ttft_ms": int(row.ttft_ms or 0), "saved_ms": int(row.latency_saved_ms or 0)}
         detail["cache"] = {"layer": row.cache_layer or "miss", "kv_hit_rate": float(row.kv_hit_rate or 0.0)}
-        detail["layers"] = [{"layer": name, "savings_usd": round(float(value or 0.0), 8)} for name, value in layer_fields if float(value or 0.0) > 0.0]
+        # Per-layer signed cost ledger (the `bytevion explain` forensic). Each row carries the
+        # contract fields the CLI reads (label/status/cost_delta_usd/latency_delta_ms/tokens_delta)
+        # plus the legacy layer/savings_usd aliases the web detail panel renders.
+        detail["layers"] = [
+            {
+                "label": name,
+                "status": "measured",
+                "cost_delta_usd": round(float(value or 0.0), 8),
+                "latency_delta_ms": 0,
+                "tokens_delta": 0,
+                "layer": name,
+                "savings_usd": round(float(value or 0.0), 8),
+            }
+            for name, value in layer_fields
+            if float(value or 0.0) > 0.0
+        ]
+        # Honest attribution residual over the ADDITIVE cost split (routing/compression/cache/
+        # runtime). The gap to the measured total is exposed as unattributed_usd; the math is never
+        # forced to 100%. This equals row.unattributed_savings_usd by construction.
+        additive_cost_deltas = [
+            float(row.routing_savings_usd or 0.0),
+            float(row.compression_savings_usd or 0.0),
+            float(row.cache_savings_usd or 0.0),
+            float(row.runtime_savings_usd or 0.0),
+        ]
+        detail["residual"] = reconcile_layer_residual(additive_cost_deltas, savings)
+        detail["decision_trace_json"] = _json_dict(getattr(row, "decision_trace_json", "{}"))
+        detail["stage_timings_json"] = stored_stages
         detail["dominance_status"] = str(getattr(row, "dominance_status", "") or "")
         detail["quality_gate_state"] = str(getattr(row, "quality_gate_state", "") or "")
         detail["requested_model"] = row.alias
         detail["routed_model"] = row.selected_alias or row.alias
-        detail["finish_reason"] = str(getattr(row, "finish_reason", "") or "")
+        detail["selected_alias"] = str(getattr(row, "selected_alias", "") or "")
+        detail["route_confidence"] = float(getattr(row, "decision_score", 0.0) or 0.0)
+        detail["tools_before"] = int(getattr(row, "tools_before", 0) or 0)
+        detail["tools_after"] = int(getattr(row, "tools_after", 0) or 0)
+        # finish_reason / byte_truncated are not dedicated columns; recover finish_reason from the
+        # persisted decision trace when present and derive truncation the same way the streaming
+        # serializers do (finish_reason in {length, max_tokens, max_output_tokens}).
+        trace_finish_reason = str(detail["decision_trace_json"].get("finish_reason") or getattr(row, "finish_reason", "") or "")
+        detail["finish_reason"] = trace_finish_reason
+        detail["byte_truncated"] = trace_finish_reason.lower() in {"length", "max_tokens", "max_output_tokens"}
         return detail
 
     @app.get("/api/v1/requests/{request_id}/decision-trace")
