@@ -1936,7 +1936,7 @@ def _parse_embedding_vectors(payload: Any, count: int) -> list[list[float]]:
     return vectors
 
 
-async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeout_seconds: float = 60.0) -> list[list[float]]:
+async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeout_seconds: float = 60.0, *, dimensions: int | None = None) -> list[list[float]]:
     """Embed ``inputs`` against a configured embeddings-capable connection and return one vector per
     input (index-aligned). ``connection`` carries ``base_url`` / ``secret_key`` / ``adapter_profile``.
 
@@ -1951,5 +1951,8 @@ async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeo
     secret_key = str(connection.get("secret_key") or "")
     url = _embeddings_url(connection)
     body: dict[str, Any] = {"model": str(model or ""), "input": texts}
+    if isinstance(dimensions, int) and dimensions > 0:
+        # Honored by text-embedding-3 and the voyage/jina families; ignored upstream otherwise.
+        body["dimensions"] = dimensions
     payload = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=body, timeout_seconds=timeout_seconds)
     return _parse_embedding_vectors(payload, len(texts))

@@ -352,6 +352,10 @@ class Settings:
         # org's configured embeddings connection, then the local ONNX embedder, then returns the
         # OpenAI-shaped BYTE_EMBEDDINGS_NOT_CONFIGURED envelope exactly as today (never-worse).
         self.embeddings_default_provider = os.getenv("BYTE_EMBEDDINGS_DEFAULT_PROVIDER", "").strip()
+        self.embeddings_max_batch = max(1, int(os.getenv("BYTE_EMBEDDINGS_MAX_BATCH", "2048")))
+        # The local CPU embedder is opt-in: without an explicit ONNX path it stays OFF so the surface
+        # never serves low-fidelity vectors from the heuristic fallback tokenizer.
+        self.rag_embedder_path = os.getenv("BYTE_RAG_EMBEDDER_PATH", "").strip()
         # Device-token idempotent replay window. After the CLI's approve->consume mints a token, a
         # re-poll within this many seconds returns the SAME token again (so a dropped approve response
         # never costs the user their login). After the window the row purges its cipher and returns

@@ -243,6 +243,11 @@ _BYTE_ERROR_STATUS: dict[str, int] = {
     "BYTE_NATIVE_EMPTY_RESPONSE": 502,
     "BYTE_NATIVE_RESPONSE_INVALID": 502,
     "BYTE_NATIVE_REQUEST_FAILED": 502,
+    "BYTE_EMBEDDINGS_NOT_CONFIGURED": 503,
+    "BYTE_EMBEDDINGS_INPUT_REQUIRED": 400,
+    "BYTE_EMBEDDINGS_BATCH_TOO_LARGE": 400,
+    "BYTE_EMBEDDINGS_PROVIDER_FAILED": 502,
+    "BYTE_EMBEDDINGS_RESPONSE_INVALID": 502,
 }
 
 
@@ -812,6 +817,10 @@ def _local_embed_texts(texts: list[str], model: str) -> list[list[float]] | None
     The embedder is strictly optional (it returns None on a model-less box) and already memoizes
     through the embedding cache, so this is a thin wrapper that never raises: an import error or any
     runtime failure degrades to None and the caller returns BYTE_EMBEDDINGS_NOT_CONFIGURED."""
+    if not get_settings().rag_embedder_path:
+        # Opt-in only: without a configured ONNX embedder path the local path stays off so the
+        # surface returns BYTE_EMBEDDINGS_NOT_CONFIGURED rather than serving low-fidelity vectors.
+        return None
     try:
         from byte_rag import embedder as _embedder
     except Exception:
@@ -825,6 +834,17 @@ def _local_embed_texts(texts: list[str], model: str) -> list[list[float]] | None
     if vectors is None:
         return None
     return [[float(v) for v in vec] for vec in vectors]
+
+
+def _encode_embedding(vector: list[float], encoding_format: str) -> Any:
+    """Serialize one embedding per the OpenAI ``encoding_format``: a plain float list, or for
+    ``base64`` the little-endian float32 packing base64-encoded. The cache always stores floats, so
+    base64 is purely a response encoding and never changes what is cached or the vector dimensions."""
+    if encoding_format == "base64":
+        import base64 as _b64
+        import struct as _struct
+        return _b64.b64encode(_struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+    return vector
 
 
 def create_app() -> FastAPI:
@@ -1576,11 +1596,16 @@ def create_app() -> FastAPI:
         texts = _embeddings_input_texts(payload.get("input"))
         if not texts:
             return _openai_error("BYTE_EMBEDDINGS_INPUT_REQUIRED", 400, message="input is required")
+        if len(texts) > settings.embeddings_max_batch:
+            return _openai_error("BYTE_EMBEDDINGS_BATCH_TOO_LARGE", 400, message=f"input exceeds the {settings.embeddings_max_batch}-item embeddings batch limit")
+        requested_dims = payload.get("dimensions")
+        requested_dims = int(requested_dims) if isinstance(requested_dims, int) and requested_dims > 0 else None
+        encoding_format = "base64" if str(payload.get("encoding_format") or "float").lower() == "base64" else "float"
 
         connection = await _resolve_embeddings_connection(session, api_key.org_id)
         if connection is not None:
             provider = _embeddings_provider_label(str(connection.get("base_url") or ""), str(connection.get("adapter_profile") or ""))
-            cache_model = f"{model}"
+            cache_model = f"{model}:{requested_dims}" if requested_dims else f"{model}"
             # Serve cache hits; collect misses to embed in one upstream call.
             vectors: list[list[float] | None] = [None] * len(texts)
             pending_idx: list[int] = []
@@ -1594,7 +1619,7 @@ def create_app() -> FastAPI:
                     pending_text.append(text_value)
             if pending_text:
                 try:
-                    computed = await native_embed(connection, model, pending_text, timeout_seconds=settings.request_timeout_seconds)
+                    computed = await native_embed(connection, model, pending_text, timeout_seconds=settings.request_timeout_seconds, dimensions=requested_dims)
                 except ByteNativeError as exc:
                     status_code = _status_for_byte_error(exc.code, exc.status)
                     message = f"{exc.code}: {exc.provider_message}" if exc.provider_message else exc.code
@@ -1607,7 +1632,7 @@ def create_app() -> FastAPI:
                     if text_value and vec:
                         record_embedding(text_value, vec, model=cache_model, provider=provider)
             data = [
-                {"object": "embedding", "embedding": vec if vec is not None else [], "index": i}
+                {"object": "embedding", "embedding": _encode_embedding(vec, encoding_format) if vec else [], "index": i}
                 for i, vec in enumerate(vectors)
             ]
             prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
@@ -1622,7 +1647,7 @@ def create_app() -> FastAPI:
         local_vectors = _local_embed_texts(texts, model)
         if local_vectors is not None:
             data = [
-                {"object": "embedding", "embedding": vec, "index": i}
+                {"object": "embedding", "embedding": _encode_embedding(vec, encoding_format), "index": i}
                 for i, vec in enumerate(local_vectors)
             ]
             prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
