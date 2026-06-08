@@ -283,6 +283,12 @@ Resources:
               Value: "1"
             - Name: BYTE_TYPED_CONTEXT_ENABLED
               Value: "1"
+            # Byte Agent Workload Planner (bytevion plan): a costed, never-worse-vs-baseline, signed
+            # execution plan compiled from the org's own projected-vs-actual ledger. The plan path is
+            # read-only (no live-traffic mutation; routing uses persist=False so it never trains the
+            # bandit corpus) and cold-start falls back to the heuristic projection, so it is never-worse.
+            - Name: BYTE_WORKLOAD_PLANNER
+              Value: "1"
             # Byte Router phases — prod permits active so default-ON engages. Each is still
             # per-org opt-out (byte_optimization_settings, default on); effective = env AND org.
             # cascade stays the code default (cost = cheap-first savings). Safety guards keep
