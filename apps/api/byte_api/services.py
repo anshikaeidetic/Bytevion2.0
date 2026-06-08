@@ -7076,6 +7076,25 @@ def _apply_structured_decoding(
     if intent_class not in _STRUCTURED_INTENTS and not (isinstance(payload.get("response_format"), dict)):
         metrics["reason"] = "intent_not_structured"
         return
+    # BYTE-4 agentic carve-out: when the caller EXPLICITLY hands the model a tools list and asks it to
+    # choose (tool_choice "auto"/"required"), `active` mode could force `tool_choice` + inject a
+    # `byte_emit` tool off a structured-intent classification, clobbering the model's real tool selection
+    # and the tool-call JSON the agent needs. Skip structured-decoding enforcement for that turn --
+    # correctness beats structured shaping here, mirroring the other agentic carve-outs.
+    #
+    # PREDICATE NOTE: this uses the EXPLICIT agentic signal ({auto, required}) rather than the broad
+    # runtime predicate ({None, auto, required}). A structured request with tools but NO tool_choice
+    # (bare None) is the schema-SOURCE case -- Byte compiles the grammar from the tool's parameters and
+    # forces the structured emit -- which the explicit branches below must still serve; and a genuinely
+    # agentic turn with tool_choice None is classified non-structured (code/conversation) and so already
+    # returns at the intent gate above. The actual streaming fix is the runtime gate (which DOES use the
+    # full {None, auto, required} set), so narrowing here cannot reopen the truncation. A caller-pinned
+    # response_format is still honoured below (passthrough). Default mode is `shadow` (no mutation), so
+    # this only changes behaviour under `active`.
+    if bool(get_settings().agentic_tool_carveout_enabled) and isinstance(payload.get("tools"), list) and payload.get("tools") and payload.get("tool_choice") in ("auto", "required"):
+        metrics["status"] = "agentic_carve_out"
+        metrics["reason"] = "agentic_tool_turn"
+        return
     existing = payload.get("response_format")
     caller_set = isinstance(existing, dict) and existing.get("type") in {"json_object", "json_schema"}
 
@@ -7153,6 +7172,17 @@ def _apply_output_stop_sequences(payload: dict[str, Any], optimizations: dict[st
     """Append safe stop sequences derived from the compiled output contract so the
     provider truncates server-side instead of generating tokens we'd strip post-hoc.
     Honors any caller-provided `stop` (does not override; merges)."""
+    # BYTE-4 defense-in-depth: never inject a structural stop sequence on a tools-bearing turn. A
+    # tool-call streams its arguments as JSON, and a `}`/`]` (or any contract-derived) stop could halt
+    # the provider mid-arguments and break the tool contract. The intent stop-tables carry no `}`/`]`
+    # today (so this is inert for the current contracts), but this guard makes a tool turn structurally
+    # incapable of getting a server-side stop -- belt-and-suspenders for a future `}` candidate. Keyed on
+    # the presence of any tools list (broader than the agentic predicate: even a forced single tool must
+    # not be stopped mid-arguments).
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools:
+        optimizations["output_stop_metrics"] = {"status": "tool_turn_skip", "applied": []}
+        return
     contract = optimizations.get("output_compiler_contract")
     if contract is None:
         return
@@ -7193,6 +7223,15 @@ def _apply_interceptor_stop_sequences(payload: dict[str, Any], optimizations: di
     (merge, never override) and respects the provider cap, reusing the ``_apply_output_stop_sequences``
     merge pattern. Never-worse: gated on ``stream_interceptor_stop_inject`` and skipped when empty."""
     if not get_settings().stream_interceptor_stop_inject:
+        return
+    # BYTE-4 defense-in-depth: a tools-bearing turn must never receive an interceptor structural stop
+    # (`}`/`]`). Today json_detected is seeded only from has_response_format (not from tools), so a pure
+    # tools request already derives nothing here; this guard also covers a future tools+response_format
+    # request, where the `}` the interceptor would emit could otherwise halt a streamed tool-call's
+    # arguments mid-JSON. Keyed on any tools list, matching _apply_output_stop_sequences.
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools:
+        optimizations["interceptor_stop_metrics"] = {"status": "tool_turn_skip", "applied": []}
         return
     transient = _create_stream_interceptor(optimizations)
     derived = interceptor_stop_sequences(transient)
@@ -7665,9 +7704,41 @@ def _is_agentic_tool_request(request: ChatRequest) -> bool:
     """True when this is a tool-bearing turn that lets the model decide which tool to call
     (tool_choice None/auto/none/required) and the agentic carve-out is enabled. Mirrors the
     tool-contract carve-out (services.py:9305) and the cascade-probe carve-out (services.py:12831)
-    so the agentic carve-outs all key off the same condition."""
+    so the agentic carve-outs all key off the same condition.
+
+    PREDICATE NOTE (BYTE-4): this request-level predicate INCLUDES ``"none"`` (a tools-present turn
+    that the caller forced to text-only), because the payload-shaping carve-outs it guards
+    (output-budget / cascade-probe) are safe to skip for any tools-bearing turn. The RUNTIME stream
+    carve-out is deliberately STRICTER and uses ``_is_agentic_tool_payload`` ({None,auto,required},
+    NO ``"none"``): with ``tool_choice:"none"`` the model emits PROSE only (no tool_calls block to
+    protect), so the live interceptor must keep its full text-termination behaviour there -- never
+    regressing the savings on a pure-text turn that merely happened to carry a tools list."""
     tools = request.tools if isinstance(request.tools, list) else []
     return bool(get_settings().agentic_tool_carveout_enabled) and bool(tools) and request.tool_choice in (None, "auto", "none", "required")
+
+
+def _is_agentic_tool_payload(payload: dict[str, Any]) -> bool:
+    """Payload-level twin of :func:`_is_agentic_tool_request` for the call sites that only have the
+    prepared ``payload`` (the runtime stream interceptor + the payload-prep stop/structured carve-outs),
+    not the original ``ChatRequest``.
+
+    True when the payload hands the model a non-empty tools list AND lets the model decide which tool to
+    call (``tool_choice`` is one of None / "auto" / "required"), with the agentic carve-out enabled. This
+    is the contract a streamed tool-call turn must satisfy: the model MAY emit a tool_calls block that we
+    must never tear down mid-arguments.
+
+    DELIBERATELY EXCLUDES ``"none"`` (unlike the request predicate above) so a tools-present, text-only
+    (``tool_choice:"none"``) turn keeps the full live interceptor behaviour -- it cannot emit a tool call,
+    so suppressing the cancel there would only forfeit savings with no correctness benefit. A forced tool
+    (``tool_choice`` is a dict naming one function) also keeps full behaviour: a single forced tool's JSON
+    rides the separate tool_calls channel and never trips the text terminators anyway, and excluding it
+    keeps the gate aligned with ``_apply_tool_contract`` (services.py:9898)."""
+    if not bool(get_settings().agentic_tool_carveout_enabled):
+        return False
+    tools = payload.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return False
+    return payload.get("tool_choice") in (None, "auto", "required")
 
 
 def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
@@ -14384,6 +14455,22 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             _si_state = _create_stream_interceptor(optimizations)
                             _si_state.max_lookahead = get_settings().stream_interceptor_lookahead_k
                             _si_redact = get_settings().stream_interceptor_redact == "active"
+                            # BYTE-4 runtime carve-out (the actual fix): on an agentic tool turn the
+                            # model may stream leading assistant TEXT and THEN a tool_calls block. That
+                            # leading text can trip should_terminate (filler / json_root_closed /
+                            # code-fence / repetition), and the resulting break tears down the upstream
+                            # via the enclosing aclosing() BEFORE the tool-call block is emitted, so the
+                            # tool call is dropped or clipped (opencode's "Missing key [newString]").
+                            # Suppress ONLY the termination by raising min_content_chars beyond reach
+                            # (identical to stream_interceptor_enabled=off): feed_token then never sets
+                            # should_terminate, so the stream runs to its natural end and the tool-call
+                            # block always arrives intact. Text redaction + lookahead shaping
+                            # (shape_pending / _si_redact) stay fully active -- only the cancel is
+                            # suppressed. tool_choice "none" / a forced single tool keep full behaviour
+                            # (see _is_agentic_tool_payload).
+                            if _is_agentic_tool_payload(current_payload):
+                                _si_state.min_content_chars = 2**31
+                                optimizations["stream_interceptor_agentic_carve_out"] = True
                             # Wrap the provider generator so closing it (early-stop cancel) cleanly tears
                             # down the underlying httpx stream via native_adapters.stream's `async with`.
                             async with contextlib.aclosing(native_stream(current_payload, get_settings().request_timeout_seconds)) as upstream:
@@ -14428,6 +14515,19 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                                             if get_settings().stream_interceptor_cancel:
                                                 _si_state.provider_stream_closed = True
                                             break
+                                # End-of-stream flush: when the upstream ends NATURALLY (no
+                                # should_terminate break), any tokens still held in the bounded lookahead
+                                # window must still be emitted -- otherwise the last k tokens of every
+                                # clean stream are silently dropped. (At k=0 the window is always empty, so
+                                # this is a no-op and byte-identical.) After a terminate-break the window
+                                # was already drained above, so flush_pending here returns []. This also
+                                # closes the BYTE-4 case: a tool turn suppresses termination, so leading
+                                # text held in the window is released here instead of being lost.
+                                for piece in flush_pending(_si_state, redact=_si_redact):
+                                    emitted = True
+                                    content_parts.append(piece)
+                                    await _stream_coalescing_publish(stream_key, {"type": "delta", "delta": piece}, committed=True)
+                                    yield {"done": False, "delta": piece}
                             if not emitted:
                                 repaired = await native_complete({**current_payload, "stream": False, "byte_gateway_url": ""}, get_settings().request_timeout_seconds)
                                 if repaired.usage:

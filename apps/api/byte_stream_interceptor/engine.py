@@ -81,6 +81,13 @@ class InterceptorState:
     min_content_chars: int = 200
     terminated: bool = False
     termination_reason: str = ""
+    # String-awareness for the brace/bracket counter (BYTE-4 hardening). A JSON string value can
+    # legitimately contain {, }, [, ] (e.g. code in a "newString" field), and counting those as
+    # structure falsely closes the root early. We carry the "currently inside a double-quoted span"
+    # and "previous char was a backslash" state ACROSS tokens, since a string (or an escape) can
+    # straddle a token boundary in a streamed delta.
+    in_string: bool = False
+    string_escape: bool = False
 
 
 @dataclass(frozen=True)
@@ -360,6 +367,27 @@ def _accumulated_json_parses(state: InterceptorState) -> bool:
 def _track_structure(state: InterceptorState, token: str) -> None:
     for char in token:
         state.content_chars += 1
+
+        # String-aware brace/bracket counting (BYTE-4): a {, }, [ or ] inside a double-quoted JSON
+        # string value (e.g. code in a "newString" field) is DATA, not structure, so it must not move
+        # the depth counters or close the root. Mirrors the string-aware matcher at
+        # byte_verifier/engine.py:1014-1015. The in_string / escape state is carried on ``state`` so a
+        # string (or a backslash escape) that straddles a streamed-token boundary is handled correctly.
+        # Code-block tokens already short-circuit structure tracking (the elif chain below is guarded on
+        # ``not in_code_block``), so string-state only needs to advance outside a code fence.
+        if not state.in_code_block:
+            if state.in_string:
+                if state.string_escape:
+                    state.string_escape = False
+                elif char == "\\":
+                    state.string_escape = True
+                elif char == '"':
+                    state.in_string = False
+                # Any other char inside a string (including {, }, [, ]) is data: skip structure.
+                continue
+            if char == '"':
+                state.in_string = True
+                continue
 
         if char == "{" and not state.in_code_block:
             state.brace_depth += 1

@@ -1770,7 +1770,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                             except json.JSONDecodeError:
                                 continue
                             event = _translate(data)
-                            emitted_content = emitted_content or bool(event.delta)
+                            emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
                             yield event
                     if buffer.strip():
                         try:
@@ -1779,7 +1779,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                             data = {}
                         if isinstance(data, dict):
                             event = _translate(data)
-                            emitted_content = emitted_content or bool(event.delta)
+                            emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
                             yield event
                     if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
                         async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
@@ -1838,7 +1838,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                     except json.JSONDecodeError:
                         continue
                     event = _translate(data)
-                    emitted_content = emitted_content or bool(event.delta)
+                    emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
                     yield event
     except UnicodeEncodeError as exc:
         raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
@@ -1852,7 +1852,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
             data = {}
         if isinstance(data, dict):
             event = _translate(data)
-            emitted_content = emitted_content or bool(event.delta)
+            emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
             yield event
     if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
         async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
