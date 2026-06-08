@@ -587,7 +587,11 @@ def _p95(values: list[int]) -> int:
     return ordered[index]
 
 def _financial_rows(rows: list[ByteRequest]) -> list[ByteRequest]:
-    return [row for row in rows if row.pricing_status == "verified" and row.compare_side != "direct"]
+    # Wave 1 (fix L-probe leak): exclude EVERY comparison probe, not just the direct side. The old
+    # ``compare_side != "direct"`` still admitted ``compare_side == "byte"`` probe rows, whose savings
+    # then leaked into the financial/invoice view. A probe (is_comparison) is a measurement, not billable
+    # traffic, so both sides are dropped here.
+    return [row for row in rows if row.pricing_status == "verified" and not bool(row.is_comparison)]
 
 def _pricing_counts(rows: list[ByteRequest]) -> dict[str, int]:
     return {
@@ -2246,7 +2250,10 @@ async def _byte_compare_chat(session: AsyncSession, request: CompareRequest, pai
             _c = float(record.compression_savings_usd or 0.0)
             _k = float(record.cache_savings_usd or 0.0)
             record.single_model_savings_usd = _c + _k
-            record.multi_model_savings_usd = max(0.0, savings - record.single_model_savings_usd)
+            # SIGNED (Wave 1, Invariant #4): no max(0,...) clamp. single/multi is a DERIVED view of the
+            # signed total, so the multi residual preserves a negative (a comparison where Byte's route
+            # cost more is reported honestly, never floored to 0).
+            record.multi_model_savings_usd = savings - record.single_model_savings_usd
         record.latency_saved_ms = latency_saved
         record.is_comparison = True
         record.compare_pair_id = pair_id
@@ -4203,7 +4210,9 @@ def register_product_routes(app: FastAPI) -> None:
                         byte_metrics["routing_savings_usd"] = 0.0
                     else:
                         byte_metrics["single_model_savings_usd"] = _honest_single
-                        byte_metrics["multi_model_savings_usd"] = max(0.0, byte_savings - _honest_single)
+                        # SIGNED (Wave 1, Invariant #4): no max(0,...) clamp - single/multi is a DERIVED
+                        # view of the signed total, so a negative multi residual is preserved honestly.
+                        byte_metrics["multi_model_savings_usd"] = byte_savings - _honest_single
                     byte_metrics["same_model_savings_usd"] = byte_metrics["single_model_savings_usd"]
                     byte_metrics["savings_pct"] = (byte_savings / float(direct_metrics.get("cost_usd") or 0.0) * 100.0) if float(direct_metrics.get("cost_usd") or 0.0) else 0.0
                     byte_metrics["latency_saved_ms"] = latency_saved
@@ -4233,7 +4242,7 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["actual_tokens_saved"] = token_delta
                     byte_metrics["cost_delta_usd"] = signed_cost_delta
                     byte_metrics["latency_delta_ms"] = signed_latency_delta
-                    byte_metrics["dominant_savings_usd"] = max(0.0, -signed_cost_delta) if dominance_status == "dominant" else 0.0
+                    byte_metrics["dominant_savings_usd"] = (-signed_cost_delta) if dominance_status == "dominant" else 0.0
                     compare_summary = {
                         "compare_pair_id": pair_id,
                         "compare_mode": compare_mode,
@@ -4312,7 +4321,10 @@ def register_product_routes(app: FastAPI) -> None:
                                 _rc = float(record.compression_savings_usd or 0.0)
                                 _rk = float(record.cache_savings_usd or 0.0)
                                 record.single_model_savings_usd = _rc + _rk
-                                record.multi_model_savings_usd = max(0.0, byte_savings - record.single_model_savings_usd)
+                                # SIGNED (Wave 1, Invariant #4): no max(0,...) clamp. single/multi is a
+                                # DERIVED view of the signed total, so a comparison where Byte's route
+                                # cost more reports a negative multi residual honestly (never floored).
+                                record.multi_model_savings_usd = byte_savings - record.single_model_savings_usd
                             record.latency_saved_ms = latency_saved
                             record.quality_guard_state = byte_quality_state
                             record.dominance_status = dominance_status

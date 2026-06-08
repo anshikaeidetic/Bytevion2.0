@@ -430,6 +430,20 @@ class Settings:
         # Default N-sample replicate count for a `run-diff` counterfactual replay (each replicate is a
         # full re-run of every turn through the candidate config; CIs come from these replicates).
         self.run_diff_samples = max(1, min(int(os.getenv("BYTE_RUN_DIFF_SAMPLES", "3")), 10))
+        # Versioned org-constrained BASELINE engine (Wave 1, savings = proof). The savings/proof ledger
+        # is always-on (calc/proof); these only tune the counterfactual baseline + confidence labelling,
+        # never a route decision. Per-(org, work_class_hash) evidence floor below which the baseline
+        # mixture P(r) cannot be estimated from history and the engine falls back to the cold-start
+        # degenerate single priciest enabled+verified model (confidence=cold).
+        self.baseline_min_evidence_n = max(1, int(os.getenv("BYTE_BASELINE_MIN_EVIDENCE_N", "5")))
+        # Per-(org, work_class_hash) ByteTriadLedger actuals floor for the savings CONFIDENCE label to be
+        # promoted to `calibrated`/`sampled` (reuses byte_prove.MIN_PROOF_N semantics). Below it the
+        # label is `estimated`. LOG-ONLY for routing; it only labels savings + later gates the
+        # value-share rider.
+        self.savings_confidence_min_evidence_n = max(1, int(os.getenv("BYTE_SAVINGS_CONFIDENCE_MIN_EVIDENCE_N", "5")))
+        # A confidence calibration older than this many days is treated as STALE (the calibrated sample
+        # exists but is no longer trustworthy); the savings stay recorded but the label degrades.
+        self.savings_calibration_stale_after_days = max(1, int(os.getenv("BYTE_SAVINGS_CALIBRATION_STALE_AFTER_DAYS", "30")))
 
 
 @lru_cache

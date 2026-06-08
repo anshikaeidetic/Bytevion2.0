@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -116,10 +116,11 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import byte_recorder
+from . import byte_confidence, byte_recorder
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
 from .byte_attest import sign_for_org as byte_attest_sign
+from .byte_baseline import engine as baseline_engine
 from .byte_cascade import (
     CascadePolicy,
     run_sufficiency_oracle,
@@ -194,6 +195,8 @@ from .models import (
     ByteArbitrageLedger,
     ByteAttachmentBudget,
     ByteAuditEvent,
+    ByteBaselinePolicy,
+    ByteBaselineRoute,
     ByteCacheEntry,
     ByteCacheThreshold,
     ByteCalibrationRun,
@@ -520,6 +523,7 @@ def _mark_section_reuse(
             "section_reuse_content": content,
             "section_reuse_prompt_tokens": prompt_tokens,
             "section_reuse_output_tokens": output_tokens,
+            "section_reuse_count": max((int(r.reuse_count or 0) for r in rows), default=1),
             "work_graph_status": "section_reuse",
             "claims_reused": len(rows),
             "claims_invalidated": 0,
@@ -3387,19 +3391,201 @@ async def _write_arbitrage_ledger(session: AsyncSession, org_id: int, arb_result
         await session.commit()
 
 
+async def _candidate_snapshot_set(session: AsyncSession, org_id: int) -> tuple[list[dict[str, Any]], dict[str, ByteAlias], dict[str, Any] | None]:
+    """The org's enabled+verified candidate aliases + the priciest (Wave 1 baseline source).
+
+    Wraps ``enabled_model_candidates`` (services.py:2811 - the SINGLE org-constrained eligibility filter)
+    and projects each to ``{alias, price_snapshot_id, unit_cost}`` plus an alias->ByteAlias map so the
+    engine never has to import the ORM. The priciest candidate is the cold-start degenerate baseline.
+    HARD INVARIANT: every alias here belongs to ``org_id`` and is enabled (enforced upstream by
+    enabled_model_candidates), so a single-provider org can never be handed a model it lacks."""
+    candidates = await enabled_model_candidates(session, org_id)
+    projected: list[dict[str, Any]] = []
+    alias_map: dict[str, ByteAlias] = {}
+    priciest: dict[str, Any] | None = None
+    for item in candidates:
+        alias_obj = item["alias_obj"]
+        provider_model = item["provider_model"]
+        snapshot_id = str(getattr(provider_model, "price_snapshot_id", "") or "")
+        entry = {"alias": alias_obj.alias, "price_snapshot_id": snapshot_id, "unit_cost": float(item["unit_cost"])}
+        projected.append(entry)
+        alias_map[alias_obj.alias] = alias_obj
+        if priciest is None or entry["unit_cost"] > priciest["unit_cost"]:
+            priciest = entry
+    return projected, alias_map, priciest
+
+
+async def _incumbent_route_counts(session: AsyncSession, org_id: int, work_class_hash: str) -> dict[str, int]:
+    """Empirical route counts over the org's OWN incumbent/precision lane for a work class (anti-gaming).
+
+    Counts ByteRouterDecision rows for ``(org_id, work_class_hash)`` whose ``selected_lane`` is the
+    incumbent/precision lane - explicitly EXCLUDING Byte's efficiency routes, so an org cannot game its
+    baseline down by letting Byte route cheap. Empty dict when nothing matches (cold start)."""
+    if not work_class_hash:
+        return {}
+    rows = await session.execute(
+        select(ByteRouterDecision.selected_alias, func.count(ByteRouterDecision.id))
+        .where(ByteRouterDecision.org_id == org_id)
+        .where(ByteRouterDecision.work_class_hash == work_class_hash)
+        .where(ByteRouterDecision.selected_lane.notin_(["efficiency", "byte_efficiency"]))
+        .group_by(ByteRouterDecision.selected_alias)
+    )
+    return {str(alias): int(count) for alias, count in rows.all() if str(alias or "")}
+
+
+async def _active_baseline_policy(session: AsyncSession, org_id: int) -> ByteBaselinePolicy | None:
+    """The org's live (status='active') baseline policy version, or None when none exists yet."""
+    result = await session.execute(
+        select(ByteBaselinePolicy)
+        .where(ByteBaselinePolicy.org_id == org_id, ByteBaselinePolicy.status == "active")
+        .order_by(ByteBaselinePolicy.version.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _baseline_routes_for(session: AsyncSession, org_id: int, version: int, work_class_hash: str) -> list[ByteBaselineRoute]:
+    result = await session.execute(
+        select(ByteBaselineRoute)
+        .where(ByteBaselineRoute.org_id == org_id, ByteBaselineRoute.policy_version == version, ByteBaselineRoute.work_class_hash == work_class_hash)
+        .order_by(ByteBaselineRoute.route_probability.desc(), ByteBaselineRoute.id.asc())
+    )
+    return list(result.scalars())
+
+
+async def _mint_baseline_routes(session: AsyncSession, org_id: int, version: int, work_class_hash: str, mixture: dict[str, Any]) -> list[ByteBaselineRoute]:
+    """Persist the frozen route set for one (version, work_class_hash). Append-only, forward-only."""
+    routes: list[ByteBaselineRoute] = []
+    for route in mixture.get("routes", []):
+        row = ByteBaselineRoute(
+            org_id=int(org_id),
+            policy_version=int(version),
+            work_class_hash=str(work_class_hash),
+            alias=str(route["alias"]),
+            route_probability=float(route["route_probability"]),
+            price_snapshot_id=str(route.get("price_snapshot_id") or ""),
+            evidence_n=int(route.get("evidence_n") or 0),
+        )
+        session.add(row)
+        routes.append(row)
+    with contextlib.suppress(Exception):
+        await session.commit()
+    return routes
+
+
+async def _resolve_baseline_policy(
+    session: AsyncSession, org_id: int, work_class_hash: str
+) -> dict[str, Any]:
+    """Derive/refresh the versioned, org-constrained baseline for ONE request's work class.
+
+    The HEART of the leak-proof baseline. Returns the frozen route mixture + policy version + the
+    confidence/no_baseline/staleness signals the caller turns into a Direct Counterfactual and a
+    savings_status. Pure math is delegated to ``byte_baseline.engine``; this function only does the DB I/O.
+
+    Mechanics (Invariants #1, #2):
+      * Builds the candidate set from ``enabled_model_candidates`` (org-constrained) + the priciest.
+      * No candidates at all -> ``no_baseline`` (savings forced 0 by the caller).
+      * Ensures an ACTIVE policy version exists (mints v1 lazily the first time an org needs a baseline).
+      * For this work class, reuses the frozen routes if present AND not stale; otherwise computes the
+        empirical mixture P(r) over the incumbent lane and mints it forward-only. A stale pinned snapshot
+        (reprice/disable/removal) mints a NEW version (never rewrites history); the orphaned request is
+        flagged ``stale_baseline``.
+    """
+    settings = get_settings()
+    candidates, alias_map, priciest = await _candidate_snapshot_set(session, org_id)
+    if not candidates or priciest is None:
+        return {"routes": [], "alias_map": {}, "policy_version": 0, "confidence_state": baseline_engine.CONFIDENCE_COLD, "no_baseline": True, "stale_baseline": False, "priciest_alias": "", "candidate_count": 0}
+
+    # <2 verified models -> no routing counterfactual is possible (Invariant #1 / cold-start rule).
+    no_baseline = len(candidates) < 2
+    live_snapshot_by_alias = {item["alias"]: item["price_snapshot_id"] for item in candidates}
+
+    policy = await _active_baseline_policy(session, org_id)
+    incumbent_counts = await _incumbent_route_counts(session, org_id, work_class_hash)
+    mixture = baseline_engine.route_mixture_from_counts(
+        candidate_aliases=candidates,
+        incumbent_counts=incumbent_counts,
+        min_evidence_n=int(settings.baseline_min_evidence_n),
+        priciest_alias=str(priciest["alias"]),
+        priciest_snapshot_id=str(priciest["price_snapshot_id"]),
+    )
+
+    if policy is None:
+        policy = ByteBaselinePolicy(
+            org_id=int(org_id),
+            version=1,
+            status="active",
+            confidence_state=str(mixture["confidence_state"]),
+            baseline_snapshot_ids_json=json.dumps(sorted({item["price_snapshot_id"] for item in candidates if item["price_snapshot_id"]})),
+        )
+        session.add(policy)
+        with contextlib.suppress(Exception):
+            await session.commit()
+            await session.refresh(policy)
+
+    stale_baseline = False
+    existing_routes = await _baseline_routes_for(session, org_id, int(policy.version), work_class_hash)
+    if existing_routes:
+        # Staleness: the live snapshot for any frozen route diverged (reprice/disable/removal) -> mint a
+        # NEW version forward-only and flag this orphaned request; never rewrite the historical rows.
+        frozen_snaps = [str(route.price_snapshot_id or "") for route in existing_routes]
+        live_snaps = [live_snapshot_by_alias.get(str(route.alias), "") for route in existing_routes]
+        if baseline_engine.baseline_staleness(frozen_snaps, live_snaps):
+            stale_baseline = True
+            new_version = int(policy.version) + 1
+            policy.status = "superseded"
+            new_policy = ByteBaselinePolicy(
+                org_id=int(org_id),
+                version=new_version,
+                status="active",
+                confidence_state=str(mixture["confidence_state"]),
+                baseline_snapshot_ids_json=json.dumps(sorted({item["price_snapshot_id"] for item in candidates if item["price_snapshot_id"]})),
+            )
+            session.add(new_policy)
+            with contextlib.suppress(Exception):
+                await session.commit()
+                await session.refresh(new_policy)
+            policy = new_policy
+            existing_routes = await _mint_baseline_routes(session, org_id, int(policy.version), work_class_hash, mixture)
+    else:
+        existing_routes = await _mint_baseline_routes(session, org_id, int(policy.version), work_class_hash, mixture)
+
+    routes = [{"alias": str(r.alias), "route_probability": float(r.route_probability), "price_snapshot_id": str(r.price_snapshot_id or "")} for r in existing_routes] or list(mixture["routes"])
+    return {
+        "routes": routes,
+        "alias_map": alias_map,
+        "policy_version": int(policy.version),
+        "confidence_state": str(mixture["confidence_state"]),
+        "no_baseline": bool(no_baseline or mixture.get("no_baseline")),
+        "stale_baseline": bool(stale_baseline),
+        "priciest_alias": str(priciest["alias"]),
+        "candidate_count": len(candidates),
+    }
+
+
 async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
-    if decision is not None and getattr(decision, "profile_slug", "") == AUTO_ROUTER_PROFILE:
-        status = await auto_pair_status(session, org_id)
-        if status.get("ready"):
-            return status["baseline_alias"]
-    if decision is not None and getattr(decision, "profile_slug", ""):
-        try:
-            profile = await get_router_profile(session, str(decision.profile_slug))
-            resolved, _ = await resolve_alias(session, profile.strong_alias, org_id=org_id)
-            return resolved
-        except Exception:
-            return alias
+    """The dominant baseline ALIAS for a request via the versioned org-constrained policy (Wave 1).
+
+    Kept as a thin alias-returning helper for the legacy callers; the full mixture counterfactual lives
+    in ``request_billing_summary``. Resolves the highest-probability route of the request's work class,
+    then HARD-ASSERTS the alias belongs to the org and is enabled (Invariant #1) before returning it - a
+    single-provider org can NEVER be handed a foreign model. Falls back to the served ``alias`` when no
+    policy can be formed (cold/no-baseline), which yields a same-model baseline (routing savings 0)."""
+    work_class_hash = ""
+    if decision is not None:
+        work_class_hash = str(getattr(getattr(decision, "evidence", None), "work_class_hash", "") or "")
+    resolved = await _resolve_baseline_policy(session, org_id, work_class_hash)
+    routes = resolved.get("routes") or []
+    alias_map = resolved.get("alias_map") or {}
+    if routes:
+        top_alias = str(routes[0]["alias"])
+        baseline = alias_map.get(top_alias)
+        if baseline is not None:
+            # HARD INVARIANT (#1): the baseline is one of the org's OWN enabled aliases.
+            assert baseline.org_id == org_id and baseline.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+            return baseline
     return alias
+
 
 async def request_billing_summary(
     session: AsyncSession,
@@ -3413,17 +3599,100 @@ async def request_billing_summary(
     actual_cost_usd: float,
     cache_savings_usd: float = 0.0, baseline_alias_name: str = "",
 ) -> dict[str, Any]:
-    baseline_alias = (await resolve_alias(session, baseline_alias_name, org_id=org_id))[0] if baseline_alias_name else await _baseline_alias_for_request(session, org_id, decision, alias)
-    original_quote = await billing_quote_for_alias(session, max(0, original_tokens), tokens_out, baseline_alias)
-    compressed_quote = await billing_quote_for_alias(session, max(0, billed_tokens_in), tokens_out, baseline_alias)
-    raw_cost = float(original_quote["cost_usd"])
+    """The SAVINGS/PROOF ledger for one request (Wave 1, leak-proof).
+
+    Direct Counterfactual = sum_r P(r | work_class_hash, policy_version) * billing_quote_for_alias(r) over
+    the org's OWN frozen route mixture (NO fictional model). Savings stays SIGNED (never clamped). The
+    channel split (routing/compression/cache/runtime/unattributed) is the SINGLE canonical decomposition
+    that reconciles to ``savings_usd`` to the cent. A DUAL-VERIFIED gate marks ``savings_status``:
+    ``signed savings counts as proof only when BOTH the baseline mixture and the byte side are verified
+    with a snapshot; else it is recorded but flagged unverified. The baseline pricing status is persisted
+    too (fixes the L8 provenance gap).
+
+    Back-compat: an explicit ``baseline_alias_name`` (the legacy compare/override path) still pins a single
+    same-model baseline, which the engine treats as a degenerate P(r)=1 mixture.
+    """
+    work_class_hash = ""
+    if decision is not None:
+        work_class_hash = str(getattr(getattr(decision, "evidence", None), "work_class_hash", "") or "")
+
+    in_full = max(0, original_tokens)
+    in_compressed = max(0, billed_tokens_in)
     byte_cost = float(actual_cost_usd)
-    compression_savings = float(original_quote["cost_usd"]) - float(compressed_quote["cost_usd"])
     cache_savings = float(cache_savings_usd)
-    routing_savings = float(compressed_quote["cost_usd"]) - byte_cost - cache_savings; routing_savings = 0.0 if abs(routing_savings) < 1e-18 else routing_savings
+
+    if baseline_alias_name:
+        # Explicit override (compare/probe path): a single pinned same-model baseline = degenerate mixture.
+        baseline_alias = (await resolve_alias(session, baseline_alias_name, org_id=org_id))[0]
+        assert baseline_alias.org_id == org_id and baseline_alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+        original_quote = await billing_quote_for_alias(session, in_full, tokens_out, baseline_alias)
+        compressed_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, baseline_alias)
+        raw_cost = float(original_quote["cost_usd"])
+        compressed_cost = float(compressed_quote["cost_usd"])
+        baseline_pricing_status = str(original_quote["pricing_status"])
+        baseline_verified = baseline_pricing_status == "verified" and bool(original_quote.get("price_snapshot_id"))
+        baseline_alias_label = baseline_alias.alias
+        policy_version = 0
+        no_baseline = False
+        stale_baseline = False
+    else:
+        resolved = await _resolve_baseline_policy(session, org_id, work_class_hash)
+        routes = resolved.get("routes") or []
+        alias_map = resolved.get("alias_map") or {}
+        policy_version = int(resolved.get("policy_version") or 0)
+        no_baseline = bool(resolved.get("no_baseline"))
+        stale_baseline = bool(resolved.get("stale_baseline"))
+        baseline_alias_label = alias.alias
+        if routes:
+            # Quote EVERY route in the mixture for both the full and the compressed input.
+            quotes_full: dict[str, Any] = {}
+            quotes_compressed: dict[str, Any] = {}
+            for route in routes:
+                route_alias = alias_map.get(str(route["alias"]))
+                if route_alias is None:
+                    continue
+                # HARD INVARIANT (#1): only the org's own enabled aliases are ever quoted.
+                assert route_alias.org_id == org_id and route_alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+                quotes_full[str(route["alias"])] = await billing_quote_for_alias(session, in_full, tokens_out, route_alias)
+                quotes_compressed[str(route["alias"])] = await billing_quote_for_alias(session, in_compressed, tokens_out, route_alias)
+            full_mix = baseline_engine.mixture_counterfactual_cost(routes, quotes_full)
+            compressed_mix = baseline_engine.mixture_counterfactual_cost(routes, quotes_compressed)
+            raw_cost = float(full_mix["cost_usd"])
+            compressed_cost = float(compressed_mix["cost_usd"])
+            baseline_verified = bool(full_mix["verified"])
+            baseline_pricing_status = str(full_mix["pricing_status"])
+            baseline_alias_label = str(routes[0]["alias"])
+        else:
+            # No baseline could be formed (cold/no candidates): the served model is its own baseline, so
+            # raw == byte (routing savings 0). Quote the served alias for the same-model channels.
+            assert alias.org_id == org_id and alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+            original_quote = await billing_quote_for_alias(session, in_full, tokens_out, alias)
+            compressed_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, alias)
+            raw_cost = float(original_quote["cost_usd"])
+            compressed_cost = float(compressed_quote["cost_usd"])
+            baseline_pricing_status = str(original_quote["pricing_status"])
+            baseline_verified = baseline_pricing_status == "verified" and bool(original_quote.get("price_snapshot_id"))
+
+    # Byte-side verification: the served-model quote on the BYTE tokens (Invariant #3 dual side).
+    byte_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, alias)
+    byte_verified = str(byte_quote["pricing_status"]) == "verified" and bool(byte_quote.get("price_snapshot_id"))
+
+    # SIGNED savings + the SINGLE canonical channel decomposition (Invariants #4, #5). No clamp anywhere.
+    compression_savings = raw_cost - compressed_cost
+    routing_savings = compressed_cost - byte_cost - cache_savings
+    routing_savings = 0.0 if abs(routing_savings) < 1e-18 else routing_savings
     runtime_savings = 0.0
     total_savings = raw_cost - byte_cost
     unattributed = total_savings - compression_savings - routing_savings - cache_savings - runtime_savings
+
+    dual_verified = bool(baseline_verified and byte_verified)
+    if no_baseline:
+        # <2 verified models: routing savings is meaningless; force the routing channel to 0 and rebook
+        # the residual into unattributed so the decomposition still reconciles. signed savings = same-model
+        # only. savings_status=no_baseline (the caller forces the reported savings to 0).
+        unattributed = total_savings - compression_savings - cache_savings - runtime_savings
+        routing_savings = 0.0
+
     return {
         "raw_cost_usd": raw_cost,
         "byte_cost_usd": byte_cost,
@@ -3433,9 +3702,63 @@ async def request_billing_summary(
         "cache_savings_usd": cache_savings,
         "runtime_savings_usd": runtime_savings,
         "unattributed_savings_usd": unattributed,
-        "baseline_alias": baseline_alias.alias,
+        "baseline_alias": baseline_alias_label,
         "byte_alias": alias.alias,
+        # Wave 1 provenance + proof signals (consumed by the finalizer to label the row).
+        "baseline_policy_version": policy_version,
+        "baseline_pricing_status": baseline_pricing_status,
+        "baseline_verified": bool(baseline_verified),
+        "byte_pricing_verified": bool(byte_verified),
+        "dual_verified": dual_verified,
+        "no_baseline": bool(no_baseline),
+        "stale_baseline": bool(stale_baseline),
+        "work_class_hash": work_class_hash,
     }
+
+
+async def _work_class_cost_deltas(session: AsyncSession, org_id: int, work_class_hash: str, *, limit: int = 200) -> list[float]:
+    """The org's realized ``actual_cost_delta_usd`` for a work class from the ByteTriadLedger (newest N).
+
+    These are the OWN-distribution actuals the savings CONFIDENCE label is computed over (reusing the
+    F-proof's powered-evidence math in ``byte_confidence``). Empty when the work class has no ledger rows
+    yet (cold start). Read-only; never raises into the hot path."""
+    if not work_class_hash:
+        return []
+    try:
+        rows = await session.execute(
+            select(ByteTriadLedger.actual_cost_delta_usd)
+            .where(ByteTriadLedger.org_id == org_id, ByteTriadLedger.work_class_hash == work_class_hash)
+            .order_by(ByteTriadLedger.id.desc())
+            .limit(max(1, int(limit)))
+        )
+        return [float(value or 0.0) for (value,) in rows.all()]
+    except Exception:
+        return []
+
+
+def label_request_savings(billing_summary: dict[str, Any], cost_deltas: Sequence[float]) -> dict[str, Any]:
+    """Attach the proof label to a request's saving + force savings to 0 when no baseline. PURE-ish.
+
+    Reuses ``byte_confidence.classify_savings`` over the org's own per-work-class actuals (LOG-ONLY: it
+    never changes a route). Returns ``{savings_status, confidence_state, confidence_score,
+    baseline_policy_version, force_zero}``. ``force_zero`` is True when ``no_baseline`` (<2 verified
+    models) so the caller zeroes the reported savings while still recording the BCU/economics."""
+    settings = get_settings()
+    label = byte_confidence.classify_savings(
+        cost_deltas=list(cost_deltas),
+        dual_verified=bool(billing_summary.get("dual_verified")),
+        no_baseline=bool(billing_summary.get("no_baseline")),
+        stale_baseline=bool(billing_summary.get("stale_baseline")),
+        min_evidence_n=int(settings.savings_confidence_min_evidence_n),
+    )
+    return {
+        "savings_status": str(label["savings_status"]),
+        "confidence_state": str(label["confidence_state"]),
+        "confidence_score": float(label["confidence_score"]),
+        "baseline_policy_version": int(billing_summary.get("baseline_policy_version") or 0),
+        "force_zero": bool(billing_summary.get("no_baseline")),
+    }
+
 
 async def assert_compare_priced(session: AsyncSession, alias: ByteAlias) -> None:
     provider_model = await _provider_model_for_alias(session, alias)
@@ -4626,6 +4949,9 @@ async def record_router_decision(session: AsyncSession, decision: Any, surface: 
         prompt_tokens=decision.prompt_tokens,
         prompt_hash=decision.prompt_hash,
         surface=surface,
+        # Stamp the deterministic intent class so the versioned baseline engine can estimate the
+        # empirical route mixture P(r | work_class_hash) over the org's OWN incumbent-lane history.
+        work_class_hash=str(getattr(getattr(decision, "evidence", None), "work_class_hash", "") or ""),
     )
     session.add(item)
     await session.commit()
@@ -8237,6 +8563,7 @@ async def _lookup_response_reuse(
             "content": decrypt_text(exact.answer_cipher),
             "completion_tokens": int(exact.completion_tokens or 0),
             "semantic_risk_state": "safe_exact",
+            "reuse_count": int(exact.reuse_count or 0),
         }
     shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens)
     if shortcut is not None:
@@ -8253,6 +8580,7 @@ async def _lookup_response_reuse(
             "content": section_content,
             "prompt_tokens": int(optimizations.get("section_reuse_prompt_tokens") or prompt_tokens),
             "completion_tokens": int(optimizations.get("section_reuse_output_tokens") or approx_tokens(section_content)),
+            "reuse_count": int(optimizations.get("section_reuse_count") or 1),
             "similarity": 1.0,
             "semantic_risk_state": "safe_section",
         }
@@ -8454,6 +8782,7 @@ async def _lookup_response_reuse(
         "completion_tokens": int(best_row.completion_tokens or 0),
         "similarity": round(best_score, 4),
         "semantic_risk_state": "safe_semantic",
+        "reuse_count": int(best_row.reuse_count or 0),
     }
 
 async def _add_cache_row(session: AsyncSession, row: Any) -> bool:
@@ -12368,17 +12697,28 @@ async def _record_chat_metrics(
     if code_delta_status == "prepared":
         code_delta_status = "reported" if prediction_accepted_tokens or prediction_rejected_tokens else "prepared_not_reported"
     if provider_call_skipped:
+        # L11 leak fix (Wave 1): full-response reuse must NOT book the full baseline as savings on EVERY
+        # hit (that mints unbounded phantom savings as one stored answer is served repeatedly). Credit the
+        # avoided provider cost ONCE per stored answer - on the FIRST reuse only (reuse_count <= 1) - and 0
+        # on subsequent reuses, so the cumulative credit for a stored answer telescopes to exactly one
+        # avoided cost (tied to the cache entry via its reuse_count). confidence=observed (a real hit).
         skipped_quote = await billing_quote_for_alias(session, original_tokens, output_tokens_avoided, alias)
-        cache_savings_usd = float(skipped_quote["cost_usd"])
+        _reuse_count = int(response_reuse.get("reuse_count") or 0)
+        cache_savings_usd = float(skipped_quote["cost_usd"]) if _reuse_count <= 1 else 0.0
         cache_savings_source = "response_cache"
     elif usage and usage.get("cache_savings_usd") is not None:
         try:
-            cache_savings_usd = float(usage["cache_savings_usd"]); cost = max(0.0, cost - cache_savings_usd)
+            # SIGNED savings (Wave 1, Invariant #4): the byte cost reflects the true net after the
+            # provider's reported cache benefit. No max(0,...) clamp - if the benefit exceeds the gross
+            # the net is preserved honestly rather than truncated, so raw-cost minus byte-cost stays exact.
+            cache_savings_usd = float(usage["cache_savings_usd"]); cost = cost - cache_savings_usd
             cache_savings_source = "provider"
         except (TypeError, ValueError):
             cache_savings_usd = 0.0
     elif cached_input_tokens:
-        input_price = float(billing["input_price_per_million"]); cache_savings_usd = max(0.0, (cached_input_tokens / 1_000_000) * input_price * (1.0 - get_settings().provider_cached_input_price_ratio)); cost = max(0.0, cost - cache_savings_usd); cache_savings_source = "provider_cached_tokens"
+        # cache_savings_usd is a token*price product (always >= 0 by construction, not a clamp); the byte
+        # cost subtraction stays SIGNED (no max(0,...)) so the net is never truncated (Invariant #4).
+        input_price = float(billing["input_price_per_million"]); cache_savings_usd = (cached_input_tokens / 1_000_000) * input_price * (1.0 - get_settings().provider_cached_input_price_ratio); cost = cost - cache_savings_usd; cache_savings_source = "provider_cached_tokens"
     # Honest net: subtract the 1.25x cache-WRITE premium from the cache savings (plan B / C5). The
     # write was actually billed, so it is also added back to cost; the NET cache benefit (read savings
     # minus the write premium) lands in runtime_savings_usd. A write that earned no read this request
@@ -12438,15 +12778,17 @@ async def _record_chat_metrics(
             10,
         )
     if provider_call_skipped:
-        raw_cost = float(billing_summary["raw_cost_usd"])
+        # L11 leak fix (Wave 1): the reuse credit is the AMORTIZED cache_savings_usd (the full avoided cost
+        # once on the first reuse, 0 thereafter), NOT the full baseline on every hit. byte_cost is 0 (no
+        # provider call), so signed savings == the amortized cache credit and the whole saving lands in the
+        # cache channel. The canonical decomposition still reconciles to savings_usd exactly.
         billing_summary["byte_cost_usd"] = 0.0
-        billing_summary["savings_usd"] = raw_cost
+        billing_summary["savings_usd"] = float(cache_savings_usd)
         billing_summary["routing_savings_usd"] = 0.0
         billing_summary["compression_savings_usd"] = 0.0
-        billing_summary["cache_savings_usd"] = raw_cost
+        billing_summary["cache_savings_usd"] = float(cache_savings_usd)
         billing_summary["runtime_savings_usd"] = 0.0
         billing_summary["unattributed_savings_usd"] = 0.0
-        cache_savings_usd = raw_cost
     routed_to_different_model = str(billing_summary["baseline_alias"]) != alias.alias
     single_model_savings = same_model_savings_value(
         str(billing_summary["baseline_alias"]), alias.alias, routed_to_different_model,
@@ -12455,9 +12797,11 @@ async def _record_chat_metrics(
         cache_savings_usd=float(billing_summary["cache_savings_usd"]),
     )
     # Add voice/video single-model cost savings from the media pipeline when present.
-    # voice_single_model_cost_delta_usd is signed (baseline - byte_cost), positive = Byte won.
-    _av_single_savings = max(0.0, float(av_request_metrics.get("voice_single_model_cost_delta_usd") or 0.0)) + max(0.0, float(av_request_metrics.get("video_single_model_cost_delta_usd") or 0.0))
-    if _av_single_savings > 0.0:
+    # voice_single_model_cost_delta_usd is signed (baseline - byte_cost), positive = Byte won. SIGNED
+    # everywhere (Wave 1, Invariant #4): a media LOSS is preserved as a negative rather than clamped to 0,
+    # so the single-model channel reflects the honest media economics (never a one-sided positive bias).
+    _av_single_savings = float(av_request_metrics.get("voice_single_model_cost_delta_usd") or 0.0) + float(av_request_metrics.get("video_single_model_cost_delta_usd") or 0.0)
+    if abs(_av_single_savings) > 1e-18:
         single_model_savings = (single_model_savings or 0.0) + _av_single_savings
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     finish_reason = str((usage or {}).get("finish_reason") or "").lower()
@@ -12602,13 +12946,16 @@ async def _record_chat_metrics(
         + output_contract_tokens_saved
         + max(0, int(prompt_module.get("tokens_saved") or 0))
     )
+    # SIGNED (Wave 1, Invariant #4): no max(0,...) clamp. dominant_savings_usd is gated on the dominance
+    # oracle (which already requires cost not-worse), so -cost_delta_usd is non-negative in the dominant
+    # branch by construction; the clamp is removed so a savings value is never artificially floored.
     dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, token_delta)
-    dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
+    dominant_savings_usd = -cost_delta_usd if dominance_status == "dominant" else 0.0
     if provider_call_skipped and savings_eligible:
         projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
         latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
         dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, max(token_delta, response_prompt_tokens + response_output_tokens))
-        dominant_savings_usd = max(0.0, -cost_delta_usd) if dominance_status == "dominant" else 0.0
+        dominant_savings_usd = -cost_delta_usd if dominance_status == "dominant" else 0.0
     triad_state = str(optimizations.get("triad_state") or ("baseline" if "direct" in surface else "no_opportunity"))
     triad_mode = str(optimizations.get("triad_mode") or ("passthrough" if triad_state == "baseline" else "no_opportunity"))
     triad_reason = str(optimizations.get("triad_reason") or optimizations.get("decision_reason") or "")
@@ -12880,6 +13227,22 @@ async def _record_chat_metrics(
         }
     )
     work_class_hash = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
+    # Wave 1: label the saving (confidence + the proof taxonomy) over the org's OWN per-work-class
+    # actuals, and force the reported savings to 0 when no baseline could be formed (<2 verified models).
+    # LOG-ONLY: this never altered a route (every routing decision above is already final here).
+    _work_class_deltas = await _work_class_cost_deltas(session, selected_org_id, work_class_hash)
+    _savings_label = label_request_savings(billing_summary, _work_class_deltas)
+    baseline_policy_version = int(_savings_label["baseline_policy_version"])
+    confidence_score = float(_savings_label["confidence_score"])
+    confidence_state = str(_savings_label["confidence_state"])
+    savings_status = str(_savings_label["savings_status"])
+    if bool(_savings_label["force_zero"]):
+        # no_baseline: the SAVINGS/PROOF number is forced 0 (the engine could not honestly form a
+        # baseline). The signed channel decomposition collapses to 0 too so it still reconciles; the BCU
+        # meter (Wave 2) is unaffected. single/multi (a DERIVED view) follow the same zeroing.
+        for _key in ("savings_usd", "routing_savings_usd", "compression_savings_usd", "cache_savings_usd", "runtime_savings_usd", "unattributed_savings_usd"):
+            billing_summary[_key] = 0.0
+        single_model_savings = 0.0
     record = ByteRequest(
         org_id=selected_org_id,
         surface=surface,
@@ -12899,6 +13262,10 @@ async def _record_chat_metrics(
         unattributed_savings_usd=float(billing_summary["unattributed_savings_usd"]),
         single_model_savings_usd=single_model_savings,
         multi_model_savings_usd=float(byte_method_trace["multi_model_savings_usd"]),
+        baseline_policy_version=baseline_policy_version,
+        confidence_score=confidence_score,
+        confidence_state=confidence_state,
+        savings_status=savings_status,
         cost_reduction_pct=float(byte_method_trace["cost_reduction_pct"]),
         latency_reduction_pct=float(byte_method_trace["latency_reduction_pct"]),
         quality_gate_state=str(byte_method_trace["quality_gate_state"]),

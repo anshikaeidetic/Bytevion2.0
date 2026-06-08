@@ -434,6 +434,15 @@ class ByteRequest(Base):
     unattributed_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
     single_model_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
     multi_model_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    # Versioned baseline engine + savings PROOF labelling (Wave 1). ``baseline_policy_version`` pins the
+    # frozen policy the counterfactual was quoted against (0 = none/cold). ``confidence_score`` is the
+    # log-only calibration score; ``confidence_state`` in {estimated,calibrated,stale}. ``savings_status``
+    # is the proof taxonomy {verified,sampled,estimated,unverified,no_baseline}: savings is COUNTED as
+    # proof only when verified/sampled; otherwise recorded-but-flagged. All additive, server_default 0/"".
+    baseline_policy_version: Mapped[int] = mapped_column(Integer, default=0)
+    confidence_score: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence_state: Mapped[str] = mapped_column(String(40), default="estimated")
+    savings_status: Mapped[str] = mapped_column(String(40), default="estimated")
     cost_reduction_pct: Mapped[float] = mapped_column(Float, default=0.0)
     latency_reduction_pct: Mapped[float] = mapped_column(Float, default=0.0)
     quality_gate_state: Mapped[str] = mapped_column(String(40), default="not_measured")
@@ -991,6 +1000,60 @@ class ByteRouterDecision(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     prompt_hash: Mapped[str] = mapped_column(String(32), default="")
     surface: Mapped[str] = mapped_column(String(80), default="byte")
+    # Deterministic intent class (intent_class + output_contract derived) the request was routed under.
+    # Lets the versioned baseline engine estimate the empirical route mixture P(r | work_class_hash) over
+    # the org's OWN incumbent/precision-lane history (anti-gaming: Byte's efficiency routes are excluded
+    # by the engine, not here). Additive with a server default; backfilled forward-only.
+    work_class_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteBaselinePolicy(Base):
+    """A VERSIONED, append-only, org-constrained baseline policy (Wave 1, savings = proof).
+
+    The savings/proof ledger needs a counterfactual baseline that is HONEST: it can only draw from the
+    org's OWN enabled+verified aliases, it pins price snapshot ids (never live prices), and a reprice /
+    disable / removal mints a NEW version forward-only rather than rewriting history. One row per
+    (org_id, version). ``status`` is ``active`` for the live version and ``superseded`` for older ones.
+    ``baseline_snapshot_ids_json`` is the frozen set of per-route price_snapshot_ids the version was
+    minted against (the staleness oracle compares the live snapshot to these). Inert until the engine
+    derives a v1 from ``enabled_model_candidates``; existing traffic is unaffected (additive table)."""
+
+    __tablename__ = "byte_baseline_policies"
+    __table_args__ = (UniqueConstraint("org_id", "version", name="uq_byte_baseline_policies_org_version"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    status: Mapped[str] = mapped_column(String(40), default="active")
+    confidence_state: Mapped[str] = mapped_column(String(40), default="cold")
+    frozen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    baseline_snapshot_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteBaselineRoute(Base):
+    """One frozen route in a baseline policy version (Wave 1).
+
+    A (policy_version, work_class_hash, alias) carries the empirical route probability ``P(r |
+    work_class_hash, policy_version)`` and the ``price_snapshot_id`` pinned at mint time. The Direct
+    Counterfactual for a request is ``sum_r route_probability * billing_quote_for_alias(alias)`` over the
+    routes of the request's work class. ``org_id`` is denormalized so the engine can hard-assert every
+    quoted alias belongs to the org. Additive table; empty until a policy is derived."""
+
+    __tablename__ = "byte_baseline_routes"
+    __table_args__ = (
+        UniqueConstraint("org_id", "policy_version", "work_class_hash", "alias", name="uq_byte_baseline_routes_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    policy_version: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    work_class_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    alias: Mapped[str] = mapped_column(String(120), default="")
+    route_probability: Mapped[float] = mapped_column(Float, default=0.0)
+    price_snapshot_id: Mapped[str] = mapped_column(String(36), default="")
+    evidence_n: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

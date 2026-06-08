@@ -96,5 +96,6 @@ async def lookup_route_response_cache(
             "completion_tokens": int(row.completion_tokens or 0),
             "similarity": 1.0,
             "source_alias": row.alias,
+            "reuse_count": int(row.reuse_count or 0),
         }
     return fallback
