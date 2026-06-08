@@ -13,8 +13,8 @@ addopts = [
 branch = true
 source = ["apps/api"]
 relative_files = true
-parallel = false
-concurrency = ["thread"]
+parallel = true
+concurrency = ["thread", "multiprocessing"]
 data_file = ".coverage"
 omit = [
   "apps/api/tests/*",

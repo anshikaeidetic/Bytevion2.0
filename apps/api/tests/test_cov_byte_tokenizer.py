@@ -284,4 +284,4 @@ def test_effective_window_never_below_one() -> None:
 
 
 def test_public_api_exports() -> None:
-    assert set(bt.__all__) == {"count_tokens", "effective_window", "model_window"}
+    assert set(bt.__all__) == {"count_tokens", "effective_window", "model_output_cap", "model_window"}

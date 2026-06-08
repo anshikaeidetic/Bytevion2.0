@@ -6,7 +6,7 @@ from typing import Any
 
 _SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp", "worktrees"}
 _SKIP_SUFFIXES = {".pyc", ".db", ".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".exe", ".exe~", ".dll", ".pack", ".gz", ".mod", ".sum"}
-_SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo", "oclif.manifest.json"}
+_SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo", "oclif.manifest.json", ".gitignore"}
 _LEGAL_ALLOWLIST = {
     "legal/THIRD_PARTY_NOTICES.md",
     "legal/ENGINE_SOURCE_MANIFEST.md",
@@ -19,6 +19,7 @@ _LEGAL_ALLOWLIST = {
 _DOC_ALLOWLIST = {
     "SECURITY.md",
     "packages/cli/README.md",
+    "engines/byte-gateway/README.md",
     "apps/api/requirements.txt",
 }
 _CODE_ALLOWLIST = {
@@ -90,7 +91,7 @@ def _is_allowed(path: Path, root: Path, legal_allowlist: set[str]) -> bool:
     for prefix in _CODE_ALLOWLIST:
         if rel.startswith(prefix):
             ext = path.suffix.lower()
-            if ext in {".py", ".tsx", ".ts", ".js", ".jsx"}:
+            if ext in {".py", ".tsx", ".ts", ".js", ".jsx", ".go"}:
                 return True
     return False
 
