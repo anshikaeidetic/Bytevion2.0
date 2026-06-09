@@ -22,6 +22,32 @@ export function percent(value: number | null | undefined): string {
   return `${normalized.toFixed(1)}%`;
 }
 
+// Effective price per million tokens. The server sends effective_price_per_mtok already
+// computed (customer_bill / (tokens/1e6)); pass that value plus the total token count so a
+// zero-token or non-finite reading renders an em dash rather than $NaN or $Infinity.
+export function pricePerMtok(value: number | null | undefined, totalTokens: number | null | undefined): string {
+  if (!totalTokens || !Number.isFinite(totalTokens) || totalTokens <= 0) return "—";
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+// Plain two-decimal USD for invoice-grade money figures (revenue, customer bill). Distinct from
+// the four-decimal `currency()` used for per-request micro costs.
+export function usd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "$0.00";
+  return Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
 export function ms(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) return "0 ms";
   return `${Math.round(value).toLocaleString()} ms`;

@@ -1,8 +1,10 @@
 "use client";
 
 import { type ChangeEventHandler, FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import clsx from "clsx";
 import {
   ArrowRight,
+  Coins,
   Copy,
   Cpu,
   FileText,
@@ -14,6 +16,7 @@ import {
   Lightning,
   MagnifyingGlass,
   Paperclip,
+  Receipt,
   ShieldCheck,
   SlidersHorizontal,
   Trash,
@@ -39,6 +42,7 @@ import type {
   ProviderModel,
   RequestListResponse,
   RequestSummary,
+  RevenueBlock,
   RuntimeResponse,
   SandboxRun,
   SandboxRuntime,
@@ -68,7 +72,7 @@ import {
   type TraceColumn,
   WorkbenchShell,
 } from "@/components/ui/primitives";
-import { asText, compactNumber, currency, dateTime, ms, stringify } from "@/lib/format";
+import { asText, compactNumber, currency, dateTime, ms, pricePerMtok, stringify, usd } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, RequestMetricsSection, proofStatusLabel } from "./runtime-evidence-panel";
 import { displayState, isRecord, readNumber, readRecord, readString } from "./runtime-records";
 
@@ -632,6 +636,120 @@ function activePreset(settings: JsonRecord | undefined | null): string {
   return readString(settings, "default_mode", "balanced");
 }
 
+// Read a revenue figure with a 0 default, accepting either the contract spelling
+// (bcu_fee_usd / platform_fee_usd) or the rollup spelling (bcu_usd / platform_usd) so the
+// panel renders correctly whichever the server emits. Never throws on an older payload.
+function readRevenue(block: RevenueBlock | undefined, ...keys: string[]): number {
+  if (!block) return 0;
+  for (const key of keys) {
+    const value = block[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return 0;
+}
+
+type ConfidenceSplit = { verified: number; sampled: number; estimated: number };
+
+function ConfidenceSplitBar({ split }: { split: ConfidenceSplit }) {
+  const total = Math.max(0, split.verified) + Math.max(0, split.sampled) + Math.max(0, split.estimated);
+  const segments = [
+    { key: "verified", label: "Verified", count: Math.max(0, split.verified), tone: "bg-positive", text: "text-positive" },
+    { key: "sampled", label: "Sampled", count: Math.max(0, split.sampled), tone: "bg-accent", text: "text-accent" },
+    { key: "estimated", label: "Estimated", count: Math.max(0, split.estimated), tone: "bg-caution", text: "text-caution" },
+  ] as const;
+  return (
+    <div className="rounded-md border border-line/80 bg-background/50 p-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs text-muted">Savings confidence</p>
+        <p className="font-mono text-xs text-subtle tabular">{compactNumber(total)} proofs</p>
+      </div>
+      <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-line">
+        {total > 0 ? (
+          segments.map((segment) =>
+            segment.count > 0 ? (
+              <span
+                key={segment.key}
+                className={clsx("h-full", segment.tone)}
+                style={{ width: `${(segment.count / total) * 100}%` }}
+                aria-label={`${segment.label} ${segment.count}`}
+              />
+            ) : null,
+          )
+        ) : (
+          <span className="h-full w-full bg-subtle/40" aria-label="No graded savings yet" />
+        )}
+      </div>
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        {segments.map((segment) => (
+          <div key={segment.key} className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className={clsx("h-1.5 w-1.5 shrink-0 rounded-full", segment.tone)} />
+              <span className="truncate text-[11px] text-muted">{segment.label}</span>
+            </div>
+            <p className={clsx("mt-0.5 font-mono text-sm font-semibold tabular", segment.text)}>{compactNumber(segment.count)}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function RevenuePanel({ summary }: { summary: DashboardSummary | null }) {
+  const revenue = summary?.revenue;
+  const grossBillings = readRevenue(revenue, "gross_billings_usd");
+  const netRevenue = readRevenue(revenue, "net_revenue_usd");
+  const bcuFee = readRevenue(revenue, "bcu_fee_usd", "bcu_usd");
+  const passThrough = readRevenue(revenue, "pass_through_usd");
+  const platformFee = readRevenue(revenue, "platform_fee_usd", "platform_usd");
+  const premium = readRevenue(revenue, "premium_usd");
+  const valueShare = readRevenue(revenue, "value_share_usd");
+  const customerBill = readRevenue(revenue, "customer_bill_usd");
+  const summaryRecord = summary as unknown as JsonRecord | undefined;
+  const totalTokens = readNumber(summaryRecord, "total_tokens_in") + readNumber(summaryRecord, "total_tokens_out");
+  const effectivePrice = readNumber(summaryRecord, "effective_price_per_mtok");
+  const split: ConfidenceSplit = {
+    verified: readNumber(summaryRecord, "verified_savings_requests"),
+    sampled: readNumber(summaryRecord, "sampled_savings_requests"),
+    estimated: readNumber(summaryRecord, "estimated_savings_requests"),
+  };
+
+  return (
+    <Panel className="xl:col-span-8" title="Revenue and BCUs" eyebrow="Billing meter" action={<StatusPill status="accrued" />}>
+      <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="overflow-hidden rounded-md border border-accent/35 bg-accent-soft/40 p-4">
+            <div className="flex items-center gap-2">
+              <Coins size={16} weight="duotone" className="text-accent" />
+              <p className="truncate text-xs text-muted">Byte Compute Units billed</p>
+            </div>
+            <p className="mt-1.5 truncate font-mono text-2xl font-semibold tabular text-foreground">{usd(bcuFee)}</p>
+            <p className="mt-1 truncate text-xs leading-5 text-subtle">Metered BCU fee this period. The headline meter.</p>
+          </div>
+          <div className="overflow-hidden rounded-md border border-line/80 bg-background/50 p-4">
+            <div className="flex items-center gap-2">
+              <Receipt size={16} weight="duotone" className="text-muted" />
+              <p className="truncate text-xs text-muted">Customer bill</p>
+            </div>
+            <p className="mt-1.5 truncate font-mono text-2xl font-semibold tabular text-foreground">{usd(customerBill)}</p>
+            <p className="mt-1 truncate text-xs leading-5 text-subtle">Pass-through + BCU + premium + value share.</p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <Metric label="Gross billings" value={usd(grossBillings)} detail="All revenue components" />
+          <Metric label="Net revenue" value={usd(netRevenue)} detail="Gross minus pass-through" tone="good" />
+          <Metric label="$/MTok" value={pricePerMtok(effectivePrice, totalTokens)} detail="Effective customer price" />
+          <Metric label="Pass-through" value={usd(passThrough)} detail="Provider cost relayed" />
+          <Metric label="Platform fee" value={usd(platformFee)} detail="Recurring subscription" />
+          <Metric label="Premium + value share" value={usd(premium + valueShare)} detail="Spread + savings rider" />
+        </div>
+
+        <ConfidenceSplitBar split={split} />
+      </div>
+    </Panel>
+  );
+}
+
 export function DashboardView() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [metrics, setMetrics] = useState<MetricsSummary | null>(null);
@@ -730,9 +848,19 @@ export function DashboardView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Verify" eyebrow="Value evidence">
+        <Panel className="xl:col-span-4" title="Client workflow" eyebrow="First run">
+          <div className="grid gap-3">
+            <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
+            <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
+            <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
+          </div>
+        </Panel>
+
+        <RevenuePanel summary={summary} />
+
+        <Panel className="xl:col-span-4" title="Signed savings" eyebrow="Confidence-labeled proof">
           <div className="grid gap-1">
-            <SignalRow label="Signed savings" value={currency(summary?.total_savings_usd)} status={(summary?.total_savings_usd ?? 0) >= 0 ? "measured" : "higher cost"} detail="Direct baseline counterfactual." />
+            <SignalRow label="Signed savings" value={currency(summary?.total_savings_usd)} status={(summary?.total_savings_usd ?? 0) >= 0 ? "measured" : "higher cost"} detail="Direct baseline counterfactual. Proof only, never billed." />
             <SignalRow label="Quality state" status={displayState(readString(optimizations?.summary as JsonRecord | undefined, "quality_guard_state", "not measured"))} detail="Verifier status from recent traffic." />
             <SignalRow label="Dominance gate" status={displayState(readString(optimizations?.summary as JsonRecord | undefined, "dominance_gate_status", "not measured"))} detail="Same-model and multi-model proof gate." />
             <SignalRow label="No opportunity" value={compactNumber(readNumber(optimizations?.summary as JsonRecord | undefined, "triad_no_opportunity"))} detail="Passthrough cases with no savings claim." />
@@ -740,7 +868,7 @@ export function DashboardView() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-8" title="Cost movement" eyebrow="Unit economics">
+        <Panel className="xl:col-span-12" title="Cost movement" eyebrow="Unit economics">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <Metric label="Raw cost" value={currency(readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd")))} detail="Without Byte" />
             <Metric label="Byte cost" value={currency(readNumber(costs, "total_byte_usd", readNumber(costs, "byte_cost_usd")))} detail="Actual paid" />
@@ -754,14 +882,6 @@ export function DashboardView() {
             <div className="mt-3">
               <Diagnostics value={routing ?? { models: [], total_routes: 0 }} />
             </div>
-          </div>
-        </Panel>
-
-        <Panel className="xl:col-span-4" title="Client workflow" eyebrow="First run">
-          <div className="grid gap-3">
-            <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
-            <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
-            <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
           </div>
         </Panel>
 

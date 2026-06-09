@@ -2527,6 +2527,10 @@ class ByteReceiptEntry(Base):
     request_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
     prev_hash: Mapped[str] = mapped_column(String(64), default="")
     entry_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    # Per-entry schema version (Wave 4). ``byte.receipt.v1`` (the default) hashes the original 10-key body
+    # byte-identically; ``byte.receipt.v2`` is a NEW SEGMENT that also folds the BCU snapshot below into the
+    # hashed body. The verifier branches on this to pick the per-version field whitelist.
+    schema_version: Mapped[str] = mapped_column(String(40), server_default="byte.receipt.v1", default="byte.receipt.v1")
     # Frozen snapshot of the request's economic record at seal time.
     raw_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     byte_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
@@ -2534,6 +2538,14 @@ class ByteReceiptEntry(Base):
     dominance_status: Mapped[str] = mapped_column(String(40), default="neutral")
     price_snapshot_id: Mapped[str] = mapped_column(String(36), default="")
     usage_source: Mapped[str] = mapped_column(String(40), default="estimated")
+    # v2 BCU/billing snapshot (integer micro-USD, mirroring the usage ledger; a v1 entry keeps these 0 and
+    # NEVER hashes them). ``baseline_policy_version`` pins the frozen baseline policy the savings was quoted
+    # against; ``confidence_score`` is the log-only proof confidence. All additive, server_default 0.
+    bcu_fee_micro_usd: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    customer_bill_micro_usd: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    byte_supplier_cost_micro_usd: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    confidence_score: Mapped[float] = mapped_column(Float, server_default="0", default=0.0)
+    baseline_policy_version: Mapped[int] = mapped_column(Integer, server_default="0", default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
@@ -2565,6 +2577,11 @@ class ByteReceiptCheckpoint(Base):
     total_byte_usd: Mapped[float] = mapped_column(Float, default=0.0)
     total_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
     regressed_count: Mapped[int] = mapped_column(Integer, default=0)
+    # v2 checkpoint totals (Wave 4): whole-chain integer micro-USD sums of the BCU snapshot. v1 entries
+    # contribute 0 (they predate the BCU meter), so a mixed v1+v2 chain rolls up exactly the v2 segment.
+    total_bcu_fee_micro_usd: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    total_customer_bill_micro_usd: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    total_supplier_cost_micro_usd: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
     schema_version: Mapped[str] = mapped_column(String(40), default="")
     signature: Mapped[str] = mapped_column(String(64), default="")
     signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

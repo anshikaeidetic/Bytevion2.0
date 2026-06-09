@@ -41,7 +41,7 @@ def _entry_dict(seq: int, prev_hash: str, request_id: int, savings: float, statu
 
 def _build_chain(n: int) -> list[dict[str, Any]]:
     chain: list[dict[str, Any]] = []
-    prev = ""
+    prev = byte_receipts.GENESIS_PREV_HASH
     for seq in range(n):
         entry = _entry_dict(seq=seq, prev_hash=prev, request_id=100 + seq, savings=0.05 * (seq + 1))
         chain.append(entry)
@@ -333,21 +333,33 @@ def test_receipts_export_endpoint_returns_signed_receipt(monkeypatch: Any) -> No
         ):
             assert field in payload, f"missing payload field {field}"
 
-        # Each entry carries the full contract shape.
+        # Each entry carries the full contract shape. Live requests seal as v2 (the BCU-snapshot
+        # segment), so an entry is the original 10-key body + entry_hash + schema_version, and a v2
+        # entry ADDS the five BCU/proof keys. Assert exactly the per-version key set.
+        v1_keys = {
+            "seq",
+            "request_id",
+            "prev_hash",
+            "entry_hash",
+            "schema_version",
+            "raw_cost_usd",
+            "byte_cost_usd",
+            "savings_usd",
+            "dominance_status",
+            "price_snapshot_id",
+            "usage_source",
+            "created_at",
+        }
+        v2_keys = v1_keys | {
+            "bcu_fee_usd",
+            "customer_bill_usd",
+            "byte_supplier_cost_usd",
+            "confidence_score",
+            "baseline_policy_version",
+        }
         for entry in receipt["entries"]:
-            assert set(entry) == {
-                "seq",
-                "request_id",
-                "prev_hash",
-                "entry_hash",
-                "raw_cost_usd",
-                "byte_cost_usd",
-                "savings_usd",
-                "dominance_status",
-                "price_snapshot_id",
-                "usage_source",
-                "created_at",
-            }
+            expected = v2_keys if str(entry.get("schema_version")) == byte_receipts.RECEIPT_SCHEMA_VERSION_V2 else v1_keys
+            assert set(entry) == expected
 
         # The chain verifies and the head + count are internally consistent.
         ok, failed_seq, reason = byte_receipts.verify_chain(receipt["entries"])

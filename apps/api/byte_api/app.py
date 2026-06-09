@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from byte_router import ROUTER_KIND_LABELS, router_runtime_status
@@ -15,21 +15,23 @@ from byte_sandbox import (
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from byte_api.byte_utils import native_kv_tier
 
-from . import byte_bcu, byte_recorder, byte_run_diff
+from . import byte_attest, byte_bcu, byte_prove, byte_recorder, byte_run_diff, money
 from .attachments import register_attachment_routes
 from .auth import CurrentUser, optional_user, require_billing_role, require_user_or_dev
+from .byte_billing import billing_enabled
 from .config import get_settings
 from .crypto import decrypt_text
 from .db import SessionLocal, get_session, init_db
 from .media_routes import register_media_routes
 from .models import (
     ByteAlias,
+    ByteBillingInvoice,
     ByteCalibrationRun,
     ByteClientKey,
     ByteCompressorProfile,
@@ -45,6 +47,7 @@ from .models import (
     ByteSandboxProfile,
     ByteSandboxRun,
     ByteSubscription,
+    ByteUsageLedger,
     ByteWorkflowRun,
 )
 from .product import register_product_routes
@@ -392,11 +395,65 @@ def _json_value(raw: str, fallback: Any) -> Any:
         return fallback
 
 
-def request_out(item: ByteRequest) -> RequestOut:
+class RequestOutBilled(RequestOut):
+    """``RequestOut`` plus the Wave 4 per-request BCU/billing + confidence-proof fields.
+
+    Subclassed in app.py (which owns the serializer) rather than threaded through ``schemas.py`` so
+    the additive contract stays local to the producer. Every field is additive with a default 0/""
+    (the BACKWARD-COMPAT rule: the savings_usd family on ``RequestOut`` is never removed/repurposed;
+    these only ADD the revenue/confidence view). ``bcu_total`` is whole BCUs (float); the ``*_usd``
+    fields are USD floats derived ONCE from the integer micro-USD columns; ``effective_price_per_mtok``
+    is ``customer_bill_usd / ((tokens_in+tokens_out)/1e6)`` and 0 when the request moved no tokens.
+    """
+
+    bcu_total: float = 0.0
+    bcu_fee_usd: float = 0.0
+    customer_bill_usd: float = 0.0
+    byte_supplier_cost_usd: float = 0.0
+    pass_through_usd: float = 0.0
+    premium_usd: float = 0.0
+    value_share_usd: float = 0.0
+    confidence_score: float = 0.0
+    confidence_state: str = "estimated"
+    savings_status: str = "estimated"
+    baseline_policy_version: int = 0
+    invoice_currency: str = ""
+    effective_price_per_mtok: float = 0.0
+
+
+def _request_billing_fields(item: ByteRequest) -> dict[str, Any]:
+    """Compute the Wave 4 additive per-request billing + confidence fields for the serializer.
+
+    Reads the integer micro-USD / micro-BCU columns (Wave 2/3) and renders the USD/BCU float view
+    the contract specifies. ``effective_price_per_mtok`` guards tokens==0 -> 0.0 (no divide), so a
+    cached/zero-token request reports 0 rather than infinity. All reads default to 0/"" so a row
+    written before these columns existed serializes cleanly."""
+    customer_bill_usd = float(money.from_micro_usd(int(getattr(item, "customer_bill_micro_usd", 0) or 0)))
+    total_tokens = int(getattr(item, "tokens_in", 0) or 0) + int(getattr(item, "tokens_out", 0) or 0)
+    eff_price = (customer_bill_usd / (total_tokens / 1_000_000.0)) if total_tokens > 0 else 0.0
+    return {
+        "bcu_total": float(int(getattr(item, "bcu_total_micro", 0) or 0)) / 1_000_000.0,
+        "bcu_fee_usd": float(money.from_micro_usd(int(getattr(item, "bcu_fee_micro_usd", 0) or 0))),
+        "customer_bill_usd": customer_bill_usd,
+        "byte_supplier_cost_usd": float(money.from_micro_usd(int(getattr(item, "byte_supplier_cost_micro_usd", 0) or 0))),
+        "pass_through_usd": float(money.from_micro_usd(int(getattr(item, "pass_through_micro_usd", 0) or 0))),
+        "premium_usd": float(money.from_micro_usd(int(getattr(item, "premium_micro_usd", 0) or 0))),
+        "value_share_usd": float(money.from_micro_usd(int(getattr(item, "value_share_micro_usd", 0) or 0))),
+        "confidence_score": float(getattr(item, "confidence_score", 0.0) or 0.0),
+        "confidence_state": str(getattr(item, "confidence_state", "") or "estimated"),
+        "savings_status": str(getattr(item, "savings_status", "") or "estimated"),
+        "baseline_policy_version": int(getattr(item, "baseline_policy_version", 0) or 0),
+        "invoice_currency": str(getattr(item, "invoice_currency", "") or ""),
+        "effective_price_per_mtok": float(eff_price),
+    }
+
+
+def request_out(item: ByteRequest) -> RequestOutBilled:
     decision_trace = _json_value(getattr(item, "decision_trace_json", "{}"), {})
     quality_fallback = decision_trace.get("quality_fallback") if isinstance(decision_trace, dict) else {}
     quality_fallback = quality_fallback if isinstance(quality_fallback, dict) else {}
-    return RequestOut(
+    return RequestOutBilled(
+        **_request_billing_fields(item),
         id=item.id,
         surface=item.surface,
         alias=item.alias,
@@ -2069,6 +2126,190 @@ def create_app() -> FastAPI:
             "status": invoice.status,
             "sealed": bool(invoice.sealed),
             "collection": collection,
+        }
+
+    @app.get("/api/v1/billing/rate-card")
+    async def billing_rate_card(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        # The published BCU rate-card (Wave 4): the per-SKU micro-BCU meter rates (rendered as whole BCUs)
+        # plus the per-BCU USD tier resolved by THIS org's plan, and the pinned active rate-card snapshot
+        # the org meters against. Pure publication of the rates already used to bill - no charge happens here.
+        plan = await _org_plan_slug(session, current.org_id)
+        rate_card = await _resolve_bcu_rate_card(session, current.org_id, plan)
+        per_bcu_rate = rate_card.get("rate_usd")
+        skus = {
+            "gateway": byte_bcu.SKU_GATEWAY_MICRO_BCU,
+            "route_simple": byte_bcu.SKU_ROUTE_SIMPLE_MICRO_BCU,
+            "route_quality": byte_bcu.SKU_ROUTE_QUALITY_MICRO_BCU,
+            "route_multi": byte_bcu.SKU_ROUTE_MULTI_MICRO_BCU,
+            "opt_input_per_1k": byte_bcu.SKU_OPT_INPUT_MICRO_BCU_PER_1K,
+            "opt_output_per_1k": byte_bcu.SKU_OPT_OUTPUT_MICRO_BCU_PER_1K,
+            "cache_read_per_1k": byte_bcu.SKU_CACHE_READ_MICRO_BCU_PER_1K,
+            "cache_write_per_1k": byte_bcu.SKU_CACHE_WRITE_MICRO_BCU_PER_1K,
+            "compression_per_1k": byte_bcu.SKU_COMPRESSION_MICRO_BCU_PER_1K,
+            "eval_per_1k": byte_bcu.SKU_EVAL_MICRO_BCU_PER_1K,
+        }
+        return {
+            "tier": str(rate_card.get("tier") or byte_bcu.tier_for_plan(plan)),
+            "plan": plan,
+            "snapshot_id": str(rate_card.get("snapshot_id") or ""),
+            "per_bcu_usd": float(per_bcu_rate) if per_bcu_rate is not None else float(byte_bcu.DEFAULT_PER_BCU_RATE_USD),
+            "per_bcu_usd_by_tier": {tier: float(rate) for tier, rate in byte_bcu.PER_BCU_RATE_USD.items()},
+            "skus_bcu": {name: micro / 1_000_000.0 for name, micro in skus.items()},
+            "skus_micro_bcu": {name: int(micro) for name, micro in skus.items()},
+            "currency": "USD",
+        }
+
+    @app.get("/api/v1/billing/bill")
+    async def billing_bill(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        # The CURRENT-PERIOD bill (Wave 4), assembled from OUR immutable usage ledger (the source of truth),
+        # NOT read back from Razorpay. HONEST status: "accrued" until a sealed Razorpay invoice exists for the
+        # period (and when billing is inert it can NEVER be anything but accrued); "invoiced" once collected.
+        # Money is integer micro-USD until the USD float view; the platform fee comes from the org's plan.
+        org_id = current.org_id
+        period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        period_end = period_start + timedelta(days=31)
+        sums = (
+            await session.execute(
+                select(
+                    func.coalesce(func.sum(ByteUsageLedger.pass_through_micro_usd), 0),
+                    func.coalesce(func.sum(ByteUsageLedger.bcu_fee_micro_usd), 0),
+                    func.coalesce(func.sum(ByteUsageLedger.premium_micro_usd), 0),
+                    func.coalesce(func.sum(ByteUsageLedger.value_share_micro_usd), 0),
+                    func.coalesce(func.sum(ByteUsageLedger.customer_bill_micro_usd), 0),
+                ).where(
+                    ByteUsageLedger.org_id == int(org_id),
+                    ByteUsageLedger.created_at >= period_start,
+                    ByteUsageLedger.created_at < period_end,
+                )
+            )
+        ).one()
+        pass_through_micro, bcu_micro, premium_micro, value_share_micro, customer_bill_micro = (int(value or 0) for value in sums)
+        sub = await get_subscription(session, org_id)
+        currency = (sub.invoice_currency if sub is not None else get_settings().billing_currency_default).upper()
+        platform_micro = 0
+        if sub is not None:
+            plan_row = await session.get(BytePlan, int(sub.plan_id))
+            platform_micro = int(getattr(plan_row, "platform_fee_micro_usd", 0) or 0)
+        # A sealed invoice for THIS period means it has been handed to Razorpay to collect (status invoiced).
+        invoice = (
+            await session.execute(
+                select(ByteBillingInvoice).where(
+                    ByteBillingInvoice.org_id == int(org_id),
+                    ByteBillingInvoice.period_start == period_start,
+                )
+            )
+        ).scalar_one_or_none()
+        invoiced = invoice is not None and bool(invoice.sealed) and bool(str(invoice.razorpay_invoice_id or ""))
+        status = "invoiced" if invoiced else "accrued"
+
+        def _usd(micro: int) -> float:
+            return float(money.from_micro_usd(int(micro)))
+
+        result: dict[str, Any] = {
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "pass_through_usd": _usd(pass_through_micro),
+            "bcu_fee_usd": _usd(bcu_micro),
+            "platform_fee_usd": _usd(platform_micro),
+            "premium_usd": _usd(premium_micro),
+            "value_share_usd": _usd(value_share_micro),
+            "customer_bill_usd": _usd(customer_bill_micro),
+            "currency": currency,
+            "status": status,
+            "billing_enabled": bool(billing_enabled()),
+            # HONESTY note surfaced to clients: an accrued bill is a running estimate from our ledger, not a
+            # finalized invoice. Razorpay only collects; it never decides what to bill.
+            "is_invoice": invoiced,
+        }
+        if invoiced:
+            result["razorpay_invoice_id"] = str(invoice.razorpay_invoice_id or "")
+        return result
+
+    @app.get("/api/v1/billing/certificate")
+    async def billing_certificate(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        # A signed SAVINGS CERTIFICATE (Wave 4): the current-period signed-savings sample with its 95% CI, the
+        # confidence/quality floor, and the EXCLUDED traffic (unverified / no-baseline / non-billable rows that
+        # are recorded-but-kept-out-of-proof). Signed with the per-org key via byte_attest so a skeptic verifies
+        # it OFFLINE. It attests the INTEGRITY of OUR sample, not provider-countersigned ground truth.
+        org_id = current.org_id
+        settings = get_settings()
+        period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        period_end = period_start + timedelta(days=31)
+        rows = list(
+            (
+                await session.execute(
+                    select(ByteRequest).where(
+                        ByteRequest.org_id == int(org_id),
+                        ByteRequest.is_comparison.is_(False),
+                        ByteRequest.created_at >= period_start,
+                        ByteRequest.created_at < period_end,
+                    )
+                )
+            ).scalars()
+        )
+        # The PROOF sample is the dual-verified population only (savings_status verified|sampled); everything
+        # else is excluded-but-preserved and reported as excluded_traffic so the certificate is leak-proof.
+        proof_statuses = {"verified", "sampled"}
+        sample_values: list[float] = []
+        excluded = {"unverified": 0, "no_baseline": 0, "estimated": 0, "non_billable": 0}
+        for row in rows:
+            if not bool(getattr(row, "billable", True)):
+                excluded["non_billable"] += 1
+                continue
+            status = str(getattr(row, "savings_status", "") or "estimated")
+            if status in proof_statuses:
+                sample_values.append(float(getattr(row, "savings_usd", 0.0) or 0.0))
+            elif status in excluded:
+                excluded[status] += 1
+            else:
+                excluded["estimated"] += 1
+        mean, lo, hi, half_width = byte_prove.mean_ci95(sample_values)
+
+        def _finite(value: float) -> float | None:
+            # inf/-inf (n<2, no statistical power) is not JSON-representable; surface null, an honest signal.
+            return value if isinstance(value, float) and value not in (float("inf"), float("-inf")) else None
+
+        payload = {
+            "org_id": int(org_id),
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "sample_size": len(sample_values),
+            "savings_mean_usd": float(mean),
+            "savings_ci95_low_usd": _finite(lo),
+            "savings_ci95_high_usd": _finite(hi),
+            "savings_ci95_half_width_usd": _finite(half_width),
+            "quality_floor": str(settings.value_share_confidence_floor),
+            "min_evidence_n": int(settings.savings_confidence_min_evidence_n),
+            "excluded_traffic": excluded,
+        }
+        envelope = byte_attest.sign_for_org(
+            org_id,
+            payload,
+            schema_version="byte.savings.certificate.v1",
+            signed_at=datetime.now(UTC).isoformat(),
+        )
+        return {
+            "period": {"start": period_start.isoformat(), "end": period_end.isoformat()},
+            "sample_size": len(sample_values),
+            "savings_ci95": {
+                "mean_usd": float(mean),
+                "low_usd": _finite(lo),
+                "high_usd": _finite(hi),
+                "half_width_usd": _finite(half_width),
+            },
+            "quality_floor": str(settings.value_share_confidence_floor),
+            "excluded_traffic": excluded,
+            "org_fingerprint": byte_attest.key_fingerprint_for_org(org_id),
+            "signed_envelope": envelope,
         }
 
     @app.post("/api/v1/billing/webhooks/razorpay")

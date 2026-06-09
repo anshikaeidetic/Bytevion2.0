@@ -1,12 +1,25 @@
 import { BaseCommand } from '../base'
 import { getProfile } from '../lib/config'
-import { sparkline } from '../lib/output'
+import { fmtUsd, sparkline } from '../lib/output'
 import { computeAscii, cumulative, renderDashIsland, savingsRatePerReq, useInk, type DashData, type DashLayer, type DashRequest } from '../lib/tui'
+import {
+  fmtBcu,
+  fmtPricePerMtok,
+  savingsStatusLabel,
+  summaryRevenue,
+  type SummaryRevenue,
+} from './bill'
 
 export default class Dash extends BaseCommand {
-  static description = 'Live terminal dashboard: savings, recent requests, optimizations, and gateway health.'
+  static description = 'Live terminal dashboard: BCUs, confidence-labelled savings, recent requests, optimizations, and gateway health.'
 
   static aliases = ['monitor', 'top']
+
+  // The Wave-4 revenue/BCU snapshot read off the dashboard summary. Kept off the shared DashData
+  // type (which the Ink island also consumes) so the TUI contract is untouched; the plain-text
+  // render reads it to surface the BCU headline + the confidence-labelled savings split. An OLD
+  // server yields an all-zero snapshot, so the new lines render neutrally rather than breaking.
+  private revenue: SummaryRevenue = summaryRevenue(undefined)
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Dash)
@@ -71,6 +84,9 @@ export default class Dash extends BaseCommand {
     out.tokensTotal = Number(s.total_tokens ?? s.tokens ?? 0)
     out.providers = Number(s.providers ?? s.connections ?? 0)
     out.models = Number(s.models ?? s.enabled_models ?? 0)
+    // Capture the Wave-4 revenue block + confidence split for the text render. Defensive: an OLD
+    // server with no `revenue` block yields a zero snapshot, never throwing.
+    this.revenue = summaryRevenue(s)
     try {
       out.email = getProfile(this.profileFrom(flags)).email
     } catch {
@@ -117,9 +133,15 @@ export default class Dash extends BaseCommand {
   private renderText(d: DashData): string {
     const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
     const rate = savingsRatePerReq(d.savedTotal, d.requests)
+    const rev = this.revenue
+    // The confidence split behind the savings number, so the headline proof is qualified.
+    const split = `${savingsStatusLabel('verified')} ${rev.verifiedSavingsRequests} · ${savingsStatusLabel('sampled')} ${rev.sampledSavingsRequests} · ${savingsStatusLabel('estimated')} ${rev.estimatedSavingsRequests}`
     const lines = [
       `bytevion dash - gateway ${d.gateway}, mode ${d.mode ?? 'maximum'}`,
-      `saved $${d.savedTotal.toFixed(4)} · requests ${d.requests} · cache ${Math.round(d.cacheHitRate * 100)}% · tokens ${d.tokensTotal}`,
+      // BCUs are the headline unit; the customer bill + effective $/MTok sit beside it.
+      `BCUs ${fmtBcu(rev.bcuTotal)} · bill ${fmtUsd(rev.customerBillUsd)} · $/MTok ${fmtPricePerMtok(rev.effectivePricePerMtok)}`,
+      // Savings stays shown as a confidence-labelled proof: the value + the verified/sampled/estimated split.
+      `saved $${d.savedTotal.toFixed(4)} (proof: ${split}) · requests ${d.requests} · cache ${Math.round(d.cacheHitRate * 100)}% · tokens ${d.tokensTotal}`,
       `optimizations ${d.layers.filter((l) => l.active).length}/${d.layers.length} active · providers ${d.providers} · models ${d.models}`,
     ]
     // Cost burn-down: cumulative saved as a sparkline plus a per-request savings rate.

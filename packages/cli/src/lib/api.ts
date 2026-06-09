@@ -523,6 +523,29 @@ export class ByteApi {
     return this.request('GET', '/api/v1/costs/breakdown')
   }
 
+  // --- billing (Wave 4: BCUs + the accrued bill + the savings certificate) ---
+  // The published BCU rate card: the per-SKU BCU meter rates and the per-BCU price tier resolved
+  // for the org's plan. GET is idempotent, so the resilient client retries it safely.
+  billingRateCard() {
+    return this.request('GET', '/api/v1/billing/rate-card')
+  }
+
+  // The current-period bill assembled from our immutable per-request customer_bill usage ledger:
+  // {pass_through_usd, bcu_fee_usd, platform_fee_usd, value_share_usd, customer_bill_usd, currency,
+  // status: "accrued"|"invoiced", razorpay_invoice_id?}. status is honestly "accrued" (metered,
+  // not yet invoiced) whenever Razorpay billing is inert. GET, idempotent, retry-safe.
+  billingBill() {
+    return this.request('GET', '/api/v1/billing/bill')
+  }
+
+  // The savings certificate for the current period: {period, sample_size, savings_ci95,
+  // quality_floor, excluded_traffic, signed_envelope}. The honest proof artifact behind the
+  // savings number - the sample size, the 95% CI, the quality floor, the excluded (billed-but-
+  // -not-credited) traffic, and the signed envelope head. GET, idempotent, retry-safe.
+  billingCertificate() {
+    return this.request('GET', '/api/v1/billing/certificate')
+  }
+
   health() {
     return this.request('GET', '/api/v1/health')
   }

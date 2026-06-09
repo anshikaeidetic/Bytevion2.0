@@ -17,15 +17,24 @@ import { canonicalJson, type AttestationEnvelope, verifyEnvelope } from './attes
 // records (nothing was altered or reordered after the fact), NOT provider-countersigned
 // ground truth of the underlying costs.
 
+// The per-entry schema version the verifier branches on. v1 is the original economic body;
+// v2 is a NEW SEGMENT on the same chain that also commits the BCU snapshot. An entry with no
+// `schema_version` is treated as v1 (the pre-v2 producer emitted none), so old receipts verify.
+export const RECEIPT_SCHEMA_VERSION_V1 = 'byte.receipt.v1'
+export const RECEIPT_SCHEMA_VERSION_V2 = 'byte.receipt.v2'
+
 // One ledger entry. The fields are the economic record the backend chains; `entry_hash`
-// is the chain link and is the ONLY field excluded from its own preimage. Every other
-// field (including `prev_hash` and `seq`) is part of the canonical-JSON body that the
-// hash commits to, so reordering, deleting, or editing any of them breaks the chain.
+// is the chain link and is the ONLY field NEVER in any preimage. The hashed body is a fixed
+// per-version WHITELIST (see HASH_FIELDS), not "every other key": a v1 entry hashes the 10
+// original keys (so its `schema_version` metadata stays OUT of the v1 hash, byte-identical to
+// the pre-v2 chain); a v2 entry hashes those plus `schema_version` + the five BCU/proof keys.
 export interface ReceiptEntry {
   seq: number
   request_id: string
   prev_hash: string
   entry_hash: string
+  // Present on every entry the v2 backend emits; absent (=> v1) on legacy receipts.
+  schema_version?: string
   raw_cost_usd: number
   byte_cost_usd: number
   savings_usd: number
@@ -33,6 +42,43 @@ export interface ReceiptEntry {
   price_snapshot_id: string
   usage_source: string
   created_at: string
+  // v2-only BCU snapshot (USD floats) + proof labels. Undefined on a v1 entry.
+  bcu_fee_usd?: number
+  customer_bill_usd?: number
+  byte_supplier_cost_usd?: number
+  confidence_score?: number
+  baseline_policy_version?: number
+}
+
+// The HASHED-BODY key whitelist per schema version, byte-for-byte the backend's
+// `byte_receipts._V1_HASH_FIELDS` / `_V2_HASH_FIELDS`. The chain hash commits to EXACTLY these
+// keys (in canonical-JSON sorted order) for an entry of the given version - never to whatever
+// keys happen to be present - so the two implementations agree to the byte.
+const V1_HASH_FIELDS = [
+  'seq',
+  'request_id',
+  'prev_hash',
+  'raw_cost_usd',
+  'byte_cost_usd',
+  'savings_usd',
+  'dominance_status',
+  'price_snapshot_id',
+  'usage_source',
+  'created_at',
+] as const
+const V2_HASH_FIELDS = [
+  ...V1_HASH_FIELDS,
+  'schema_version',
+  'bcu_fee_usd',
+  'customer_bill_usd',
+  'byte_supplier_cost_usd',
+  'confidence_score',
+  'baseline_policy_version',
+] as const
+
+// The hashed-body whitelist for an entry's schema_version (anything not exactly v2 => v1).
+function hashFieldsForVersion(schemaVersion: unknown): readonly string[] {
+  return String(schemaVersion ?? '') === RECEIPT_SCHEMA_VERSION_V2 ? V2_HASH_FIELDS : V1_HASH_FIELDS
 }
 
 // The signed checkpoint payload: a summary the checkpoint envelope attests. `head_hash`
@@ -48,6 +94,11 @@ export interface ReceiptCheckpointPayload {
   total_byte_usd: number
   total_savings_usd: number
   regressed_count: number
+  // v2-only whole-chain BCU totals (USD floats); present only when the chain has a v2 entry, so a
+  // pure-v1 checkpoint stays byte-identical. The signed envelope hashes the whole payload either way.
+  total_bcu_fee_usd?: number
+  total_customer_bill_usd?: number
+  total_supplier_cost_usd?: number
 }
 
 // The full receipt document the backend emits and `receipt verify` consumes.
@@ -71,13 +122,18 @@ function sha256Hex(text: string): string {
 }
 
 // Recompute one entry's chain hash exactly as the backend does:
-//   sha256-hex( prev_hash + canonical_json(entry WITHOUT entry_hash) )
-// The body is the entry's own canonical JSON with the `entry_hash` key removed (it cannot
-// commit to itself); `prev_hash` stays IN the body AND is prepended, mirroring the backend
+//   sha256-hex( prev_hash + canonical_json(entry restricted to the per-version WHITELIST) )
+// The body is the entry projected onto its version's hashed-field whitelist (so `entry_hash`
+// and any non-whitelisted key are excluded, and a v1 entry's `schema_version` metadata does
+// NOT enter the v1 hash); `prev_hash` stays IN the body AND is prepended, mirroring the backend
 // contract verbatim so the two sides agree to the byte. Exported for the cross-impl test.
 export function computeEntryHash(entry: ReceiptEntry): string {
-  const body: Record<string, unknown> = { ...entry }
-  delete body.entry_hash
+  const whitelist = hashFieldsForVersion((entry as unknown as Record<string, unknown>).schema_version)
+  const source = entry as unknown as Record<string, unknown>
+  const body: Record<string, unknown> = {}
+  for (const key of whitelist) {
+    if (key in source) body[key] = source[key]
+  }
   return sha256Hex(String(entry.prev_hash ?? '') + canonicalJson(body))
 }
 

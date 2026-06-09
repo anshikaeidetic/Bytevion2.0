@@ -97,6 +97,12 @@
       },
       "run-diff": {
         "description": "Counterfactually replay a recorded run under a different model/preset with the tool results pinned; diff cost, latency, and the tool-call sequence"
+      },
+      "bill": {
+        "description": "Show the current billing period: the accrued bill (provider pass-through + Byte Compute Unit fee + platform fee + value-share) from your immutable usage ledger; honest accrued-not-invoiced until Razorpay is configured"
+      },
+      "certificate": {
+        "description": "Show the savings certificate: sample size, the 95% CI on the saved percent, the quality floor, the excluded (billed-but-not-credited) traffic, and the signed-envelope head"
       }
     }
   },

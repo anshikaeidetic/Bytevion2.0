@@ -3,6 +3,17 @@ import { Args } from '@oclif/core'
 import { BaseCommand } from '../base'
 import { fmtUsd, renderTable } from '../lib/output'
 import * as ui from '../lib/ui'
+import {
+  confidenceLabel,
+  confidenceTone,
+  effectivePricePerMtok,
+  extractBilling,
+  firstNum,
+  fmtBcu,
+  fmtPricePerMtok,
+  savingsStatusLabel,
+  savingsStatusTone,
+} from './bill'
 
 // One layer row as exposed by the request detail. The backend names are authoritative;
 // a missing layer omits its fields and renders as 0/blank rather than breaking the table.
@@ -90,12 +101,41 @@ export default class Explain extends BaseCommand {
     if (this.jsonEnabled()) return detail
 
     this.renderRoute(detail)
+    this.renderBilling(detail)
     this.renderLayers(detail)
     this.renderResidual(detail)
     this.renderTimings(detail)
     this.renderFinish(detail)
     this.renderTools(detail)
     return detail
+  }
+
+  // The Wave-4 billing + proof block: BCUs are the headline unit (the metered total + fee), the
+  // customer bill + effective $/MTok, and the savings recast as a confidence-LABELLED PROOF -
+  // the savings_usd value stays shown, qualified by its status (verified/sampled/estimated/...)
+  // and the request's confidence (state + score) and the baseline policy version it was priced
+  // against. Every field is read with a default, so an OLD server with none of these present
+  // renders a clean zero/neutral block instead of breaking the forensic report.
+  private renderBilling(d: any): void {
+    const bill = extractBilling(d as Record<string, unknown>)
+    const tokensTotal = num(d.tokens_in) + num(d.tokens_out) || num(d.tokens)
+    const pricePerMtok = bill.effectivePricePerMtok || effectivePricePerMtok(bill.customerBillUsd, tokensTotal)
+    this.log('')
+    this.log(`  ${ui.theme.bold('Billing')} (BCU ledger - real money; savings below is a confidence-labelled proof)`)
+    this.log(`    BCUs metered                 ${fmtBcu(bill.bcuTotal)}   fee ${fmtUsd(bill.bcuFeeUsd)}`)
+    this.log(`    customer bill                ${fmtUsd(bill.customerBillUsd)}   ($/MTok ${fmtPricePerMtok(pricePerMtok, tokensTotal)})`)
+    this.log(`    pass-through / premium       ${fmtUsd(bill.passThroughUsd)} / ${fmtUsd(bill.premiumUsd)}`)
+    this.log(`    value-share                  ${fmtUsd(bill.valueShareUsd)}`)
+    // The savings proof: the value (legacy key, signed) + its status + the confidence behind it.
+    const savingsUsd = firstNum(d.savings_usd, d.byte_savings_usd, d.total_savings_usd)
+    const statusTone = savingsStatusTone(bill.savingsStatus)
+    const confTone = confidenceTone(bill.confidenceState)
+    this.log(
+      `    savings (proof)              ${signedUsd(savingsUsd)}   ${statusTone(savingsStatusLabel(bill.savingsStatus))}`,
+    )
+    this.log(
+      `    confidence                   ${confTone(confidenceLabel(bill.confidenceState, bill.confidenceScore))}   · baseline policy v${bill.baselinePolicyVersion}`,
+    )
   }
 
   // The route taken and how confident the router was. selected_alias is the model Byte

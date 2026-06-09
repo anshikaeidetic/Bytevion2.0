@@ -37,6 +37,24 @@ export interface AttachmentRecord {
   created_at?: string | null;
 }
 
+// The four-ledger revenue block (Wave 3+). Every field is optional so an older server that
+// does not yet emit `revenue` never breaks the dashboard; readers default each to 0.
+export interface RevenueBlock {
+  pass_through_usd?: number;
+  platform_usd?: number;
+  platform_fee_usd?: number;
+  bcu_usd?: number;
+  bcu_fee_usd?: number;
+  premium_usd?: number;
+  value_share_usd?: number;
+  customer_bill_usd?: number;
+  gross_billings_usd?: number;
+  net_revenue_usd?: number;
+  byte_supplier_cost_usd?: number;
+  byte_supplier_cost_micro_usd?: number;
+  [key: string]: unknown;
+}
+
 export interface DashboardSummary {
   total_requests: number;
   cache_hit_rate: number;
@@ -47,6 +65,12 @@ export interface DashboardSummary {
   total_tokens_out: number;
   pricing_counts?: Record<string, number>;
   error_rate: number;
+  // Pricing & unit-economics additions (read with a 0/empty default for backward compat).
+  revenue?: RevenueBlock;
+  effective_price_per_mtok?: number;
+  verified_savings_requests?: number;
+  sampled_savings_requests?: number;
+  estimated_savings_requests?: number;
 }
 
 export interface MetricsSummary extends DashboardSummary {
