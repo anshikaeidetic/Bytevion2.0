@@ -33,7 +33,16 @@ export async function fetchOrgVerifyKey(api: ByteApi): Promise<OrgVerifyKey | un
     const obj = res as Record<string, unknown>
     // Accept either {key, fingerprint} or {verify_key, key_fingerprint} so the CLI tolerates
     // the backend's naming without a lockstep release.
-    const key = typeof obj.key === 'string' ? obj.key : typeof obj.verify_key === 'string' ? obj.verify_key : ''
+    // BV-018: the backend returns the raw per-org key as `key_hex` (verify_key_material_for_org); read
+    // it first. Tolerate `key`/`verify_key` aliases too so the CLI never needs a lockstep release.
+    const key =
+      typeof obj.key_hex === 'string'
+        ? obj.key_hex
+        : typeof obj.key === 'string'
+          ? obj.key
+          : typeof obj.verify_key === 'string'
+            ? obj.verify_key
+            : ''
     const fingerprint =
       typeof obj.fingerprint === 'string'
         ? obj.fingerprint

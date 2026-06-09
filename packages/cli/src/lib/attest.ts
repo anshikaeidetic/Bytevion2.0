@@ -534,14 +534,23 @@ export function payloadHash(payload: unknown): string {
   return sha256Hex(canonicalJson(payload))
 }
 
-// key_fingerprint = first 16 hex chars of sha256(per-org key).
-export function keyFingerprint(orgKey: string): string {
-  return sha256Hex(orgKey).slice(0, 16)
+// BV-018: the per-org key is HMAC(BYTE_SECRET, "byte-attest-org-<id>") = 32 RAW BYTES, surfaced by
+// the backend as 64 hex chars (verify_key_material_for_org.key_hex) and HMAC'd/fingerprinted as the
+// RAW BYTES. A 64-hex key MUST therefore be decoded to bytes here, or the fingerprint/signature can
+// never match a real backend artifact. A non-hex key (a self-signed test key, or the gateway-key
+// fallback that is expected to fail the fingerprint check anyway) is treated as UTF-8 (old behavior).
+function orgKeyBytes(orgKey: string): Buffer {
+  return /^[0-9a-fA-F]{64}$/.test(orgKey) ? Buffer.from(orgKey, 'hex') : Buffer.from(orgKey, 'utf8')
 }
 
-// v1 signature = HMAC-SHA256 hex over the payload_sha256 string using the per-org key.
+// key_fingerprint = first 16 hex chars of sha256(per-org key BYTES).
+export function keyFingerprint(orgKey: string): string {
+  return createHash('sha256').update(orgKeyBytes(orgKey)).digest('hex').slice(0, 16)
+}
+
+// v1 signature = HMAC-SHA256 hex over the payload_sha256 string using the per-org key BYTES.
 export function signPayloadHash(payloadSha256: string, orgKey: string): string {
-  return createHmac('sha256', orgKey).update(payloadSha256, 'utf8').digest('hex')
+  return createHmac('sha256', orgKeyBytes(orgKey)).update(payloadSha256, 'utf8').digest('hex')
 }
 
 // Constant-time comparison of two hex strings. Returns false (not a length leak) when

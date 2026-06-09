@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash, createHmac } from 'node:crypto'
 import { test } from 'node:test'
 
 import {
@@ -138,6 +139,23 @@ test('the wrong key is reported as a fingerprint mismatch', () => {
   const res = verifyEnvelope(env, 'a-different-org-key')
   assert.equal(res.ok, false)
   assert.equal(res.reason, 'key_fingerprint_mismatch')
+})
+
+// BV-018: a REAL backend artifact is signed with the per-org HMAC key = 32 RAW bytes, surfaced as 64
+// hex chars (verify_key_material_for_org.key_hex). The default/--key verify MUST decode the hex to
+// bytes (not HMAC the hex string), or it can never match a real envelope. This locks the raw-bytes
+// path to the byte_attest.py contract (fingerprint = sha256(raw)[:16]; signature = HMAC(raw, sha)).
+test('a 64-hex per-org key verifies as RAW bytes, matching the backend (BV-018)', () => {
+  const keyHex = createHash('sha256').update('byte-attest-org-7-fixture').digest('hex') // 64 hex = 32 bytes
+  const raw = Buffer.from(keyHex, 'hex')
+  const env = buildEnvelope({ amount: 0.0, micro: 1.54e-6, note: 'fresh' }, keyHex, '2026-06-09T00:00:00Z')
+  // Fingerprint + signature are over the RAW bytes, exactly as byte_attest.py computes them.
+  assert.equal(env.key_fingerprint, createHash('sha256').update(raw).digest('hex').slice(0, 16))
+  assert.equal(env.signature, createHmac('sha256', raw).update(env.payload_sha256, 'utf8').digest('hex'))
+  // It verifies with the hex key (the fixed default/--key path)...
+  assert.deepEqual(verifyEnvelope(env, keyHex), { ok: true, reason: '' })
+  // ...and the OLD utf8-string fingerprint would NOT match, proving the raw-bytes decode is load-bearing.
+  assert.notEqual(createHash('sha256').update(keyHex, 'utf8').digest('hex').slice(0, 16), env.key_fingerprint)
 })
 
 test('an unknown schema version is refused, not verified', () => {
