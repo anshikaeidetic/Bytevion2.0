@@ -13569,12 +13569,21 @@ async def _record_chat_metrics(
     confidence_state = str(_savings_label["confidence_state"])
     savings_status = str(_savings_label["savings_status"])
     if bool(_savings_label["force_zero"]):
-        # no_baseline: the SAVINGS/PROOF number is forced 0 (the engine could not honestly form a
-        # baseline). The signed channel decomposition collapses to 0 too so it still reconciles; the BCU
-        # meter (Wave 2) is unaffected. single/multi (a DERIVED view) follow the same zeroing.
-        for _key in ("savings_usd", "routing_savings_usd", "compression_savings_usd", "cache_savings_usd", "runtime_savings_usd", "unattributed_savings_usd"):
-            billing_summary[_key] = 0.0
-        single_model_savings = 0.0
+        # no_baseline: no honest ROUTING counterfactual can be formed (<2 verified models), so the
+        # cross-model routing/multi-model arbitrage savings are forced 0. But SAME-MODEL savings (cache
+        # reuse + compression + runtime) are measured against the SERVED model itself, need no baseline,
+        # and are PRESERVED (plan invariant 1: single-provider still credits cache/compression honestly).
+        # savings_usd collapses to the same-model total so the signed channel split still reconciles to the
+        # cent; the BCU meter (Wave 2) is unaffected.
+        billing_summary["routing_savings_usd"] = 0.0
+        billing_summary["unattributed_savings_usd"] = 0.0
+        _same_model_total = (
+            float(billing_summary.get("compression_savings_usd") or 0.0)
+            + float(billing_summary.get("cache_savings_usd") or 0.0)
+            + float(billing_summary.get("runtime_savings_usd") or 0.0)
+        )
+        billing_summary["savings_usd"] = _same_model_total
+        single_model_savings = _same_model_total
     # Wave 2: the SKU-itemized BCU meter + the invoice-grade micro-USD revenue fields, computed by the ONE
     # shared helper so metering is uniform across every construction site. Integer micro-units only.
     #  * route_class is derived from the (already-final) route decision; a request Byte left already-optimal
