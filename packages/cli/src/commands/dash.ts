@@ -10,6 +10,26 @@ import {
   type SummaryRevenue,
 } from './bill'
 
+// BV-074: a single-flight wrapper. The dashboard's refresh port is called once per tick; against
+// a slow gateway a tick can fire before the previous load resolved, which (with the old code)
+// started a fresh fan-out of API calls every tick - request amplification. makeInFlightGuard
+// coalesces concurrent calls into ONE outstanding promise: while a call is running, every
+// further call returns that same promise; the guard clears once it settles so the next tick
+// starts a fresh load. Generic + exported so the coalescing behavior is unit-tested directly.
+export function makeInFlightGuard<T>(fn: () => Promise<T>): () => Promise<T> {
+  let inFlight: Promise<T> | null = null
+  return () => {
+    if (inFlight) return inFlight
+    const p = fn().finally(() => {
+      // Clear only if the guard still points at THIS call, so a fast later call is not cleared
+      // by an earlier settling one.
+      if (inFlight === p) inFlight = null
+    })
+    inFlight = p
+    return p
+  }
+}
+
 export default class Dash extends BaseCommand {
   static description = 'Live terminal dashboard: BCUs, confidence-labelled savings, recent requests, optimizations, and gateway health.'
 
@@ -21,12 +41,23 @@ export default class Dash extends BaseCommand {
   // server yields an all-zero snapshot, so the new lines render neutrally rather than breaking.
   private revenue: SummaryRevenue = summaryRevenue(undefined)
 
+  // BV-074: the most recent successfully-loaded snapshot. A failed refresh falls back to this so
+  // the dashboard never tears down on a transient gateway blip.
+  private lastData: DashData = this.emptyDash()
+
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Dash)
-    const load = () => this.loadDash(flags)
+    // BV-074: wrap the loader in a single-flight guard so overlapping refresh ticks (slow
+    // gateway) coalesce into one fetch fan-out instead of amplifying requests every tick.
+    const guardedLoad = makeInFlightGuard(() =>
+      this.loadDash(flags).then((d) => {
+        this.lastData = d
+        return d
+      }),
+    )
     let data: DashData
     try {
-      data = await load()
+      data = await guardedLoad()
     } catch {
       data = this.emptyDash()
     }
@@ -35,11 +66,13 @@ export default class Dash extends BaseCommand {
       const res = await renderDashIsland({
         data,
         ports: {
+          // Each tick goes through the in-flight guard: a refresh already running is reused (no
+          // new fan-out); a failed refresh resolves to the last good snapshot.
           refresh: async () => {
             try {
-              return await load()
+              return await guardedLoad()
             } catch {
-              return data
+              return this.lastData
             }
           },
         },
@@ -132,27 +165,38 @@ export default class Dash extends BaseCommand {
 
   private renderText(d: DashData): string {
     const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
-    const rate = savingsRatePerReq(d.savedTotal, d.requests)
-    const rev = this.revenue
-    // The confidence split behind the savings number, so the headline proof is qualified.
-    const split = `${savingsStatusLabel('verified')} ${rev.verifiedSavingsRequests} · ${savingsStatusLabel('sampled')} ${rev.sampledSavingsRequests} · ${savingsStatusLabel('estimated')} ${rev.estimatedSavingsRequests}`
-    const lines = [
-      `bytevion dash - gateway ${d.gateway}, mode ${d.mode ?? 'maximum'}`,
-      // BCUs are the headline unit; the customer bill + effective $/MTok sit beside it.
-      `BCUs ${fmtBcu(rev.bcuTotal)} · bill ${fmtUsd(rev.customerBillUsd)} · $/MTok ${fmtPricePerMtok(rev.effectivePricePerMtok)}`,
-      // Savings stays shown as a confidence-labelled proof: the value + the verified/sampled/estimated split.
-      `saved $${d.savedTotal.toFixed(4)} (proof: ${split}) · requests ${d.requests} · cache ${Math.round(d.cacheHitRate * 100)}% · tokens ${d.tokensTotal}`,
-      `optimizations ${d.layers.filter((l) => l.active).length}/${d.layers.length} active · providers ${d.providers} · models ${d.models}`,
-    ]
-    // Cost burn-down: cumulative saved as a sparkline plus a per-request savings rate.
-    if (d.savingsSeries.some((v) => v > 0) || d.savedTotal > 0) {
-      const spark = sparkline(d.savingsSeries, plain)
-      lines.push(`burn-down ${spark}  $${d.savedTotal.toFixed(4)} saved · $${rate.toFixed(6)}/req`)
-    }
-    if (d.recent.length) {
-      lines.push('recent:')
-      for (const r of d.recent.slice(0, 8)) lines.push(`  ${r.model}  ${r.latencyMs}ms  ${r.tokens}tok  ${r.cache ?? ''}`)
-    }
-    return lines.join('\n')
+    return renderDashText(d, this.revenue, { plain })
   }
+}
+
+// Pure text render of the dashboard, extracted so BV-059's money formatting is unit-tested
+// directly (no oclif command instantiation). Every dollar value flows through the shared fmtUsd
+// from lib/output.ts so dash agrees with requests/metrics/usage/compare for the same number; the
+// per-request micro-rate keeps its higher precision (it is not a ledger dollar amount).
+export function renderDashText(d: DashData, rev: SummaryRevenue, opts: { plain: boolean }): string {
+  const rate = savingsRatePerReq(d.savedTotal, d.requests)
+  // The confidence split behind the savings number, so the headline proof is qualified.
+  const split = `${savingsStatusLabel('verified')} ${rev.verifiedSavingsRequests} · ${savingsStatusLabel('sampled')} ${rev.sampledSavingsRequests} · ${savingsStatusLabel('estimated')} ${rev.estimatedSavingsRequests}`
+  const lines = [
+    `bytevion dash - gateway ${d.gateway}, mode ${d.mode ?? 'maximum'}`,
+    // BCUs are the headline unit; the customer bill + effective $/MTok sit beside it.
+    `BCUs ${fmtBcu(rev.bcuTotal)} · bill ${fmtUsd(rev.customerBillUsd)} · $/MTok ${fmtPricePerMtok(rev.effectivePricePerMtok)}`,
+    // BV-059: money goes through the shared fmtUsd so dash matches requests/metrics/usage/compare
+    // (was a bespoke toFixed(4) that disagreed with every other surface for the same value).
+    `saved ${fmtUsd(d.savedTotal)} (proof: ${split}) · requests ${d.requests} · cache ${Math.round(d.cacheHitRate * 100)}% · tokens ${d.tokensTotal}`,
+    `optimizations ${d.layers.filter((l) => l.active).length}/${d.layers.length} active · providers ${d.providers} · models ${d.models}`,
+  ]
+  // Cost burn-down: cumulative saved as a sparkline plus a per-request savings rate.
+  if (d.savingsSeries.some((v) => v > 0) || d.savedTotal > 0) {
+    const spark = sparkline(d.savingsSeries, opts.plain)
+    // BV-059: shared fmtUsd for the saved total here too. The per-request rate keeps its higher
+    // 6-dp precision (a micro-rate, not a ledger dollar value, so out of scope for the money
+    // reconciliation).
+    lines.push(`burn-down ${spark}  ${fmtUsd(d.savedTotal)} saved · $${rate.toFixed(6)}/req`)
+  }
+  if (d.recent.length) {
+    lines.push('recent:')
+    for (const r of d.recent.slice(0, 8)) lines.push(`  ${r.model}  ${r.latencyMs}ms  ${r.tokens}tok  ${r.cache ?? ''}`)
+  }
+  return lines.join('\n')
 }

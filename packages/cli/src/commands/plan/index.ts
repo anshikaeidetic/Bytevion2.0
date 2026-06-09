@@ -165,11 +165,16 @@ export function layerPlanParts(layerPlan: unknown): string[] {
 
 // A short, friendly word for a dominance verdict vs the baseline plan. The planner only ever
 // SHIPS a plan that is never-worse (it falls back to the baseline otherwise), so "dominant" /
-// "neutral" are the live cases; "regressed" is shown verbatim if the server ever returns it.
+// "neutral" are the live never-worse-vs-baseline cases; "regressed" is shown verbatim if the
+// server ever returns it.
+//
+// BV-029: the antonym "dominated" is no longer collapsed into the positive "dominant" verdict.
+// The backend's verdict set is dominant | partial | neutral | regressed; any other token
+// (including a stray "dominated", or "partial") passes through verbatim so a losing or
+// unrecognized verdict can never be dressed up as a never-worse win.
 export function dominanceWord(status: string): string {
   switch (String(status ?? '').toLowerCase()) {
     case 'dominant':
-    case 'dominated':
       return 'dominant (never-worse vs baseline)'
     case 'neutral':
       return 'neutral (never-worse vs baseline)'
@@ -410,11 +415,13 @@ export default class Plan extends BaseCommand {
   }
 
   // Colorize the dominance verdict for the human view; the words themselves are honest
-  // (never-worse strictly vs the rendered baseline).
+  // (never-worse strictly vs the rendered baseline). BV-029: only the real winning token
+  // "dominant" reads green; "neutral" is the muted never-worse case; a regression is loud;
+  // anything else (including a stray "dominated") is muted so a non-win is never coloured as one.
   private dominanceColored(status: string): string {
     const word = dominanceWord(status)
     const s = String(status ?? '').toLowerCase()
-    if (s === 'dominant' || s === 'dominated') return ui.theme.ok(word)
+    if (s === 'dominant') return ui.theme.ok(word)
     if (s === 'regressed') return ui.theme.bad(word)
     return ui.theme.muted(word)
   }

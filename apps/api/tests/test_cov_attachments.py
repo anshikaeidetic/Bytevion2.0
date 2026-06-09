@@ -212,9 +212,14 @@ def test_inject_context_targets_last_user_message() -> None:
 
 
 def test_inject_context_appends_when_no_user_message() -> None:
-    request = ChatRequest(
+    # A system-only message list is rejected at the API boundary now (BV-055), but the
+    # _inject_context helper must still defensively append a user turn when handed one
+    # internally. Build the degenerate intermediate via model_construct (validation-bypass)
+    # to exercise that branch directly.
+    request = ChatRequest.model_construct(
         model="byte-auto",
         messages=[ByteMessage(role="system", content="only system")],
+        metadata={},
     )
     out = _inject_context(request, "CTX", {})
     assert out.messages[-1].role == "user"

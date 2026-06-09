@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { aggregate, runCompareOnce, tCritical95, tInterval, toSample, type SampleMetrics } from './compare'
+import { aggregate, jsonEnvelope, runCompareOnce, tCritical95, tInterval, toSample, type SampleMetrics } from './compare'
 import { diffAgainstBaseline, metricsFromRun, parseSuite, type BaselineMetrics } from '../lib/compare-suite'
 
 // These exercise the PURE statistics + SSE-folding logic that the multi-sample compare path
@@ -11,15 +11,27 @@ import { diffAgainstBaseline, metricsFromRun, parseSuite, type BaselineMetrics }
 
 // --- t critical values -----------------------------------------------------------------
 
-test('tCritical95 returns exact small-sample values and converges to 1.96', () => {
+test('tCritical95 returns exact small-sample values and converges toward 1.96', () => {
   assert.equal(tCritical95(1), 12.706)
   assert.equal(tCritical95(2), 4.303)
   assert.equal(tCritical95(9), 2.262)
-  // A df not in the table rounds up to the next tabulated df (conservative).
-  assert.equal(tCritical95(11), 2.179) // falls to the df=12 row
-  // Large df converges to the normal z.
-  assert.equal(tCritical95(500), 1.96)
   assert.equal(tCritical95(0), 0)
+})
+
+test('tCritical95 INTERPOLATES an off-table df instead of rounding df up (BV-010)', () => {
+  // BV-010: rounding df UP to the next row yields a SMALLER t and an over-narrow CI. We now
+  // interpolate between the bracketing rows, which is strictly LARGER (more conservative) than the
+  // old df=12 row value for df=11.
+  // df=11 lies between df=10 (2.228) and df=12 (2.179): 2.228 + 0.5*(2.179-2.228) = 2.2035.
+  assert.ok(Math.abs(tCritical95(11) - 2.2035) < 1e-9)
+  // it must be wider than the old (buggy) behaviour of snapping to the df=12 row.
+  assert.ok(tCritical95(11) > 2.179)
+  // df=200 (above the df=120 row) interpolates toward the normal: 1.96 + (1.98-1.96)*(120/200)=1.972
+  // which is exactly the value the QA report cites as correct (was 1.960).
+  assert.ok(Math.abs(tCritical95(200) - 1.972) < 1e-9)
+  // a very large df approaches 1.96 from above but never undershoots it.
+  assert.ok(tCritical95(100000) > 1.96)
+  assert.ok(tCritical95(100000) < 1.9601)
 })
 
 // --- t-interval ------------------------------------------------------------------------
@@ -49,6 +61,30 @@ test('tInterval of identical values has zero CI (no variance)', () => {
   const i = tInterval([5, 5, 5, 5])
   assert.equal(i.mean, 5)
   assert.equal(i.ci, 0)
+  // a valid interval carries no degraded marker.
+  assert.equal(i.valid, undefined)
+})
+
+test('tInterval flags a non-finite sample with an explicit marker, never a silent null (BV-070)', () => {
+  // BV-070: a NaN/Infinity in the sample used to produce a NaN mean/ci that serialized to `null`
+  // in --json (mis-read as 0). It is now rejected up front with an explicit { valid: false }.
+  const nan = tInterval([Number.NaN, 1])
+  assert.equal(nan.valid, false)
+  assert.equal(nan.mean, 0)
+  assert.equal(nan.ci, 0)
+  assert.equal(nan.n, 2)
+  const inf = tInterval([1, Number.POSITIVE_INFINITY, 2])
+  assert.equal(inf.valid, false)
+  // mean/ci are forced to finite 0 so a consumer never sees NaN/null masquerading as a number.
+  assert.ok(Number.isFinite(inf.mean) && Number.isFinite(inf.ci))
+})
+
+test('tInterval guards a variance overflow on extreme inputs (BV-070)', () => {
+  // [1e300, -1e300]: the squared deviations overflow to +Infinity, so the CI would be NaN. The
+  // Number.isFinite guard catches it and marks the interval degraded rather than emitting null.
+  const i = tInterval([1e300, -1e300])
+  assert.equal(i.valid, false)
+  assert.ok(Number.isFinite(i.ci))
 })
 
 // --- toSample --------------------------------------------------------------------------
@@ -229,4 +265,56 @@ test('diffAgainstBaseline treats a missing baseline as no regression (first run)
 test('diffAgainstBaseline does not flag a dominance improvement (regressed → dominant)', () => {
   const d = diffAgainstBaseline(base, { ...base, dominance: 'regressed' })
   assert.equal(d.regressed, false)
+})
+
+// --- BV-030: not_measured / n/a rank BELOW neutral, so losing the measurement is a regression ---
+
+test('diffAgainstBaseline flags a measured-neutral baseline degrading to not_measured (BV-030)', () => {
+  // A baseline that measured "neutral" degrading to a current "not_measured" is a silent loss of
+  // the quality signal; it must flag (not_measured ranks below neutral now).
+  const neutralBase: BaselineMetrics = { ...base, dominance: 'neutral' }
+  const d = diffAgainstBaseline({ ...neutralBase, dominance: 'not_measured' }, neutralBase)
+  assert.equal(d.regressed, true)
+  assert.match(d.reasons.join(' '), /dominance neutral → not_measured/)
+})
+
+test('diffAgainstBaseline flags neutral → n/a, and treats an unknown token as unmeasured (BV-030)', () => {
+  const neutralBase: BaselineMetrics = { ...base, dominance: 'neutral' }
+  assert.equal(diffAgainstBaseline({ ...neutralBase, dominance: 'n/a' }, neutralBase).regressed, true)
+  // an unknown/future token folds to the unmeasured rank, so it can only flag, never mask.
+  assert.equal(diffAgainstBaseline({ ...neutralBase, dominance: 'mystery' }, neutralBase).regressed, true)
+})
+
+test('diffAgainstBaseline does NOT flag an unmeasured baseline that stays unmeasured (BV-030)', () => {
+  // not_measured -> not_measured is no change (same rank), so it must not flag.
+  const naBase: BaselineMetrics = { ...base, dominance: 'not_measured' }
+  assert.equal(diffAgainstBaseline({ ...naBase, dominance: 'n/a' }, naBase).regressed, false)
+  // an unmeasured current improving to neutral/dominant is never a regression.
+  assert.equal(diffAgainstBaseline({ ...naBase, dominance: 'neutral' }, naBase).regressed, false)
+  assert.equal(diffAgainstBaseline({ ...naBase, dominance: 'dominant' }, naBase).regressed, false)
+})
+
+test('not_measured still ranks ABOVE a real regression (BV-030)', () => {
+  // failing to measure is not the same as measuring a loss: a dominant baseline -> not_measured
+  // flags (lost the signal), but not_measured -> regressed also flags (a real loss is worse).
+  const domBase: BaselineMetrics = { ...base, dominance: 'dominant' }
+  assert.equal(diffAgainstBaseline({ ...domBase, dominance: 'not_measured' }, domBase).regressed, true)
+  const naBase: BaselineMetrics = { ...base, dominance: 'not_measured' }
+  assert.equal(diffAgainstBaseline({ ...naBase, dominance: 'regressed' }, naBase).regressed, true)
+})
+
+// --- BV-066: stable { mode, result } discriminator for compare --json ---
+
+test('jsonEnvelope tags every compare --json shape with a stable discriminator (BV-066)', () => {
+  // BV-066: the three --json shapes (single / samples / suite) used to differ with no marker; a
+  // consumer now reads one envelope shape and switches on `mode`.
+  const single = jsonEnvelope('single', { direct: {}, byte: {}, summary: {} })
+  assert.equal(single.mode, 'single')
+  assert.deepEqual(single.result, { direct: {}, byte: {}, summary: {} })
+  const samples = jsonEnvelope('samples', { samples: 5, aggregate: {} })
+  assert.equal(samples.mode, 'samples')
+  const suite = jsonEnvelope('suite', { total: 3, regressed: 0 })
+  assert.equal(suite.mode, 'suite')
+  // the result is carried through untouched (no shape coercion).
+  assert.deepEqual(suite.result, { total: 3, regressed: 0 })
 })

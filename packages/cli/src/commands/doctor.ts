@@ -12,6 +12,37 @@ interface Check {
   // The exact command to run when this check fails. Sourced from friendly.ts so the
   // remediation vocabulary stays identical to the one error panels use.
   next?: string
+  // The exit code this check contributes when it FAILS (BV-069). doctor's overall exit is the
+  // worst (highest-severity) failing check's code, so a caller can distinguish "offline" (5)
+  // from "not configured" (4) from "auth" (3) instead of always getting 4.
+  exitCode?: number
+}
+
+// The remediation for an offline gateway when we are ALREADY inside `doctor` (BV-069): pointing at
+// `bytevion doctor` from doctor itself is circular. Tell the user the actionable real-world step.
+export const OFFLINE_IN_DOCTOR_NEXT = 'check your network / the base URL (bytevion config), then retry'
+
+// Severity rank for the doctor exit codes, worst-first. Used to pick the overall exit from the set
+// of failing checks: a transient offline (5) outranks a not-configured (4), which outranks an auth
+// failure (3). Anything not listed is treated as the mildest. Exported for the unit test.
+export const DOCTOR_EXIT_SEVERITY: Record<number, number> = { 5: 4, 6: 3, 4: 2, 3: 1 }
+
+// Derive doctor's overall exit code from the checks (BV-069): 0 when everything passed, else the
+// highest-severity failing check's exitCode (defaulting a code-less failure to 4, the historical
+// not-configured value, so behavior never regresses for a check that did not annotate a code).
+export function worstExit(checks: Check[]): number {
+  let worst = 0
+  let worstRank = -1
+  for (const c of checks) {
+    if (c.ok) continue
+    const code = c.exitCode ?? 4
+    const rank = DOCTOR_EXIT_SEVERITY[code] ?? 0
+    if (rank > worstRank) {
+      worstRank = rank
+      worst = code
+    }
+  }
+  return worst
 }
 
 // Largest tolerable clock difference before a request's signed timestamps risk being
@@ -109,7 +140,10 @@ export default class Doctor extends BaseCommand {
     let serverVersion: string | undefined
     const health = await timed(api.health())
     if (health.err) {
-      checks.push({ name: 'API reachable', ok: false, detail: health.err?.message ?? 'unreachable', latencyMs: health.ms, next: nextFor('BYTE_API_OFFLINE') })
+      // BV-069: the offline-in-doctor remediation is NOT "bytevion doctor" (circular). Point at the
+      // real fix, and contribute exit 5 (offline) so the overall code distinguishes offline from
+      // a not-configured 4.
+      checks.push({ name: 'API reachable', ok: false, detail: health.err?.message ?? 'unreachable', latencyMs: health.ms, next: OFFLINE_IN_DOCTOR_NEXT, exitCode: 5 })
     } else {
       const h: any = health.value ?? {}
       serverVersion = h.version ?? h.server_version ?? h.api_version ?? h.build ?? undefined
@@ -119,7 +153,8 @@ export default class Doctor extends BaseCommand {
     // CLI ↔ server compatibility. Extra info: never fails unless a clear major mismatch.
     {
       const c = compatStatus(this.config.version, serverVersion)
-      checks.push({ name: 'CLI/server compatibility', ok: c.ok, detail: c.detail, next: c.ok ? undefined : c.next })
+      // A major-version mismatch is a real config problem (exit 4), not transient.
+      checks.push({ name: 'CLI/server compatibility', ok: c.ok, detail: c.detail, next: c.ok ? undefined : c.next, exitCode: 4 })
     }
 
     // Clock skew. serverTime() reads the last response's Date header (Agent A's helper);
@@ -143,7 +178,16 @@ export default class Doctor extends BaseCommand {
     if (token) {
       const me = await timed(api.me())
       if (me.err) {
-        checks.push({ name: 'Authenticated', ok: false, detail: me.err?.message ?? 'invalid token', latencyMs: me.ms, next: nextFor('BYTE_AUTH_REQUIRED') })
+        // A rejected token is an auth failure (exit 3); an unreachable server is offline (exit 5).
+        const offline = me.err?.status === undefined || me.err?.status === 0
+        checks.push({
+          name: 'Authenticated',
+          ok: false,
+          detail: me.err?.message ?? 'invalid token',
+          latencyMs: me.ms,
+          next: offline ? OFFLINE_IN_DOCTOR_NEXT : nextFor('BYTE_AUTH_REQUIRED'),
+          exitCode: offline ? 5 : 3,
+        })
       } else {
         const m: any = me.value ?? {}
         checks.push({ name: 'Authenticated', ok: true, detail: `${m.user?.email} / ${m.org?.name}`, latencyMs: me.ms })
@@ -151,14 +195,14 @@ export default class Doctor extends BaseCommand {
 
       const prov = await timed(api.providersList())
       if (prov.err) {
-        checks.push({ name: 'Provider configured', ok: false, detail: prov.err?.message ?? 'error', latencyMs: prov.ms, next: nextFor('BYTE_MODEL_FETCH_FAILED') })
+        checks.push({ name: 'Provider configured', ok: false, detail: prov.err?.message ?? 'error', latencyMs: prov.ms, next: nextFor('BYTE_MODEL_FETCH_FAILED'), exitCode: 4 })
       } else {
         const p: any = prov.value ?? {}
         const n = (p.connections ?? p ?? []).length
-        checks.push({ name: 'Provider configured', ok: n > 0, detail: `${n} connection(s)`, latencyMs: prov.ms, next: n > 0 ? undefined : nextFor('BYTE_ALIAS_NOT_CONFIGURED') })
+        checks.push({ name: 'Provider configured', ok: n > 0, detail: `${n} connection(s)`, latencyMs: prov.ms, next: n > 0 ? undefined : nextFor('BYTE_ALIAS_NOT_CONFIGURED'), exitCode: 4 })
       }
     } else {
-      checks.push({ name: 'Authenticated', ok: false, detail: 'no token', next: nextFor('BYTE_AUTH_REQUIRED') })
+      checks.push({ name: 'Authenticated', ok: false, detail: 'no token', next: nextFor('BYTE_AUTH_REQUIRED'), exitCode: 3 })
     }
 
     const key = getByteKey(profile)
@@ -168,16 +212,23 @@ export default class Doctor extends BaseCommand {
         // A non-401 here means the key was accepted but listing failed for another reason;
         // a 401 is a genuinely rejected key.
         const rejected = models.err?.status === 401
-        checks.push({ name: 'Gateway key valid', ok: !rejected, detail: models.err?.message ?? 'error', latencyMs: models.ms, next: rejected ? nextFor('BYTE_KEY_REQUIRED') : nextFor('BYTE_API_OFFLINE') })
+        checks.push({
+          name: 'Gateway key valid',
+          ok: !rejected,
+          detail: models.err?.message ?? 'error',
+          latencyMs: models.ms,
+          next: rejected ? nextFor('BYTE_KEY_REQUIRED') : OFFLINE_IN_DOCTOR_NEXT,
+          exitCode: rejected ? 4 : 5,
+        })
       } else {
         checks.push({ name: 'Gateway key valid', ok: true, detail: 'byte key accepted', latencyMs: models.ms })
         // Real can-serve check: the listing has to carry at least one ENABLED model, not
         // just the synthetic auto placeholder the gateway returns when none are enabled.
         const cs = canServe(models.value)
-        checks.push({ name: 'Can serve a request', ok: cs.ok, detail: cs.detail, next: cs.ok ? undefined : cs.next })
+        checks.push({ name: 'Can serve a request', ok: cs.ok, detail: cs.detail, next: cs.ok ? undefined : cs.next, exitCode: 4 })
       }
     } else {
-      checks.push({ name: 'Gateway key', ok: false, detail: 'no Byte key', next: nextFor('BYTE_KEY_REQUIRED') })
+      checks.push({ name: 'Gateway key', ok: false, detail: 'no Byte key', next: nextFor('BYTE_KEY_REQUIRED'), exitCode: 4 })
     }
 
     const healthy = checks.every((c) => c.ok)
@@ -188,7 +239,10 @@ export default class Doctor extends BaseCommand {
         if (!c.ok && c.next) this.log(`     next: ${c.next}`)
       }
     }
-    if (!healthy) process.exitCode = 4
-    return { healthy, checks }
+    // BV-069: the overall exit is the worst failing check's code (offline 5 > upstream 6-rank >
+    // not-configured 4 > auth 3), not a blanket 4, so a caller can branch on WHY doctor failed.
+    const exit = worstExit(checks)
+    if (exit !== 0) process.exitCode = exit
+    return { healthy, exit, checks }
   }
 }

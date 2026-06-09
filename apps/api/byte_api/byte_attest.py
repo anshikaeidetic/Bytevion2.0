@@ -84,6 +84,29 @@ def key_fingerprint_for_org(org_id: int) -> str:
     return hashlib.sha256(_hmac_key_for_org(org_id)).hexdigest()[:_FINGERPRINT_HEX_CHARS]
 
 
+def verify_key_material_for_org(org_id: int) -> dict[str, str]:
+    """The per-org verify material an authenticated caller needs to verify Byte
+    envelopes OFFLINE: the raw HMAC key (hex) plus its fingerprint.
+
+    The signing/verify algorithm is symmetric HMAC-SHA256 (the verifier holds
+    the same key the signer does), so the CLI's default verify path needs the
+    actual per-org key -- not the gateway API key, which is unrelated and was
+    the root cause of the "key fingerprint mismatch" on a fresh receipt/proof.
+    The key is returned hex-encoded because the raw digest bytes are not valid
+    UTF-8/JSON; a verifier hex-decodes it back to the exact bytes this module
+    HMACs with, so the recomputed signature and fingerprint match byte-for-byte.
+
+    This is per-org secret material: it is only ever returned over an
+    authenticated, org-scoped request (never anonymously), and the gateway sets
+    Cache-Control: no-store on it like every other /api/* response.
+    """
+    return {
+        "key_hex": _hmac_key_for_org(org_id).hex(),
+        "fingerprint": key_fingerprint_for_org(org_id),
+        "alg": ATTEST_ALG_HMAC_SHA256,
+    }
+
+
 def _sign_digest(org_id: int, digest_hex: str) -> str:
     """HMAC-SHA256 hex over the ``payload_sha256`` hex string using the per-org key."""
     return hmac.new(_hmac_key_for_org(org_id), digest_hex.encode("utf-8"), hashlib.sha256).hexdigest()

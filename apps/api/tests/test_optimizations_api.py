@@ -117,6 +117,14 @@ def _create_alias(client: TestClient, headers: dict[str, str], alias_name: str) 
     assert alias.status_code == 200
 
 
+def _latest_request_ids(client: TestClient, headers: dict[str, str]) -> list[int]:
+    """Recorded request ids, NEWEST first. The OpenAI response id is opaque now (BV-073), so
+    tests resolve the Byte request id from the listing instead of decoding the response id."""
+    listing = client.get("/api/v1/requests", headers=headers).json()
+    rows = listing if isinstance(listing, list) else listing.get("requests", [])
+    return [row["id"] for row in rows]
+
+
 async def _fake_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
     messages = payload.get("messages") or []
     prompt_tokens = max(1, sum(len(str(item.get("content") or "").split()) for item in messages))
@@ -223,7 +231,7 @@ def test_max_savings_single_model_uses_response_cache_without_routing(monkeypatc
         assert first.status_code == 200
         assert second.status_code == 200
         assert calls == 1
-        request_id = second.json()["id"].removeprefix("byte-")
+        request_id = _latest_request_ids(client, headers)[0]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
         assert detail["provider_call_skipped"] is True
         assert detail["response_cache_status"] == "hit"
@@ -386,7 +394,7 @@ def test_exact_response_reuse_allows_repeated_code_prompt_without_semantic_reuse
         assert first.status_code == 200
         assert second.status_code == 200
         assert calls == 1
-        request_id = second.json()["id"].removeprefix("byte-")
+        request_id = _latest_request_ids(client, headers)[0]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
         assert detail["provider_call_skipped"] is True
         assert detail["response_cache_status"] == "hit"
@@ -425,7 +433,7 @@ def test_structured_exact_response_reuse_skips_provider_without_semantic_match(m
         assert first.status_code == 200
         assert second.status_code == 200
         assert calls == 1
-        request_id = second.json()["id"].removeprefix("byte-")
+        request_id = _latest_request_ids(client, headers)[0]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
         assert detail["provider_call_skipped"] is True
         assert detail["response_cache_status"] == "hit"
@@ -475,8 +483,9 @@ def test_tool_result_cache_reuses_only_deterministic_metadata(monkeypatch: Any) 
         assert first.status_code == 200
         assert second.status_code == 200
         assert calls == 2
-        first_detail = client.get(f"/api/v1/requests/{first.json()['id'].removeprefix('byte-')}", headers=headers).json()
-        second_detail = client.get(f"/api/v1/requests/{second.json()['id'].removeprefix('byte-')}", headers=headers).json()
+        ids = _latest_request_ids(client, headers)  # newest first: [second, first]
+        second_detail = client.get(f"/api/v1/requests/{ids[0]}", headers=headers).json()
+        first_detail = client.get(f"/api/v1/requests/{ids[1]}", headers=headers).json()
         assert first_detail["tool_result_cache_status"] == "stored"
         assert second_detail["tool_result_cache_status"] == "hit"
         assert second_detail["tool_result_cache_hit"] is True
@@ -691,7 +700,7 @@ def test_no_opportunity_same_model_path_does_not_add_prompt_cost(monkeypatch: An
             },
         )
         assert response.status_code == 200
-        request_id = response.json()["id"].removeprefix("byte-")
+        request_id = _latest_request_ids(client, headers)[0]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
         sent_text = "\n".join(str(item.get("content") or "") for item in captured["messages"])
         direct_prompt_tokens = services.approx_tokens(prompt)
@@ -1567,7 +1576,7 @@ def test_rag_budget_tool_gate_and_slo_metrics_are_recorded(monkeypatch: Any) -> 
             },
         )
         assert response.status_code == 200
-        request_id = response.json()["id"].removeprefix("byte-")
+        request_id = _latest_request_ids(client, headers)[0]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
         assert detail["rag_budget_status"] in {"optimized", "guarded"}
         assert detail["retrieval_chunks_before"] == 12

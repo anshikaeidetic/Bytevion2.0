@@ -4,9 +4,11 @@ import { test } from 'node:test'
 import { pickRecordedBundle } from '../record/index'
 import {
   type RunBundle,
+  type RunTurn,
   asBundleList,
   bundleHeaderLine,
   fmtCreated,
+  formatDependsOn,
   labelCell,
   renderRunsTable,
   renderTurnsTable,
@@ -164,6 +166,51 @@ test('renderTurnsTable shows each turn: index, dep, model, finish, cost, latency
 test('renderTurnsTable renders a turn with no tool calls without throwing (tools -> dash)', () => {
   const turns = [{ turn_index: 0, selected_alias: 'gpt-4o', finish_reason: 'stop', cost_usd: 0.001, latency_ms: 200 }]
   const out = renderTurnsTable(turns)
+  assert.ok(out.includes('gpt-4o'))
+})
+
+// --- BV-060: depends_on renders correctly for scalar / null / array (incl. the empty-array blank bug) ---
+
+test('formatDependsOn renders scalar, null/undefined, and array depends_on (BV-060)', () => {
+  // scalar parent index
+  assert.equal(formatDependsOn(0), '0')
+  assert.equal(formatDependsOn(3), '3')
+  // a string id parent
+  assert.equal(formatDependsOn('n0'), 'n0')
+  // null / undefined -> a dash (root turn), never the literal "null"/"undefined"
+  assert.equal(formatDependsOn(null), '-')
+  assert.equal(formatDependsOn(undefined), '-')
+  // an EMPTY array is the bug: String([]) === '' which used to show a BLANK Dep cell. It must read '-'.
+  assert.equal(formatDependsOn([]), '-')
+  // a single-element array
+  assert.equal(formatDependsOn(['n0']), 'n0')
+  assert.equal(formatDependsOn([2]), '2')
+  // a multi-parent fan-in array joins its members
+  assert.equal(formatDependsOn([0, 1]), '0,1')
+  assert.equal(formatDependsOn(['n0', 'n1']), 'n0,n1')
+  // an array with empty/blank members is filtered, not rendered as stray commas
+  assert.equal(formatDependsOn(['', 'n1']), 'n1')
+})
+
+test('renderTurnsTable shows a populated array depends_on (not a blank Dep cell) (BV-060)', () => {
+  const turns: RunTurn[] = [
+    { turn_index: 0, depends_on: null, selected_alias: 'gpt-4o', finish_reason: 'stop', cost_usd: 0.001, latency_ms: 100 },
+    { turn_index: 1, depends_on: ['0'], selected_alias: 'gpt-4o', finish_reason: 'stop', cost_usd: 0.002, latency_ms: 200 },
+    { turn_index: 2, depends_on: [0, 1], selected_alias: 'gpt-4o', finish_reason: 'stop', cost_usd: 0.003, latency_ms: 300 },
+  ]
+  const out = renderTurnsTable(turns)
+  // the multi-parent edge is rendered as a joined list, not blank
+  assert.ok(out.includes('0,1'), 'the fan-in array depends_on renders as 0,1')
+  // turn 1's single-parent array renders its parent
+  assert.ok(/\b0\b/.test(out))
+})
+
+test('renderTurnsTable renders an EMPTY-array depends_on as a dash, never a blank cell (BV-060)', () => {
+  const turns: RunTurn[] = [{ turn_index: 0, depends_on: [], selected_alias: 'gpt-4o', finish_reason: 'stop', cost_usd: 0.001, latency_ms: 100 }]
+  const out = renderTurnsTable(turns)
+  // The Dep cell for an empty-array root must be a dash. (Assert via the pure formatter so the
+  // table's column padding does not make the assertion brittle.)
+  assert.equal(formatDependsOn(turns[0].depends_on), '-')
   assert.ok(out.includes('gpt-4o'))
 })
 

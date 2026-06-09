@@ -119,7 +119,12 @@ def test_request_detail_exposes_explain_fields(monkeypatch: Any) -> None:
             },
         )
         assert response.status_code == 200
-        request_id = response.json()["id"].removeprefix("byte-")
+        # The OpenAI response id is now opaque (BV-073), so resolve the Byte request id the way
+        # the CLI explain flow does -- from the request listing -- rather than decoding the id.
+        listing = client.get("/api/v1/requests", headers=headers).json()
+        rows = listing if isinstance(listing, list) else listing.get("requests", [])
+        assert rows, "expected at least one recorded request"
+        request_id = rows[0]["id"]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
 
         # All the contract field NAMES the CLI explain reads are present.

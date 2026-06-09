@@ -878,7 +878,11 @@ def test_v1_client_payloads_require_key_and_hide_internal_fields(monkeypatch: An
         assert body["object"] == "chat.completion"
         assert "choices" in body
         assert "byte" not in body
-        request_id = int(str(body["id"]).removeprefix("byte-"))
+        # The response id is opaque now (BV-073); resolve the Byte request id from the listing.
+        listing = client.get("/api/v1/requests", headers=headers).json()
+        rows = listing if isinstance(listing, list) else listing.get("requests", [])
+        assert rows, "expected a recorded request"
+        request_id = rows[0]["id"]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers)
         assert detail.status_code == 200
         detail_body = detail.json()

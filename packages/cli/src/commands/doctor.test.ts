@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { canServe, compatStatus, nextFor, skewStatus, UPGRADE_INSTRUCTION } from './doctor'
+import { OFFLINE_IN_DOCTOR_NEXT, canServe, compatStatus, nextFor, skewStatus, UPGRADE_INSTRUCTION, worstExit } from './doctor'
 
 // Doctor's deep-health additions are pure decision functions over the probe results, so they
 // test without a server. The command wires the api client to feed these; here we assert the
@@ -111,4 +111,42 @@ test('canServe passes when a real model sits alongside the auto placeholder', ()
   const c = canServe({ data: [{ id: 'byte-router-auto' }, { id: 'gpt-4o-mini' }] })
   assert.equal(c.ok, true)
   assert.match(c.detail, /1 enabled/)
+})
+
+// --- BV-069: doctor derives its exit from the WORST failing check, not a blanket 4 ----------
+
+test('worstExit returns 0 when every check passed', () => {
+  assert.equal(worstExit([{ name: 'a', ok: true, detail: '' }, { name: 'b', ok: true, detail: '' }]), 0)
+})
+
+test('worstExit returns the single failing check exit code', () => {
+  assert.equal(worstExit([{ name: 'auth', ok: false, detail: '', exitCode: 3 }]), 3)
+  assert.equal(worstExit([{ name: 'cfg', ok: false, detail: '', exitCode: 4 }]), 4)
+  assert.equal(worstExit([{ name: 'net', ok: false, detail: '', exitCode: 5 }]), 5)
+})
+
+test('worstExit picks offline (5) over not-configured (4) over auth (3) when several fail', () => {
+  // An offline gateway AND a missing key AND a bad token: the user is fundamentally offline, so the
+  // overall code is 5 (offline), letting a script distinguish it from a plain not-configured 4.
+  const checks = [
+    { name: 'API reachable', ok: false, detail: '', exitCode: 5 },
+    { name: 'Gateway key', ok: false, detail: '', exitCode: 4 },
+    { name: 'Authenticated', ok: false, detail: '', exitCode: 3 },
+  ]
+  assert.equal(worstExit(checks), 5)
+})
+
+test('worstExit prefers not-configured (4) over auth (3)', () => {
+  assert.equal(worstExit([{ name: 'cfg', ok: false, detail: '', exitCode: 4 }, { name: 'auth', ok: false, detail: '', exitCode: 3 }]), 4)
+})
+
+test('worstExit defaults a code-less failing check to 4 (never-worse vs the old blanket 4)', () => {
+  assert.equal(worstExit([{ name: 'x', ok: false, detail: '' }]), 4)
+})
+
+// --- BV-069: the offline-in-doctor remediation is NOT the circular "bytevion doctor" ----------
+
+test('the offline-in-doctor next step is actionable and not self-referential', () => {
+  assert.ok(!/bytevion doctor/.test(OFFLINE_IN_DOCTOR_NEXT), 'next step does not point back at doctor itself')
+  assert.match(OFFLINE_IN_DOCTOR_NEXT, /network|base URL|config/i)
 })

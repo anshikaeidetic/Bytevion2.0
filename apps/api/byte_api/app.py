@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -14,6 +15,7 @@ from byte_sandbox import (
 )
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -258,7 +260,20 @@ def key_out(item: ByteClientKey) -> KeyOut:
 # failure and the right remediation fires.
 _BYTE_ERROR_STATUS: dict[str, int] = {
     "BYTE_ALIAS_NOT_CONFIGURED": 503,
+    # A pinned model that resolves-but-is-disabled, or is unknown: 404 (OpenAI's
+    # model_not_found contract) so a disabled/typo'd route is never silently
+    # served+billed as a different model.
+    "BYTE_MODEL_DISABLED": 404,
+    "BYTE_MODEL_NOT_FOUND": 404,
+    # A present-but-wrong key (revoked/expired/typo/wrong scheme): 401 invalid_api_key,
+    # distinct from the absent-key BYTE_KEY_REQUIRED.
+    "BYTE_INVALID_API_KEY": 401,
+    "BYTE_KEY_REQUIRED": 401,
+    "BYTE_NOT_FOUND": 404,
     "BYTE_NATIVE_UNAVAILABLE": 503,
+    # A genuine internal/unexpected failure (not a provider outage): 500, so a real bug is
+    # not masked as a transient 503 the client would retry forever.
+    "BYTE_INTERNAL_ERROR": 500,
     "BYTE_NATIVE_RATE_LIMITED": 429,
     "BYTE_MODEL_KEY_REJECTED": 401,
     "BYTE_MODEL_KEY_INVALID": 401,
@@ -321,6 +336,58 @@ def _chat_error_response(metrics: dict[str, Any], *, anthropic: bool = False) ->
     return _openai_error(code, status_code, message=message, upstream_status=upstream_status)
 
 
+def _lookup_error_response(exc: LookupError, *, anthropic: bool = False) -> JSONResponse:
+    """Map a model-resolution LookupError to its HTTP envelope. A pinned model that
+    resolves-but-is-disabled (BYTE_MODEL_DISABLED) or is unknown (BYTE_MODEL_NOT_FOUND)
+    is a 404 (OpenAI model_not_found); everything else (an empty org) stays the
+    503 BYTE_ALIAS_NOT_CONFIGURED contract the seamless callers expect."""
+    code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
+    if code in {"BYTE_MODEL_DISABLED", "BYTE_MODEL_NOT_FOUND"}:
+        message = "the requested model is disabled for this account" if code == "BYTE_MODEL_DISABLED" else "the requested model does not exist"
+        if anthropic:
+            return _anthropic_error(code, 404, message=message)
+        return _openai_error(code, 404, message=message)
+    if anthropic:
+        return _anthropic_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
+    return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
+
+
+def _resolved_model_echo(metrics: dict[str, Any], fallback: str) -> str:
+    """Echo the RESOLVED alias Byte actually served, not the raw payload.model.
+
+    An OpenAI client trusts the response ``model`` to be the model that ran; echoing
+    back the caller's arbitrary string (e.g. a typo, or ``auto``) makes it
+    untrustworthy. ``selected_alias`` is the concrete enabled alias chosen."""
+    resolved = str(metrics.get("selected_alias") or metrics.get("alias") or "").strip()
+    return resolved or fallback
+
+
+def _created_ts(metrics: dict[str, Any]) -> int:
+    """Unix seconds for the response ``created`` field. Uses the request's recorded
+    instant when present, else now -- OpenAI/Anthropic clients and SDKs expect it."""
+    created = metrics.get("created")
+    if isinstance(created, int) and created > 0:
+        return created
+    return int(datetime.now(UTC).timestamp())
+
+
+def _opaque_request_token(request_id: Any) -> str:
+    """A short, NON-sequential token for a response id. A bare ``byte-<rowid>`` leaks
+    request volume and is trivially enumerable; this prepends random entropy so two
+    responses never share an id and the row id is not exposed in order."""
+    return f"{secrets.token_hex(12)}{int(request_id) if str(request_id).isdigit() else 0:08x}" if request_id is not None else secrets.token_hex(16)
+
+
+def _chat_completion_id(metrics: dict[str, Any]) -> str:
+    """OpenAI-style opaque chat.completion id."""
+    return f"chatcmpl-{_opaque_request_token(metrics.get('request_id'))}"
+
+
+def _text_completion_id(metrics: dict[str, Any]) -> str:
+    """OpenAI-style opaque text_completion id."""
+    return f"cmpl-{_opaque_request_token(metrics.get('request_id'))}"
+
+
 _TRUNCATED_FINISH_REASONS = {"length", "max_tokens", "max_output_tokens"}
 
 
@@ -359,6 +426,45 @@ async def _gateway_http_error(request: Request, exc: StarletteHTTPException) -> 
             return _anthropic_error(code, exc.status_code)
         return _openai_error(code, exc.status_code)
     return await http_exception_handler(request, exc)
+
+
+def _validation_message_and_param(exc: RequestValidationError) -> tuple[str, str]:
+    """Turn FastAPI's structured validation errors into one human message + the offending
+    field path, the way OpenAI/Anthropic clients expect (a single string, not an array)."""
+    errors = exc.errors() if hasattr(exc, "errors") else []
+    if not errors:
+        return "invalid request body", ""
+    first = errors[0]
+    raw_loc = first.get("loc") or ()
+    # Drop the leading "body"/"query" frame so the param reads like the client's field name.
+    parts = [str(p) for p in raw_loc if str(p) not in {"body", "query", "path"}]
+    param = ".".join(parts)
+    msg = str(first.get("msg") or "invalid value")
+    message = f"{param}: {msg}" if param else msg
+    return message, param
+
+
+async def _gateway_validation_error(request: Request, exc: RequestValidationError) -> Response:
+    """BV-053: request-body validation on a gateway (/v1/*) route returns the OpenAI/Anthropic
+    error envelope (error{message,type:invalid_request_error,code,param}) at HTTP 400 -- not
+    FastAPI's default 422 {detail:[...]} array, which OpenAI-compatible clients cannot parse and
+    which uses the wrong status. Control-plane (/api/*) routes keep FastAPI's default 422 so
+    first-party tooling and the existing API contract are unchanged."""
+    path = request.url.path
+    if not path.startswith("/v1/"):
+        from fastapi.exception_handlers import request_validation_exception_handler
+
+        return await request_validation_exception_handler(request, exc)
+    message, param = _validation_message_and_param(exc)
+    # Map the schema's machine codes to a stable client-facing code; default to a generic one.
+    code = message.split(":", 1)[0].strip() if message.upper().startswith("BYTE_") else "invalid_request_error"
+    error_obj: dict[str, Any] = {"message": message, "type": "invalid_request_error", "code": code}
+    if param:
+        error_obj["param"] = param
+    if path.startswith("/v1/messages"):
+        # Anthropic shape: top-level {type:error, error:{...}}.
+        return JSONResponse(status_code=400, content={"type": "error", "error": error_obj, "detail": code})
+    return JSONResponse(status_code=400, content={"error": error_obj, "detail": code})
 
 
 def _apply_key_profile(payload: ChatRequest, key: ByteClientKey) -> None:
@@ -783,14 +889,45 @@ def kv_cache_event_out(item: ByteKVCacheEvent) -> KVCacheEventOut:
     )
 
 
+def _extract_bearer_token(authorization: str | None, x_api_key: str | None) -> tuple[str | None, bool]:
+    """Resolve the raw API key the caller presented and whether any credential was present.
+
+    Auth scheme contract (BV-073):
+      * Authorization must use the ``Bearer`` scheme, CASE-INSENSITIVELY (``Bearer`` /
+        ``bearer`` / ``BEARER`` all accepted) -- the bare ``Authorization: <key>`` form is
+        rejected, and a non-Bearer scheme is a malformed (present) credential.
+      * The ``x-api-key`` header carries the raw key with no scheme (the OpenAI/Anthropic
+        convention) and is accepted as-is.
+
+    Returns (token, credential_present). ``token`` is None when no usable key was supplied;
+    ``credential_present`` is True when the caller DID send an Authorization/x-api-key value
+    (so the route can answer "wrong key" (invalid_api_key) vs "no key" (BYTE_KEY_REQUIRED))."""
+    if x_api_key and x_api_key.strip():
+        return x_api_key.strip(), True
+    if authorization and authorization.strip():
+        parts = authorization.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip(), True
+        # A present-but-malformed Authorization (no Bearer scheme, or empty token).
+        return None, True
+    return None, False
+
+
 async def require_api_key(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
     session: AsyncSession = Depends(get_session),
 ) -> ByteClientKey:
-    key = await resolve_client_key(session, authorization or x_api_key)
+    token, credential_present = _extract_bearer_token(authorization, x_api_key)
+    if token is None:
+        # No usable key at all -> BYTE_KEY_REQUIRED; a present-but-malformed credential
+        # (bare key, wrong scheme) is reported as an invalid key, not as "no key".
+        raise HTTPException(status_code=401, detail="BYTE_INVALID_API_KEY" if credential_present else "BYTE_KEY_REQUIRED")
+    key = await resolve_client_key(session, token)
     if key is None:
-        raise HTTPException(status_code=401, detail="BYTE_KEY_REQUIRED")
+        # The key was supplied but does not resolve (revoked/expired/typo): invalid_api_key,
+        # distinct from the absent-key BYTE_KEY_REQUIRED so clients can tell them apart.
+        raise HTTPException(status_code=401, detail="BYTE_INVALID_API_KEY")
     return key
 
 
@@ -988,9 +1125,22 @@ async def _record_embeddings_usage(
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan)
+    # redirect_slashes=False: Starlette's default 307 redirect on a trailing-slash
+    # mismatch (POST /v1/chat/completions/) downgraded https->http behind the proxy and
+    # made redirect-following clients (requests/axios/Go) re-send the Bearer key over
+    # cleartext http. With it off, a trailing-slash /v1/* simply 404s (handled into the
+    # OpenAI/Anthropic error envelope) -- the key is never re-transmitted over http.
+    app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan, redirect_slashes=False)
     configure_security(app, settings)
     app.add_exception_handler(StarletteHTTPException, _gateway_http_error)
+    app.add_exception_handler(RequestValidationError, _gateway_validation_error)
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        """Minimal, public liveness probe. Returns only {status: ok} -- no engine, adapter,
+        plan, or model state -- so an anonymous caller (or load balancer) learns nothing about
+        the internal configuration. The verbose /api/v1/health is auth-gated below."""
+        return {"status": "ok"}
 
     @app.get("/api/v1/health")
     async def health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
@@ -999,6 +1149,12 @@ def create_app() -> FastAPI:
             await session.execute(select(ByteEndpoint).limit(1))
         except Exception:
             db_status = "unavailable"
+        # BV-019: the verbose engine/adapter/plan/model/base-url state is internal config and
+        # must not be disclosed to an ANONYMOUS caller. An unauthenticated request gets only a
+        # minimal liveness summary (status + database reachability); the full breakdown is
+        # returned only to an authenticated org member.
+        if current is None:
+            return {"status": "ready" if db_status == "ready" else "degraded", "database": db_status}
         async def _probe(awaitable: Any) -> Any:
             # A health probe must never crash the endpoint. Any sub-system error degrades that
             # component instead of bubbling a 500, which would flap the ALB target group.
@@ -1068,6 +1224,19 @@ def create_app() -> FastAPI:
                 "Byte Audit",
             ],
         }
+
+    @app.get("/api/v1/attest/verify-key")
+    async def attest_verify_key(current: CurrentUser = Depends(require_user_or_dev)) -> dict[str, str]:
+        """Return the authenticated caller's per-org verify material (the HMAC key + its
+        fingerprint) so the CLI's default `receipt verify` / `prove verify` path works
+        WITHOUT the user pasting an unrelated --key. The signing is symmetric HMAC, so the
+        verifier needs the same per-org key the server derives; the gateway API key is NOT
+        that key (which is why a fresh receipt/proof reported a fingerprint mismatch).
+
+        This is per-org SECRET material: org-scoped and authenticated only (never anonymous),
+        and Cache-Control: no-store is set on every /api/* response by the security layer."""
+        org_id = int(getattr(current, "org_id", 0) or 0)
+        return byte_attest.verify_key_material_for_org(org_id)
 
     @app.get("/api/v1/sandbox/health")
     async def get_sandbox_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
@@ -1674,11 +1843,20 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="BYTE_STREAM_REQUIRES_COMPATIBLE_ENDPOINT")
         try:
             content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=503, detail="BYTE_ALIAS_NOT_CONFIGURED")
+        except LookupError as exc:
+            code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
+            status_code = 404 if code in {"BYTE_MODEL_DISABLED", "BYTE_MODEL_NOT_FOUND"} else 503
+            raise HTTPException(status_code=status_code, detail=code) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return ChatCompleteOut(content=content, byte={"metrics": metrics})
+
+    @app.get("/v1", response_model=None)
+    async def compatible_root() -> JSONResponse:
+        """Bare GET /v1: not an API surface. Return the OpenAI 404 envelope so a client
+        that hits the API root learns it is wrong, instead of (in front of the web app)
+        being handed dashboard HTML with a 200 -- which looks like a working endpoint."""
+        return _openai_error("BYTE_NOT_FOUND", 404, message="not found; use /v1/chat/completions, /v1/messages, /v1/models, or /v1/embeddings")
 
     @app.get("/v1/models", response_model=None)
     async def compatible_models(
@@ -1729,8 +1907,8 @@ def create_app() -> FastAPI:
                 content, metrics = agentic
             else:
                 content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=api_key.org_id)
-        except LookupError:
-            return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
+        except LookupError as exc:
+            return _lookup_error_response(exc)
         except ValueError as exc:
             return _openai_error(str(exc), 400)
         if metrics.get("status") == "error":
@@ -1744,9 +1922,10 @@ def create_app() -> FastAPI:
         if finish_reason == "length":
             usage["byte_truncated"] = True
         return {
-            "id": f"byte-{metrics['request_id']}",
+            "id": _chat_completion_id(metrics),
             "object": "chat.completion",
-            "model": payload.model,
+            "created": _created_ts(metrics),
+            "model": _resolved_model_echo(metrics, payload.model),
             "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
             "usage": usage,
         }
@@ -1760,14 +1939,15 @@ def create_app() -> FastAPI:
             model=str(payload.get("model") or "byte-default"),
             messages=[{"role": "user", "content": str(prompt)}],
             temperature=payload.get("temperature"),
-            max_tokens=payload.get("max_tokens"),
+            # max_completion_tokens is an accepted alias for max_tokens here too.
+            max_tokens=payload.get("max_tokens") if payload.get("max_tokens") is not None else payload.get("max_completion_tokens"),
             stream=False,
         )
         _apply_key_profile(request, api_key)
         try:
             content, metrics = await execute_chat(session, request, "byte_completion", org_id=api_key.org_id)
-        except LookupError:
-            return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
+        except LookupError as exc:
+            return _lookup_error_response(exc)
         except ValueError as exc:
             return _openai_error(str(exc), 400)
         if metrics.get("status") == "error":
@@ -1777,9 +1957,10 @@ def create_app() -> FastAPI:
         if finish_reason == "length":
             usage["byte_truncated"] = True
         return {
-            "id": f"byte-{metrics['request_id']}",
+            "id": _text_completion_id(metrics),
             "object": "text_completion",
-            "model": request.model,
+            "created": _created_ts(metrics),
+            "model": _resolved_model_echo(metrics, request.model),
             "choices": [{"index": 0, "text": content, "finish_reason": finish_reason}],
             "usage": usage,
         }
@@ -1795,8 +1976,8 @@ def create_app() -> FastAPI:
             return StreamingResponse(execute_messages_stream(session, request, org_id=api_key.org_id), media_type="text/event-stream")
         try:
             content, metrics = await execute_chat(session, request, "byte_messages_compat", org_id=api_key.org_id)
-        except LookupError:
-            return _anthropic_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
+        except LookupError as exc:
+            return _lookup_error_response(exc, anthropic=True)
         except ValueError as exc:
             return _anthropic_error(str(exc), 400)
         if metrics.get("status") == "error":
@@ -1819,10 +2000,11 @@ def create_app() -> FastAPI:
         if stop_reason == "max_tokens":
             usage["byte_truncated"] = True
         return {
-            "id": f"msg_byte-{metrics['request_id']}",
+            "id": f"msg_{_opaque_request_token(metrics.get('request_id'))}",
             "type": "message",
             "role": "assistant",
-            "model": payload.get("model") or request.model,
+            "created": _created_ts(metrics),
+            "model": _resolved_model_echo(metrics, str(payload.get("model") or request.model)),
             "content": blocks,
             "stop_reason": stop_reason,
             "stop_sequence": None,

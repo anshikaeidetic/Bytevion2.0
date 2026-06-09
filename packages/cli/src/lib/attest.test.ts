@@ -5,9 +5,15 @@ import {
   ATTESTATION_SCHEMA_V1,
   buildEnvelope,
   canonicalJson,
+  JsonFloat,
   keyFingerprint,
+  parseCanonicalJson,
   payloadHash,
+  pythonFloatRepr,
   signPayloadHash,
+  stringifyPreservingFloats,
+  SUPPORTED_ATTESTATION_SCHEMAS,
+  unwrapJsonFloats,
   verifyEnvelope,
 } from './attest'
 
@@ -139,6 +145,235 @@ test('an unknown schema version is refused, not verified', () => {
   const res = verifyEnvelope({ ...env, schema_version: 'byte.attestation.v999' }, KEY)
   assert.equal(res.ok, false)
   assert.match(res.reason, /unsupported_schema_version/)
+})
+
+// --- BV-002: verifyEnvelope must accept EVERY per-artifact schema the backend signs, not only
+// the generic byte.attestation.v1. A freshly exported proof/receipt/plan/run-diff/certificate
+// carries its OWN outer schema; the old hard-coded allow-list rejected all of them with
+// "unsupported_schema_version" before the signature was ever checked. ---
+
+test('verifyEnvelope accepts every per-artifact schema the backend signs (BV-002)', () => {
+  // Build (and self-sign) an envelope, then swap its outer schema to each artifact schema and
+  // re-sign over the same payload hash, so ONLY the schema-allow-list gate is under test.
+  const payload = { request_id: 7, ok: true }
+  const hash = payloadHash(payload)
+  const fingerprint = keyFingerprint(KEY)
+  const signature = signPayloadHash(hash, KEY)
+  for (const schema of SUPPORTED_ATTESTATION_SCHEMAS) {
+    const env = {
+      schema_version: schema,
+      payload,
+      payload_sha256: hash,
+      signed_at: '2026-06-08T00:00:00Z',
+      key_fingerprint: fingerprint,
+      signature,
+    }
+    const res = verifyEnvelope(env, KEY)
+    assert.equal(res.ok, true, `schema ${schema} should verify`)
+    assert.equal(res.reason, '')
+  }
+  // The full family the backend stamps today is present in the allow-list.
+  for (const schema of [
+    'byte.attestation.v1',
+    'byte.proof.v1',
+    'byte.receipt.checkpoint.v1',
+    'byte.workload_plan.v1',
+    'byte.run_diff.v1',
+    'byte.savings.certificate.v1',
+    'byte.plan.v1',
+  ]) {
+    assert.ok(SUPPORTED_ATTESTATION_SCHEMAS.has(schema), `${schema} must be supported`)
+  }
+})
+
+// --- BV-034: encodeNumber must match CPython float repr EXACTLY. The old String(value) used
+// JS's exponent thresholds (scientific only below ~1e-6, 1-digit exponent), so a micro-cost like
+// 1.54e-06 serialized as "0.00000154" and the receipt/proof hash diverged from the Python signer
+// for ~58/98 cost values. These are the parity points called out in the report. ---
+
+test('pythonFloatRepr matches CPython json.dumps across the micro-cost exponent band (BV-034)', () => {
+  // Reference values are exactly what Python `json.dumps(float)` emits (verified against CPython).
+  const cases: Array<[number, string]> = [
+    [1e-7, '1e-07'],
+    [1e-6, '1e-06'],
+    [1e-5, '1e-05'],
+    [1e-4, '0.0001'],
+    [1e-3, '0.001'],
+    [2e-6, '2e-06'],
+    [1.5e-5, '1.5e-05'],
+    [5e-5, '5e-05'],
+    // the literal value from the report: JS String() gives 0.00000154, Python gives 1.54e-06
+    [0.00000154, '1.54e-06'],
+    [4e-7, '4e-07'],
+    [9e-5, '9e-05'],
+    [9.9e-5, '9.9e-05'],
+    // float-addition noise must round-trip to the same shortest repr Python prints
+    [1.54e-6 + 5e-5, '5.1540000000000005e-05'],
+  ]
+  for (const [value, expected] of cases) {
+    assert.equal(pythonFloatRepr(value), expected, `pythonFloatRepr(${value})`)
+  }
+})
+
+test('pythonFloatRepr matches CPython for the large-magnitude and integral-float forms', () => {
+  const cases: Array<[number, string]> = [
+    [1e16, '1e+16'],
+    [1e17, '1e+17'],
+    [1e21, '1e+21'],
+    [1.2345678901234568e16, '1.2345678901234568e+16'],
+    [9999999999999998, '9999999999999998.0'],
+    [1234567890123456, '1234567890123456.0'],
+    // integral floats keep the ".0" tail Python always shows
+    [0, '0.0'],
+    [1, '1.0'],
+    [100, '100.0'],
+    [-0.003, '-0.003'],
+    [123456789012345.6, '123456789012345.6'],
+    [12345.678, '12345.678'],
+    [0.1, '0.1'],
+  ]
+  for (const [value, expected] of cases) {
+    assert.equal(pythonFloatRepr(value), expected, `pythonFloatRepr(${value})`)
+  }
+  // signed zero
+  assert.equal(pythonFloatRepr(-0), '-0.0')
+})
+
+test('encodeNumber via canonicalJson: bare safe integers, float repr for the rest, JsonFloat always float', () => {
+  // A plain integral JS number is a Python int -> bare, no decimal point.
+  assert.equal(canonicalJson(0), '0')
+  assert.equal(canonicalJson(3), '3')
+  assert.equal(canonicalJson(-7), '-7')
+  assert.equal(canonicalJson(2400), '2400')
+  // A plain non-integral number can only have come from a float lexeme -> Python float repr.
+  assert.equal(canonicalJson(1.54e-6), '1.54e-06')
+  assert.equal(canonicalJson(0.0001), '0.0001')
+  // A JsonFloat (a float lexeme that happens to be integral) ALWAYS prints the float form.
+  assert.equal(canonicalJson(new JsonFloat(0)), '0.0')
+  assert.equal(canonicalJson(new JsonFloat(1)), '1.0')
+  assert.equal(canonicalJson(new JsonFloat(100)), '100.0')
+  assert.equal(canonicalJson(new JsonFloat(62.5)), '62.5')
+  // inside an object, sorted keys + float-aware numbers
+  assert.equal(
+    canonicalJson({ pass_rate: new JsonFloat(1), cost: 1.54e-6, n: 12 }),
+    '{"cost":1.54e-06,"n":12,"pass_rate":1.0}',
+  )
+})
+
+// --- BV-061: a JSON integer beyond 2^53-1 cannot round-trip through a JS double, so the CLI
+// would hash a silently-rounded value (9007199254740993 -> ...992) and diverge from Python's
+// exact int. Reject it loudly at sign/verify instead. ---
+
+test('canonicalJson rejects a non-safe integer rather than hash a precision-lost value (BV-061)', () => {
+  assert.throws(() => canonicalJson(9007199254740993), /safe-integer/)
+  assert.throws(() => canonicalJson({ tokens: 9007199254740993 }), /safe-integer/)
+  // 2^53 itself is already unsafe (MAX_SAFE_INTEGER is 2^53 - 1), so it is rejected too.
+  assert.throws(() => canonicalJson(2 ** 53), /safe-integer/)
+  // The largest safe integer is fine and prints bare.
+  assert.equal(canonicalJson(Number.MAX_SAFE_INTEGER), '9007199254740991')
+})
+
+test('verifyEnvelope reports a non-canonicalizable payload (non-safe int) as a failure, not a throw', () => {
+  // A payload carrying a non-safe integer cannot be canonicalized; verify must surface a stable
+  // reason rather than throw, so a CI gate gets a clean nonzero.
+  const env = {
+    schema_version: ATTESTATION_SCHEMA_V1,
+    payload: { tokens: 9007199254740993 },
+    payload_sha256: 'f'.repeat(64),
+    signed_at: '2026-06-08T00:00:00Z',
+    // no key_fingerprint so the fingerprint gate is skipped and we reach the hash step
+    signature: 'a'.repeat(64),
+  }
+  const res = verifyEnvelope(env, KEY)
+  assert.equal(res.ok, false)
+  assert.equal(res.reason, 'payload_not_canonicalizable')
+})
+
+// --- parseCanonicalJson: preserve the int-vs-float distinction Python relies on ---
+
+test('parseCanonicalJson preserves float lexemes (JsonFloat) and keeps integers bare', () => {
+  const parsed = parseCanonicalJson('{"a":0.0,"b":1.0,"c":3,"d":1.54e-06,"e":[2400,5e-05],"f":"x"}') as Record<
+    string,
+    unknown
+  >
+  // float lexemes (with '.' or 'e') become JsonFloat; integer lexemes stay numbers
+  assert.ok(parsed.a instanceof JsonFloat)
+  assert.ok(parsed.b instanceof JsonFloat)
+  assert.equal(typeof parsed.c, 'number')
+  assert.ok(parsed.d instanceof JsonFloat)
+  const e = parsed.e as unknown[]
+  assert.equal(typeof e[0], 'number') // 2400 integer lexeme
+  assert.ok(e[1] instanceof JsonFloat) // 5e-05 float lexeme
+  assert.equal(parsed.f, 'x')
+  // re-canonicalizing reproduces Python's exact bytes (integral floats keep .0)
+  assert.equal(
+    canonicalJson(parsed),
+    '{"a":0.0,"b":1.0,"c":3,"d":1.54e-06,"e":[2400,5e-05],"f":"x"}',
+  )
+})
+
+test('parseCanonicalJson handles strings, escapes, nesting, and whitespace like JSON.parse', () => {
+  const text = '  {\n  "msg": "he said \\"hi\\"\\n\\t/",\n  "nested": { "z": [true, false, null] },\n  "uni": "caf\\u00e9"\n }  '
+  const parsed = parseCanonicalJson(text)
+  assert.deepEqual(parsed, JSON.parse(text))
+})
+
+test('parseCanonicalJson rejects a non-safe integer and trailing content (BV-061)', () => {
+  assert.throws(() => parseCanonicalJson('{"tokens": 9007199254740993}'), /safe-integer/)
+  assert.throws(() => parseCanonicalJson('{"a":1} trailing'), /trailing content/)
+  assert.throws(() => parseCanonicalJson('not json'))
+})
+
+// --- BV-001 RESIDUAL (write/transport): a signed artifact is round-tripped through JSON.parse +
+// JSON.stringify when the CLI persists it; plain JSON.stringify collapses an integral float
+// (0.0 -> 0) so the WRITTEN file no longer verifies. stringifyPreservingFloats is the lossless
+// writer the export/prove-out path must use after parsing with parseCanonicalJson. Proven here:
+// parse -> lossless-stringify -> re-parse -> verify still passes, where plain JSON.stringify fails. ---
+
+test('stringifyPreservingFloats keeps integral floats so a written artifact still verifies (BV-001)', () => {
+  const KEY2 = 'org-key-write-001'
+  // A payload with an integral-float cost (0.0) and pass-rate (1.0): exactly the values plain
+  // JSON.stringify would corrupt. Sign it via the reference signer over the float-tagged form.
+  const text = '{"cost_usd":0.0,"pass_rate":1.0,"micro":1.54e-06,"n":12,"label":"x"}'
+  const payload = parseCanonicalJson(text)
+  const env = buildEnvelope(payload, KEY2, '2026-06-08T00:00:00Z')
+  assert.equal(verifyEnvelope(env, KEY2).ok, true)
+
+  // Persist the envelope losslessly (what export/prove-out must do), then re-read it the way a
+  // verifier does. It must still verify.
+  const written = stringifyPreservingFloats(env, 2)
+  // the integral floats survive on disk
+  assert.match(written, /"cost_usd": 0\.0/)
+  assert.match(written, /"pass_rate": 1\.0/)
+  assert.match(written, /"micro": 1\.54e-06/)
+  const reread = parseCanonicalJson(written)
+  assert.equal(verifyEnvelope(reread, KEY2).ok, true, 'losslessly-written artifact must still verify')
+
+  // CONTRAST: plain JSON.stringify on the PARSED-with-JSON.parse value collapses 0.0 -> 0, so the
+  // re-read envelope fails verification - this is the exact BV-001 write-path regression.
+  const lossy = JSON.stringify(JSON.parse(JSON.stringify(env)))
+  assert.equal(verifyEnvelope(parseCanonicalJson(lossy), KEY2).ok, false)
+})
+
+test('stringifyPreservingFloats matches JSON.stringify shape for plain (no integral-float) values', () => {
+  // When there is no int/float ambiguity, the lossless writer is byte-identical to JSON.stringify
+  // (compact and pretty), so it is a safe drop-in for the existing writers.
+  const plain = { a: 1, b: 'x', c: [true, false, null], d: { e: 2.5 } }
+  const parsed = parseCanonicalJson(JSON.stringify(plain))
+  assert.equal(stringifyPreservingFloats(parsed, 0), JSON.stringify(plain))
+  assert.equal(stringifyPreservingFloats(parsed, 2), JSON.stringify(plain, null, 2))
+})
+
+test('unwrapJsonFloats deep-replaces JsonFloat with plain numbers for rendering', () => {
+  const parsed = parseCanonicalJson('{"rate":1.0,"nested":{"cost":1.54e-06},"arr":[0.0,2,3.5]}')
+  const plain = unwrapJsonFloats(parsed) as { rate: unknown; nested: { cost: unknown }; arr: unknown[] }
+  assert.equal(plain.rate, 1)
+  assert.equal(typeof plain.rate, 'number')
+  assert.equal(plain.nested.cost, 1.54e-6)
+  assert.deepEqual(plain.arr, [0, 2, 3.5])
+  // Nothing is left wrapped: a plain value JSON-stringifies normally, whereas a residual
+  // JsonFloat would render as {"value":…} and break this exact-string assertion.
+  assert.equal(JSON.stringify(plain), '{"rate":1,"nested":{"cost":0.00000154},"arr":[0,2,3.5]}')
 })
 
 test('a malformed envelope returns a reason instead of throwing', () => {

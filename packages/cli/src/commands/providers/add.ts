@@ -3,9 +3,35 @@ import { randomUUID } from 'node:crypto'
 
 import { BaseCommand } from '../../base'
 import { modelWiringWarnings } from '../integrate'
+import { ByteError } from '../../lib/errors'
 import { PROVIDER_PRESETS, findPreset, isChatModel, isLocalPreset, modelPickOptions } from '../../lib/providers'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
+
+// Validate a provider base URL before we POST it (BV-031). The non-interactive path used to send
+// whatever string was passed (or a preset default) with no client-side check, so a typo'd /
+// scheme-less URL only failed deep in the gateway. We require a parseable http/https URL here.
+// Returns the (unchanged) URL on success; throws a usage error otherwise. Exported for tests.
+export function validateProviderBaseUrl(url: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new ByteError(
+      `Invalid provider base URL "${url}". It must be a full http(s) URL, e.g. https://api.example.com/v1.`,
+      'BYTE_PROVIDER_URL_INVALID',
+      2,
+    )
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ByteError(
+      `Provider base URL "${url}" must use http:// or https:// (got "${parsed.protocol}").`,
+      'BYTE_PROVIDER_URL_INVALID',
+      2,
+    )
+  }
+  return url
+}
 
 export default class ProvidersAdd extends BaseCommand {
   static description = 'Connect an upstream provider key (BYOK). Byte stores it encrypted and imports models.'
@@ -65,6 +91,10 @@ export default class ProvidersAdd extends BaseCommand {
 
     if (!apiKey && !localNoKey) return this.error('Missing --api-key (or run interactively).', { exit: 2 })
     if (!baseUrl) return this.error('Missing provider base URL. Pass --provider <preset> or --provider-base-url.', { exit: 2 })
+    // BV-031: validate the base URL is a real http(s) URL before sending it. The interactive
+    // text prompt already enforced startsWith('http'); this catches the non-interactive path
+    // (a flag/preset value) so a scheme-less or malformed URL fails fast as a usage error.
+    baseUrl = validateProviderBaseUrl(baseUrl)
 
     const body: Record<string, unknown> = { gateway_mode: mode, base_url: baseUrl, auto_fetch: !flags['no-fetch'] }
     // Local runtimes need no upstream key; send an empty string so the backend stores a

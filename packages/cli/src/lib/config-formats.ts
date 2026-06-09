@@ -12,12 +12,12 @@
 // refuses, so the rewrite path falls back to manual instead of corrupting the file.
 export type SettingsFormat = 'json' | 'toml' | 'yaml'
 
-// Thrown by parseConfig('toml', …) when a parse → re-stringify would not reproduce the
+// Thrown by parseConfig('toml', ...) when a parse → re-stringify would not reproduce the
 // original text (a post-section root key the parser would misfile, an array/inline-table the
 // emitter cannot represent, etc.). renderConfig catches it and surfaces manual steps.
 export const BYTE_TOML_LOSSY = 'BYTE_TOML_LOSSY'
 
-// The YAML twin of BYTE_TOML_LOSSY: thrown by parseConfig('yaml', …) when a parse →
+// The YAML twin of BYTE_TOML_LOSSY: thrown by parseConfig('yaml', ...) when a parse →
 // re-stringify is not byte-stable (a comment, anchor, flow-style map/list, multi-doc, block
 // scalar, or any construct this tiny subset does not model). The caller prints manual steps
 // rather than rewrite a YAML file it cannot reproduce faithfully.
@@ -31,7 +31,89 @@ export const BYTE_TOML_UNPATCHABLE = 'BYTE_TOML_UNPATCHABLE'
 export function parseConfig(format: SettingsFormat, text: string): any {
   if (format === 'toml') return parseTomlGuarded(text)
   if (format === 'yaml') return parseYamlGuarded(text)
-  return text.trim() ? JSON.parse(text) : {}
+  return parseJsonc(text)
+}
+
+// JSONC-tolerant parse for the JSON branch (opencode/Zed officially allow comments + trailing
+// commas in their settings files). We strip `//` line comments, `/* ... */` block comments, and
+// a trailing comma before a `}`/`]` - but only OUTSIDE string literals, so a URL like
+// `https://x` or a value that itself contains `//` or a comma is never mangled. Falls back to a
+// strict parse on the empty/whitespace input. A genuinely malformed document still throws, so
+// the caller (disconnect/integrate) prints manual steps rather than clobbering it.
+export function parseJsonc(text: string): any {
+  if (!text.trim()) return {}
+  // Fast path: a clean JSON document parses as-is (never-worse: no chance of the stripper
+  // touching exotic-but-valid JSON we already accept today).
+  try {
+    return JSON.parse(text)
+  } catch {
+    /* fall through to the tolerant strip */
+  }
+  return JSON.parse(stripJsonComments(text))
+}
+
+// Remove // and /* */ comments and trailing commas from a JSONC document without touching
+// anything inside a string literal. A single forward scan tracks whether we are inside a
+// string (and an escape) so `"https://"`, `"a, b"`, and `"/* not a comment */"` survive intact.
+// Trailing-comma removal is done in the SAME scan, string-aware: a `,` inside a string value
+// (e.g. `"a,}"`) is never mistaken for a structural trailing comma because, at a structural
+// `}`/`]`, the preceding emitted char is the string's closing quote, not the in-string comma.
+function stripJsonComments(text: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  let inLine = false
+  let inBlock = false
+  // Before emitting a structural close bracket, drop a just-emitted trailing comma (and the
+  // whitespace between them). Safe because a string always ends with `"` in `out`.
+  const dropTrailingComma = (): void => {
+    let end = out.length
+    while (end > 0 && /\s/.test(out[end - 1])) end--
+    if (end > 0 && out[end - 1] === ',') out = out.slice(0, end - 1) + out.slice(end)
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    const next = text[i + 1]
+    if (inLine) {
+      if (ch === '\n') {
+        inLine = false
+        out += ch
+      }
+      continue
+    }
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false
+        i++
+      }
+      continue
+    }
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      inLine = true
+      i++
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      inBlock = true
+      i++
+      continue
+    }
+    if (ch === '}' || ch === ']') dropTrailingComma()
+    out += ch
+  }
+  return out
 }
 
 export function stringifyConfig(format: SettingsFormat, value: any): string {
@@ -42,13 +124,44 @@ export function stringifyConfig(format: SettingsFormat, value: any): string {
 
 function parseTomlValue(raw: string): string | number | boolean {
   const v = raw.trim()
-  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) return v.slice(1, -1)
+  // A basic (double-quoted) string carries the escapes tomlString emits, so decode them back to
+  // the original character. A literal (single-quoted) string is verbatim - no escape decoding.
+  if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) return decodeTomlBasic(v.slice(1, -1))
+  if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) return v.slice(1, -1)
   if (v === 'true') return true
   if (v === 'false') return false
   if (/^-?\d+$/.test(v)) return Number(v)
   if (/^-?\d*\.\d+$/.test(v)) return Number(v)
   if (v.startsWith('[') || v.startsWith('{')) throw new Error('BYTE_TOML_UNSUPPORTED')
   return v
+}
+
+// Decode the escapes tomlString emits inside a basic string: \b \t \n \f \r \" \\ and \uXXXX
+// (the C0/DEL catch-all). Inverse of tomlString so a value containing a control character
+// round-trips byte-stably through parse → re-emit (the lossy guard depends on this symmetry).
+function decodeTomlBasic(s: string): string {
+  return s.replace(/\\(u[0-9a-fA-F]{4}|[btnfr"\\])/g, (_m, esc: string) => {
+    switch (esc[0]) {
+      case 'b':
+        return '\b'
+      case 't':
+        return '\t'
+      case 'n':
+        return '\n'
+      case 'f':
+        return '\f'
+      case 'r':
+        return '\r'
+      case '"':
+        return '"'
+      case '\\':
+        return '\\'
+      case 'u':
+        return String.fromCharCode(parseInt(esc.slice(1), 16))
+      default:
+        return esc
+    }
+  })
 }
 
 function parseToml(text: string): any {
@@ -83,19 +196,28 @@ function parseTomlGuarded(text: string): any {
   return parsed
 }
 
-// True when re-emitting `parsed` reproduces the original `text` modulo trailing blank lines.
-// Comments are stripped by the parser, so a file with comments is (correctly) reported lossy.
+// True when re-emitting `parsed` reproduces the original `text` modulo trailing whitespace,
+// blank lines, AND whole-line comments. A file whose ONLY differences from the canonical
+// re-emit are comments/blank lines is safe to rewrite (the structural content round-trips),
+// so we accept it and the tool gets wired/unwired - the prior `.byte-bak` snapshot preserves
+// the original (comments included). A richer construct the parser can't reproduce still drifts
+// the structural comparison and trips the lossy guard, so we never clobber those.
 function isLosslessToml(text: string, parsed: any): boolean {
   const reemitted = stringifyToml(parsed)
-  return normalizeToml(reemitted) === normalizeToml(text)
+  // Compare structure only on BOTH sides: strip whole-line comments and blank lines. The
+  // re-emit never has comments, and the canonical re-emit's separator blank lines line up with
+  // the original's blanks only after both are stripped, so this stays exact for a clean file
+  // while tolerating comment/blank-only differences.
+  return normalizeToml(reemitted, true) === normalizeToml(text, true)
 }
 
-function normalizeToml(text: string): string {
-  return text
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\s+$/, ''))
-    .join('\n')
-    .replace(/\n+$/, '')
+// Normalize for comparison: strip trailing whitespace and trailing blank lines. With
+// `dropComments`, also drop whole-line comments (a line whose first non-space char is `#`) and
+// any line that becomes blank, so the structural comparison ignores comment-only differences.
+function normalizeToml(text: string, dropComments = false): string {
+  let lines = text.split(/\r?\n/).map((l) => l.replace(/\s+$/, ''))
+  if (dropComments) lines = lines.filter((l) => l.trim() !== '' && !l.trimStart().startsWith('#'))
+  return lines.join('\n').replace(/\n+$/, '')
 }
 
 function formatTomlValue(value: any): string {
@@ -104,8 +226,25 @@ function formatTomlValue(value: any): string {
   return tomlString(String(value))
 }
 
+// Emit a TOML basic string. We escape backslash and quote AND the control characters TOML
+// forbids inside a basic string (\b \t \n \f \r) plus any remaining C0 control as a \uXXXX
+// escape. Without this, a newline (or tab/CR) in a value - e.g. a crafted --model - would be
+// written raw inside the quotes and the next line would re-parse as a spurious root assignment,
+// corrupting the file. Backslash MUST be escaped first so the escapes we add are not doubled.
 function tomlString(value: string): string {
-  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\x08/g, '\\b')
+    .replace(/\t/g, '\\t')
+    .replace(/\n/g, '\\n')
+    .replace(/\f/g, '\\f')
+    .replace(/\r/g, '\\r')
+    // Any other C0 control (U+0000-U+001F) or DEL (U+007F) becomes a TOML basic-string
+    // unicode escape. The named controls above are already gone, so only the rest match.
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  return `"${escaped}"`
 }
 
 function stringifyToml(obj: any): string {
@@ -275,12 +414,19 @@ interface YamlLine {
 }
 
 // Tokenize into structurally meaningful lines, refusing anything outside the subset early
-// (comments, document markers, block scalars, tabs-as-indent, anchors/tags).
+// (document markers, block scalars, tabs-as-indent, anchors/tags). Whole-line comments
+// (`# ...`) and blank lines are SKIPPED so a commented config still tokenizes and can be
+// wired/unwired; the round-trip guard then compares structure only (comments ignored), and
+// `integrate --write` snapshots the original file (comments included) to a `.byte-bak` first.
+// An INLINE comment (` #` after content) is still refused: this tiny subset would otherwise
+// fold it into the scalar value, and a `#` inside an unquoted value cannot be told apart from
+// a real comment without a full YAML lexer - so we leave such files to the manual path.
 function tokenizeYaml(text: string): YamlLine[] {
   const out: YamlLine[] = []
   for (const rawLine of text.split(/\r?\n/)) {
     if (rawLine.trim() === '') continue
-    if (/^\s*#/.test(rawLine) || /\s#/.test(rawLine)) throw new Error(BYTE_YAML_LOSSY) // comments not modeled
+    if (/^\s*#/.test(rawLine)) continue // whole-line comment: skip (preserved via the .byte-bak)
+    if (/\s#/.test(rawLine)) throw new Error(BYTE_YAML_LOSSY) // inline comment: not safely modeled
     if (/^---|^\.\.\./.test(rawLine.trim())) throw new Error(BYTE_YAML_LOSSY) // multi-doc
     if (/\t/.test(rawLine.replace(/[^\t].*$/, ''))) throw new Error(BYTE_YAML_LOSSY) // tab indent
     if (/[&*!]|[|>][-+]?\s*$/.test(rawLine)) throw new Error(BYTE_YAML_LOSSY) // anchors/tags/block scalars
@@ -390,12 +536,16 @@ function parseYaml(text: string): any {
 }
 
 // Parse YAML, then assert the parse → re-stringify is byte-stable (modulo trailing blank
-// lines). If it is not, this tiny subset would silently drop or relocate data, so throw
-// BYTE_YAML_LOSSY and the caller prints manual steps rather than write a clobbered file.
+// lines AND whole-line comments). If the only differences are comments/blanks the structural
+// content round-trips and the file is safe to rewrite (the caller keeps a `.byte-bak` of the
+// original first); a richer construct still drifts the comparison and trips BYTE_YAML_LOSSY,
+// so the caller prints manual steps rather than clobber a file it cannot reproduce.
 function parseYamlGuarded(text: string): any {
   if (text.trim() === '') return {}
   const parsed = parseYaml(text)
-  if (normalizeToml(stringifyYaml(parsed)) !== normalizeToml(text)) throw new Error(BYTE_YAML_LOSSY)
+  // Structure-only comparison on BOTH sides (comments + blank lines stripped), matching the
+  // TOML guard: exact for a clean file, tolerant of comment/blank-only differences.
+  if (normalizeToml(stringifyYaml(parsed), true) !== normalizeToml(text, true)) throw new Error(BYTE_YAML_LOSSY)
   return parsed
 }
 
@@ -426,7 +576,7 @@ export interface CodexPatchResult {
 }
 
 const SECTION_RE = /^\s*\[([^\]]+)\]\s*$/
-// Matches a root assignment `key = …` (not a table header, not a comment).
+// Matches a root assignment `key = ...` (not a table header, not a comment).
 const ASSIGN_RE = /^(\s*)([A-Za-z0-9_-]+)(\s*)=(\s*)(.*)$/
 
 function isSectionHeader(line: string): boolean {

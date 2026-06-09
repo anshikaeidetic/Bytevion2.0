@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { parseConfig, stringifyConfig } from './config-formats'
-import { findIntegration, listIntegrations } from './integrations'
+import { findIntegration, listIntegrations, maskKey } from './integrations'
 
 const CTX = { baseUrl: 'https://admin.bytevion.com', byteKey: 'byte_sk_live_TESTKEY', modelAlias: 'auto' }
 
@@ -92,13 +92,35 @@ test('config writers deep-merge and never clobber unrelated keys', () => {
 
 test('pearai writer is idempotent and preserves existing models', () => {
   const pear = findIntegration('pearai')!.build(CTX).settingsFile!
+  // A user's own openai model must NOT be treated as Byte's (its title is not "Byte").
   const start = { theme: 'dark', models: [{ title: 'gpt-4', provider: 'openai', model: 'gpt-4' }] }
   let out = pear.apply(start)
   assert.equal(out.theme, 'dark')
   assert.ok(out.models.some((m: any) => m.title === 'gpt-4'), 'kept existing model')
-  assert.ok(out.models.some((m: any) => m.title === 'byte/auto'), 'added byte model')
+  assert.ok(out.models.some((m: any) => m.title === 'Byte'), 'added byte model with a stable title')
   out = pear.apply(out)
-  assert.equal(out.models.filter((m: any) => m.title === 'byte/auto').length, 1, 'idempotent: one byte entry')
+  assert.equal(out.models.filter((m: any) => m.title === 'Byte').length, 1, 'idempotent: one byte entry')
+})
+
+// BV-045: re-wiring with a DIFFERENT --model must update the single Byte entry in place, not
+// append a second stale entry carrying the old key/model (the dedupe identity is now the fixed
+// title "Byte", not the model-bearing title).
+test('continue/pearai re-wire with a new model updates in place (no 2nd stale entry)', () => {
+  const pear = findIntegration('pearai')!.build({ ...CTX, modelAlias: 'auto' }).settingsFile!
+  let cfg = pear.apply({})
+  const pear2 = findIntegration('pearai')!.build({ ...CTX, modelAlias: 'deepseek' }).settingsFile!
+  cfg = pear2.apply(cfg)
+  const byteEntries = cfg.models.filter((m: any) => m.title === 'Byte')
+  assert.equal(byteEntries.length, 1, 'still exactly one Byte entry after a model change')
+  assert.equal(byteEntries[0].model, 'deepseek', 'the model was updated in place')
+
+  const cont = findIntegration('continue')!.build({ ...CTX, modelAlias: 'auto' }).settingsFile!
+  let ccfg = cont.apply({})
+  const cont2 = findIntegration('continue')!.build({ ...CTX, modelAlias: 'deepseek' }).settingsFile!
+  ccfg = cont2.apply(ccfg)
+  const cByte = ccfg.models.filter((m: any) => m.name === 'Byte')
+  assert.equal(cByte.length, 1, 'continue: one Byte entry after a model change')
+  assert.equal(cByte[0].model, 'deepseek', 'continue: model updated in place')
 })
 
 test('contract fields verifyPath + endpointFrom resolve the wired endpoint', () => {
@@ -144,4 +166,49 @@ test('findIntegration resolves by alias and is case-insensitive', () => {
   assert.equal(findIntegration('Claude')?.key, 'claude-code')
   assert.equal(findIntegration('AVANTE.NVIM')?.key, 'avante-nvim')
   assert.equal(findIntegration('nope-not-real'), undefined)
+})
+
+// =======================================================================================
+// BV-068: the Byte key must NOT appear in full in on-screen instructions / suggested command
+// lines (scrollback, shell history, screen-share). It is masked on instructions; the full key
+// stays only in the explicit env block (the [key, value] pairs) and --json.
+// =======================================================================================
+
+test('maskKey elides the middle of a real key but passes through placeholders/short values', () => {
+  assert.equal(maskKey('byte_sk_live_TESTKEY'), 'byte_sk_...TKEY')
+  assert.equal(maskKey('byte'), 'byte', 'the dry placeholder is readable')
+  assert.equal(maskKey(''), '')
+  assert.equal(maskKey('short'), 'short', 'too short to usefully mask')
+})
+
+test('no instruction line leaks the full Byte key for any integration', () => {
+  for (const i of listIntegrations()) {
+    const r = i.build(CTX)
+    for (const line of r.instructions) {
+      assert.ok(
+        !line.includes(CTX.byteKey),
+        `${i.key}: an instruction line leaks the full key: ${line}`,
+      )
+    }
+  }
+})
+
+test('an integration that shows the key on-screen shows the MASKED form', () => {
+  // open-interpreter prints a full command line with --api_key; it must be masked.
+  const oi = findIntegration('open-interpreter')!.build(CTX)
+  const joined = oi.instructions.join('\n')
+  assert.ok(joined.includes(maskKey(CTX.byteKey)), 'the masked key is shown')
+  assert.ok(!joined.includes(CTX.byteKey), 'the full key is not shown')
+  // The full key is still available in the env block for actual use.
+  assert.ok(oi.env.some(([, v]) => v === CTX.byteKey), 'the env block carries the full key')
+})
+
+test('the env block (and key-bearing config writers) keep the FULL key, never masked', () => {
+  // claude-code env + opencode/aider/gptme writers must persist the real secret, not a mask.
+  const cc = findIntegration('claude-code')!.build(CTX)
+  assert.ok(cc.env.some(([k, v]) => k === 'ANTHROPIC_AUTH_TOKEN' && v === CTX.byteKey))
+  const aiderCfg = findIntegration('aider')!.build(CTX).settingsFile!.apply({})
+  assert.equal(aiderCfg['openai-api-key'], CTX.byteKey, 'aider config gets the real key')
+  const gptmeCfg = findIntegration('gptme')!.build(CTX).settingsFile!.apply({})
+  assert.equal(gptmeCfg.env.OPENAI_API_KEY, CTX.byteKey, 'gptme config gets the real key')
 })

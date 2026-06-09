@@ -500,12 +500,13 @@ def test_requests_list_filters_and_detail() -> None:
             json={"model": model["byte_alias"], "messages": [{"role": "user", "content": "hi"}]},
         )
         assert done.status_code == 200
-        request_id = int(str(done.json()["id"]).removeprefix("byte-"))
 
-        # Unpaginated list (returns a list).
+        # Unpaginated list (returns a list). The response id is opaque (BV-073), so the Byte
+        # request id is resolved from the listing rather than decoded from the response id.
         listed = client.get("/api/v1/requests", headers=headers)
         assert listed.status_code == 200
         assert isinstance(listed.json(), list)
+        request_id = listed.json()[0]["id"]
 
         # Paginated + filtered list (returns a dict).
         paged = client.get("/api/v1/requests?page=1&limit=10&status=success&cache_hit=false&model=all", headers=headers)
@@ -2036,7 +2037,9 @@ def test_request_summary_helper_direct() -> None:
             headers={"Authorization": f"Bearer {key}"},
             json={"model": model["byte_alias"], "messages": [{"role": "user", "content": "summary"}]},
         )
-        request_id = int(str(done.json()["id"]).removeprefix("byte-"))
+        assert done.status_code == 200
+        # Opaque response id (BV-073): resolve the Byte request id from the listing.
+        request_id = client.get("/api/v1/requests", headers=headers).json()[0]["id"]
 
         async def _run() -> dict[str, Any]:
             from byte_api.models import ByteRequest
@@ -2473,13 +2476,14 @@ def test_key_rotate_carries_optional_preset() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Routing-not-found returns a clear Byte error envelope, not a raw failure (G5-B).
-# A pinned alias on an org with no enabled model surfaces BYTE_ALIAS_NOT_CONFIGURED
-# in the OpenAI- and Anthropic-shaped envelopes every harness can parse.
+# A PINNED model that does not exist returns a clear Byte error envelope, not a raw failure.
+# BV-033/038: a pinned unknown model is a 404 model_not_found (never a silent reroute), shaped
+# into the OpenAI- and Anthropic-parseable envelopes. A generic sentinel on an empty org keeps
+# the 503 "configure a model" contract (covered separately).
 # ---------------------------------------------------------------------------
 
 
-def test_pinned_alias_no_enabled_model_returns_byte_error_envelope() -> None:
+def test_pinned_unknown_model_returns_404_envelope() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         raw_key = client.post("/api/v1/keys", headers=headers, json={"name": "router-probe"}).json()["key"]
@@ -2490,24 +2494,33 @@ def test_pinned_alias_no_enabled_model_returns_byte_error_envelope() -> None:
             headers=auth,
             json={"model": "byte-nonexistent-pin", "messages": [{"role": "user", "content": "hi"}]},
         )
-        assert chat.status_code == 503
+        assert chat.status_code == 404
         body = chat.json()
         # OpenAI-shaped envelope (parseable by Cline/Cursor/opencode) + legacy detail key.
-        assert body["error"]["code"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert body["error"]["code"] == "BYTE_MODEL_NOT_FOUND"
         assert body["error"]["type"] == "byte_gateway_error"
-        assert body["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert body["detail"] == "BYTE_MODEL_NOT_FOUND"
 
         messages = client.post(
             "/v1/messages",
             headers=auth,
             json={"model": "byte-nonexistent-pin", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
         )
-        assert messages.status_code == 503
+        assert messages.status_code == 404
         mbody = messages.json()
         # Anthropic-shaped envelope.
         assert mbody["type"] == "error"
-        assert mbody["error"]["code"] == "BYTE_ALIAS_NOT_CONFIGURED"
-        assert mbody["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"
+        assert mbody["error"]["code"] == "BYTE_MODEL_NOT_FOUND"
+        assert mbody["detail"] == "BYTE_MODEL_NOT_FOUND"
+
+        # A generic sentinel on the same empty org still surfaces the 503 configure-a-model contract.
+        sentinel = client.post(
+            "/v1/chat/completions",
+            headers=auth,
+            json={"model": "byte-default", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert sentinel.status_code == 503
+        assert sentinel.json()["error"]["code"] == "BYTE_ALIAS_NOT_CONFIGURED"
 
 
 def test_provider_rotate_preserves_enabled_models() -> None:

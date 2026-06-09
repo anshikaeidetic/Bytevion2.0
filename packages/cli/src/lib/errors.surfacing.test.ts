@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { byteErrorFromResponse } from './errors'
+import { byteErrorFromResponse, exitForStatus } from './errors'
 import { friendlyError, renderErrorPanel } from './friendly'
 
 // The gateway emits an OpenAI/Anthropic-compatible envelope:
@@ -23,9 +23,11 @@ test('byteErrorFromResponse prefers error.code and error.message from the object
 })
 
 test('byteErrorFromResponse falls back to the legacy top-level detail string', () => {
+  // BV-057: a 503 is a transient 5xx, so it exits 6 (upstream), NOT 4 (not-configured). The
+  // body code is still lifted for remediation; only the exit class changed.
   const err = byteErrorFromResponse({ detail: 'BYTE_ALIAS_NOT_CONFIGURED' }, 503, 'Service Unavailable')
   assert.equal(err.code, 'BYTE_ALIAS_NOT_CONFIGURED')
-  assert.equal(err.exit, 4)
+  assert.equal(err.exit, 6)
 })
 
 test('byteErrorFromResponse tolerates a string error field and a raw string body', () => {
@@ -63,4 +65,65 @@ test('renderErrorPanel includes the raw code line when given a code', () => {
   const f = friendlyError(byteErrorFromResponse({ error: { message: 'x', code: 'BYTE_NATIVE_UNAVAILABLE' } }, 503, ''))
   const panel = renderErrorPanel(f, 'BYTE_NATIVE_UNAVAILABLE')
   assert.match(panel, /BYTE_NATIVE_UNAVAILABLE/)
+})
+
+// --- BV-057: exit-code class for 503 and the rest of the status map -----------------------
+
+test('BV-057: a 503 exits 6 (5xx upstream), distinct from 404 not-configured (exit 4)', () => {
+  assert.equal(exitForStatus(503), 6, '503 is transient 5xx -> upstream, not not-configured')
+  assert.equal(exitForStatus(404), 4, '404 stays the only not-configured status')
+  assert.equal(exitForStatus(500), 6)
+  assert.equal(exitForStatus(502), 6)
+  assert.equal(exitForStatus(504), 6)
+  assert.equal(exitForStatus(429), 6)
+  assert.equal(exitForStatus(401), 3)
+  assert.equal(exitForStatus(403), 3)
+  assert.equal(exitForStatus(0), 5)
+  assert.equal(exitForStatus(400), 1)
+  assert.equal(exitForStatus(422), 1)
+})
+
+test('BV-057: byteErrorFromResponse stamps exit 6 on a bare 503 (statusText only)', () => {
+  const err = byteErrorFromResponse(undefined, 503, 'Service Unavailable')
+  assert.equal(err.exit, 6)
+  assert.equal(err.status, 503)
+})
+
+// --- BV-058 / BV-025: the 4xx friendly bucket; bare HTTP statusText never leaks -----------
+
+test('BV-058: a 422 with only a statusText body yields a friendly panel, NOT raw "Unprocessable Entity"', () => {
+  // This is the exact `explain <bad-id>` case: a 422 whose body carries no usable message, so
+  // byteErrorFromResponse falls back to the statusText. The friendly layer must NOT surface that
+  // bare phrase.
+  const err = byteErrorFromResponse({ detail: [{ type: 'value_error' }] }, 422, 'Unprocessable Entity')
+  const f = friendlyError(err)
+  assert.ok(!/unprocessable entity/i.test(f.issue), 'the raw status phrase never leaks as the issue')
+  assert.ok(!/unprocessable entity/i.test(f.why))
+  // BV-025: it reads as an actionable not-found-style hint pointing at how to find a valid id.
+  assert.match(f.next, /requests/i)
+})
+
+test('BV-058: a 400 with only statusText does not leak "Bad Request" as the issue', () => {
+  const err = byteErrorFromResponse(undefined, 400, 'Bad Request')
+  const f = friendlyError(err)
+  assert.ok(!/^bad request$/i.test(f.issue.trim()))
+  assert.match(f.issue, /could not be processed/i)
+})
+
+test('BV-058: a 4xx with a REAL server reason folds that reason into the issue', () => {
+  // When the gateway DOES send a real message, surface it (it is genuinely useful), not a generic line.
+  const err = byteErrorFromResponse(
+    { error: { code: 'BYTE_BAD_INPUT', message: 'samples must be between 1 and 100' } },
+    422,
+    'Unprocessable Entity',
+  )
+  const f = friendlyError(err)
+  assert.match(f.issue, /samples must be between 1 and 100/)
+})
+
+test('BV-058: an unhandled 4xx (e.g. 409) still avoids a bare statusText leak', () => {
+  const err = byteErrorFromResponse(undefined, 409, 'Conflict')
+  const f = friendlyError(err)
+  assert.ok(!/^conflict$/i.test(f.issue.trim()), 'no bare status phrase as the issue')
+  assert.match(f.why, /HTTP 409/)
 })

@@ -49,6 +49,60 @@ export interface Integration {
   // Extracts the effective Byte endpoint this tool will call from a parsed config object,
   // so `integrate --status`/health can confirm the config points at the right gateway.
   endpointFrom?: (cfg: any) => string | undefined
+  // --- disconnect metadata (purely additive) ---
+  // Declares how `bytevion disconnect` reverses this writer's on-disk change. Writers that
+  // use a named `byte` sub-table (codex/opencode/zed/mods) need nothing here - disconnect
+  // derives that shape from verifyPath. FLAT-KEY and ARRAY-ENTRY writers (aider/goose/gptme/
+  // continue/pearai/aichat) declare their shape so disconnect can strip Byte cleanly without
+  // ever destroying a user's own keys (see lib/disconnect stripByteBlock).
+  strip?: StripDescriptor
+}
+
+// How `bytevion disconnect` removes the Byte contribution from one tool's config.
+export interface StripDescriptor {
+  // A set of flat keys Byte wrote together as a UNIT (e.g. aider openai-api-base + openai-api-key
+  // + model; goose GOOSE_PROVIDER + GOOSE_MODEL + OPENAI_HOST; gptme env.OPENAI_BASE_URL +
+  // env.OPENAI_API_KEY). `container` is where they live: the config root or its `env` sub-table.
+  // `sentinel` is the one key whose VALUE identifies the block as Byte's; disconnect only removes
+  // the unit when the on-disk sentinel value equals what Byte wrote, so a user's own pre-Byte
+  // values (a generic OPENAI_API_KEY/OPENAI_BASE_URL they set themselves) are never destroyed.
+  flatUnit?: { container: 'root' | 'env'; keys: string[]; sentinel: string }
+  // An ARRAY writer: Byte appends one mapping entry to a top-level list (continue/pearai models[],
+  // aichat clients[]). `arrayKey` is the list key; `identity` recognizes Byte's entry by a stable,
+  // model-INDEPENDENT property (so re-wiring with a new --model updates in place and disconnect
+  // removes every Byte entry, never a user's own).
+  array?: { arrayKey: string; identity: (entry: any) => boolean }
+  // Top-level pointer keys that may reference Byte and must be cleared on disconnect even when
+  // the file is kept for another provider (e.g. opencode `model: "byte/..."`, aider `model:
+  // "openai/..."`). Each pointer is cleared only when its value starts with one of `prefixes`.
+  modelPointers?: Array<{ key: string; prefixes: string[] }>
+}
+
+// Mask a secret for on-screen display: keep a short recognizable prefix + suffix and elide the
+// middle, so a key in scrollback / shell history / a screen-share is not the live secret. The
+// `'byte'` placeholder (used when no real key is available) and any short/empty value pass
+// through unchanged so dry/manual output stays readable.
+export function maskKey(key: string): string {
+  if (!key || key === 'byte' || key.length <= 12) return key
+  return `${key.slice(0, 8)}...${key.slice(-4)}`
+}
+
+// --- stable, model-independent identities for the array writers (continue/pearai/aichat) ---
+// Used BOTH to dedupe on re-wire (update in place, never append a 2nd stale entry) and to find
+// Byte's entry on disconnect. They also match the legacy model-bearing names the old writers
+// produced, so a re-wire/disconnect cleans up entries written by earlier CLI versions too.
+export function isByteContinueModel(m: any): boolean {
+  if (!m || typeof m !== 'object' || m.provider !== 'openai') return false
+  return m.name === 'Byte' || (typeof m.name === 'string' && /^Byte\b/.test(m.name))
+}
+
+export function isBytePearModel(m: any): boolean {
+  if (!m || typeof m !== 'object' || m.provider !== 'openai') return false
+  return m.title === 'Byte' || (typeof m.title === 'string' && /^byte\//i.test(m.title))
+}
+
+export function isByteAichatClient(c: any): boolean {
+  return Boolean(c) && typeof c === 'object' && c.type === 'openai-compatible' && c.name === 'byte'
 }
 
 const openaiEnv = (ctx: IntegrationContext): Array<[string, string]> => [
@@ -72,6 +126,10 @@ const INTEGRATIONS: Integration[] = [
     compat: 'anthropic',
     verifyPath: ['env', 'ANTHROPIC_BASE_URL'],
     endpointFrom: (cfg) => cfg?.env?.ANTHROPIC_BASE_URL,
+    // Flat-key writer under [env]: ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN. ANTHROPIC_BASE_URL
+    // is the sentinel so disconnect removes the pair only when it still points at Byte's gateway,
+    // never destroying a user's own real Anthropic base-url/token they had set there.
+    strip: { flatUnit: { container: 'env', keys: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'], sentinel: 'ANTHROPIC_BASE_URL' } },
     build: (ctx) => ({
       env: anthropicEnv(ctx),
       instructions: [
@@ -128,6 +186,10 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     verifyPath: ['provider', 'byte', 'options', 'baseURL'],
     endpointFrom: (cfg) => cfg?.provider?.byte?.options?.baseURL,
+    // The named `byte` provider table is stripped from verifyPath; ALSO clear the dangling
+    // top-level `model: "byte/..."` pointer when the file is kept for another provider, so
+    // opencode does not try to resolve a model that points at the just-removed provider.
+    strip: { modelPointers: [{ key: 'model', prefixes: ['byte/'] }] },
     build: (ctx) => ({
       env: [['BYTE_API_KEY', ctx.byteKey]],
       instructions: [
@@ -159,7 +221,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Cursor → Settings → Models → "Override OpenAI Base URL":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Cursor → Settings → Models → "Override OpenAI Base URL":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -169,7 +231,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Cline → API Provider "OpenAI Compatible":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Cline → API Provider "OpenAI Compatible":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -179,6 +241,13 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     verifyPath: ['openai-api-base'],
     endpointFrom: (cfg) => cfg?.['openai-api-base'],
+    // Flat-key writer: openai-api-base + openai-api-key (+ a model "openai/..." pointer). The
+    // base is the sentinel - only remove the unit when it still equals Byte's gateway, so a
+    // user's own pre-Byte openai-api-key is never destroyed.
+    strip: {
+      flatUnit: { container: 'root', keys: ['openai-api-base', 'openai-api-key'], sentinel: 'openai-api-base' },
+      modelPointers: [{ key: 'model', prefixes: ['openai/'] }],
+    },
     build: (ctx) => ({
       env: [['OPENAI_API_BASE', `${ctx.baseUrl}/v1`], ['OPENAI_API_KEY', ctx.byteKey]],
       instructions: [
@@ -201,7 +270,8 @@ const INTEGRATIONS: Integration[] = [
     title: 'Continue.dev',
     compat: 'openai',
     verifyPath: ['models'],
-    endpointFrom: (cfg) => (Array.isArray(cfg?.models) ? cfg.models.find((m: any) => m?.provider === 'openai' && typeof m?.apiBase === 'string')?.apiBase : undefined),
+    endpointFrom: (cfg) => (Array.isArray(cfg?.models) ? cfg.models.find((m: any) => isByteContinueModel(m))?.apiBase : undefined),
+    strip: { array: { arrayKey: 'models', identity: isByteContinueModel } },
     build: (ctx) => ({
       env: [],
       instructions: [
@@ -214,8 +284,11 @@ const INTEGRATIONS: Integration[] = [
         apply: (existing) => {
           const cfg = existing && typeof existing === 'object' ? existing : {}
           const models = Array.isArray(cfg.models) ? cfg.models.slice() : []
-          const entry = { name: `Byte ${ctx.modelAlias}`, provider: 'openai', model: ctx.modelAlias, apiBase: `${ctx.baseUrl}/v1`, apiKey: ctx.byteKey }
-          const idx = models.findIndex((m: any) => m?.name === entry.name)
+          // Stable, model-INDEPENDENT identity: a fixed name "Byte". Re-wiring with a new
+          // --model updates this single entry in place (model + key + apiBase) instead of
+          // appending a second stale entry that still carries the old key.
+          const entry = { name: 'Byte', provider: 'openai', model: ctx.modelAlias, apiBase: `${ctx.baseUrl}/v1`, apiKey: ctx.byteKey }
+          const idx = models.findIndex((m: any) => isByteContinueModel(m))
           if (idx >= 0) models[idx] = { ...models[idx], ...entry }
           else models.push(entry)
           return { ...cfg, models }
@@ -230,7 +303,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Roo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Roo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -240,7 +313,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: openaiEnv(ctx),
-      instructions: ['Windsurf → custom/OpenAI-compatible model settings:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`],
+      instructions: ['Windsurf → custom/OpenAI-compatible model settings:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`],
     }),
   },
   {
@@ -277,6 +350,11 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     verifyPath: ['OPENAI_HOST'],
     endpointFrom: (cfg) => cfg?.OPENAI_HOST,
+    // Flat-key writer: GOOSE_PROVIDER + GOOSE_MODEL + OPENAI_HOST. The advisory OPENAI_API_KEY
+    // is read from the keyring/env and is NEVER written into config.yaml, so it is deliberately
+    // absent here - disconnect must not delete the user's own OPENAI_API_KEY. OPENAI_HOST is the
+    // sentinel.
+    strip: { flatUnit: { container: 'root', keys: ['GOOSE_PROVIDER', 'GOOSE_MODEL', 'OPENAI_HOST'], sentinel: 'OPENAI_HOST' } },
     build: (ctx) => ({
       // Goose reads the API key from its keyring or OPENAI_API_KEY; the host/provider/model
       // live in config.yaml. Goose appends the /v1 path itself, so OPENAI_HOST is the base.
@@ -302,7 +380,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Kilo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Kilo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -312,7 +390,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: openaiEnv(ctx),
-      instructions: [`Run: interpreter --api_base ${ctx.baseUrl}/v1 --api_key ${ctx.byteKey} --model ${ctx.modelAlias}`],
+      instructions: [`Run: interpreter --api_base ${ctx.baseUrl}/v1 --api_key ${maskKey(ctx.byteKey)} --model ${ctx.modelAlias}`],
     }),
   },
   {
@@ -322,7 +400,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Tabby → HTTP model connector (OpenAI-compatible):', `  kind: openai/chat, model: ${ctx.modelAlias}`, `  api_endpoint: ${ctx.baseUrl}/v1, api_key: ${ctx.byteKey}`],
+      instructions: ['Tabby → HTTP model connector (OpenAI-compatible):', `  kind: openai/chat, model: ${ctx.modelAlias}`, `  api_endpoint: ${ctx.baseUrl}/v1, api_key: ${maskKey(ctx.byteKey)}`],
     }),
   },
   {
@@ -332,7 +410,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Cody (enterprise) → model config, openaicompatible endpoint:', `  url: ${ctx.baseUrl}/v1, accessToken: ${ctx.byteKey}`],
+      instructions: ['Cody (enterprise) → model config, openaicompatible endpoint:', `  url: ${ctx.baseUrl}/v1, accessToken: ${maskKey(ctx.byteKey)}`],
     }),
   },
   {
@@ -394,9 +472,9 @@ const INTEGRATIONS: Integration[] = [
       env: openaiEnv(ctx),
       instructions: [
         'Python:',
-        `  client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="${ctx.byteKey}")`,
+        `  client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="${maskKey(ctx.byteKey)}")`,
         'JavaScript:',
-        `  new OpenAI({ baseURL: "${ctx.baseUrl}/v1", apiKey: "${ctx.byteKey}" })`,
+        `  new OpenAI({ baseURL: "${ctx.baseUrl}/v1", apiKey: "${maskKey(ctx.byteKey)}" })`,
       ],
     }),
   },
@@ -409,9 +487,9 @@ const INTEGRATIONS: Integration[] = [
       env: anthropicEnv(ctx),
       instructions: [
         'Python:',
-        `  client = Anthropic(base_url="${ctx.baseUrl}", auth_token="${ctx.byteKey}")`,
+        `  client = Anthropic(base_url="${ctx.baseUrl}", auth_token="${maskKey(ctx.byteKey)}")`,
         'JavaScript:',
-        `  new Anthropic({ baseURL: "${ctx.baseUrl}", authToken: "${ctx.byteKey}" })`,
+        `  new Anthropic({ baseURL: "${ctx.baseUrl}", authToken: "${maskKey(ctx.byteKey)}" })`,
       ],
     }),
   },
@@ -437,6 +515,10 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     verifyPath: ['env', 'OPENAI_BASE_URL'],
     endpointFrom: (cfg) => cfg?.env?.OPENAI_BASE_URL,
+    // Flat-key writer under [env]: OPENAI_BASE_URL + OPENAI_API_KEY. OPENAI_BASE_URL is the
+    // sentinel - disconnect removes the pair only when it still equals Byte's gateway URL, so a
+    // user's own pre-Byte OPENAI_BASE_URL/OPENAI_API_KEY (a generic OpenAI config) survives.
+    strip: { flatUnit: { container: 'env', keys: ['OPENAI_BASE_URL', 'OPENAI_API_KEY'], sentinel: 'OPENAI_BASE_URL' } },
     build: (ctx) => ({
       env: openaiEnv(ctx),
       instructions: [
@@ -466,7 +548,7 @@ const INTEGRATIONS: Integration[] = [
       instructions: [
         `Shell GPT reads ${xdgJoin('shell_gpt', '.sgptrc')}. Set:`,
         `  API_BASE_URL=${ctx.baseUrl}/v1`,
-        `  OPENAI_API_KEY=${ctx.byteKey}`,
+        `  OPENAI_API_KEY=${maskKey(ctx.byteKey)}`,
         `  DEFAULT_MODEL=${ctx.modelAlias}`,
         'or export the env vars below before running sgpt.',
       ],
@@ -534,7 +616,7 @@ const INTEGRATIONS: Integration[] = [
       instructions: [
         `Fabric reads ${xdgJoin('fabric', '.env')}. Set OPENAI_API_KEY and OPENAI_BASE_URL there,`,
         `  OPENAI_BASE_URL=${ctx.baseUrl}/v1`,
-        `  OPENAI_API_KEY=${ctx.byteKey}`,
+        `  OPENAI_API_KEY=${maskKey(ctx.byteKey)}`,
         'or export the env vars below, then run e.g. fabric -m ' + ctx.modelAlias,
       ],
     }),
@@ -558,7 +640,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Cody CLI (enterprise) → site config modelConfiguration with an openaicompatible provider:',
-        `  serverSideConfig endpoint: ${ctx.baseUrl}/v1, accessToken: ${ctx.byteKey}`,
+        `  serverSideConfig endpoint: ${ctx.baseUrl}/v1, accessToken: ${maskKey(ctx.byteKey)}`,
       ],
     }),
   },
@@ -571,7 +653,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Tabnine (Enterprise BYOM) → Settings → Models → OpenAI-compatible endpoint:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -584,7 +666,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Refact → Settings → add a custom OpenAI-compatible provider:',
-        `  endpoint: ${ctx.baseUrl}/v1, api key: ${ctx.byteKey}, model: ${ctx.modelAlias}`,
+        `  endpoint: ${ctx.baseUrl}/v1, api key: ${maskKey(ctx.byteKey)}, model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -597,7 +679,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Pieces → Copilot → Custom model (OpenAI-compatible):',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -630,7 +712,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Amazon Q CLI custom-model support is limited; where a BYOM/OpenAI-compatible endpoint is offered use:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -643,7 +725,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'JetBrains AI Assistant → Settings → Models → add a custom OpenAI-compatible connection:',
-        `  URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -656,7 +738,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Void → Settings → Providers → "OpenAI Compatible":',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -666,11 +748,12 @@ const INTEGRATIONS: Integration[] = [
     title: 'PearAI',
     compat: 'openai',
     verifyPath: ['models'],
-    endpointFrom: (cfg) => (Array.isArray(cfg?.models) ? cfg.models.find((m: any) => m?.provider === 'openai')?.apiBase : undefined),
+    endpointFrom: (cfg) => (Array.isArray(cfg?.models) ? cfg.models.find((m: any) => isBytePearModel(m))?.apiBase : undefined),
+    strip: { array: { arrayKey: 'models', identity: isBytePearModel } },
     build: (ctx) => ({
       env: [],
       instructions: [
-        `Adds an OpenAI-compatible model to ${join(homedir(), '.pearai', 'config.json')} (model "byte/${ctx.modelAlias}").`,
+        `Adds an OpenAI-compatible model to ${join(homedir(), '.pearai', 'config.json')} (titled "Byte", model ${ctx.modelAlias}).`,
         'Open PearAI afterwards and select the Byte model.',
       ],
       settingsFile: {
@@ -679,8 +762,10 @@ const INTEGRATIONS: Integration[] = [
         apply: (existing) => {
           const cfg = existing && typeof existing === 'object' ? existing : {}
           const models = Array.isArray(cfg.models) ? cfg.models.slice() : []
-          const entry = { title: `byte/${ctx.modelAlias}`, provider: 'openai', model: ctx.modelAlias, apiBase: `${ctx.baseUrl}/v1`, apiKey: ctx.byteKey }
-          const idx = models.findIndex((m: any) => m?.title === entry.title)
+          // Stable, model-INDEPENDENT identity: a fixed title "Byte" (was "byte/<model>",
+          // which appended a new stale entry on every model change). Update in place.
+          const entry = { title: 'Byte', provider: 'openai', model: ctx.modelAlias, apiBase: `${ctx.baseUrl}/v1`, apiKey: ctx.byteKey }
+          const idx = models.findIndex((m: any) => isBytePearModel(m))
           if (idx >= 0) models[idx] = { ...models[idx], ...entry }
           else models.push(entry)
           return { ...cfg, models }
@@ -697,7 +782,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Melty → Settings → custom OpenAI-compatible provider:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -744,7 +829,7 @@ const INTEGRATIONS: Integration[] = [
       instructions: [
         'LibreChat → add a custom endpoint in librechat.yaml under endpoints.custom:',
         '  - name: "Byte"',
-        `    apiKey: "${ctx.byteKey}"`,
+        `    apiKey: "${maskKey(ctx.byteKey)}"`,
         `    baseURL: "${ctx.baseUrl}/v1"`,
         '    models:',
         '      default: ["' + ctx.modelAlias + '"]',
@@ -765,7 +850,7 @@ const INTEGRATIONS: Integration[] = [
         '    litellm_params:',
         `      model: openai/${ctx.modelAlias}`,
         `      api_base: ${ctx.baseUrl}/v1`,
-        `      api_key: ${ctx.byteKey}`,
+        `      api_key: ${maskKey(ctx.byteKey)}`,
       ],
     }),
   },
@@ -813,7 +898,7 @@ const INTEGRATIONS: Integration[] = [
       env: [['OPENAI_API_KEY', ctx.byteKey]],
       instructions: [
         'gen.nvim targets an Ollama-style host; point it at a local proxy or use an OpenAI-compatible fork:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -823,7 +908,8 @@ const INTEGRATIONS: Integration[] = [
     title: 'AIChat',
     compat: 'openai',
     verifyPath: ['clients'],
-    endpointFrom: (cfg) => (Array.isArray(cfg?.clients) ? cfg.clients.find((c: any) => c?.type === 'openai-compatible')?.api_base : undefined),
+    endpointFrom: (cfg) => (Array.isArray(cfg?.clients) ? cfg.clients.find((c: any) => isByteAichatClient(c))?.api_base : undefined),
+    strip: { array: { arrayKey: 'clients', identity: isByteAichatClient } },
     build: (ctx) => ({
       env: [],
       instructions: [
@@ -837,7 +923,7 @@ const INTEGRATIONS: Integration[] = [
           const cfg = existing && typeof existing === 'object' ? existing : {}
           const clients = Array.isArray(cfg.clients) ? cfg.clients.slice() : []
           const entry = { type: 'openai-compatible', name: 'byte', api_base: `${ctx.baseUrl}/v1`, api_key: ctx.byteKey, models: [{ name: ctx.modelAlias }] }
-          const idx = clients.findIndex((c: any) => c?.type === 'openai-compatible' && c?.name === 'byte')
+          const idx = clients.findIndex((c: any) => isByteAichatClient(c))
           if (idx >= 0) clients[idx] = { ...clients[idx], ...entry }
           else clients.push(entry)
           return { ...cfg, clients }
@@ -854,7 +940,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'tgpt → use the openai provider with a custom URL:',
-        `  tgpt --provider openai --url ${ctx.baseUrl}/v1/chat/completions --key ${ctx.byteKey} --model ${ctx.modelAlias} "..."`,
+        `  tgpt --provider openai --url ${ctx.baseUrl}/v1/chat/completions --key ${maskKey(ctx.byteKey)} --model ${ctx.modelAlias} "..."`,
       ],
     }),
   },

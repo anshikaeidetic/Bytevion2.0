@@ -31,6 +31,25 @@ function blankConfig(): ByteConfig {
   return { version: 1, current_profile: 'default', profiles: { default: blankProfile() } }
 }
 
+// A plain (non-null, non-array) object. Used to validate that `profiles` is a real namespace
+// of profile objects and not a truthy scalar the rest of the code would then index by
+// character position (BV-049: `{profiles:'WRONG'}` otherwise yields phantom "0","1",… profiles,
+// and `{profiles:42}` yields an empty/garbage namespace).
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// True only when `profiles` is a plain object AND every value in it is itself a plain (non-array)
+// object. A single bad entry (a string, number, or array masquerading as a profile) fails the
+// whole map so it is quarantined rather than silently producing a corrupt profile.
+export function isValidProfiles(profiles: unknown): profiles is Record<string, Profile> {
+  if (!isPlainObject(profiles)) return false
+  for (const value of Object.values(profiles)) {
+    if (!isPlainObject(value)) return false
+  }
+  return true
+}
+
 // Side-channel a corrupt config out of the way before the caller falls back to defaults, so a
 // later saveConfig never silently overwrites a file the user might still want to recover. The
 // original is renamed to `<path>.corrupt-<ISO-ts>` (best-effort: a rename failure must not
@@ -62,7 +81,11 @@ export function loadConfig(): ByteConfig {
   }
   try {
     const data = JSON.parse(raw) as ByteConfig
-    if (!data || typeof data !== 'object' || !data.profiles) {
+    // The top level must be a plain object, and `profiles` must be a plain object whose every
+    // value is itself a plain (non-array) profile object. A truthy-but-wrong profiles value
+    // (a string/number/array) is corrupt: quarantine it and start fresh rather than letting
+    // the rest of the CLI index a scalar by character position (BV-049).
+    if (!isPlainObject(data) || !isValidProfiles((data as ByteConfig).profiles)) {
       backupCorruptFile(path, 'config')
       return blankConfig()
     }

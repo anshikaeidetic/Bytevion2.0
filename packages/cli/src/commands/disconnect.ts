@@ -57,19 +57,39 @@ export default class Disconnect extends BaseCommand {
       return { status: 'aborted', tool: integ.key }
     }
 
-    const action = path ? this.undoConfig(integ, file?.format ?? 'json', path) : { kind: 'forget' as const }
-    // Always drop the manifest entry last, so a restore failure does not also lose the record.
-    const removed = removeWiredTool(profile, integ.key)
+    const action = path ? this.undoConfig(integ, file?.format ?? 'json', path, base) : { kind: 'forget' as const }
+    // BV-022: only forget the wiring once the on-disk Byte block was actually removed/restored
+    // (or there was nothing to clean). If the file could not be cleaned (unparseable, a failed
+    // restore, a rewrite error), KEEP the manifest entry so the still-active wiring stays
+    // tracked - dropping it would leave an active-but-untracked Byte block that `sync`/
+    // `disconnect` could no longer manage.
+    const cleaned = actionRemovedBlock(action.kind)
+    const removed = cleaned ? removeWiredTool(profile, integ.key) : undefined
 
-    if (this.jsonEnabled()) return { status: 'disconnected', tool: integ.key, path: path ?? null, action: action.kind, detail: action, forgotten: Boolean(removed) }
+    if (this.jsonEnabled()) {
+      return {
+        status: cleaned ? 'disconnected' : 'kept_wired',
+        tool: integ.key,
+        path: path ?? null,
+        action: action.kind,
+        detail: action,
+        forgotten: Boolean(removed),
+      }
+    }
     this.reportAction(integ.title, path, action)
-    this.log(`Forgot the wiring entry for ${integ.title}. Re-wire any time with \`${this.config.bin} integrate ${integ.key}\`.`)
-    return { status: 'disconnected', tool: integ.key, path: path ?? null, action: action.kind }
+    if (cleaned) {
+      this.log(`Forgot the wiring entry for ${integ.title}. Re-wire any time with \`${this.config.bin} integrate ${integ.key}\`.`)
+      return { status: 'disconnected', tool: integ.key, path: path ?? null, action: action.kind }
+    }
+    this.log(`Kept the wiring entry for ${integ.title} (its config still appears wired). Resolve the above, then re-run \`${this.config.bin} disconnect ${integ.key}\`.`)
+    return { status: 'kept_wired', tool: integ.key, path: path ?? null, action: action.kind }
   }
 
   // Reverse the on-disk change for one tool: prefer restoring the newest `.byte-bak-*`; if no
   // backup exists, strip the Byte block (and delete the file if it then has no real content).
-  private undoConfig(integ: RegistryEntry, format: SettingsFormat, path: string): DisconnectAction {
+  // `base` is the gateway base-url Byte wired, used to value-gate flat-key strips so a user's
+  // own pre-Byte credentials are never destroyed.
+  private undoConfig(integ: RegistryEntry, format: SettingsFormat, path: string, base: string): DisconnectAction {
     const backup = newestBackup(path)
     if (backup) {
       try {
@@ -96,11 +116,14 @@ export default class Disconnect extends BaseCommand {
     try {
       parsed = parseConfig(format, raw)
     } catch {
-      // Unparsable (or a TOML file the tiny parser refuses): never clobber it; tell the user.
-      return { kind: 'manual', reason: `${path} could not be parsed safely; remove the Byte entry by hand.` }
+      // Unparsable (or a TOML/YAML file the tiny parser refuses): never clobber it. Keep the
+      // wiring entry (the Byte block is still on disk and active) and tell the user.
+      return { kind: 'manual', reason: `${path} could not be parsed safely; the Byte entry is still in place - remove it by hand.` }
     }
-    const { changed, empty } = stripByteBlock(parsed, integ)
-    if (!changed) return { kind: 'manual', reason: `no Byte block found in ${path}; nothing removed.` }
+    const { changed, empty } = stripByteBlock(parsed, integ, { baseUrl: base })
+    // Nothing matched: the Byte block is not on disk (already removed, or never written here).
+    // It is not active, so this is a clean no-op and the wiring entry can be forgotten.
+    if (!changed) return { kind: 'not_found', path }
     if (empty) {
       // The config held only what Byte wrote → remove the file so the tool returns to pristine.
       safeUnlink(path)
@@ -128,6 +151,9 @@ export default class Disconnect extends BaseCommand {
       case 'already_gone':
         this.log(`${title}'s config (${path}) was already gone; nothing to restore.`)
         break
+      case 'not_found':
+        this.log(`No Byte block found in ${title}'s config (${action.path}); nothing to remove.`)
+        break
       case 'forget':
         this.log(`${title} had no Byte-written config file; just forgetting the wiring.`)
         break
@@ -150,7 +176,15 @@ type DisconnectAction =
   | { kind: 'stripped'; path: string }
   | { kind: 'already_gone' }
   | { kind: 'forget' }
+  | { kind: 'not_found'; path: string }
   | { kind: 'manual'; reason: string }
+
+// Whether a disconnect action means the on-disk Byte block is gone (removed/restored) or was
+// never there - i.e. the wiring entry is safe to forget. `manual` and `restore_failed` leave
+// the block in place, so the wiring is KEPT for them (BV-022).
+function actionRemovedBlock(kind: DisconnectAction['kind']): boolean {
+  return kind === 'restored' || kind === 'deleted' || kind === 'stripped' || kind === 'already_gone' || kind === 'forget' || kind === 'not_found'
+}
 
 // All `<path>.byte-bak-*` siblings of a config file, the exact naming integrate/connect use.
 export function listBackups(path: string): string[] {
@@ -203,13 +237,21 @@ function removeBackups(path: string): number {
 // Remove the Byte-written portion of a parsed config in place. Returns whether anything was
 // removed and whether the config is now effectively empty (only what Byte authored remained).
 //
-// Two shapes cover every auto-writer in the registry:
+// Every auto-writer shape is covered, driven off the registry's verifyPath + `strip` metadata:
 //   - a named "byte" sub-table (codex/opencode/zed/mods): delete the `byte` key under its
-//     parent chain (e.g. provider.byte, model_providers.byte, language_models.openai_compatible.byte),
-//     pruning now-empty ancestor containers, and reset any top-level pointer (model_provider,
-//     model) that names byte.
-//   - an env block (claude-code, gptme): delete just the Byte env vars the writer set.
-export function stripByteBlock(parsed: any, integ: RegistryEntry): { changed: boolean; empty: boolean } {
+//     parent chain, pruning now-empty ancestor containers, and reset Codex's model_provider/
+//     model pointers.
+//   - FLAT-KEY writers (aider openai-api-base/key; goose GOOSE_*/OPENAI_HOST; gptme +
+//     claude-code env.*): remove the unit of keys Byte wrote, gated on the sentinel key's value
+//     still equalling Byte's gateway - so a user's own pre-Byte keys are never destroyed
+//     (BV-016/048). The Byte secret leaves with the unit (BV-035).
+//   - ARRAY writers (continue/pearai models[]; aichat clients[]): remove every entry matching
+//     the writer's stable model-independent identity (BV-035; also clears stale duplicates).
+//   - dangling top-level model pointers (opencode model:"byte/...", aider model:"openai/...") are
+//     cleared when the file is kept for another provider (BV-044).
+//
+// `ctx.baseUrl` is the gateway base Byte wired; it value-gates the flat-key strips.
+export function stripByteBlock(parsed: any, integ: RegistryEntry, ctx: { baseUrl?: string } = {}): { changed: boolean; empty: boolean } {
   if (!parsed || typeof parsed !== 'object') return { changed: false, empty: false }
   let changed = false
 
@@ -250,33 +292,68 @@ export function stripByteBlock(parsed: any, integ: RegistryEntry): { changed: bo
     }
   }
 
-  // Env-style writers: remove only the Byte env vars this integration set. We derive the exact
-  // keys from build()'s env list rather than guessing.
-  const envKeys = byteEnvKeys(integ)
-  for (const container of [parsed.env, parsed]) {
-    if (container && typeof container === 'object') {
-      for (const k of envKeys) {
-        if (k in container) {
-          delete container[k]
-          changed = true
+  const strip = integ.strip
+  // FLAT-KEY unit (aider/goose/gptme/claude-code). Remove the whole unit Byte wrote, but only
+  // when the sentinel key's on-disk value still points at Byte's gateway - so a user's own
+  // pre-Byte values are preserved, and Byte's secret is removed with the unit.
+  if (strip?.flatUnit) {
+    const { container: where, keys, sentinel } = strip.flatUnit
+    const container = where === 'env' ? parsed.env : parsed
+    if (container && typeof container === 'object' && !Array.isArray(container)) {
+      const sentinelVal = container[sentinel]
+      if (typeof sentinelVal === 'string' && isByteBase(sentinelVal, ctx.baseUrl)) {
+        for (const k of keys) {
+          if (k in container) {
+            delete container[k]
+            changed = true
+          }
         }
       }
     }
+    if (parsed.env && typeof parsed.env === 'object' && isEmptyObject(parsed.env)) delete parsed.env
   }
-  if (parsed.env && typeof parsed.env === 'object' && isEmptyObject(parsed.env)) delete parsed.env
+
+  // ARRAY writer (continue/pearai/aichat). Remove every entry Byte authored (matched by the
+  // writer's stable identity), which also clears any stale duplicate left by an older re-wire.
+  if (strip?.array) {
+    const { arrayKey, identity } = strip.array
+    const arr = parsed[arrayKey]
+    if (Array.isArray(arr)) {
+      const kept = arr.filter((e) => !identity(e))
+      if (kept.length !== arr.length) {
+        changed = true
+        if (kept.length === 0) delete parsed[arrayKey]
+        else parsed[arrayKey] = kept
+      }
+    }
+  }
+
+  // Dangling top-level model pointers (BV-044): clear a pointer that still names a Byte target
+  // even when the file is kept for another provider, so the tool does not resolve a model that
+  // points at the just-removed Byte provider.
+  for (const ptr of strip?.modelPointers ?? []) {
+    const val = parsed[ptr.key]
+    if (typeof val === 'string' && ptr.prefixes.some((p) => val.startsWith(p))) {
+      delete parsed[ptr.key]
+      changed = true
+    }
+  }
 
   return { changed, empty: isEmptyObject(parsed) || onlySchema(parsed) }
 }
 
-// The env var names this integration writes (from its build() output), so disconnect deletes
-// exactly those and nothing the user added.
-function byteEnvKeys(integ: RegistryEntry): string[] {
-  try {
-    const built = integ.build({ baseUrl: 'https://example.invalid', byteKey: 'byte', modelAlias: 'auto' })
-    return (built.env ?? []).map(([k]) => k)
-  } catch {
-    return []
-  }
+// True when a configured endpoint string still points at Byte's gateway base (ignoring a
+// trailing slash and a trailing `/v1` segment, since the openai writers append `/v1` and the
+// anthropic/host writers do not). Used to value-gate flat-key strips: when the gateway base is
+// unknown (a legacy manifest), we cannot prove ownership, so we refuse to delete (never-worse -
+// the user's keys are preserved; a leftover Byte block is cleaned on the next wired disconnect).
+function isByteBase(endpoint: string, base?: string): boolean {
+  if (!base) return false
+  return normBase(endpoint) === normBase(base)
+}
+
+function normBase(u: string): string {
+  return String(u).trim().replace(/\/+$/, '').replace(/\/v1$/, '').toLowerCase()
 }
 
 function isEmptyObject(v: any): boolean {

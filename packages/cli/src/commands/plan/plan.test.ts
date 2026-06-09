@@ -15,7 +15,12 @@ import {
   signedUsd,
   summarizeLayerPlan,
 } from './index'
-import { PLAN_VERIFY_LINE } from './verify'
+import {
+  PLAN_VERIFY_LINE,
+  PLAN_VERIFY_REGRESSED_LINE,
+  PLAN_VERIFY_UNKNOWN_LINE,
+  verifyVerdict,
+} from './verify'
 
 // `bytevion plan` renders the PLAN IR the backend emits. The rendering is a set of pure
 // exported functions over that IR, so they test with NO server (the command only wires the api
@@ -136,6 +141,10 @@ test('dominanceWord scopes the verdict to the baseline and never implies absolut
   assert.equal(dominanceWord('dominant'), 'dominant (never-worse vs baseline)')
   assert.equal(dominanceWord('neutral'), 'neutral (never-worse vs baseline)')
   assert.equal(dominanceWord('regressed'), 'regressed')
+  // BV-029: the antonym "dominated" is NOT collapsed into the positive "dominant" verdict; it
+  // (and any other non-winning token, e.g. "partial") passes through verbatim.
+  assert.equal(dominanceWord('dominated'), 'dominated')
+  assert.equal(dominanceWord('partial'), 'partial')
   // unknown verdicts pass through rather than being invented
   assert.equal(dominanceWord('weird'), 'weird')
   // never asserts statistical significance / p-values anywhere
@@ -224,6 +233,28 @@ test('the verify line is the exact single-observation wording and nothing more',
   // it must NOT imply per-node validation, a DAG claim, or statistical significance
   assert.ok(!/per[- ]?node|each node|DAG/i.test(PLAN_VERIFY_LINE))
   assert.ok(!/p\s*[<=]|significan|confidence|p-value/i.test(PLAN_VERIFY_LINE))
+})
+
+// --- BV-004: the verify verdict is DRIVEN by dominance_status, never a hardcoded never-worse ---
+
+test('verifyVerdict drives the headline from the real dominance_status (BV-004)', () => {
+  // BV-004: printing a fixed "never-worse" line beside "dominance: regressed" was a self-
+  // contradiction. The verdict line is now derived from the status.
+  // never-worse tokens read green with the never-worse line
+  assert.deepEqual(verifyVerdict('dominant'), { line: PLAN_VERIFY_LINE, tone: 'ok' })
+  assert.deepEqual(verifyVerdict('neutral'), { line: PLAN_VERIFY_LINE, tone: 'ok' })
+  // a regression reads as a LOSS (never "never-worse") and is loud
+  assert.deepEqual(verifyVerdict('regressed'), { line: PLAN_VERIFY_REGRESSED_LINE, tone: 'bad' })
+  assert.ok(/worse/i.test(PLAN_VERIFY_REGRESSED_LINE))
+  assert.ok(!/never-worse/.test(PLAN_VERIFY_REGRESSED_LINE))
+  // an unknown verdict is an honest neutral unknown, not a silent win
+  assert.deepEqual(verifyVerdict('n/a'), { line: PLAN_VERIFY_UNKNOWN_LINE, tone: 'muted' })
+  assert.deepEqual(verifyVerdict('mystery'), { line: PLAN_VERIFY_UNKNOWN_LINE, tone: 'muted' })
+  // the regressed/unknown lines keep the same single-observation scoping (no over-claim)
+  for (const line of [PLAN_VERIFY_REGRESSED_LINE, PLAN_VERIFY_UNKNOWN_LINE]) {
+    assert.ok(/single observation/.test(line))
+    assert.ok(!/per[- ]?node|each node|DAG|p\s*[<=]|significan/i.test(line))
+  }
 })
 
 // --- --json passthrough: the IR object is what callers consume, untouched ---

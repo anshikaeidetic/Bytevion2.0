@@ -82,6 +82,85 @@ export function computeResidual(r: ResidualBlock | undefined): { attributed: num
   return { attributed, measured, unattributed }
 }
 
+// The explicit shape `explain --json` projects (BV-047). metrics and explain both fetched the same
+// requestDetail and returned it RAW, so their --json outputs were byte-identical. explain is the
+// FORENSIC per-layer attribution view, so its --json mirrors exactly what it renders: the route +
+// router confidence, the billing/proof block, the per-layer SIGNED deltas, the honest
+// attributed/measured/unattributed reconciliation, the stage-timing waterfall, the finish/
+// truncation, and the tools-forwarded-vs-gated counts. This is the per-layer block `metrics` does
+// NOT carry, so the two commands' --json shapes are genuinely distinct. Exported for unit tests.
+export interface ExplainJson {
+  id: string | number | undefined
+  route: { alias: string; confidence: number | null }
+  billing: {
+    bcus: number
+    bcu_fee_usd: number
+    customer_bill_usd: number
+    effective_price_per_mtok: number
+    pass_through_usd: number
+    premium_usd: number
+    value_share_usd: number
+    savings_usd: number
+    savings_status: string
+    confidence_state: string
+    confidence_score: number
+    baseline_policy_version: number
+  }
+  layers: Array<{ label: string; status: string; cost_delta_usd: number; latency_delta_ms: number; tokens_delta: number }>
+  reconciliation: { attributed_usd: number; measured_usd: number; unattributed_usd: number }
+  stage_timings_ms: Record<string, number>
+  completion: { finish_reason: string; byte_truncated: boolean }
+  tools: { forwarded: number; sent: number; gated: number }
+}
+
+export function explainJson(d: any): ExplainJson {
+  const bill = extractBilling(d as Record<string, unknown>)
+  const tokensTotal = num(d?.tokens_in) + num(d?.tokens_out) || num(d?.tokens)
+  const confidence = d?.route_confidence
+  const layers: LayerRow[] = Array.isArray(d?.layers) ? d.layers : []
+  const { attributed, measured, unattributed } = computeResidual(d?.residual as ResidualBlock | undefined)
+  const timings = asObject(d?.stage_timings_json ?? d?.stage_timings)
+  const stageTimings: Record<string, number> = {}
+  for (const [stage, v] of Object.entries(timings)) {
+    const ms = num(v)
+    if (Number.isFinite(ms)) stageTimings[stage] = ms
+  }
+  const before = num(d?.tools_before)
+  const after = num(d?.tools_after)
+  return {
+    id: d?.id ?? d?.request_id,
+    route: {
+      alias: String(d?.selected_alias ?? d?.routed_model ?? d?.alias ?? '-'),
+      confidence: confidence === undefined || confidence === null ? null : num(confidence),
+    },
+    billing: {
+      bcus: bill.bcuTotal,
+      bcu_fee_usd: bill.bcuFeeUsd,
+      customer_bill_usd: bill.customerBillUsd,
+      effective_price_per_mtok: bill.effectivePricePerMtok || effectivePricePerMtok(bill.customerBillUsd, tokensTotal),
+      pass_through_usd: bill.passThroughUsd,
+      premium_usd: bill.premiumUsd,
+      value_share_usd: bill.valueShareUsd,
+      savings_usd: firstNum(d?.savings_usd, d?.byte_savings_usd, d?.total_savings_usd),
+      savings_status: bill.savingsStatus,
+      confidence_state: bill.confidenceState,
+      confidence_score: bill.confidenceScore,
+      baseline_policy_version: bill.baselinePolicyVersion,
+    },
+    layers: layers.map((l) => ({
+      label: String(l.label ?? '-'),
+      status: String(l.status ?? '-'),
+      cost_delta_usd: num(l.cost_delta_usd),
+      latency_delta_ms: num(l.latency_delta_ms),
+      tokens_delta: num(l.tokens_delta),
+    })),
+    reconciliation: { attributed_usd: attributed, measured_usd: measured, unattributed_usd: unattributed },
+    stage_timings_ms: stageTimings,
+    completion: { finish_reason: String(d?.finish_reason ?? '-'), byte_truncated: Boolean(d?.byte_truncated) },
+    tools: { forwarded: after, sent: before, gated: Math.max(0, before - after) },
+  }
+}
+
 export default class Explain extends BaseCommand {
   static description =
     'Forensic per-layer attribution for a single request: route + confidence, signed per-layer cost/latency/token deltas, the honest unattributed residual, the stage-timing waterfall, finish reason / truncation, and which tools were forwarded vs gated.'
@@ -97,8 +176,9 @@ export default class Explain extends BaseCommand {
     this.requireToken(flags)
     const id = args['request-id']
     const detail: any = await this.api(flags).requestDetail(id)
-    // --json returns the raw detail untouched so machine consumers get every field.
-    if (this.jsonEnabled()) return detail
+    // BV-047: project the forensic per-layer view rather than returning the raw detail (which
+    // metrics also returns), so the two commands' --json shapes are genuinely distinct.
+    if (this.jsonEnabled()) return explainJson(detail)
 
     this.renderRoute(detail)
     this.renderBilling(detail)

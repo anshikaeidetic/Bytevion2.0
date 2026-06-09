@@ -4609,6 +4609,20 @@ async def resolve_alias(session: AsyncSession, alias_name: str, org_id: int) -> 
         raise LookupError("BYTE_ALIAS_NOT_FOUND")
     return row[0], row[1]
 
+
+async def alias_exists_any_state(session: AsyncSession, alias_name: str, org_id: int) -> bool:
+    """True when ``alias_name`` is a real alias on this org regardless of its enabled flag.
+
+    Lets the gateway tell an OPERATOR-DISABLED route (the alias row exists but
+    enabled=False -> model_disabled) apart from a genuinely unknown model name
+    (no row -> model_not_found), so a pinned model is never silently rerouted to
+    a different, billable model. ``resolve_alias`` only matches enabled rows, so
+    this is the explicit "does it exist at all" check the gating needs."""
+    result = await session.execute(
+        select(ByteAlias.id).where(ByteAlias.org_id == org_id, ByteAlias.alias == alias_name).limit(1)
+    )
+    return result.first() is not None
+
 def request_prompt(request: ChatRequest) -> str:
     for message in reversed(request.messages):
         if message.role == "user":
@@ -7929,6 +7943,32 @@ def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> 
         if value is not None and value != {} and value != []:
             payload[key] = value
 
+
+def _reserve_reasoning_output_budget(payload: dict[str, Any], capability_profile: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    """Floor a too-small max_tokens on a REASONING model so it can emit a visible answer.
+
+    A reasoning model burns output tokens on a hidden reasoning pass first; a tiny client
+    budget (the BV-037 max_tokens:5 repro) is consumed entirely by reasoning and returns
+    empty content -> what used to be a probabilistic 502. Raising the budget to the
+    reasoning floor reserves room for both. This NEVER lowers a budget (the hard model-cap
+    clamp still applies later) and only engages for reasoning-capable models, so a normal
+    model with a deliberately tiny budget is byte-for-byte unchanged."""
+    floor = get_settings().reasoning_output_floor_tokens
+    if floor <= 0:
+        return
+    is_reasoning = bool(capability_profile.get("supports_reasoning_effort")) or str(capability_profile.get("family") or "") == "reasoning"
+    if not is_reasoning:
+        return
+    requested = payload.get("max_tokens")
+    if not isinstance(requested, int) or requested <= 0 or requested >= floor:
+        return
+    payload["max_tokens"] = floor
+    optimizations["reasoning_output_budget_metrics"] = {
+        "status": "reserved",
+        "requested_max_tokens": int(requested),
+        "reserved_max_tokens": int(floor),
+    }
+
 def _intent_class(request: ChatRequest) -> str:
     prompt = request_prompt(request).lower()
     metadata = request.metadata or {}
@@ -10822,6 +10862,17 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if not get_settings().code_context_optimizer_enabled:
         optimizations["code_context_optimizer"] = False
     optimizations["routing_reason"] = ""
+    # A model is MANAGED-SELECTED when Byte chose the alias for the caller: the
+    # auto router, a generic sentinel (normalized to "auto"), a public contract
+    # alias (cheap/fast/deep/code), or a router selector. Only those get the
+    # seamless "route to the org's enabled model" fallback below. An explicitly
+    # PINNED model name (anything else) must resolve to that exact enabled alias
+    # or be rejected -- never silently rerouted to a different, billable model.
+    managed_selection = (
+        requested_model in {"auto", AUTO_ROUTER_SELECTOR}
+        or str(requested_model).lower() in _CONTRACT_DIRECT_ALIASES
+        or is_router_selector(requested_model)
+    )
     if requested_model in {"auto", AUTO_ROUTER_SELECTOR}:
         if optimizations["routing"]:
             try:
@@ -10893,19 +10944,28 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     try:
         alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
     except LookupError as exc:
-        # Seamless fallback: a harness may request a model name that is not an enabled alias
-        # on this org (a disabled import, a renamed alias, or stale wiring). Route to the org's
-        # enabled model instead of failing -- the same "just works" contract the generic
-        # sentinels already get. A truly empty org still surfaces BYTE_ALIAS_NOT_CONFIGURED
-        # from lowest_cost_enabled_alias, which tells the user to enable a model.
         if str(exc) != "BYTE_ALIAS_NOT_FOUND":
             raise
-        fallback_alias = await lowest_cost_enabled_alias(session, selected_org_id)
-        optimizations["requested_alias_fallback"] = {"requested": selected_model, "routed_to": fallback_alias.alias}
-        if not optimizations.get("routing_reason"):
-            optimizations["routing_reason"] = "BYTE_REQUESTED_ALIAS_FALLBACK"
-        selected_model = fallback_alias.alias
-        alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
+        # Seamless fallback is for MANAGED selections only (auto/sentinel/contract/router):
+        # the alias Byte chose may have been disabled or renamed since, so route to the org's
+        # enabled model instead of failing -- the "just works" contract those callers expect.
+        # A truly empty org still surfaces BYTE_ALIAS_NOT_CONFIGURED from
+        # lowest_cost_enabled_alias, which tells the user to enable a model.
+        if managed_selection:
+            fallback_alias = await lowest_cost_enabled_alias(session, selected_org_id)
+            optimizations["requested_alias_fallback"] = {"requested": selected_model, "routed_to": fallback_alias.alias}
+            if not optimizations.get("routing_reason"):
+                optimizations["routing_reason"] = "BYTE_REQUESTED_ALIAS_FALLBACK"
+            selected_model = fallback_alias.alias
+            alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
+        else:
+            # An explicitly pinned model that does not resolve: it is GATING bypass to silently
+            # serve+bill a different model. Tell the caller exactly what happened -- the alias
+            # exists but the operator disabled it (model_disabled) vs the name is unknown
+            # (model_not_found). app.py maps BOTH to HTTP 404 in the OpenAI/Anthropic envelope.
+            if await alias_exists_any_state(session, selected_model, selected_org_id):
+                raise LookupError("BYTE_MODEL_DISABLED") from exc
+            raise LookupError("BYTE_MODEL_NOT_FOUND") from exc
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
@@ -11359,6 +11419,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         "adapter_profile": _normalize_native_adapter(endpoint.adapter_profile),
     }
     _append_generation_fields(payload, request)
+    _reserve_reasoning_output_budget(payload, capability_profile, optimizations)
     _apply_tool_contract(payload, request, optimizations)
     _apply_code_delta(payload, request, optimizations, context_kind)
     _apply_prefix_cache_hints(payload, optimizations)
@@ -11772,6 +11833,17 @@ async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, o
     except LookupError:
         return original
 
+_BUDGET_FINISH_REASONS = {"length", "max_tokens", "max_output_tokens"}
+
+
+def _finish_reason_hit_budget(finish_reason: Any) -> bool:
+    """True when the provider stopped because it hit the output-token budget. An empty
+    completion with this reason is a LEGITIMATE truncated-at-budget result (small
+    max_tokens, or all the budget consumed by reasoning) -- not a provider failure -- so
+    it must surface as 200 + empty content + finish_reason length, never a 502."""
+    return str(finish_reason or "").lower() in _BUDGET_FINISH_REASONS
+
+
 async def _complete_with_provider_fallback(
     session: AsyncSession,
     *,
@@ -11787,7 +11859,10 @@ async def _complete_with_provider_fallback(
         result = await native_complete(payload, get_settings().request_timeout_seconds)
         tool_calls = list(getattr(result, "tool_calls", None) or [])
         allow_empty = bool(tool_calls) and get_settings().tool_call_passthrough_enabled
-        if not str(result.content or "").strip() and not allow_empty:
+        # An empty body whose finish_reason is the token budget is a real (truncated)
+        # response, not a failure: return it as-is so the gateway answers 200 with
+        # finish_reason length. Only a non-budget empty body is the EMPTY_RESPONSE error.
+        if not str(result.content or "").strip() and not allow_empty and not _finish_reason_hit_budget(result.finish_reason):
             raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
         telemetry = dict(result.usage)
         if result.finish_reason:
@@ -11810,7 +11885,7 @@ async def _complete_with_provider_fallback(
         try:
             result = await native_complete(_fallback_payload(payload, config), get_settings().request_timeout_seconds)
             tool_calls = list(getattr(result, "tool_calls", None) or [])
-            if not str(result.content or "").strip() and not (tool_calls and get_settings().tool_call_passthrough_enabled):
+            if not str(result.content or "").strip() and not (tool_calls and get_settings().tool_call_passthrough_enabled) and not _finish_reason_hit_budget(result.finish_reason):
                 raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
         except ByteNativeError as exc:
             last_error = exc
@@ -14033,6 +14108,9 @@ async def _record_chat_metrics(
     }
     return {
         "request_id": record.id,
+        # Unix seconds for the OpenAI/Anthropic `created` response field. Prefer the
+        # row's recorded instant; fall back to now if the DB default has not populated yet.
+        "created": int(record.created_at.timestamp()) if getattr(record, "created_at", None) else int(time.time()),
         "alias": requested_model,
         "selected_alias": alias.alias,
         "latency_ms": latency_ms,
@@ -14833,9 +14911,22 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         error_status = int(getattr(exc, "status", 0) or 0)
         content = "Byte request failed."
         telemetry = {}
-    except Exception:
+    except (ValueError, LookupError):
+        # A client input / resolution error (bad request shape, unresolved model). These are
+        # 4xx, not "provider unavailable": let them propagate so the endpoint returns the right
+        # status (ValueError -> 400, the model LookupError -> 404) instead of a misleading 503.
+        raise
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        # Never swallow cancellation/shutdown as a provider error.
+        raise
+    except Exception as exc:
+        # A genuinely unexpected failure (a bug, not a provider outage). Transport/connection
+        # failures already arrive as ByteNativeError above, so relabelling everything here as
+        # BYTE_NATIVE_UNAVAILABLE (503, "try again") hid real 500s. Surface it as an internal
+        # error (500) with the message preserved so it is detectable, not masked as transient.
         status = "error"
-        error_code = "BYTE_NATIVE_UNAVAILABLE"
+        error_code = "BYTE_INTERNAL_ERROR"
+        error_detail = str(exc)[:300]
         content = "Byte request failed."
     output_contract = optimizations.get("output_compiler_contract")
     if output_contract is not None and status == "ok" and content.strip():
@@ -15553,27 +15644,43 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
     streamed_tool_calls: list[dict[str, Any]] = []
     done_metrics: dict[str, Any] = {}
     final_finish_reason = ""
+    # OpenAI SSE contract (BV-054): ONE stable id across every chunk of the stream (clients
+    # like the Vercel AI SDK key on it), `created` on every chunk, and `role: assistant` in the
+    # FIRST delta. The id is opaque (not the sequential request id) and fixed for the whole
+    # stream; `created` is stamped once at stream open.
+    stream_id = f"chatcmpl-{uuid4().hex}"
+    created = int(time.time())
+    role_emitted = False
+
+    def _chunk(delta: dict[str, Any], finish_reason: str | None, *, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+        nonlocal role_emitted
+        # The first delta carries role:assistant so a client that expects a role-first delta
+        # (OpenAI's contract) initializes the assistant message correctly.
+        if not role_emitted and (delta or finish_reason is None):
+            delta = {"role": "assistant", **delta}
+            role_emitted = True
+        chunk: dict[str, Any] = {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": request.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        if usage is not None:
+            chunk["usage"] = usage
+        return chunk
+
     try:
         async for event in execute_chat_stream_events(session, request, surface, org_id=org_id):
             if event.get("tool_calls"):
                 saw_tool_calls = True
-                body = {
-                    "id": f"byte-stream-{uuid4().hex[:12]}",
-                    "object": "chat.completion.chunk",
-                    "model": request.model,
-                    "choices": [{"index": 0, "delta": {"tool_calls": event["tool_calls"]}, "finish_reason": None}],
-                }
+                body = _chunk({"tool_calls": event["tool_calls"]}, None)
                 yield f"data: {json.dumps(body)}\n\n".encode()
                 # Capture the streamed tool-call fragments AFTER forwarding (off the token path).
                 if recorder is not None:
                     streamed_tool_calls.extend(tc for tc in (event.get("tool_calls") or []) if isinstance(tc, dict))
             elif event.get("delta"):
-                body = {
-                    "id": f"byte-stream-{uuid4().hex[:12]}",
-                    "object": "chat.completion.chunk",
-                    "model": request.model,
-                    "choices": [{"index": 0, "delta": {"content": event["delta"]}, "finish_reason": None}],
-                }
+                body = _chunk({"content": event["delta"]}, None)
                 yield f"data: {json.dumps(body)}\n\n".encode()
                 # Buffer the delta + its wall-clock arrival offset AFTER it has reached the client, so the
                 # tee can never delay token delivery; replay reconstructs the timing from these offsets.
@@ -15605,13 +15712,8 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
                 final_finish_reason = finish_reason
                 if finish_reason == "length":
                     usage["byte_truncated"] = True
-                body = {
-                    "id": f"byte-stream-{done_metrics.get('request_id') or uuid4().hex[:12]}",
-                    "object": "chat.completion.chunk",
-                    "model": request.model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                    "usage": usage,
-                }
+                # Terminal chunk: same stable id + created, empty delta, the real finish_reason + usage.
+                body = _chunk({}, finish_reason, usage=usage)
                 yield f"data: {json.dumps(body)}\n\n".encode()
                 yield b"data: [DONE]\n\n"
                 # Stamp the recorded turn from the terminal metrics AFTER the client got [DONE].
@@ -15700,10 +15802,15 @@ def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
+        # Anthropic Messages only allows user/assistant turns. An unknown role
+        # (the BV-072 role:'banana' repro) is a malformed request, not something
+        # to silently coerce to "user" -- reject it 400 so the client sees the bug.
         if role not in {"user", "assistant"}:
-            role = "user"
+            raise ValueError("BYTE_MESSAGES_INVALID_ROLE")
         messages.append({"role": role, "content": _anthropic_flatten_content(msg.get("content"))})
-    if not messages:
+    # A request needs a real user turn for the model to answer. An empty list, or a
+    # system-only / assistant-only list, is rejected 400 (mirrors the chat surface).
+    if not any(message["role"] == "user" for message in messages):
         raise ValueError("BYTE_MESSAGES_EMPTY")
     stop = body.get("stop_sequences")
     tools, tool_choice = _messages_tools_and_choice(body)

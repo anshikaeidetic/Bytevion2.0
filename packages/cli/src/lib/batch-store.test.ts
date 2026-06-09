@@ -86,6 +86,67 @@ test('saveBatch normalizes the name on disk so reads by raw name still hit', () 
   assert.deepEqual(loadBatch('Run-99')!.jobIds, ['z1'])
 })
 
+// ======================================================================================
+// BV-017  concurrent read-modify-write must not lose job ids
+// ======================================================================================
+
+test('interleaved appends from two writers both land (re-read inside the lock, BV-017)', () => {
+  const { appendBatch, loadBatch } = store()
+  // Writer A appends j1; Writer B (a different process) then appends j2 to the SAME batch.
+  // The OLD non-atomic code would have B read the pre-A state, then clobber A's j1. The fix
+  // re-reads fresh inside the lock, so the second append must MERGE, not overwrite.
+  appendBatch('race', ['j1'])
+  appendBatch('race', ['j2'])
+  const rec = loadBatch('race')
+  assert.ok(rec)
+  assert.deepEqual(rec!.jobIds, ['j1', 'j2'], 'both writers ids survived (none clobbered)')
+})
+
+test('many sequential appends accumulate every id without loss (BV-017)', () => {
+  const { appendBatch, loadBatch } = store()
+  const ids: string[] = []
+  for (let i = 0; i < 25; i++) {
+    const id = `job-${i}`
+    ids.push(id)
+    appendBatch('accumulate', [id])
+  }
+  const rec = loadBatch('accumulate')
+  assert.ok(rec)
+  assert.deepEqual(rec!.jobIds, ids, 'every appended id is present in order')
+})
+
+test('saveBatch is also lock-guarded and merges a concurrent append safely (BV-017)', () => {
+  const { saveBatch, appendBatch, loadBatch } = store()
+  // saveBatch replaces, but a save racing an append must not corrupt the file (atomic write +
+  // lock). After save(['a']) then append('b'), the record is exactly ['a','b'].
+  saveBatch('mixed', ['a'])
+  appendBatch('mixed', ['b'])
+  assert.deepEqual(loadBatch('mixed')!.jobIds, ['a', 'b'])
+})
+
+test('concurrent appends via Promise.all do not lose ids (BV-017)', async () => {
+  const { appendBatch, loadBatch } = store()
+  // Drive several appends "concurrently". The functions are synchronous under the hood, but the
+  // lock + fresh re-read is exactly what guarantees the merged result regardless of scheduling.
+  await Promise.all(
+    Array.from({ length: 10 }, (_, i) => Promise.resolve().then(() => appendBatch('parallel', [`p${i}`]))),
+  )
+  const rec = loadBatch('parallel')
+  assert.ok(rec)
+  const got = new Set(rec!.jobIds)
+  for (let i = 0; i < 10; i++) assert.ok(got.has(`p${i}`), `p${i} survived the concurrent appends`)
+  assert.equal(rec!.jobIds.length, 10, 'no duplicates, no losses')
+})
+
+test('the per-batch lock file is not listed as a batch (BV-017 plumbing)', () => {
+  const { appendBatch, listBatches } = store()
+  appendBatch('locktest', ['x'])
+  const names = listBatches()
+  assert.ok(names.includes('locktest'))
+  // A leftover <name>.json.lock must never appear as a batch name.
+  assert.ok(!names.some((n) => n.includes('.lock')), 'lock files are not listed as batches')
+})
+
 test('listBatches returns saved batch names sorted, excluding temp files', () => {
   const { listBatches } = store()
   const names = listBatches()

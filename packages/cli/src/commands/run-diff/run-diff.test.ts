@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import {
+import RunDiff, {
+  MAX_RUN_DIFF_SAMPLES,
   RUN_DIFF_NOTE,
   type RunDiffResponse,
   type RunDiffTurn,
@@ -102,13 +103,17 @@ test('similarityLabel scales a 0..1 similarity to a percent and dashes a missing
 
 // --- dominance wording is honest (never-worse vs the recorded baseline, no p-value) ---
 
-test('dominanceWord maps the oracle verdict to an honest word', () => {
-  assert.equal(dominanceWord('dominated'), 'never-worse')
+test('dominanceWord maps ONLY the winning token to never-worse (BV-029)', () => {
+  // ONLY the backend's winning token "dominant" is the never-worse win.
   assert.equal(dominanceWord('dominant'), 'never-worse')
   assert.equal(dominanceWord('neutral'), 'neutral')
   assert.equal(dominanceWord('regressed'), 'regressed')
+  // BV-029: the antonym "dominated" (and any other/unknown token) passes through verbatim, never
+  // collapsed into the positive verdict.
+  assert.equal(dominanceWord('dominated'), 'dominated')
+  assert.equal(dominanceWord('partial'), 'partial')
   assert.equal(dominanceWord('weird'), 'weird')
-  assert.ok(!/p\s*[<=]|significan|p-value/i.test(dominanceWord('dominated')))
+  assert.ok(!/p\s*[<=]|significan|p-value/i.test(dominanceWord('dominant')))
 })
 
 // --- the headline view: from/to totals, the deltas WITH the cost CI + samples, the signals ---
@@ -145,6 +150,21 @@ test('runDiffHeadlineView falls back to the canonical note + >=1 samples on a sp
 })
 
 // --- the verbatim honesty note contract (pinned so backend wording drift fails the build) ---
+
+// --- BV-031: --samples is capped so a counterfactual replay can't run away spending tokens ---
+
+test('--samples flag declares a min of 1 and a max of MAX_RUN_DIFF_SAMPLES (BV-031)', () => {
+  const samples: any = (RunDiff as any).flags?.samples
+  assert.ok(samples, 'the samples flag exists')
+  assert.equal(samples.min, 1)
+  // The cap is what stops an unbounded, token-spending replay (each sample re-runs the whole trajectory).
+  assert.equal(samples.max, MAX_RUN_DIFF_SAMPLES)
+})
+
+test('MAX_RUN_DIFF_SAMPLES is a sane positive bound', () => {
+  assert.ok(Number.isInteger(MAX_RUN_DIFF_SAMPLES))
+  assert.ok(MAX_RUN_DIFF_SAMPLES >= 1 && MAX_RUN_DIFF_SAMPLES <= 100)
+})
 
 test('RUN_DIFF_NOTE is the exact honesty string and names the three guardrails', () => {
   assert.equal(RUN_DIFF_NOTE, 'counterfactual replay with pinned tool results; N-sample CIs, never byte-exact')

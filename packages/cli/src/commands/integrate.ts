@@ -1,6 +1,6 @@
 import { Args, Flags } from '@oclif/core'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { BaseCommand } from '../base'
@@ -35,6 +35,11 @@ type WireState = 'wired' | 'unwired' | 'parse_error' | 'manual' | 'not-installed
 export const BYTE_INTEGRATION_PARSE_FAILED = 'BYTE_INTEGRATION_PARSE_FAILED'
 export const BYTE_INTEGRATION_VERIFY_FAILED = 'BYTE_INTEGRATION_VERIFY_FAILED'
 export const BYTE_INTEGRATION_ROLLED_BACK = 'BYTE_INTEGRATION_ROLLED_BACK'
+
+// BV-014: exit code set when a post-write verify probe (standard or agentic) fails. The config
+// was still written, so we don't throw; we stamp this on process.exitCode so a script sees the
+// failure. 6 is the CLI's gateway/native-failure class.
+export const INTEGRATE_VERIFY_EXIT = 6
 
 export interface VerifyOutcome {
   ok: boolean
@@ -191,6 +196,12 @@ export default class Integrate extends BaseCommand {
       }
     }
 
+    // BV-014: a failed post-write probe must NOT report success. We collect the verify
+    // outcome(s), still emit the JSON / human output (the config WAS written), and stamp a
+    // non-zero exit code at the end so a script gating on the exit status sees the failure
+    // instead of a misleading 0. We don't throw, so `jsonOut.verify` is still returned for a
+    // machine consumer to read the precise reason/code.
+    const verifyOutcomes: Array<{ ok: boolean } | undefined> = []
     if (result.settingsFile) {
       if (dryRun) {
         const plan = this.renderDryRun(result.settingsFile)
@@ -200,7 +211,10 @@ export default class Integrate extends BaseCommand {
         if (written) {
           this.recordWiring(flags, integ.key, modelAlias, { path: result.settingsFile.path, baseUrl: base, checksum: written.checksum })
           const verify = await this.maybeVerify(flags, integ, written.parsed, byteKey, modelAlias)
-          if (verify) jsonOut.verify = verify
+          if (verify) {
+            jsonOut.verify = verify
+            verifyOutcomes.push(verify)
+          }
         }
       } else if (!this.jsonEnabled()) {
         this.log('')
@@ -217,6 +231,16 @@ export default class Integrate extends BaseCommand {
     if (flags['verify-agentic'] && !dryRun) {
       const agentic = await this.verifyAgentic(flags, base, byteKey, modelAlias)
       jsonOut.verifyAgentic = agentic
+      verifyOutcomes.push(agentic)
+    }
+
+    // BV-014: reflect a failed verify in the exit code. process.exitCode is honored by oclif on
+    // a normal return, so the JSON/human output above is still emitted while a script sees a
+    // non-zero status.
+    const exit = verifyExitCode(verifyOutcomes)
+    if (exit !== undefined) {
+      jsonOut.verifyFailed = true
+      process.exitCode = exit
     }
 
     return jsonOut
@@ -457,14 +481,53 @@ export function checksum(text: string): string {
   return createHash('sha256').update(text).digest('hex')
 }
 
+// BV-014: decide the process exit code from the post-write verify outcome(s). If ANY probe
+// (standard or agentic) failed, return the non-zero verify-failure code so a script sees the
+// failure; otherwise undefined (leave the exit code untouched -> success). Pure + exported so the
+// "verify failed -> non-zero exit" contract is tested without instantiating the oclif command.
+// The OLD behavior printed `✗ verify failed …` but still exited 0, masking a broken wiring.
+export function verifyExitCode(outcomes: Array<{ ok: boolean } | undefined>): number | undefined {
+  const anyFailed = outcomes.some((o) => o != null && o.ok === false)
+  return anyFailed ? INTEGRATE_VERIFY_EXIT : undefined
+}
+
 // Atomic create/replace: write a sibling temp file then rename over the target. rename is
 // atomic within a filesystem, so readers never observe a partial config. Shared by
 // `integrate --write` and `connect --atomic`.
+//
+// BV-009: these config files routinely hold a raw `byte_sk_live_` gateway key, so the temp file
+// is created mode 0600 (owner-only). The default umask left it 0644 (world-readable) on a
+// multi-user host, exposing the key to other local users. The rename preserves the temp's mode,
+// so the final config is 0600 too; we also chmod the destination explicitly to retighten it when
+// we replaced a pre-existing file that may already have been created world-readable.
+// BV-074: on any throw between create and rename the temp file is unlinked in a finally block, so
+// a failed write never strews a `.byte-tmp-*` file (which would also carry the plaintext key).
 export function atomicWriteFile(path: string, contents: string): void {
   mkdirSync(dirname(path), { recursive: true })
   const tmp = join(dirname(path), `.byte-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
-  writeFileSync(tmp, contents)
-  renameSync(tmp, path)
+  let renamed = false
+  try {
+    writeFileSync(tmp, contents, { mode: 0o600 })
+    renameSync(tmp, path)
+    renamed = true
+    // Retighten the destination: a file that already existed may have been 0644, and on some
+    // platforms an existing inode's mode is what survives a rename-over. chmod is best-effort
+    // (a filesystem without POSIX modes, e.g. some Windows volumes, simply no-ops/throws, which
+    // we swallow rather than fail the write the user asked for).
+    try {
+      chmodSync(path, 0o600)
+    } catch {
+      /* best-effort: platform without POSIX modes */
+    }
+  } finally {
+    if (!renamed) {
+      try {
+        rmSync(tmp, { force: true })
+      } catch {
+        /* best-effort: nothing else we can do on cleanup */
+      }
+    }
+  }
 }
 
 export interface RenderedConfig {

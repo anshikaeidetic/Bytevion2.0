@@ -1,3 +1,5 @@
+import { STATUS_CODES } from 'node:http'
+
 import pc from 'picocolors'
 
 import { ByteError } from './errors'
@@ -6,6 +8,21 @@ export interface Friendly {
   issue: string
   why: string
   next: string
+}
+
+// The set of bare HTTP reason phrases ("Unprocessable Entity", "Bad Request", ...) lowercased.
+// byteErrorFromResponse falls back to the HTTP statusText when a body carries no usable
+// message, so a reason that is ONLY a status phrase is not a real server explanation and must
+// never be surfaced to the user as one; that is the exact leak BV-058 flags.
+const HTTP_REASON_PHRASES = new Set(
+  Object.values(STATUS_CODES)
+    .filter((v): v is string => typeof v === 'string')
+    .map((v) => v.toLowerCase()),
+)
+
+function isBareStatusText(reason: string): boolean {
+  const r = reason.trim().toLowerCase()
+  return r === '' || r === 'request failed' || HTTP_REASON_PHRASES.has(r)
 }
 
 // Translates a ByteError (HTTP status + BYTE_* / provider detail code) into plain
@@ -134,6 +151,30 @@ export function friendlyError(err: ByteError): Friendly {
       issue: 'The service hit an error finishing your request.',
       why: 'This is on the Byte side, not your input — your key and provider are fine.',
       next: 'bytevion doctor   (then retry shortly)',
+    }
+  }
+  // The 4xx-validation bucket. A 400/422 means the SERVER rejected the request as malformed
+  // or unprocessable (a bad id, an out-of-range parameter, an unsupported field). Without
+  // this branch byteErrorFromResponse leaves the message as the raw HTTP statusText, so the
+  // user sees a bare "Unprocessable Entity" / "Bad Request", exactly the unfriendly leak the
+  // friendly layer exists to prevent. We fold the server's own reason in when it carries one
+  // (and is not just the echoed code), otherwise give a plain, actionable line. A 422 on an
+  // id-shaped command (explain/metrics) is in practice "no such record", which is why the
+  // copy points at `bytevion requests` to find a valid id.
+  if (status === 400 || status === 422) {
+    const detail = reason && reason !== code && !isBareStatusText(reason) ? reason : ''
+    return {
+      issue: detail || 'That request could not be processed.',
+      why: 'The Byte service rejected the request as invalid, often an id that does not exist, or a parameter out of range.',
+      next: 'check the id/arguments (bytevion requests lists valid ids), then retry',
+    }
+  }
+  if (status && status >= 400) {
+    const detail = reason && reason !== code && !isBareStatusText(reason) ? reason : ''
+    return {
+      issue: detail || 'That request was rejected.',
+      why: `The Byte service returned HTTP ${status}.`,
+      next: 'bytevion doctor',
     }
   }
 

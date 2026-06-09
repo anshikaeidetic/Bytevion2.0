@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import clsx from "clsx";
 import { ArrowRight, Eye, EyeSlash } from "@phosphor-icons/react";
 import { ByteAPI, setToken } from "@/lib/api";
@@ -157,7 +158,7 @@ export function AuthView() {
           <div className="grid gap-5">
             <Field
               label="Email"
-              type="text"
+              type="email"
               inputMode="email"
               autoComplete="email"
               value={email}
@@ -175,7 +176,17 @@ export function AuthView() {
               />
             ) : null}
             <label className="grid gap-1.5">
-              <span className="text-xs font-medium text-muted">Password</span>
+              <span className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-muted">Password</span>
+                {mode === "login" ? (
+                  <Link
+                    href={validEmail ? `/login/forgot?email=${encodeURIComponent(email)}` : "/login/forgot"}
+                    className="focus-ring rounded-sm text-xs font-medium text-muted transition duration-200 hover:text-accent"
+                  >
+                    Forgot password?
+                  </Link>
+                ) : null}
+              </span>
               <span className="relative">
                 <input
                   type={showPassword ? "text" : "password"}

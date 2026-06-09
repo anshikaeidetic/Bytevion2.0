@@ -170,14 +170,37 @@ def _stub_ok_provider(monkeypatch: Any, content: str = "Byte stub answer") -> No
 # --------------------------------------------------------------------------- #
 
 
-def test_health_reports_module_statuses() -> None:
+def test_healthz_is_public_and_minimal() -> None:
+    # BV-019: the public liveness probe leaks nothing -- only {status: ok}.
+    with TestClient(create_app()) as client:
+        response = client.get("/healthz")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+
+
+def test_health_anonymous_is_minimal_no_internal_state() -> None:
+    # BV-019: an UNAUTHENTICATED /api/v1/health must NOT disclose engine/adapter/plan/model
+    # state. It returns only a liveness summary (status + database).
     with TestClient(create_app()) as client:
         response = client.get("/api/v1/health")
         assert response.status_code == 200
         body = response.json()
         assert body["status"] in {"ready", "degraded"}
         assert body["database"] in {"ready", "unavailable"}
-        # The normalized top-level keys are always present.
+        # The verbose internal keys are absent for an anonymous caller.
+        for key in ("engine", "engine_status", "execution_status", "sandbox_status", "kv_cache_status", "details"):
+            assert key not in body
+
+
+def test_health_authenticated_reports_module_statuses() -> None:
+    # An authenticated org member still gets the full verbose breakdown.
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        response = client.get("/api/v1/health", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] in {"ready", "degraded"}
+        assert body["database"] in {"ready", "unavailable"}
         for key in ("engine_status", "execution_status", "sandbox_status", "kv_cache_status"):
             assert key in body
         assert "engine" in body["details"]
@@ -221,9 +244,26 @@ def test_cors_preflight_allows_local_origin() -> None:
                 "Access-Control-Request-Headers": "authorization",
             },
         )
-        assert response.status_code == 200
+        # BV-056: a valid preflight from an allow-listed origin returns 204 with the echoed ACAO,
+        # credentials, the requested headers, and the allowed methods.
+        assert response.status_code == 204
         assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
         assert response.headers.get("access-control-allow-credentials") == "true"
+        assert "GET" in (response.headers.get("access-control-allow-methods") or "")
+        assert "authorization" in (response.headers.get("access-control-allow-headers") or "")
+
+
+def test_cors_preflight_disallowed_origin_has_no_acao_or_credentials() -> None:
+    # BV-056: a NON-allow-listed origin must NOT receive ACAO or allow-credentials (no
+    # credentialed wildcard); the browser then blocks the cross-origin call.
+    with TestClient(create_app()) as client:
+        response = client.options(
+            "/api/v1/health",
+            headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"},
+        )
+        assert response.status_code == 204
+        assert response.headers.get("access-control-allow-origin") is None
+        assert response.headers.get("access-control-allow-credentials") is None
 
 
 def test_cors_simple_request_echoes_origin() -> None:
@@ -231,6 +271,15 @@ def test_cors_simple_request_echoes_origin() -> None:
         response = client.get("/api/v1/health", headers={"Origin": "http://127.0.0.1:3000"})
         assert response.status_code == 200
         assert response.headers.get("access-control-allow-origin") == "http://127.0.0.1:3000"
+        assert response.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_cors_simple_request_disallowed_origin_no_credentials() -> None:
+    # A disallowed origin on a simple request gets neither ACAO nor the credentials flag.
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/health", headers={"Origin": "https://evil.example.com"})
+        assert response.headers.get("access-control-allow-origin") is None
+        assert response.headers.get("access-control-allow-credentials") is None
 
 
 # --------------------------------------------------------------------------- #
@@ -542,9 +591,10 @@ def test_compatible_models_lists_org_aliases() -> None:
         assert empty.json()["data"][0]["id"] == "byte-router-auto"
 
 
-def test_compatible_chat_unknown_model_falls_back_to_enabled(monkeypatch: Any) -> None:
-    # A harness wired to a model name that is not an enabled alias on this org must route to
-    # the org's enabled model (seamless fallback), not fail with BYTE_ALIAS_NOT_FOUND.
+def test_compatible_chat_unknown_pinned_model_is_404(monkeypatch: Any) -> None:
+    # BV-033/038: an explicitly PINNED model name that is not an alias on this org must NOT be
+    # silently rerouted to (and billed as) the org's enabled model -- that is a gating bypass.
+    # It is a 404 model_not_found in the OpenAI envelope.
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
@@ -555,8 +605,28 @@ def test_compatible_chat_unknown_model_falls_back_to_enabled(monkeypatch: Any) -
             headers={"Authorization": f"Bearer {key}"},
             json={"model": "harness-default-not-on-this-org", "messages": [{"role": "user", "content": "hi"}]},
         )
-        assert completion.status_code == 200, completion.text
-        assert completion.json()["object"] == "chat.completion"
+        assert completion.status_code == 404, completion.text
+        body = completion.json()
+        assert body["error"]["code"] == "BYTE_MODEL_NOT_FOUND"
+        assert body["error"]["type"] == "byte_gateway_error"
+
+
+def test_compatible_chat_sentinel_still_resolves_to_enabled(monkeypatch: Any) -> None:
+    # Never-worse the other direction: a generic sentinel (auto/byte-default) still seamlessly
+    # resolves to the org's enabled model -- only an explicitly PINNED unknown name is rejected.
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        key = _client_key(client, headers)
+        _configured_alias(client, headers)
+        _stub_ok_provider(monkeypatch)
+        for model in ("byte-default", "auto"):
+            completion = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert completion.status_code == 200, f"{model}: {completion.text}"
+            assert completion.json()["object"] == "chat.completion"
 
 
 def test_contract_aliases_resolve(monkeypatch: Any) -> None:
@@ -678,13 +748,29 @@ def test_chat_complete_stream_flag_rejected() -> None:
         assert response.json()["detail"] == "BYTE_STREAM_REQUIRES_COMPATIBLE_ENDPOINT"
 
 
-def test_chat_complete_no_alias_configured_is_503() -> None:
+def test_chat_complete_pinned_unknown_model_is_404() -> None:
+    # A pinned model name that does not exist -> 404 model_not_found (not a 503 "not configured"),
+    # even on an empty org: the caller asked for a specific model that is not there.
     with TestClient(create_app()) as client:
         headers = _signup(client)
         response = client.post(
             "/api/v1/chat/complete",
             headers=headers,
             json={"model": "byte-no-such-alias", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert response.status_code == 404
+        assert response.json()["detail"] == "BYTE_MODEL_NOT_FOUND"
+
+
+def test_chat_complete_sentinel_on_empty_org_is_503() -> None:
+    # A generic sentinel (byte-default) on an org with NO enabled model still surfaces the
+    # 503 "configure a model" contract -- the seamless path, unchanged.
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        response = client.post(
+            "/api/v1/chat/complete",
+            headers=headers,
+            json={"model": "byte-default", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert response.status_code == 503
         assert response.json()["detail"] == "BYTE_ALIAS_NOT_CONFIGURED"

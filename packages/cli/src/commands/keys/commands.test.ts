@@ -197,6 +197,42 @@ test('keys create accepts --preset maximum and sends optimization_overrides from
 })
 
 // ======================================================================================
+// BV-013  keys create: activate with --use, or print the `keys use` hint
+// ======================================================================================
+
+test('keys create --use activates the new key for the profile (writes byte_key + prefix)', async () => {
+  // The create returns the full secret; --use pins it as the active key right away so the gateway
+  // is usable without a separate `keys use` (the BV-013 fix).
+  reply = () => ({ status: 200, body: { key: SECRET, record: { id: 29, name: 'qa-cli-key' } } })
+  const res: any = await (KeysCreate as any).run(['qa-cli-key', '--use', '--idempotency-key', 'fixed', '--json'])
+  // The active key was persisted to the profile.
+  const store = credsFile()
+  assert.equal(store.default.byte_key, SECRET, 'the new key is now the active key')
+  assert.equal(store.default.byte_key_prefix, PFX, 'its 24-char prefix was stored')
+  // --json signals the activation outcome (and still redacts the secret by default).
+  assert.equal(res.activated, true)
+  assert.notEqual(res.key, SECRET, 'the secret is still redacted under --json by default')
+})
+
+test('keys create WITHOUT --use does NOT activate, and prints the `keys use <id>` hint (BV-013)', async () => {
+  reply = () => ({ status: 200, body: { key: SECRET, record: { id: 29, name: 'qa-cli-key' } } })
+  const out = await captureStdout(() => (KeysCreate as any).run(['qa-cli-key', '--idempotency-key', 'fixed']))
+  // Nothing was activated (no silent pinning without opt-in).
+  assert.equal(credsFile().default?.byte_key, undefined, 'create alone does not change the active key')
+  // The actionable next step the report asked for is printed, naming the new id.
+  assert.match(out, /next: bytevion keys use 29/)
+})
+
+test('keys create --use under --json carries activated=true and the active key is set', async () => {
+  reply = () => ({ status: 200, body: { key: SECRET, record: { id: 30, name: 'k2' } } })
+  const res: any = await (KeysCreate as any).run(['k2', '--use', '--show-secret', '--idempotency-key', 'fixed', '--json'])
+  assert.equal(res.activated, true)
+  // With --show-secret the secret is intact AND it equals what was activated.
+  assert.equal(res.key, SECRET)
+  assert.equal(credsFile().default.byte_key, SECRET)
+})
+
+// ======================================================================================
 // G3-C  keys rotate: --preset is carried in the rotate body
 // ======================================================================================
 test('keys rotate sends an empty body by default (behavior unchanged)', async () => {

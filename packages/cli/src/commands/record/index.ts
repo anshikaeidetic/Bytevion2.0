@@ -32,6 +32,156 @@ import { type RunBundle, asBundleList, labelCell, shortId } from '../runs/index'
 export const RUN_LABEL_ENV = 'BYTE_RUN_LABEL'
 export const SESSION_LABEL_ENV = 'BYTE_SESSION_LABEL'
 
+// BV-042: `record` runs an arbitrary, possibly third-party agent command. The old spawn forwarded
+// the FULL process.env, which includes Byte's CONTROL-PLANE token (BYTE_TOKEN), the gateway key
+// (BYTE_API_KEY), and any provider keys the user exported - handing all of them to whatever binary
+// is wrapped (a token-exfiltration surface). curateChildEnv strips that sensitive set: it passes
+// through the ordinary OS environment the agent needs to run (PATH, HOME, …) but, among
+// credential-bearing variables, allows ONLY the run/session label vars and the gateway base URL
+// through; Byte's control token, gateway key, and any generic *_API_KEY / *_SECRET / *_TOKEN are
+// dropped. The agent reaches the gateway via the key already written into its OWN config by
+// `integrate`, so it does not need (and must not receive) Byte's control credentials.
+
+// The gateway base URL is the one Byte var (besides the labels) the wrapped agent legitimately
+// benefits from, so it is preserved.
+const GATEWAY_BASE_ENV = 'BYTE_BASE_URL'
+
+// Byte-namespaced vars that are always safe (and useful) to forward: the labels we set and any
+// BYTE_RUN_* / BYTE_SESSION_* a harness may already rely on.
+function isAllowedByteVar(name: string): boolean {
+  return (
+    name === GATEWAY_BASE_ENV ||
+    name === RUN_LABEL_ENV ||
+    name === SESSION_LABEL_ENV ||
+    name.startsWith('BYTE_RUN_') ||
+    name.startsWith('BYTE_SESSION_')
+  )
+}
+
+// True for a variable that carries a secret we must not leak to the wrapped agent: Byte's
+// control token / gateway key explicitly, plus the credential-bearing name shapes providers use
+// (API keys, secrets, tokens, passwords, and access-key id/secret pairs such as
+// AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY). Matching is broad-but-targeted on the credential
+// VOCABULARY rather than a tail suffix, so AWS_ACCESS_KEY_ID (ends in _ID, not _KEY) is still
+// caught. Anything matching here is dropped UNLESS it is also an explicitly-allowed Byte var
+// above (allow-list wins, so a BYTE_RUN_TOKEN-style label is not collateral-dropped).
+function isSensitiveVar(name: string): boolean {
+  if (name === 'BYTE_TOKEN' || name === 'BYTE_API_KEY') return true
+  return (
+    /(SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)/.test(name) ||
+    /_KEY(_ID)?$/.test(name) ||
+    /^BYTE_.*KEY$/.test(name)
+  )
+}
+
+// Build the environment the wrapped agent runs with: every parent var EXCEPT the sensitive
+// credential set, then the curated Byte run/session labels + correlation id layered on top.
+// Pure + exported so the redaction policy is unit-testable without spawning a process.
+export function curateChildEnv(
+  parentEnv: NodeJS.ProcessEnv,
+  ctx: { label: string; runSessionId: string },
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {}
+  for (const [name, value] of Object.entries(parentEnv)) {
+    if (value === undefined) continue
+    if (isAllowedByteVar(name)) {
+      out[name] = value
+      continue
+    }
+    if (isSensitiveVar(name)) continue
+    out[name] = value
+  }
+  // The labels/session id we mint for this run (overwrite any inherited value so the bundle is
+  // tagged with THIS invocation's label).
+  out[RUN_LABEL_ENV] = ctx.label
+  out[SESSION_LABEL_ENV] = ctx.label
+  out.BYTE_RUN_SESSION_ID = ctx.runSessionId
+  return out
+}
+
+// The minimal slice of a spawned child this module drives: kill (signal relay) plus the two
+// lifecycle events. Matches node:child_process ChildProcess so the real spawn satisfies it and a
+// test can inject a fake.
+export interface SpawnedChild {
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'error', cb: (err: NodeJS.ErrnoException) => void): void
+  once(event: 'exit', cb: (code: number | null, signal: NodeJS.Signals | null) => void): void
+}
+
+// The signals `record` relays to the wrapped agent. SIGINT (Ctrl-C) and SIGTERM are the common
+// termination paths; SIGHUP covers a closed terminal. SIGHUP/SIGTERM are POSIX-only, and
+// `process.on` for them is a harmless no-op on Windows (the events simply never fire), so
+// registering them is safe cross-platform.
+const FORWARDED_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']
+
+// Spawn the agent and resolve its exit code, forwarding termination signals to it.
+//
+// BV-074: the OLD code installed no signal handlers, so Ctrl-C/SIGTERM on the parent `record`
+// left the wrapped agent ORPHANED (still running and still spending gateway tokens). Here we
+// register handlers that relay the received signal to the child (falling back to SIGKILL if the
+// OS rejects the relay because the child is unresponsive/gone), and we tear the handlers down the
+// instant the child settles so we never leak listeners or keep intercepting signals afterward.
+//
+// `spawnImpl` is injectable so the signal-forward + exit-code contract is tested end to end with a
+// real child process (and a fake for the error path) without going through the oclif command.
+export function spawnAgent(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  spawnImpl: (cmd: string, a: string[], opts: { stdio: 'inherit'; env: NodeJS.ProcessEnv; windowsHide: boolean; shell: false }) => SpawnedChild = spawn as any,
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    let settled = false
+    const handlers = new Map<NodeJS.Signals, () => void>()
+    const removeSignalHandlers = (): void => {
+      for (const [sig, fn] of handlers) process.removeListener(sig, fn)
+      handlers.clear()
+    }
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      removeSignalHandlers()
+      fn()
+    }
+    try {
+      const child = spawnImpl(command, args, { stdio: 'inherit', env, windowsHide: true, shell: false })
+      for (const sig of FORWARDED_SIGNALS) {
+        const fn = (): void => {
+          // Relay the signal to the child; if the OS rejects it (already gone/unresponsive), fall
+          // back to a hard kill so an agent is never left orphaned.
+          try {
+            const delivered = child.kill(sig)
+            if (!delivered) child.kill('SIGKILL')
+          } catch {
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              /* child already exited */
+            }
+          }
+        }
+        handlers.set(sig, fn)
+        process.on(sig, fn)
+      }
+      child.once('error', (err: NodeJS.ErrnoException) => {
+        // ENOENT = the command does not exist on PATH: a precise, actionable usage failure.
+        if (err?.code === 'ENOENT') {
+          finish(() => reject(new ByteError(`Cannot run "${command}": command not found on PATH.`, 'BYTE_RECORD_SPAWN', 2)))
+        } else {
+          finish(() => reject(new ByteError(`Failed to run "${command}": ${err?.message ?? 'spawn error'}`, 'BYTE_RECORD_SPAWN', 2)))
+        }
+      })
+      child.once('exit', (code, signal) => {
+        // A clean numeric exit is propagated as-is; a signal kill (code null) maps to 1 so the
+        // caller still sees a non-success result.
+        finish(() => resolve(typeof code === 'number' ? code : signal ? 1 : 0))
+      })
+    } catch (err) {
+      finish(() => reject(new ByteError(`Failed to run "${command}": ${(err as Error)?.message ?? 'spawn error'}`, 'BYTE_RECORD_SPAWN', 2)))
+    }
+  })
+}
+
 // How long to wait for the freshly-recorded bundle to show up after the agent exits, and how often
 // to poll. Recording is written as the gateway finalizes each turn, so the bundle is usually
 // present immediately; the short poll covers a small write-visibility lag without hanging a script.
@@ -147,50 +297,18 @@ export default class RecordCommand extends BaseCommand {
     return bundle ?? null
   }
 
-  // Spawn the agent command with the label/session exported, inheriting this process's stdio so the
-  // agent's own prompts and output pass straight through. Resolves the child's exit code (a signal
-  // termination maps to 1 so the caller still sees a failure). Never throws on a normal non-zero
-  // exit; only a spawn FAILURE (e.g. command not found) is surfaced as a coded error.
+  // Spawn the agent command with the curated label/session env and inherited stdio. Thin wrapper
+  // over the exported spawnAgent so the spawn + signal-forwarding + exit-code logic is unit-tested
+  // end to end with a real child process.
   private runAgent(
     command: string,
     args: string[],
     ctx: { label: string; runSessionId: string },
   ): Promise<number> {
-    const env = {
-      ...process.env,
-      [RUN_LABEL_ENV]: ctx.label,
-      [SESSION_LABEL_ENV]: ctx.label,
-      // A correlation id for the run, exported under a stable name a future harness can forward.
-      BYTE_RUN_SESSION_ID: ctx.runSessionId,
-    }
-    return new Promise<number>((resolve, reject) => {
-      let settled = false
-      const finish = (fn: () => void): void => {
-        if (settled) return
-        settled = true
-        fn()
-      }
-      try {
-        const child = spawn(command, args, { stdio: 'inherit', env, windowsHide: true, shell: false })
-        child.once('error', (err: NodeJS.ErrnoException) => {
-          // ENOENT = the command does not exist on PATH: a precise, actionable usage failure.
-          if (err?.code === 'ENOENT') {
-            finish(() =>
-              reject(new ByteError(`Cannot run "${command}": command not found on PATH.`, 'BYTE_RECORD_SPAWN', 2)),
-            )
-          } else {
-            finish(() => reject(new ByteError(`Failed to run "${command}": ${err?.message ?? 'spawn error'}`, 'BYTE_RECORD_SPAWN', 2)))
-          }
-        })
-        child.once('exit', (code, signal) => {
-          // A clean numeric exit is propagated as-is; a signal kill (code null) maps to 1 so the
-          // caller still sees a non-success result.
-          finish(() => resolve(typeof code === 'number' ? code : signal ? 1 : 0))
-        })
-      } catch (err) {
-        finish(() => reject(new ByteError(`Failed to run "${command}": ${(err as Error)?.message ?? 'spawn error'}`, 'BYTE_RECORD_SPAWN', 2)))
-      }
-    })
+    // BV-042: a curated env (secrets stripped, only the run/session labels + gateway base of
+    // Byte's own vars survive) rather than the full process.env.
+    const env = curateChildEnv(process.env, ctx)
+    return spawnAgent(command, args, env)
   }
 
   // Poll the runs list for the bundle this run produced, matched by label (with a created-since

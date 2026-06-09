@@ -23,18 +23,35 @@ export interface RunToolCall {
   name?: string
 }
 
-// One recorded turn of a run. `depends_on` is the index of the turn this one followed (the DAG
-// edge; null/undefined for the first turn). `has_tool_results` says whether the tool outputs were
-// captured for THIS turn - which is what makes a pinned counterfactual replay possible.
+// One recorded turn of a run. `depends_on` is the DAG edge: the turn(s) this one followed. The
+// backend emits it as EITHER a scalar index (a single parent), an ARRAY of indices/ids (a
+// multi-parent / fan-in turn, e.g. [] or ['n0']), or null/undefined for a root turn. The renderer
+// must handle all three (BV-060): String([]) is '' which used to show a blank Dep column.
+export type DependsOn = number | string | Array<number | string> | null | undefined
+
 export interface RunTurn {
   turn_index: number
-  depends_on?: number | null
+  depends_on?: DependsOn
   selected_alias?: string
   finish_reason?: string
   cost_usd?: number
   latency_ms?: number
   tool_calls?: RunToolCall[]
   has_tool_results?: boolean
+}
+
+// Render the `depends_on` DAG edge for the Dep column, handling every shape the backend emits
+// (BV-060): null/undefined -> '-'; an empty array -> '-' (a root turn, NOT a blank cell); a
+// populated array -> its members joined by ','; a scalar -> its string form. Exported so the
+// scalar/null/array contract is unit-testable.
+export function formatDependsOn(dep: DependsOn): string {
+  if (dep === null || dep === undefined) return '-'
+  if (Array.isArray(dep)) {
+    const parts = dep.map((d) => String(d).trim()).filter(Boolean)
+    return parts.length ? parts.join(',') : '-'
+  }
+  const s = String(dep).trim()
+  return s || '-'
 }
 
 // A recorded run bundle. `turn_count` + `total_cost_usd` are the server's own rollups (the CLI
@@ -114,7 +131,9 @@ export function renderTurnsTable(turns: RunTurn[]): string {
   const rows = turns.map((t) => {
     const calls = Array.isArray(t.tool_calls) ? t.tool_calls : []
     const names = calls.map((c) => String(c?.name ?? '').trim()).filter(Boolean)
-    const dep = t.depends_on === null || t.depends_on === undefined ? '-' : String(t.depends_on)
+    // BV-060: depends_on may be a scalar, an array (incl. []), or null; formatDependsOn renders all
+    // three (an empty array reads as '-' rather than a blank Dep cell).
+    const dep = formatDependsOn(t.depends_on)
     return [
       String(num(t.turn_index)),
       dep,

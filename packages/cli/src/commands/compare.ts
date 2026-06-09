@@ -7,13 +7,37 @@ import {
   formatSuiteText,
   type SuiteRunner,
 } from '../lib/compare-suite'
+import { fmtUsd } from '../lib/output'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
-const usd = (v: unknown): string => `$${num(v).toFixed(6)}`
-const tokensOf = (m: any): number => num(m?.tokens_in) + num(m?.tokens_out)
+// BV-059: money renders through the ONE shared formatter (lib/output.fmtUsd) so a cost in
+// `compare` is byte-identical to the same cost in requests/metrics/usage/dash. The old local
+// `toFixed(6)` formatter is gone; it printed a different number of decimals than every other
+// command for the same value.
+const usd = (v: unknown): string => fmtUsd(num(v))
+// BV-071: count every billed token, not just prompt+completion. A reasoning model also bills
+// reasoning_tokens, and a cache hit bills cached_input_tokens; omitting them undercounts the
+// real token spend behind the comparison. Each field is read defensively (0 when absent), and
+// known aliases are accepted so an older/alternate panel shape still totals correctly.
+const tokensOf = (m: any): number =>
+  num(m?.tokens_in) +
+  num(m?.tokens_out) +
+  num(m?.reasoning_tokens ?? m?.reasoning_output_tokens) +
+  num(m?.cached_input_tokens ?? m?.cached_tokens)
 const pad = (s: string, n: number): string => s.padEnd(n)
+
+// A stable top-level discriminator for `compare --json`. BV-066: the JSON shape used to change
+// silently with --samples / --suite (three mutually-exclusive top-level shapes with no marker),
+// so a script had to special-case each. Every --json path now returns { mode, result } where
+// `mode` names the shape and `result` carries the payload that path always produced.
+export type CompareJsonMode = 'single' | 'samples' | 'suite'
+export interface CompareJson<T = unknown> {
+  mode: CompareJsonMode
+  result: T
+}
+export const jsonEnvelope = <T>(mode: CompareJsonMode, result: T): CompareJson<T> => ({ mode, result })
 
 const QUALITY_PASS = new Set(['quality_held', 'quality_improved', 'passed_verification'])
 
@@ -61,31 +85,75 @@ const T95: Record<number, number> = {
   1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306,
   9: 2.262, 10: 2.228, 12: 2.179, 15: 2.131, 20: 2.086, 25: 2.06, 30: 2.042, 40: 2.021, 60: 2.0, 120: 1.98,
 }
+const T95_KEYS = Object.keys(T95).map(Number).sort((a, b) => a - b)
+
+// BV-010: an interpolated df must NOT round UP to the next tabulated row. The t value FALLS as
+// df rises, so taking the higher row yields a SMALLER critical value and an over-narrow CI,
+// the exact opposite of "no weak win". For a df between two rows we LINEARLY INTERPOLATE
+// between the bracketing tabulated values (conservative and accurate); a df above the table
+// converges toward the normal 1.96. An exact-table df returns its value verbatim.
 export function tCritical95(df: number): number {
   if (df <= 0) return 0
   if (T95[df] !== undefined) return T95[df]
-  const keys = Object.keys(T95).map(Number).sort((a, b) => a - b)
-  for (const k of keys) if (df < k) return T95[k]
-  return 1.96
+  // Below the smallest tabulated df (df<1, non-integer): use the largest critical value we have.
+  if (df < T95_KEYS[0]) return T95[T95_KEYS[0]]
+  // Above the largest tabulated df: interpolate toward the asymptotic normal 1.96.
+  const last = T95_KEYS[T95_KEYS.length - 1]
+  if (df >= last) {
+    const tLast = T95[last]
+    if (tLast <= 1.96) return 1.96
+    // Decay the remaining (tLast - 1.96) gap geometrically with df past the last row, so the
+    // value strictly shrinks toward 1.96 without ever undershooting it.
+    return 1.96 + (tLast - 1.96) * (last / df)
+  }
+  // Bracketed: find lo < df < hi among the tabulated keys and interpolate linearly.
+  let lo = T95_KEYS[0]
+  let hi = last
+  for (let i = 0; i < T95_KEYS.length - 1; i++) {
+    if (df > T95_KEYS[i] && df < T95_KEYS[i + 1]) {
+      lo = T95_KEYS[i]
+      hi = T95_KEYS[i + 1]
+      break
+    }
+  }
+  const frac = (df - lo) / (hi - lo)
+  return T95[lo] + frac * (T95[hi] - T95[lo])
 }
 
 export interface Interval {
   mean: number
   ci: number // half-width of the 95% confidence interval (mean ± ci)
   n: number
+  // BV-070: present (and false) ONLY when the sample carried a non-finite value (NaN/±Infinity)
+  // or the variance overflowed, so mean/ci could not be computed honestly. A consumer reads this
+  // explicit marker instead of mistaking a null/NaN-serialized mean or a zeroed ci for a real
+  // measurement. Absent on every valid interval (the common path's shape is unchanged).
+  valid?: boolean
 }
 
-// Mean and 95% confidence half-width (t-interval) of a sample. With a single observation
-// the CI is undefined, so ci is 0, and the single-sample path renders exactly as before.
+// Mean and 95% confidence half-width (t-interval) of a sample. With a single observation the CI
+// is undefined, so ci is 0, and the single-sample path renders exactly as before.
+//
+// BV-070: a NaN/±Infinity in the sample (or a variance that overflows to a non-finite number on
+// extreme inputs like [1e300, -1e300]) used to produce a NaN mean/ci that serialized to `null`
+// in --json, which a CI consumer could mis-read as 0. We now REJECT a non-finite sample up front
+// and GUARD every computed statistic with Number.isFinite, returning an explicit { valid: false }
+// marker (mean/ci forced to 0) so a degraded interval is unmistakable rather than silently null.
 export function tInterval(values: number[]): Interval {
   const n = values.length
   if (n === 0) return { mean: 0, ci: 0, n: 0 }
+  // A single non-finite observation taints the whole statistic; flag it explicitly.
+  if (values.some((v) => !Number.isFinite(v))) return { mean: 0, ci: 0, n, valid: false }
   const mean = values.reduce((s, v) => s + v, 0) / n
+  if (!Number.isFinite(mean)) return { mean: 0, ci: 0, n, valid: false }
   if (n === 1) return { mean, ci: 0, n }
   const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / (n - 1)
   const sd = Math.sqrt(variance)
   const se = sd / Math.sqrt(n)
-  return { mean, ci: tCritical95(n - 1) * se, n }
+  const ci = tCritical95(n - 1) * se
+  // Variance/se can overflow to ±Infinity (and ci to NaN) on extreme-magnitude inputs; guard it.
+  if (!Number.isFinite(ci)) return { mean, ci: 0, n, valid: false }
+  return { mean, ci, n }
 }
 
 export interface SampleMetrics {
@@ -178,7 +246,11 @@ export async function runCompareOnce(
   return { direct: panels.direct || {}, byte, summary: byte.compare_summary || {} }
 }
 
-const ci = (i: Interval, fmt: (v: number) => string): string => (i.n > 1 ? `${fmt(i.mean)} ± ${fmt(i.ci)}` : fmt(i.mean))
+// BV-070: a degraded interval (a non-finite value was in the sample) renders an explicit marker
+// in the human view too, so a reader never sees a confident "0 ± 0" standing in for a number we
+// could not compute. A valid interval renders mean ± ci (n>1) or the bare mean (n<=1) as before.
+const ci = (i: Interval, fmt: (v: number) => string): string =>
+  i.valid === false ? 'n/a (non-finite sample)' : i.n > 1 ? `${fmt(i.mean)} ± ${fmt(i.ci)}` : fmt(i.mean)
 
 export default class Compare extends BaseCommand {
   static description = 'Prove the win: run a prompt direct vs through Byte and compare cost, latency, and quality.'
@@ -229,13 +301,14 @@ export default class Compare extends BaseCommand {
       spin?.stop('Comparison complete')
     }
     const { direct, byte, summary } = result
+    const payload = { direct, byte, summary }
 
-    if (this.jsonEnabled()) return { direct, byte, summary }
+    if (this.jsonEnabled()) return jsonEnvelope('single', payload)
 
     // Neither lane produced a metrics panel: same guidance as before the refactor.
     if (Object.keys(direct).length === 0 && Object.keys(byte).length === 0) {
       this.log('No comparison result was produced. Make sure a provider and model alias are configured (`bytevion setup`).')
-      return { direct, byte, summary }
+      return jsonEnvelope('single', payload)
     }
 
     const savings = num(summary.savings_usd ?? byte.savings_usd)
@@ -251,7 +324,9 @@ export default class Compare extends BaseCommand {
     this.log(`  ${pad('Latency (ms)', 16)}${pad(String(num(direct.latency_ms)), 18)}${num(byte.latency_ms)}`)
     this.log(`  ${pad('Tokens', 16)}${pad(String(tokensOf(direct)), 18)}${tokensOf(byte)}`)
     this.log('')
-    const sign = latencySaved >= 0 ? '−' : '+'
+    // BV-065: ASCII '-' (not U+2212) so `grep -- -89`, awk, and diff match, and copy/paste is
+    // plain. A positive saving prints "-89 ms" (latency went down); a regression prints "+12 ms".
+    const sign = latencySaved >= 0 ? '-' : '+'
     this.log(`  Savings    ${usd(savings)} (${savingsPct.toFixed(1)}%)`)
     this.log(`  Latency    ${sign}${Math.abs(latencySaved)} ms`)
     this.log(`  Accuracy   ${this.accuracyLabel(accuracyLift)}`)
@@ -259,7 +334,7 @@ export default class Compare extends BaseCommand {
     this.log(`  Verdict    ${verdictLine(dominance, quality, savingsPct, latencySaved)}`)
     this.log('')
 
-    return { direct, byte, summary }
+    return jsonEnvelope('single', payload)
   }
 
   // Multi-sample path. Runs the SSE compare N×, aggregates to mean ± 95% CI, and surfaces
@@ -280,7 +355,8 @@ export default class Compare extends BaseCommand {
     }
 
     const agg = aggregate(samples)
-    if (this.jsonEnabled()) return { samples: agg.n, aggregate: agg }
+    const payload = { samples: agg.n, aggregate: agg }
+    if (this.jsonEnabled()) return jsonEnvelope('samples', payload)
 
     this.log('')
     this.log(`  ${n} samples · mean ± 95% CI`)
@@ -290,13 +366,14 @@ export default class Compare extends BaseCommand {
     this.log(`  ${pad('Tokens', 16)}${pad(ci(agg.direct.tokens, (v) => v.toFixed(0)), 22)}${ci(agg.byte.tokens, (v) => v.toFixed(0))}`)
     this.log('')
     this.log(`  Savings    ${ci(agg.savingsUsd, usd)} (${ci(agg.savingsPct, (v) => `${v.toFixed(1)}%`)})`)
-    this.log(`  Latency    ${ci(agg.latencySavedMs, (v) => `${v >= 0 ? '−' : '+'}${Math.abs(Math.round(v))} ms`)} saved`)
+    // BV-065: ASCII '-' for the saved-latency sign so the line greps/diffs cleanly.
+    this.log(`  Latency    ${ci(agg.latencySavedMs, (v) => `${v >= 0 ? '-' : '+'}${Math.abs(Math.round(v))} ms`)} saved`)
     this.log(`  Accuracy   ${ci(agg.accuracyLift, (v) => this.accuracyLabel(v))}`)
     this.log(`  Win rate   ${(agg.winRate * 100).toFixed(0)}% (${Math.round(agg.winRate * n)}/${n})`)
     this.log(`  Dominance  ${this.dominanceLine(agg.dominance)}`)
     this.log('')
 
-    return { samples: agg.n, aggregate: agg }
+    return jsonEnvelope('samples', payload)
   }
 
   // --suite: run a prompt set, diff each against its saved baseline, flag regressions.
@@ -327,10 +404,21 @@ export default class Compare extends BaseCommand {
       spin?.stop('Suite complete')
     }
 
-    if (this.jsonEnabled()) return report
-    this.log(formatSuiteText(report))
-    // CI-friendly exit: any regression flags the run as failed.
+    // BV-063: a baseline-less FIRST run records the bar but gates NOTHING, so a pipeline that
+    // keys on the exit code would pass trivially (a false green). Make that case a distinct
+    // non-zero exit (3) so CI can tell "recorded, did not gate" apart from a real pass (0) and a
+    // regression (4). An explicit --update-baseline is an intentional refresh and stays exit 0.
+    const recordedWithoutGating = !report.baselineExisted && !Boolean(flags['update-baseline'])
     if (report.regressed > 0) process.exitCode = 4
+    else if (recordedWithoutGating) process.exitCode = 3
+
+    // BV-066: wrap the report in the stable { mode, result } discriminator so a --json consumer
+    // reads one shape across the single / samples / suite paths.
+    if (this.jsonEnabled()) return jsonEnvelope('suite', report)
+    this.log(formatSuiteText(report))
+    if (recordedWithoutGating) {
+      this.log('  First run: baseline recorded, nothing gated yet (exit 3). Re-run to gate against it.')
+    }
     return report
   }
 

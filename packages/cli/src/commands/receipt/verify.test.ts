@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { canonicalJson, payloadHash, signPayloadHash } from '../../lib/attest'
+import { canonicalJson, parseCanonicalJson, payloadHash, signPayloadHash } from '../../lib/attest'
 import { computeEntryHash, GENESIS_PREV_HASH, type Receipt, verifyReceipt } from '../../lib/receipt'
 
 // Byte Receipts offline verifier. The verifier is a pure function over a receipt document
@@ -37,7 +37,11 @@ function fixtureReceipt(): Receipt {
     schema_version: 'byte.receipt.v1',
     org_fingerprint: REF.fingerprint,
     checkpoint: {
-      schema_version: 'byte.attestation.v1',
+      // The REAL per-artifact schema the backend stamps on a receipt checkpoint envelope (NOT
+      // the generic byte.attestation.v1 the old fixture hand-set, which masked BV-002). The
+      // outer schema is metadata only - it is not part of the signed payload hash - so the
+      // pinned payload_sha256 / signature stay valid; this just makes the fixture the real shape.
+      schema_version: 'byte.receipt.checkpoint.v1',
       payload: {
         head_hash: REF.headHash,
         count: 3,
@@ -180,4 +184,101 @@ test('an empty/malformed receipt fails cleanly without throwing (CI-gateable)', 
   assert.equal(verifyReceipt(null, ORG_KEY).ok, false)
   assert.equal(verifyReceipt({}, ORG_KEY).reason, 'malformed')
   assert.equal(verifyReceipt({ entries: 'not-an-array' }, ORG_KEY).reason, 'malformed')
+})
+
+// --- BV-001 / BV-034 RESIDUAL: a FRESHLY EXPORTED receipt with SUB-$0.0001 micro-costs and the
+// REAL byte.receipt.checkpoint.v1 schema must round-trip export -> verify. The old fixtures
+// masked this on three axes at once: (a) only >=$0.0001 clean costs, (b) the generic
+// byte.attestation.v1 checkpoint schema, (c) JS-literal payloads that never exercise the
+// float-preserving parse. This fixture is the EXACT JSON TEXT a `receipt export` writes (the
+// canonical Python json.dumps form: 0.0 / 1.0 integral floats, 5e-05 / 4e-07 / 1.54e-06 micro
+// costs, float-addition noise in the totals), parsed the way the command parses a file, so it
+// fails loudly if the JS number repr ever drifts from CPython again. The hashes/signature below
+// are the byte-for-byte Python-reference values for this exact document. ---
+
+const FRESH_RECEIPT_KEY = 'org-key-receipts-fresh-002'
+
+// What `bytevion receipt export --out r.json` writes for a 2-entry chain whose every economic
+// value is below $0.0001 (the common micro-cost case the report says broke verify), pretty-
+// printed exactly like the real export. Two v1 entries; entry 1 has a zero (integral float)
+// savings, so BOTH the exponent path and the ".0" integral-float path are exercised.
+const FRESH_RECEIPT_TEXT = `{
+  "schema_version": "byte.receipt.v1",
+  "org_fingerprint": "c4f5c4d14c0955bb",
+  "checkpoint": {
+    "schema_version": "byte.receipt.checkpoint.v1",
+    "payload": {
+      "head_hash": "7d1dc6fcc6a99907cb49b37a7d84b85f43f72b2f16f9373472f32e13b98928a0",
+      "count": 2,
+      "window_start": "2026-06-01T00:00:00Z",
+      "window_end": "2026-06-01T02:00:00Z",
+      "total_raw_usd": 5.1540000000000005e-05,
+      "total_byte_usd": 5.0400000000000005e-05,
+      "total_savings_usd": 1.14e-06,
+      "regressed_count": 0
+    },
+    "payload_sha256": "602f099bbfc93205deb2d910ec341b84fa26c991caed2722274ebc0844af76a7",
+    "signed_at": "2026-06-08T00:00:00Z",
+    "key_fingerprint": "c4f5c4d14c0955bb",
+    "signature": "04e33acc8c8b1e66aab3528c2df47b91c5e95b1b9dfe524fe76f75827fdbcc41"
+  },
+  "entries": [
+    {
+      "seq": 0,
+      "request_id": 5001,
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "entry_hash": "0eb4137b41bee02004c2fe56fa42007942aa0e3fbef5168cf810f56d02b2222a",
+      "schema_version": "byte.receipt.v1",
+      "raw_cost_usd": 1.54e-06,
+      "byte_cost_usd": 4e-07,
+      "savings_usd": 1.14e-06,
+      "dominance_status": "dominated",
+      "price_snapshot_id": "ps-fresh-1",
+      "usage_source": "provider",
+      "created_at": "2026-06-01T00:00:00Z"
+    },
+    {
+      "seq": 1,
+      "request_id": 5002,
+      "prev_hash": "0eb4137b41bee02004c2fe56fa42007942aa0e3fbef5168cf810f56d02b2222a",
+      "entry_hash": "7d1dc6fcc6a99907cb49b37a7d84b85f43f72b2f16f9373472f32e13b98928a0",
+      "schema_version": "byte.receipt.v1",
+      "raw_cost_usd": 5e-05,
+      "byte_cost_usd": 5e-05,
+      "savings_usd": 0.0,
+      "dominance_status": "neutral",
+      "price_snapshot_id": "ps-fresh-1",
+      "usage_source": "estimated",
+      "created_at": "2026-06-01T01:00:00Z"
+    }
+  ]
+}`
+
+test('a FRESH sub-$0.0001 receipt export with the REAL checkpoint schema round-trips through verify (BV-001/034)', () => {
+  // Parse the file the way `receipt verify` does (float-preserving), then verify against the
+  // org key. This is the exact headline repro: it FAILED with the old String(value) repr because
+  // 1.54e-06 serialized as 0.00000154 and the chain/checkpoint hashes diverged from the backend.
+  const receipt = parseCanonicalJson(FRESH_RECEIPT_TEXT) as Receipt
+  const result = verifyReceipt(receipt, FRESH_RECEIPT_KEY)
+  assert.equal(result.ok, true)
+  assert.equal(result.reason, '')
+  assert.equal(result.count, 2)
+  assert.equal(result.headHash, '7d1dc6fcc6a99907cb49b37a7d84b85f43f72b2f16f9373472f32e13b98928a0')
+  // recomputed totals over the verified chain (sub-$0.0001, summed)
+  assert.ok(Math.abs(result.totalRawUsd - 5.154e-5) < 1e-12)
+  assert.ok(Math.abs(result.totalSavingsUsd - 1.14e-6) < 1e-12)
+  assert.equal(result.regressedCount, 0)
+})
+
+test('the fresh receipt is signed under byte.receipt.checkpoint.v1 (the real outer schema, not byte.attestation.v1)', () => {
+  const receipt = parseCanonicalJson(FRESH_RECEIPT_TEXT) as Receipt
+  assert.equal(receipt.checkpoint.schema_version, 'byte.receipt.checkpoint.v1')
+  // tampering ONE sub-$0.0001 cost still breaks the chain at the right seq (the verifier is real,
+  // not a rubber stamp): editing entry 0's raw cost changes its hash, so seq 0 is the first break.
+  const tampered = parseCanonicalJson(FRESH_RECEIPT_TEXT) as Receipt
+  ;(tampered.entries[0] as unknown as Record<string, unknown>).raw_cost_usd = 9.99e-6
+  const result = verifyReceipt(tampered, FRESH_RECEIPT_KEY)
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'chain_broken')
+  assert.equal(result.brokenAt, 0)
 })

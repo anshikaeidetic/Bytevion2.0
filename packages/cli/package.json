@@ -21,26 +21,30 @@
     "/oclif.manifest.json"
   ],
   "dependencies": {
-    "@clack/prompts": "^1.5.0",
-    "@oclif/core": "^4.0.0",
-    "cli-table3": "^0.6.5",
-    "ink": "^7.0.5",
-    "ink-spinner": "^5.0.0",
-    "ink-text-input": "^6.0.0",
-    "picocolors": "^1.1.1",
-    "react": "^19.2.6"
+    "@clack/prompts": "~1.5.0",
+    "@oclif/core": "~4.11.4",
+    "cli-table3": "~0.6.5",
+    "ink": "~7.0.5",
+    "ink-spinner": "~5.0.0",
+    "ink-text-input": "~6.0.0",
+    "picocolors": "~1.1.1",
+    "react": "~19.2.6"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "@types/react": "^19.2.15",
-    "ink-testing-library": "^4.0.0",
-    "oclif": "^4.14.0",
-    "tsx": "^4.22.3",
-    "typescript": "^5.5.0"
+    "@types/node": "~22.19.19",
+    "@types/react": "~19.2.15",
+    "ink-testing-library": "~4.0.0",
+    "oclif": "~4.23.8",
+    "tsx": "~4.22.3",
+    "typescript": "~5.9.3"
   },
   "oclif": {
     "bin": "bytevion",
     "dirname": "bytevion",
+    "additionalVersionFlags": [
+      "-v",
+      "version"
+    ],
     "hooks": {
       "init": "./dist/hooks/init/home"
     },
@@ -113,8 +117,9 @@
     "test:unit": "tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
     "test:tui": "node --test \"src/**/*.test.mts\"",
     "clean": "tsc -b --clean",
+    "prune:dist": "node -e \"const fs=require('fs'),p=require('path');function walk(d){if(!fs.existsSync(d))return;for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(/\\.test\\.(js|d\\.ts|mjs)(\\.map)?$/.test(e.name)||/\\.fixtures\\.test\\./.test(e.name))fs.rmSync(f,{force:true})}}walk('dist')\"",
     "prepublishOnly": "node -e \"const fs=require('fs');for(const f of (fs.existsSync('dist')?fs.readdirSync('dist'):[])){if(f.endsWith('.tar.gz')||f.endsWith('.tar.xz')||f.startsWith('SHA256SUMS'))fs.rmSync('dist/'+f,{force:true})}\"",
-    "prepack": "npm run build",
+    "prepack": "npm run build && npm run prune:dist",
     "postpack": "node -e \"require('fs').rmSync('oclif.manifest.json',{force:true})\"",
     "pack:tarballs": "oclif pack tarballs --no-xz"
   }

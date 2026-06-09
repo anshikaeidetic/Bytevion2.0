@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs'
 import { Args, Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
-import { type AttestationEnvelope, verifyEnvelope } from '../../lib/attest'
+import { type AttestationEnvelope, parseCanonicalJson, unwrapJsonFloats, verifyEnvelope } from '../../lib/attest'
+import { fetchOrgVerifyKey } from '../../lib/attest-key'
+import { profileName } from '../../lib/config'
+import { getToken } from '../../lib/credentials'
 import { ByteError } from '../../lib/errors'
 import * as ui from '../../lib/ui'
 import {
@@ -49,22 +52,31 @@ export default class ProveVerify extends BaseCommand {
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(ProveVerify)
 
-    // The per-org key the proof signature is verified against: --key / $BYTE_ORG_KEY wins;
-    // otherwise fall back to the stored Byte key for the active profile so the common "verify my
-    // own proof" case needs no flag. No network call and no login is required - this command is
-    // intentionally usable on an offline auditor's box, exactly like `receipt verify`.
-    const orgKey = flags.key || this.optionalByteKey(flags)
+    // The per-org key the proof signature is verified against. Resolution order (identical to
+    // `receipt verify`):
+    //   1) --key / $BYTE_ORG_KEY: an explicit key wins, so an air-gapped auditor with no login
+    //      verifies offline with no network.
+    //   2) the authenticated org verify key fetched from the backend: the proof is signed with
+    //      the org's per-org HMAC key (NOT the stored byte_sk_live_ gateway key), so the default
+    //      path asks the control plane for the key whose fingerprint matches the envelope.
+    //   3) the stored gateway key as a last resort (older backend / offline) so behavior never
+    //      regresses below today's.
+    const orgKey = await this.resolveVerifyKey(flags)
     if (!orgKey) {
       throw new ByteError(
-        'No verification key. Pass --key <org key> (or set BYTE_ORG_KEY), or run `bytevion login` so a Byte key is stored.',
+        'No verification key. Pass --key <org key> (or set BYTE_ORG_KEY), or run `bytevion login` so the org verify key can be fetched.',
         'BYTE_KEY_REQUIRED',
         4,
       )
     }
 
     const envelope = this.readEnvelope(args.file)
+    // Verify against the float-PRESERVING parse so the recomputed hash is byte-identical to the
+    // backend signer. Render/return from the UNWRAPPED payload so its numbers are ordinary JS
+    // numbers (a JsonFloat marker would otherwise serialize as {"value": …} under --json and read
+    // as NaN through the renderers' numeric guards).
     const result = verifyEnvelope(envelope, orgKey)
-    const payload = (envelope?.payload ?? {}) as ProofPayload
+    const payload = (unwrapJsonFloats(envelope?.payload ?? {}) ?? {}) as ProofPayload
 
     // --json: a passing verdict returns the structured result (ok + the proof headline) on
     // stdout. A failing verdict throws a coded ByteError so oclif emits a machine-readable error
@@ -100,9 +112,9 @@ export default class ProveVerify extends BaseCommand {
       // A verified envelope can still be a server REFUSAL (passed=false): the signature is valid,
       // but the proof did not clear the floor. Say so honestly rather than implying a win.
       if (payload.passed === true) {
-        this.log(`  ${ui.theme.muted('Signature valid. Integrity of Byte\'s own measured proof, not provider-countersigned ground truth.')}`)
+        this.log(`  ${ui.theme.muted('Integrity-verifiable (HMAC): Byte\'s own measured proof is unaltered. Not a non-repudiation signature, not provider-countersigned ground truth.')}`)
       } else {
-        this.log(`  ${ui.theme.warn(`Signature valid, but this proof was refused: ${refusalReason(payload)}`)}`)
+        this.log(`  ${ui.theme.warn(`Integrity verified (HMAC), but this proof was refused: ${refusalReason(payload)}`)}`)
       }
       this.log('')
       return { ok: true, passed: payload.passed === true }
@@ -122,9 +134,29 @@ export default class ProveVerify extends BaseCommand {
     return this.exit(1)
   }
 
+  // Resolve the per-org verification key (see run() for the order). The backend fetch is
+  // attempted only when no --key was given AND a control-plane token is available; it never
+  // blocks the offline --key path and never throws (degrades to the stored gateway key).
+  private async resolveVerifyKey(flags: Record<string, any>): Promise<string | undefined> {
+    if (flags.key) return flags.key as string
+    if (this.hasStoredToken(flags)) {
+      const fetched = await fetchOrgVerifyKey(this.api(flags))
+      if (fetched?.key) return fetched.key
+    }
+    return this.optionalByteKey(flags)
+  }
+
+  // True when a control-plane token is stored for the active profile (so a backend verify-key
+  // fetch is worth attempting; otherwise skip the network and use the local fallback).
+  private hasStoredToken(flags: Record<string, any>): boolean {
+    return Boolean(getToken(profileName(flags.profile)))
+  }
+
   // Read + parse the proof envelope file. A missing file or non-JSON content is a clean usage
   // failure (exit 1) with a precise message, never an unhandled throw - a verifier must fail
-  // loudly but gracefully.
+  // loudly but gracefully. Uses the float-preserving parser so a proof payload the backend held
+  // as Python floats (per-task micro-costs below $0.0001, integral floats like 0.0) re-hashes to
+  // the SAME bytes the backend signed - plain JSON.parse erased the int/float distinction (BV-034).
   private readEnvelope(file: string): AttestationEnvelope {
     let raw: string
     try {
@@ -133,7 +165,7 @@ export default class ProveVerify extends BaseCommand {
       throw new ByteError(`Cannot read proof file: ${file}`, 'BYTE_PROOF_READ', 1)
     }
     try {
-      return JSON.parse(raw) as AttestationEnvelope
+      return parseCanonicalJson(raw) as AttestationEnvelope
     } catch {
       throw new ByteError(`Proof file is not valid JSON: ${file}`, 'BYTE_PROOF_PARSE', 1)
     }

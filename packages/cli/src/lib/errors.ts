@@ -23,7 +23,11 @@ export class ByteError extends Error {
 export function exitForStatus(status: number): number {
   if (status === 0) return 5
   if (status === 401 || status === 403) return 3
-  if (status === 404 || status === 503) return 4
+  // 404 is the only "not-configured" (route/model missing) status. 503 is a transient
+  // server-side failure and belongs with the rest of the 5xx family (exit 6), not 4:
+  // otherwise a momentary outage looks identical to "you have not set this up" and a CI
+  // script cannot branch transient-vs-misconfigured on the exit code.
+  if (status === 404) return 4
   if (status === 429) return 6
   if (status >= 500) return 6
   return 1

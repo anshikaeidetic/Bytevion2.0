@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { type AttestationEnvelope, payloadHash, signPayloadHash, verifyEnvelope } from '../../lib/attest'
+import { type AttestationEnvelope, parseCanonicalJson, payloadHash, signPayloadHash, verifyEnvelope } from '../../lib/attest'
 import {
   dominanceWord,
   fmtCi95,
@@ -112,9 +112,13 @@ function weakPayload(): ProofPayload {
 
 // Wrap a payload in the signed envelope the backend emits. The hash + signature are pinned to
 // the reference values so a real offline verification (not a self-signed circle) is exercised.
+// The OUTER schema is the REAL per-artifact schema the backend stamps on a proof
+// (byte.proof.v1), NOT the generic byte.attestation.v1 the old fixture hand-set - which masked
+// BV-002 (the verifier used to reject every real proof on schema alone). The outer schema is
+// metadata only (not part of the signed payload hash), so the pinned hash/signature stay valid.
 function passEnvelope(): AttestationEnvelope {
   return {
-    schema_version: 'byte.attestation.v1',
+    schema_version: 'byte.proof.v1',
     payload: passPayload(),
     payload_sha256: REF.passPayloadSha,
     signed_at: '2026-06-08T00:00:00Z',
@@ -125,7 +129,7 @@ function passEnvelope(): AttestationEnvelope {
 
 function weakEnvelope(): AttestationEnvelope {
   return {
-    schema_version: 'byte.attestation.v1',
+    schema_version: 'byte.proof.v1',
     payload: weakPayload(),
     payload_sha256: REF.weakPayloadSha,
     signed_at: '2026-06-08T00:00:00Z',
@@ -158,15 +162,20 @@ test('fmtCi95 renders a [lo, hi] percent pair and degrades a bad CI to dashes', 
 
 // --- dominance wording is honest (never-worse vs the direct baseline, no overclaim, no p-value) ---
 
-test('dominanceWord maps the oracle verdict to an honest word', () => {
-  assert.equal(dominanceWord('dominated'), 'never-worse')
+test('dominanceWord maps ONLY the winning token to never-worse (BV-029)', () => {
+  // The backend's verdict set is dominant | partial | neutral | regressed. ONLY "dominant" is the
+  // never-worse win.
   assert.equal(dominanceWord('dominant'), 'never-worse')
   assert.equal(dominanceWord('neutral'), 'neutral')
   assert.equal(dominanceWord('regressed'), 'regressed')
-  // unknown verdicts pass through rather than being invented
+  // BV-029: the antonym "dominated" must NOT be collapsed into the positive verdict; it passes
+  // through verbatim so a losing/unknown token is never dressed up as a win.
+  assert.equal(dominanceWord('dominated'), 'dominated')
+  // any other token (e.g. partial, or a future value) passes through rather than being invented
+  assert.equal(dominanceWord('partial'), 'partial')
   assert.equal(dominanceWord('weird'), 'weird')
   // never asserts statistical significance / p-values
-  assert.ok(!/p\s*[<=]|significan|p-value/i.test(dominanceWord('dominated')))
+  assert.ok(!/p\s*[<=]|significan|p-value/i.test(dominanceWord('dominant')))
 })
 
 // --- verdict word + refusal reason ---
@@ -219,7 +228,8 @@ test('signatureLine shows the key fingerprint + payload-hash head + schema, not 
   const line = signatureLine(passEnvelope())
   assert.ok(line.includes(REF.fingerprint))
   assert.ok(line.includes(REF.passPayloadSha.slice(0, 16) + '…'))
-  assert.ok(line.includes('byte.attestation.v1'))
+  // the real per-artifact schema (byte.proof.v1), reflecting what the backend actually stamps
+  assert.ok(line.includes('byte.proof.v1'))
   // the raw signature is never printed
   assert.ok(!line.includes(REF.passSignature))
   // an unsigned/empty envelope degrades cleanly
@@ -243,9 +253,12 @@ test('renderTasksTable shows each task with direct-vs-byte and the verifier STAT
   assert.ok(out.includes('held'))
   assert.ok(out.includes('review'))
   assert.ok(!/p\s*[<=]\s*0?\.\d|p-value/i.test(out))
-  // the dominance verdict reads as the honest word
-  assert.ok(out.includes('never-worse'))
+  // BV-029: the fixture's task-1 verdict is the antonym "dominated"; it must render VERBATIM
+  // (never collapsed into the positive "never-worse"); task-2 "neutral" renders as "neutral".
+  assert.ok(out.includes('dominated'))
   assert.ok(out.includes('neutral'))
+  // and because neither task is the winning "dominant" token, "never-worse" must NOT appear.
+  assert.ok(!out.includes('never-worse'))
 })
 
 test('renderTasksTable renders an empty proof without throwing (never-worse degrade)', () => {
@@ -308,4 +321,72 @@ test('the pinned proof hash + signature are reproducible from the payload and ke
   assert.equal(signPayloadHash(REF.passPayloadSha, ORG_KEY), REF.passSignature)
   assert.equal(payloadHash(weakPayload()), REF.weakPayloadSha)
   assert.equal(signPayloadHash(REF.weakPayloadSha, ORG_KEY), REF.weakSignature)
+})
+
+// --- BV-001 / BV-002 / BV-034 RESIDUAL: a FRESHLY EXPORTED proof with SUB-$0.0001 per-task
+// costs and the REAL byte.proof.v1 outer schema must round-trip `prove --out` -> `prove verify`.
+// The old fixtures masked the bugs on every axis: clean >=$0.0001 costs, the generic
+// byte.attestation.v1 outer schema, and JS-literal payloads that never hit the float-preserving
+// parse. This is the EXACT JSON TEXT `prove --out` writes (canonical Python json.dumps form:
+// 9e-05 / 1.54e-06 / 5e-05 micro costs, an integral-float 0.0 byte cost, a 1.0 pass-rate), parsed
+// the way `prove verify` parses the file. The hash/signature are the byte-for-byte
+// Python-reference values for this exact envelope. ---
+
+const FRESH_PROVE_KEY = 'org-key-prove-fresh-002'
+
+const FRESH_PROOF_TEXT = `{
+  "schema_version": "byte.proof.v1",
+  "payload": {
+    "schema_version": "byte.proof.v1",
+    "generated_at": "2026-06-08T00:00:00Z",
+    "suite_source": "suite",
+    "n": 12,
+    "samples_per_task": 3,
+    "tasks": [
+      {
+        "prompt_hash": "fresh111122223333",
+        "direct": { "cost_usd": 9e-05, "latency_ms": 2400, "quality_state": "held" },
+        "byte": { "cost_usd": 1.54e-06, "latency_ms": 1500, "quality_state": "held" },
+        "dominance_status": "dominated"
+      },
+      {
+        "prompt_hash": "fresh444455556666",
+        "direct": { "cost_usd": 5e-05, "latency_ms": 3000, "quality_state": "held" },
+        "byte": { "cost_usd": 0.0, "latency_ms": 2700, "quality_state": "review" },
+        "dominance_status": "neutral"
+      }
+    ],
+    "aggregate": { "cost_reduction_pct": 62.5, "latency_reduction_pct": 28.0, "never_worse_count": 12, "dominance_pass_rate": 1.0, "quality_held_count": 9 },
+    "ci": { "cost_reduction_pct_ci95": [51.2, 73.8], "latency_reduction_pct_ci95": [19.4, 36.6] },
+    "passed": true,
+    "refusal_reason": ""
+  },
+  "payload_sha256": "6c3b97a97c7b366a7025b04ce9fb690e7daf3d91b55cbcbada8380f6325b2b90",
+  "signed_at": "2026-06-08T00:00:00Z",
+  "key_fingerprint": "bdc032b7dcad7b1d",
+  "signature": "c60cc631fc23ff16dec9cf2a25adc959f4010de98518f0b15a96971ee1e3d691"
+}`
+
+test('a FRESH sub-$0.0001 proof export with the REAL byte.proof.v1 schema round-trips through verify (BV-001/002/034)', () => {
+  // Parse the file the way `prove verify` does (float-preserving), then verify against the org
+  // key. This FAILED before on two counts: the verifier rejected byte.proof.v1 on schema alone
+  // (BV-002), and even after that the micro-cost hashes diverged (1.54e-06 -> 0.00000154, BV-034).
+  const env = parseCanonicalJson(FRESH_PROOF_TEXT) as AttestationEnvelope
+  assert.equal(env.schema_version, 'byte.proof.v1')
+  const result = verifyEnvelope(env, FRESH_PROVE_KEY)
+  assert.equal(result.ok, true)
+  assert.equal(result.reason, '')
+})
+
+test('the fresh proof is honestly a PASS and tampering a sub-$0.0001 cost still fails verification (BV-001/034)', () => {
+  const env = parseCanonicalJson(FRESH_PROOF_TEXT) as AttestationEnvelope
+  const payload = env.payload as ProofPayload
+  assert.equal(payload.passed, true)
+  assert.equal(verdictWord(payload), 'proven')
+  // Inflate a sub-$0.0001 byte cost after signing; the recomputed payload hash no longer matches,
+  // so a doctored micro-cost is caught (the verifier is a real check, not a rubber stamp).
+  ;(env.payload as any).tasks[0].byte.cost_usd = 9.99e-7
+  const result = verifyEnvelope(env, FRESH_PROVE_KEY)
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'payload_hash_mismatch')
 })

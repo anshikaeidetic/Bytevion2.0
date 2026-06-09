@@ -5,7 +5,7 @@ import { Flags } from '@oclif/core'
 import { BaseCommand } from '../../base'
 import { type AttestationEnvelope } from '../../lib/attest'
 import { ByteError } from '../../lib/errors'
-import { fmtUsd, pct, renderTable } from '../../lib/output'
+import { fmtUsd, pctFromRatio, renderTable } from '../../lib/output'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -66,9 +66,9 @@ export interface ProofAggregate {
   // Overall cost / latency reduction as a PERCENT (positive = Byte is cheaper / faster).
   cost_reduction_pct: number
   latency_reduction_pct: number
-  // How many task observations were never-worse (dominated or neutral) vs direct.
+  // How many task observations were never-worse vs direct (the count the backend reports).
   never_worse_count: number
-  // The fraction (0..1 or already a percent) of observations that passed the dominance oracle.
+  // The fraction in [0,1] of observations the dominance oracle rated "dominant" (rendered ×100).
   dominance_pass_rate: number
   // How many task observations the verifier rated "held" (quality preserved vs direct).
   quality_held_count: number
@@ -124,10 +124,16 @@ export function fmtCi95(ci: unknown): string {
 
 // A short, friendly word for a per-task dominance verdict. A proof only ever CLAIMS a win when
 // the server says so; these words describe each task honestly relative to its direct baseline.
+//
+// BV-029: ONLY the winning token "dominant" maps to "never-worse". The backend's authoritative
+// verdict set (byte_utils.compute) is dominant | partial | neutral | regressed; there is no
+// "dominated", and the old code that mapped that antonym to the POSITIVE verdict could silently
+// flip a loss into a win. Every other token (neutral, partial, regressed, and any unknown/future
+// value such as "dominated") passes through verbatim so a losing or unrecognized verdict is never
+// dressed up as never-worse.
 export function dominanceWord(status: string): string {
   switch (String(status ?? '').toLowerCase()) {
     case 'dominant':
-    case 'dominated':
       return 'never-worse'
     case 'neutral':
       return 'neutral'
@@ -205,8 +211,9 @@ export function proofHeadlineView(payload: ProofPayload): ProofHeadlineView {
     latencyReduction: fmtReductionPct(agg.latency_reduction_pct),
     latencyReductionCi: fmtCi95(ci.latency_reduction_pct_ci95),
     neverWorseCount: Math.round(num(agg.never_worse_count)),
-    // pct() scales a 0..1 fraction to a percent (and passes an already-percent value through).
-    dominancePassRate: pct(agg.dominance_pass_rate),
+    // BV-046: dominance_pass_rate is a 0..1 FRACTION (dominant count / n), so it always scales
+    // ×100 via the explicit ratio formatter, with no ambiguous n<=1 guess.
+    dominancePassRate: pctFromRatio(agg.dominance_pass_rate),
     qualityHeldCount: Math.round(num(agg.quality_held_count)),
     passed: payload.passed === true,
   }

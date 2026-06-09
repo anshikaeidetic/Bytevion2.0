@@ -2,6 +2,7 @@ import { Args, Flags } from '@oclif/core'
 import { randomUUID } from 'node:crypto'
 
 import { BaseCommand } from '../../base'
+import { keyPrefix, setByteKey } from '../../lib/credentials'
 import { ByteError } from '../../lib/errors'
 import { maskKey } from '../../lib/output'
 
@@ -59,6 +60,9 @@ export default class KeysCreate extends BaseCommand {
     'show-secret': Flags.boolean({
       description: 'Include the full secret in --json output (redacted by default so it cannot leak into logs)',
     }),
+    use: Flags.boolean({
+      description: 'Activate the new key for this profile immediately (so the gateway uses it without a separate `keys use`)',
+    }),
   }
 
   async run(): Promise<unknown> {
@@ -73,20 +77,51 @@ export default class KeysCreate extends BaseCommand {
     // can pin one with --idempotency-key to dedupe across separate process runs.
     const idempotencyKey = flags['idempotency-key'] || randomUUID()
     const res: any = await this.api(flags).keysCreate(body, idempotencyKey)
+
+    // BV-013: a freshly created key was NOT active, so the gateway still reported "no Byte key"
+    // and the output gave no hint to fix it. With --use we pin it as the active key right now
+    // (we have the full secret in hand exactly once); without it we print the precise next step.
+    const id = res.record?.id
+    const activated = Boolean(flags.use) && this.activate(flags, res)
+
     if (!this.jsonEnabled()) {
       // The human, interactive path always shows the secret once: a person at a terminal
       // asked for it and it is never persisted to a log file.
-      this.log(`Created key "${res.record?.name}" (id ${res.record?.id}).`)
+      this.log(`Created key "${res.record?.name}" (id ${id ?? '-'}).`)
       this.log('')
       this.log(`  ${res.key}`)
       this.log('')
       this.log('Copy it now; it will not be shown again.')
+      this.log('')
+      if (activated) {
+        this.log(`Activated for profile "${this.profileFrom(flags)}". The gateway will use it now.`)
+      } else if (id !== undefined) {
+        // The actionable hint the report asked for: how to make this key the one the gateway uses.
+        this.log(`next: bytevion keys use ${id} --key <the secret above>   (or re-run with --use to activate now)`)
+      }
       return res
     }
     // --json is commonly captured into files/CI logs, so redact the secret by default. The
     // caller can opt in with --show-secret (and gets a one-line stderr reminder that the
-    // machine-readable output now contains a live key).
-    return this.redactSecret(res, Boolean(flags['show-secret']))
+    // machine-readable output now contains a live key). The activation outcome rides along so a
+    // script can see whether the key is now the active one.
+    const redacted = this.redactSecret(res, Boolean(flags['show-secret']))
+    if (redacted && typeof redacted === 'object') (redacted as Record<string, unknown>).activated = activated
+    return redacted
+  }
+
+  // Pin the just-created key as the active key for the profile, using the full secret from the
+  // create response (it is never retrievable again). Returns true on success. Best-effort: a
+  // missing/odd response shape simply leaves the key inactive and the next-step hint is printed
+  // instead, so --use can never crash the create it just succeeded at.
+  private activate(flags: Record<string, any>, res: any): boolean {
+    const secret = typeof res?.key === 'string' ? res.key.trim() : ''
+    if (!secret) return false
+    const profile = this.profileFrom(flags)
+    // Store the same 24-char prefix the listing uses, derived from the secret, so `keys list`
+    // can mark this key Primary by prefix match.
+    setByteKey(profile, secret, keyPrefix(secret))
+    return true
   }
 
   // Return a --json-safe copy of the create response. By default the live secret in `key`

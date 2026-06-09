@@ -81,13 +81,11 @@ export default class Run extends BaseCommand {
     const api = this.api(flags) as unknown as { streamChat(byteKey: string, b: Record<string, unknown>): AsyncGenerator<any> }
     const chunks: any[] = []
     let content = ''
-    let model: string | undefined
     let usage: any = {}
     const json = this.jsonEnabled()
 
     for await (const chunk of api.streamChat(key, body)) {
       chunks.push(chunk)
-      if (typeof chunk?.model === 'string' && chunk.model) model = chunk.model
       if (chunk?.usage) usage = chunk.usage
       const delta = chunk?.choices?.[0]?.delta ?? {}
       if (typeof delta.content === 'string' && delta.content) {
@@ -98,17 +96,22 @@ export default class Run extends BaseCommand {
 
     const toolCalls = accumulateToolCalls(chunks)
     const finishReason = terminalFinishReason(chunks)
+    // BV-024: surface the RESOLVED model alias, not the request's "auto". The gateway carries
+    // the routed model on the stream (per-chunk model / a resolved-model hint on the final
+    // usage); resolveStreamModel digs it out and only falls back to what the user asked for
+    // when the stream genuinely surfaced nothing more specific.
+    const model = resolveStreamModel(chunks, usage, String(flags.model))
 
     if (json) {
-      return { model: model ?? flags.model, content, tool_calls: toolCalls, finish_reason: finishReason, usage }
+      return { model, content, tool_calls: toolCalls, finish_reason: finishReason, usage }
     }
 
     if (content && !content.endsWith('\n')) this.log('')
     if (toolCalls.length) this.printToolCalls(toolCalls.map((tc) => ({ name: tc.name, args: tc.args })))
     this.log('')
-    this.log(`- ${usage.prompt_tokens ?? 0} in / ${usage.completion_tokens ?? 0} out tokens · model ${model ?? flags.model}`)
+    this.log(`- ${usage.prompt_tokens ?? 0} in / ${usage.completion_tokens ?? 0} out tokens · model ${model}`)
     this.warnIfTruncated(usage, finishReason)
-    return { model: model ?? flags.model, content, tool_calls: toolCalls, finish_reason: finishReason, usage }
+    return { model, content, tool_calls: toolCalls, finish_reason: finishReason, usage }
   }
 
   private printToolCalls(calls: Array<{ name: string; args: string }>): void {
@@ -127,6 +130,45 @@ export default class Run extends BaseCommand {
       this.warn('Output was truncated (the response hit the model/Byte output-token cap). Re-run with a higher --max-tokens, or a model with a larger output cap, for the full answer.')
     }
   }
+}
+
+// Resolve the model alias to report for a streamed run (BV-024). A `run --model auto` that the
+// router resolves to e.g. byte-2-deepseek-v4-flash must report the RESOLVED alias in --json, not
+// the literal "auto" the user typed (OpenAI clients key off the real model name). The gateway
+// surfaces the resolved model in one of a few shapes depending on backend version, so we look,
+// in priority order, at: an explicit resolved-model hint on the final usage block; any chunk's
+// `model` field that is more specific than what was requested; then fall back to the requested
+// value. The `requested` fallback guarantees we never return empty/undefined.
+export function resolveStreamModel(chunks: any[], usage: any, requested: string): string {
+  const RESOLVED_KEYS = ['byte_resolved_model', 'resolved_model', 'routed_model', 'selected_alias', 'byte_model']
+  const pick = (obj: any): string | undefined => {
+    if (!obj || typeof obj !== 'object') return undefined
+    for (const k of RESOLVED_KEYS) {
+      const v = obj[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+    }
+    return undefined
+  }
+
+  // 1) An explicit resolved-model hint wins wherever it appears (final usage or any chunk).
+  const fromUsage = pick(usage)
+  if (fromUsage) return fromUsage
+  for (let i = chunks.length - 1; i >= 0; i--) {
+    const hint = pick(chunks[i]) ?? pick(chunks[i]?.usage)
+    if (hint) return hint
+  }
+
+  // 2) Otherwise, the most specific chunk.model: prefer the last chunk whose model differs from
+  //    the requested value (a router that echoed the resolved alias), else any non-empty model.
+  let anyModel: string | undefined
+  for (let i = chunks.length - 1; i >= 0; i--) {
+    const m = chunks[i]?.model
+    if (typeof m === 'string' && m.trim()) {
+      if (m.trim() !== requested) return m.trim()
+      anyModel = anyModel ?? m.trim()
+    }
+  }
+  return anyModel ?? requested
 }
 
 // Parse --tools into an array of tool definition objects. Throws a clean usage ByteError on

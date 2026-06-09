@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
@@ -13,9 +13,11 @@ import {
   renderConfig,
   sameEndpoint,
   unifiedDiff,
+  verifyExitCode,
   verifyReason,
   verifyWiredConfig,
   BYTE_INTEGRATION_VERIFY_FAILED,
+  INTEGRATE_VERIFY_EXIT,
 } from './integrate'
 import { parseConfig, stringifyConfig } from '../lib/config-formats'
 import { ByteError } from '../lib/errors'
@@ -226,6 +228,37 @@ test('verifyWiredConfig is a no-op success when endpointFrom yields nothing (con
   assert.equal(calls.length, 0)
 })
 
+// ======================================================================================
+// BV-014: a failed post-write verify probe (e.g. BYTE_NATIVE_EMPTY_RESPONSE) used to print
+// "verify failed" but still exit 0, a misleading success. verifyExitCode is the policy the
+// run() path applies: any failed outcome -> the non-zero verify-failure exit code; otherwise
+// leave the exit untouched (success).
+// ======================================================================================
+
+test('verifyExitCode returns undefined when every probe passed (or none ran)', () => {
+  assert.equal(verifyExitCode([]), undefined)
+  assert.equal(verifyExitCode([undefined]), undefined)
+  assert.equal(verifyExitCode([{ ok: true }]), undefined)
+  assert.equal(verifyExitCode([{ ok: true }, { ok: true }, undefined]), undefined)
+})
+
+test('verifyExitCode returns the non-zero verify-failure code when ANY probe failed (BV-014)', () => {
+  assert.equal(verifyExitCode([{ ok: false }]), INTEGRATE_VERIFY_EXIT)
+  // A standard probe passing but the agentic probe failing still fails the command.
+  assert.equal(verifyExitCode([{ ok: true }, { ok: false }]), INTEGRATE_VERIFY_EXIT)
+  assert.notEqual(INTEGRATE_VERIFY_EXIT, 0)
+})
+
+test('BV-014 end to end: a failing wired-config probe yields ok:false, which drives a non-zero exit', async () => {
+  // The exact repro: the gateway returns the empty-native-response error the report saw.
+  mockFetch(() => ({ status: 502, body: { error: { message: 'BYTE_NATIVE_EMPTY_RESPONSE', code: 'BYTE_NATIVE_EMPTY_RESPONSE' } } }))
+  const probe = await verifyWiredConfig(openaiEntry(), codexWiredConfig, 'k', 'auto')
+  assert.equal(probe.ok, false)
+  assert.match(probe.reason ?? '', /BYTE_NATIVE_EMPTY_RESPONSE/)
+  // run() pushes this outcome into verifyExitCode, which now demands a non-zero exit (was 0).
+  assert.equal(verifyExitCode([probe]), INTEGRATE_VERIFY_EXIT)
+})
+
 test('probeEndpoint honors a concrete (non-auto) model alias in the request body', async () => {
   const calls = mockFetch(() => ({ status: 200, body: { id: 'x', choices: [{}] } }))
   await probeEndpoint(GATEWAY, 'k', 'openai', 'byte-2-deepseek-chat')
@@ -295,6 +328,36 @@ test('atomicWriteFile creates parent dirs, replaces atomically, and leaves no te
   assert.equal(readFileSync(path, 'utf8'), '{"a":2}\n')
   const leftovers = readdirSync(join(dir, 'nested', 'deep')).filter((f: string) => f.startsWith('.byte-tmp-'))
   assert.deepEqual(leftovers, [])
+})
+
+// BV-009: config files routinely carry a raw byte_sk_live_ gateway key, so the written file must
+// be 0600 (owner-only), not the umask default 0644 that exposed the key to other local users.
+test('atomicWriteFile writes the config 0600 (owner-only), not world-readable (BV-009)', { skip: process.platform === 'win32' ? 'POSIX modes only' : false }, () => {
+  const path = join(dir, 'secret-config.json')
+  atomicWriteFile(path, '{"openai-api-key":"byte_sk_live_abc"}\n')
+  const mode = statSync(path).mode & 0o777
+  assert.equal(mode, 0o600, `expected 0600, got 0${mode.toString(8)}`)
+})
+
+test('atomicWriteFile retightens an EXISTING world-readable config to 0600 on replace (BV-009)', { skip: process.platform === 'win32' ? 'POSIX modes only' : false }, () => {
+  const path = join(dir, 'preexisting.json')
+  // Simulate a config a prior CLI (or another tool) created world-readable.
+  writeFileSync(path, '{"old":true}\n', { mode: 0o644 })
+  assert.equal(statSync(path).mode & 0o777, 0o644)
+  atomicWriteFile(path, '{"openai-api-key":"byte_sk_live_xyz"}\n')
+  assert.equal(statSync(path).mode & 0o777, 0o600, 'replace retightens the destination to 0600')
+})
+
+// BV-074: a write that throws after the temp file is created (here: the destination is a
+// directory, so renameSync fails) must NOT leave the .byte-tmp-* file behind (it would carry the
+// plaintext key). The finally-block unlink guarantees cleanup.
+test('atomicWriteFile unlinks the temp file when the write throws (BV-074), leaving no plaintext-key temp', () => {
+  const path = join(dir, 'as-a-dir')
+  mkdirSync(path) // a directory at the target -> renameSync(tmp, dir) throws
+  assert.throws(() => atomicWriteFile(path, '{"openai-api-key":"byte_sk_live_leak"}\n'))
+  // No leftover temp file in the parent dir (the leak surface BV-074 flagged).
+  const leftovers = readdirSync(dir).filter((f: string) => f.startsWith('.byte-tmp-'))
+  assert.deepEqual(leftovers, [], 'temp file unlinked on a failed write')
 })
 
 // ======================================================================================

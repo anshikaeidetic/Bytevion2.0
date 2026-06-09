@@ -448,3 +448,162 @@ test('compareStream still works after the SSE loop was factored out (no behavior
   assert.equal(out[0].panel, 'byte')
   assert.equal(out[0].metrics.cost_usd, 0.1)
 })
+
+// --- BV-006 / BV-041: keysRotate idempotency + id encoding on destructive routes ----------
+
+test('BV-006/041: keysRotate sends an Idempotency-Key, is retry-safe, and encodes the id', async () => {
+  instantTimers()
+  // A dropped 503 then success: rotate must RETRY (idempotency-key present) and replay the SAME
+  // key so the server dedupes instead of locking the user out / minting a second rotation.
+  script = [jsonResponse(503, { error: { code: 'BYTE_BUSY' } }), jsonResponse(200, { key: 'byte_sk_live_new' })]
+  const api = new ByteApi('https://x.test', 'ctl')
+  const res: any = await api.keysRotate(12, { preset: 'maximum' })
+  assert.deepEqual(res, { key: 'byte_sk_live_new' })
+  assert.equal(calls.length, 2, 'rotate retried after the transient 503')
+  const k0 = calls[0].headers['idempotency-key']
+  const k1 = calls[1].headers['idempotency-key']
+  assert.ok(k0, 'rotate carries an Idempotency-Key')
+  assert.equal(k0, k1, 'the same key is replayed so the server dedupes')
+  assert.match(calls[0].url, /\/api\/v1\/keys\/12\/rotate$/)
+})
+
+test('BV-041: keysRotate encodeURIComponents a path-injecting id (cannot reshape the route)', async () => {
+  instantTimers()
+  script = [jsonResponse(200, { key: 'k' })]
+  const api = new ByteApi('https://x.test', 'ctl')
+  await api.keysRotate('../models/123' as any)
+  // The id is encoded, so it stays a single path segment under /keys/ and cannot rotate a model.
+  assert.ok(!calls[0].url.includes('/keys/../models/'), 'raw ../ never reshapes the path')
+  assert.match(calls[0].url, /\/api\/v1\/keys\/\.\.%2Fmodels%2F123\/rotate$/)
+})
+
+test('BV-041: keysRevoke encodeURIComponents the id', async () => {
+  instantTimers()
+  script = [jsonResponse(200, { ok: true })]
+  const api = new ByteApi('https://x.test', 'ctl')
+  await api.keysRevoke('../models/123' as any)
+  assert.ok(!calls[0].url.includes('/keys/../models/'), 'raw ../ never reshapes the path')
+  assert.match(calls[0].url, /\/api\/v1\/keys\/\.\.%2Fmodels%2F123$/)
+})
+
+// --- BV-021: an explicit Retry-After is honored uncapped (only jitter stays capped) -------
+
+test('BV-021: an explicit Retry-After of 30s is honored in full, NOT clamped to the 4s cap', async () => {
+  const durations: number[] = []
+  globalThis.setTimeout = ((fn: (...a: any[]) => void, ms?: number) => {
+    durations.push(ms ?? 0)
+    fn()
+    return 0 as any
+  }) as any
+  script = [jsonResponse(429, { error: { code: 'BYTE_RATE' } }, { 'retry-after': '30' }), jsonResponse(200, { ok: true })]
+  const api = new ByteApi('https://x.test')
+  await api.request('GET', '/a')
+  assert.equal(durations.length, 1)
+  assert.equal(durations[0], 30_000, 'Retry-After: 30 waits the full 30s, not 4s')
+})
+
+test('BV-021: an absurd Retry-After is still bounded by a generous ceiling (defensive)', async () => {
+  const durations: number[] = []
+  globalThis.setTimeout = ((fn: (...a: any[]) => void, ms?: number) => {
+    durations.push(ms ?? 0)
+    fn()
+    return 0 as any
+  }) as any
+  script = [jsonResponse(429, { error: { code: 'BYTE_RATE' } }, { 'retry-after': '99999' }), jsonResponse(200, { ok: true })]
+  const api = new ByteApi('https://x.test')
+  await api.request('GET', '/a')
+  // 99999s would be ~27h; clamped to the 120s ceiling, but still far above the 4s jitter cap.
+  assert.equal(durations[0], 120_000)
+})
+
+// --- BV-052: local input faults are usage errors (exit 2), not offline, and never retried ---
+
+test('BV-052: a negative timeout (RangeError) is a usage error (exit 2), not offline (exit 5)', async () => {
+  instantTimers()
+  // AbortSignal.timeout(-1) throws a RangeError synchronously inside _send.
+  const api = new ByteApi('https://x.test', undefined, { timeoutMs: -1 })
+  await assert.rejects(
+    () => api.request('GET', '/a'),
+    (err: ByteError) => {
+      assert.equal(err.code, 'BYTE_USAGE')
+      assert.equal(err.exit, 2)
+      return true
+    },
+  )
+  assert.equal(calls.length, 0, 'never even reaches fetch; nothing to retry')
+})
+
+test('BV-052: a malformed base URL (TypeError) is a usage error (exit 2) and is NOT retried', async () => {
+  instantTimers()
+  // Let fetch run against a malformed URL; undici throws a "Failed to parse URL" TypeError.
+  // Use the REAL fetch for this one so the URL parser actually rejects.
+  globalThis.fetch = realFetch
+  const api = new ByteApi('https://bad host.test', undefined, { maxRetries: 3 })
+  await assert.rejects(
+    () => api.request('GET', '/a'),
+    (err: ByteError) => {
+      assert.equal(err.code, 'BYTE_USAGE')
+      assert.equal(err.exit, 2)
+      return true
+    },
+  )
+})
+
+test('BV-052: a genuine network failure stays BYTE_API_OFFLINE (exit 5), not a usage error', async () => {
+  instantTimers()
+  // A real "fetch failed" TypeError carries a system-error cause and must NOT be misclassified.
+  const netFail = new TypeError('fetch failed')
+  ;(netFail as any).cause = new Error('getaddrinfo ENOTFOUND x.test')
+  script = [netFail]
+  const api = new ByteApi('https://x.test', undefined, { maxRetries: 1 })
+  await assert.rejects(
+    () => api.request('GET', '/a'),
+    (err: ByteError) => err.code === 'BYTE_API_OFFLINE' && err.exit === 5,
+  )
+})
+
+// --- BV-040: the SSE read loop has an inactivity watchdog (a stalled stream cannot hang) ----
+
+// A stream that opens (so the connect succeeds) but never delivers a chunk: its pull() returns a
+// promise that never settles, modeling a gateway that went silent after opening the body.
+function sseStallResponse(): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    pull() {
+      return new Promise<void>(() => {
+        /* never resolves: the body hangs */
+      })
+    },
+  })
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+test('BV-040: a stalled stream aborts on the inactivity watchdog with BYTE_API_TIMEOUT', async () => {
+  // Real timers, but a tiny inactivity window so the watchdog fires fast. The connect succeeds;
+  // then no chunk ever arrives, so the watchdog trips and the read is bounded (not an infinite hang).
+  script = [sseStallResponse()]
+  const api = new ByteApi('https://x.test')
+  await assert.rejects(
+    async () => {
+      for await (const _ of (api as any)._streamSse('/v1/chat/completions', { stream: true }, { inactivityTimeoutMs: 40 })) void _
+    },
+    (err: ByteError) => {
+      assert.equal(err.code, 'BYTE_API_TIMEOUT')
+      assert.equal(err.exit, 5)
+      assert.match(err.message, /stalled/i)
+      return true
+    },
+  )
+})
+
+test('BV-040: a healthy stream that keeps emitting is NOT tripped by the watchdog', async () => {
+  // Two real chunks then [DONE], with a generous window: the watchdog re-arms per chunk and the
+  // stream completes normally. (instantTimers would fire the watchdog synchronously, so use a
+  // real, comfortably-large window here.)
+  script = [sseResponse(['data: {"choices":[{"delta":{"content":"a"}}]}\n\n', 'data: {"choices":[{"delta":{"content":"b"}}]}\n\n', 'data: [DONE]\n\n'])]
+  const api = new ByteApi('https://x.test')
+  const out: any[] = []
+  for await (const ev of (api as any)._streamSse('/v1/chat/completions', { stream: true }, { inactivityTimeoutMs: 5_000 })) out.push(ev)
+  assert.equal(out.length, 2)
+  assert.equal(out[0].choices[0].delta.content, 'a')
+  assert.equal(out[1].choices[0].delta.content, 'b')
+})

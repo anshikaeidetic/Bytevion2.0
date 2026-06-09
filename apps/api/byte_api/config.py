@@ -300,6 +300,16 @@ class Settings:
         # client. A tool-call turn legitimately carries empty text, so the gateway must not treat it as
         # an empty/failed response. Default on (correctness); kill-switch for safe rollback.
         self.tool_call_passthrough_enabled = os.getenv("BYTE_TOOL_CALL_PASSTHROUGH_ENABLED", "1") == "1"
+        # Reasoning models spend output tokens on a hidden reasoning pass before any visible answer, so
+        # a small client max_tokens (e.g. 5) can be fully consumed by reasoning and return EMPTY content.
+        # When a reasoning model is pinned, the requested budget is floored to this many tokens so there
+        # is room for both the reasoning and a real answer (the original request.max_tokens is recorded
+        # for truncation honesty). Never lowers a budget; only raises a too-small one. 0 disables.
+        self.reasoning_output_floor_tokens = max(0, int(os.getenv("BYTE_REASONING_OUTPUT_FLOOR_TOKENS", "512")))
+        # Max accepted request-body size (bytes) for the gateway/control-plane. An over-size body is
+        # rejected with 413 BEFORE it is buffered/parsed, so a giant or runaway payload can no longer
+        # hang the worker (the BV-072 "200k payload hangs, no 413" repro). Default 8 MiB; 0 disables.
+        self.max_request_body_bytes = max(0, int(os.getenv("BYTE_MAX_REQUEST_BODY_BYTES", str(8 * 1024 * 1024))))
         # Max tool definitions kept after semantic gating (the rest are dropped to cut schema
         # tokens and recover tool-selection accuracy). Default 6; raise for tool-heavy agents.
         self.tool_gate_max_k = max(1, int(os.getenv("BYTE_TOOL_GATE_MAX_K", "6")))

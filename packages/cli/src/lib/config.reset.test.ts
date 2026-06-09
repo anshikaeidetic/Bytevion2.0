@@ -133,6 +133,85 @@ test('resetConfig recovers from an already-corrupt config (gets back to a workin
   assert.ok(after.profiles.default)
 })
 
+// ======================================================================================
+// BV-049  truthy-but-non-object `profiles` is corrupt: quarantine + blank, never phantom profiles
+// ======================================================================================
+
+test('loadConfig quarantines a config whose profiles is a string (no phantom char-index profiles)', () => {
+  const { loadConfig, getProfile } = freshConfig()
+  const cfgPath = path.join(home, 'config.json')
+  // {profiles:'WRONG'} used to be accepted, then indexed by character -> phantom "0","1",… profiles.
+  writeFileSync(cfgPath, JSON.stringify({ version: 1, current_profile: 'default', profiles: 'WRONG' }))
+  const cfg = loadConfig()
+  // It must fall back to a clean default namespace, NOT a set of single-character profiles.
+  assert.deepEqual(Object.keys(cfg.profiles), ['default'])
+  assert.equal(cfg.current_profile, 'default')
+  // No "0"/"1"/"2" phantom profiles leaked through getProfile either.
+  assert.equal(getProfile('0').base_url !== undefined, true) // returns a blank profile, not a char
+  assert.equal(getProfile('0').org_name, undefined)
+  // The corrupt file was quarantined, never clobbered in place.
+  assert.equal(corruptFiles().length, 1, 'the corrupt config was moved aside')
+})
+
+test('loadConfig quarantines a config whose profiles is a number', () => {
+  const { loadConfig } = freshConfig()
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ version: 1, current_profile: 'default', profiles: 42 }))
+  const cfg = loadConfig()
+  assert.ok(cfg.profiles.default, 'a usable default profile exists')
+  assert.equal(corruptFiles().length, 1)
+})
+
+test('loadConfig quarantines a config whose profiles is an array (arrays are not a profile map)', () => {
+  const { loadConfig } = freshConfig()
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ version: 1, current_profile: 'default', profiles: [] }))
+  const cfg = loadConfig()
+  assert.ok(cfg.profiles.default)
+  assert.equal(corruptFiles().length, 1)
+})
+
+test('loadConfig quarantines when a single profile VALUE is a non-object (one bad entry fails the map)', () => {
+  const { loadConfig } = freshConfig()
+  writeFileSync(
+    path.join(home, 'config.json'),
+    JSON.stringify({ version: 1, current_profile: 'default', profiles: { default: { base_url: 'https://ok.test', dashboard_url: 'https://ok.test' }, broken: 'oops' } }),
+  )
+  const cfg = loadConfig()
+  // The whole config is quarantined (we cannot trust a map with a scalar masquerading as a profile).
+  assert.deepEqual(Object.keys(cfg.profiles), ['default'])
+  assert.equal(corruptFiles().length, 1)
+})
+
+test('isValidProfiles accepts a plain map of profile objects and rejects everything else', () => {
+  const { isValidProfiles } = freshConfig()
+  assert.equal(isValidProfiles({ default: { base_url: 'x', dashboard_url: 'y' } }), true)
+  assert.equal(isValidProfiles({}), true) // an empty map is structurally valid
+  assert.equal(isValidProfiles('WRONG'), false)
+  assert.equal(isValidProfiles(42), false)
+  assert.equal(isValidProfiles([]), false)
+  assert.equal(isValidProfiles(null), false)
+  assert.equal(isValidProfiles({ a: { base_url: 'x' }, b: 'scalar' }), false)
+  assert.equal(isValidProfiles({ a: ['array-not-object'] }), false)
+})
+
+test('a valid multi-profile config is still accepted unchanged (no false-positive quarantine)', () => {
+  const { loadConfig } = freshConfig()
+  writeFileSync(
+    path.join(home, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      current_profile: 'work',
+      profiles: {
+        default: { base_url: 'https://d.test', dashboard_url: 'https://d.test' },
+        work: { base_url: 'https://w.test', dashboard_url: 'https://w.test', org_name: 'W' },
+      },
+    }),
+  )
+  const cfg = loadConfig()
+  assert.equal(cfg.current_profile, 'work')
+  assert.equal(cfg.profiles.work.org_name, 'W')
+  assert.equal(corruptFiles().length, 0, 'a valid config is NOT quarantined')
+})
+
 test('a renewed token still reads back after a corrupt config is quarantined (no data wedge)', () => {
   // Quarantining a corrupt config must not disturb credentials (separate file).
   delete require.cache[require.resolve('./credentials')]

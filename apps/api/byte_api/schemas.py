@@ -278,9 +278,18 @@ class AttachmentOut(BaseModel):
 
 class ChatRequest(BaseModel):
     model: str
-    messages: list[ByteMessage]
+    # At least one message is required (OpenAI rejects an empty list 400). A
+    # system-only or assistant-only list is also rejected below, because there
+    # is no turn for the model to answer -- without this the gateway would
+    # invent an unsolicited reply (and bill for it).
+    messages: list[ByteMessage] = Field(min_length=1)
     temperature: float | None = None
     max_tokens: int | None = None
+    # OpenAI's newer chat/completions field. Accept it as a strict alias for
+    # max_tokens so clients (and the reasoning models that only send
+    # max_completion_tokens) are honoured; the model_validator below folds it
+    # into max_tokens so the whole pipeline keeps reading one field.
+    max_completion_tokens: int | None = None
     stream: bool | None = None
     top_p: float | None = None
     stop: str | list[str] | None = None
@@ -294,6 +303,22 @@ class ChatRequest(BaseModel):
     store: bool | None = None
     optimization_overrides: OptimizationOverrides | None = None
     attachment_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_messages_and_token_alias(self) -> ChatRequest:
+        # max_completion_tokens is an alias for max_tokens. When only the alias
+        # is sent, fold it into max_tokens so the optimization/budget pipeline
+        # (which reads max_tokens everywhere) sees the cap; an explicit
+        # max_tokens always wins if both are present.
+        if self.max_tokens is None and self.max_completion_tokens is not None:
+            self.max_tokens = self.max_completion_tokens
+        # Require a real turn for the model to answer. system/assistant turns
+        # alone are not a request -- only a user (or a tool-result) turn is.
+        # This mirrors the OpenAI contract and stops the model hallucinating an
+        # unsolicited (billed) reply on a degenerate message list.
+        if not any(message.role in {"user", "tool"} for message in self.messages):
+            raise ValueError("BYTE_MESSAGES_NO_USER_TURN")
+        return self
 
 
 class ChatCompleteOut(BaseModel):

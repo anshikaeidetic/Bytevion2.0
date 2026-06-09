@@ -20,6 +20,11 @@ const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_RETRIES = 3
 const RETRY_BASE_MS = 300
 const RETRY_CAP_MS = 4_000
+// How long a stream may sit with no data before we consider it stalled and abort the read
+// (BV-040). Reset on every chunk, so a healthy stream that keeps emitting (even slowly) never
+// trips it; only a gateway that opened the body and then went silent does. Generous because
+// long model "thinking" gaps between tokens are normal.
+const STREAM_INACTIVITY_MS = 120_000
 
 // Status codes that are safe to retry: request timeouts, too-early, rate limits, and
 // the transient 5xx family. 4xx other than these are deterministic and never retried.
@@ -30,10 +35,14 @@ const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504])
 //   maxRetries   total attempts cap for retryable calls (default 3)
 //   idempotencyKey  makes a non-idempotent method (POST/PATCH) retry-safe and is
 //                   forwarded as the Idempotency-Key header so the server dedupes
+//   inactivityTimeoutMs  streaming only: abort the read if no chunk arrives within this
+//                   window (reset per chunk). Bounds a stalled stream so it cannot hang
+//                   the CLI forever. Defaults to STREAM_INACTIVITY_MS.
 export interface ByteApiOptions {
   timeoutMs?: number
   maxRetries?: number
   idempotencyKey?: boolean
+  inactivityTimeoutMs?: number
 }
 
 interface RequestOptions extends ByteApiOptions {
@@ -45,6 +54,10 @@ interface RequestOptions extends ByteApiOptions {
   // Override the Accept header. Defaults to application/json; SSE connects pass
   // text/event-stream so the same transport path can open a stream.
   accept?: string
+  // An external abort signal combined with the per-request timeout. The streaming path uses
+  // this to wire an inactivity watchdog (BV-040): aborting it tears down the in-flight body
+  // so a stalled stream cannot hang the reader forever.
+  signal?: AbortSignal
 }
 
 // A method is inherently safe to replay when it has no side effects on the server.
@@ -60,17 +73,24 @@ function jitterDelay(attempt: number): number {
   return Math.floor(Math.random() * ceiling)
 }
 
+// An explicit Retry-After is the server telling us exactly how long to wait; we honor it as
+// given and do NOT clamp it to the jitter cap. Clamping a "wait 30s" down to 4s makes the
+// client hammer a rate-limited endpoint three more times and give up early, the opposite of
+// what the header asked for. We bound it only by the most generous ceiling we will ever wait
+// on a single retry (a defensive guard against an absurd header), well above the jitter cap.
+const RETRY_AFTER_MAX_MS = 120_000
+
 // Honor a server Retry-After header (seconds, or an HTTP-date) when present; otherwise
 // fall back to jittered backoff. Negative/garbage values fall through to the backoff.
 function retryAfterMs(res: Response | undefined, attempt: number): number {
   const header = res?.headers.get('retry-after')
   if (header) {
     const secs = Number(header)
-    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, RETRY_CAP_MS)
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, RETRY_AFTER_MAX_MS)
     const when = Date.parse(header)
     if (!Number.isNaN(when)) {
       const delta = when - Date.now()
-      if (delta > 0) return Math.min(delta, RETRY_CAP_MS)
+      if (delta > 0) return Math.min(delta, RETRY_AFTER_MAX_MS)
     }
   }
   return jitterDelay(attempt)
@@ -118,11 +138,19 @@ export class ByteApi {
 
     const timeoutMs = opts.timeoutMs ?? this.defaults.timeoutMs
     try {
+      // The per-request connect/read timeout. Combine it with any caller-supplied signal (the
+      // streaming inactivity watchdog) so EITHER firing aborts the fetch. AbortSignal.any lets a
+      // stalled stream's watchdog tear down the body while still honoring the hard timeout. Built
+      // INSIDE the try: AbortSignal.timeout() throws a RangeError on a negative/over-range value,
+      // and that must be caught here so transportError can classify it as a usage error (BV-052),
+      // not escape uncaught as a raw RangeError.
+      const timeoutSignal = AbortSignal.timeout(timeoutMs)
+      const signal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal
       const res = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers,
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       })
       return { res }
     } catch (error) {
@@ -130,8 +158,16 @@ export class ByteApi {
     }
   }
 
-  // Map a transport-layer throw to a ByteError. An AbortError (the timeout firing) is a
-  // distinct, retryable timeout condition; anything else is treated as offline.
+  // Map a transport-layer throw to a ByteError. There are three distinct classes here and
+  // they MUST NOT be collapsed into one (BV-052):
+  //   - AbortError/TimeoutError: the request was in flight and the deadline fired -> a
+  //     retryable timeout (exit 5), it sits alongside offline as a round-trip failure.
+  //   - RangeError / a URL-parse TypeError: a LOCAL input fault, not the network. A negative
+  //     `--timeout-ms` reaches AbortSignal.timeout() and throws RangeError; a malformed
+  //     `--base-url` makes fetch() throw a "Failed to parse URL" TypeError (cause: Invalid
+  //     URL). Blaming these on the network ("you may be offline", exit 5) sends the user to
+  //     `doctor` for a typo only they can fix -> classify as a usage error (exit 2).
+  //   - Everything else (incl. a "fetch failed" TypeError with a system cause): offline (5).
   private transportError(error: unknown, requestId?: string): ByteError {
     const name = (error as { name?: string } | undefined)?.name
     if (name === 'AbortError' || name === 'TimeoutError') {
@@ -143,8 +179,36 @@ export class ByteApi {
         requestId,
       )
     }
+    if (this.isLocalInputError(error)) {
+      const message = error instanceof Error ? error.message : 'invalid request configuration'
+      return new ByteError(
+        `Invalid request configuration: ${message}`,
+        'BYTE_USAGE',
+        2,
+        undefined,
+        requestId,
+      )
+    }
     const message = error instanceof Error ? error.message : 'network error'
     return new ByteError(`Cannot reach ${this.baseUrl} (${message})`, 'BYTE_API_OFFLINE', 5, 0, requestId)
+  }
+
+  // True when a thrown transport error is really a local misconfiguration (a bad timeout or a
+  // malformed base URL) rather than a network condition. A RangeError is always local input
+  // (e.g. a negative/over-range timeout reaching AbortSignal.timeout). A TypeError is local
+  // ONLY when it is the URL-parse failure ("Failed to parse URL" / an Invalid-URL cause); the
+  // "fetch failed" network wrapper is also a TypeError but carries a system-error cause and
+  // must stay classified as offline.
+  private isLocalInputError(error: unknown): boolean {
+    if (error instanceof RangeError) return true
+    if (error instanceof TypeError) {
+      const msg = (error.message || '').toLowerCase()
+      if (msg.includes('parse url') || msg.includes('invalid url')) return true
+      const cause = (error as { cause?: unknown }).cause
+      const causeMsg = cause instanceof Error ? (cause.message || '').toLowerCase() : String(cause ?? '').toLowerCase()
+      if (causeMsg.includes('invalid url')) return true
+    }
+    return false
   }
 
   async request<T = any>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
@@ -163,8 +227,10 @@ export class ByteApi {
       if (error) {
         // No response means no server request id to carry.
         lastError = this.transportError(error)
-        // Network/timeout failures are retryable only for safe calls.
-        if (canRetry && attempt < maxAttempts - 1) {
+        // A local input fault (bad timeout / malformed base URL -> exit 2) is deterministic:
+        // it will throw identically on every attempt, so never burn retries on it. Only
+        // genuine network/timeout failures are retryable, and only for safe calls.
+        if (lastError.exit !== 2 && canRetry && attempt < maxAttempts - 1) {
           await delay(jitterDelay(attempt))
           continue
         }
@@ -282,15 +348,28 @@ export class ByteApi {
     return this.keysCreate(body, idempotencyKey)
   }
 
-  keysRevoke(id: number) {
-    return this.request('DELETE', `/api/v1/keys/${id}`)
+  // DELETE is idempotent and the resilient client retries it; encode the id so a value with
+  // a slash/?/.. can never reshape the path onto a different resource (BV-041), matching every
+  // other id-bearing route (revokeSession/requestDetail/runDetail/batchGet).
+  keysRevoke(id: number | string) {
+    return this.request('DELETE', `/api/v1/keys/${encodeURIComponent(String(id))}`)
   }
 
   // Rotate a key. An optional body carries fields the rotate route accepts (e.g. `preset`
   // to rebind the new key's default optimization preset); omitted callers send `{}` exactly
   // as before, so the no-arg path is byte-identical to the prior behavior.
-  keysRotate(id: number, body: Record<string, unknown> = {}) {
-    return this.request('POST', `/api/v1/keys/${id}/rotate`, { body })
+  //
+  // A stable Idempotency-Key makes rotate retry-safe (BV-006): rotation invalidates the old
+  // secret server-side, so if the new-secret response is dropped on a flaky network a naive
+  // retry would either lock the user out (old secret dead, new secret never seen) or mint a
+  // SECOND rotation. With the key the server dedupes the replay and returns the SAME new
+  // secret. The key is minted per call (one stable value reused across this call's retries),
+  // and the id is encodeURIComponent'd to close the same path-injection gap as revoke (BV-041).
+  keysRotate(id: number | string, body: Record<string, unknown> = {}) {
+    return this.request('POST', `/api/v1/keys/${encodeURIComponent(String(id))}/rotate`, {
+      body,
+      idempotencyKey: true,
+    })
   }
 
   // --- providers (BYOK) ---
@@ -601,6 +680,13 @@ export class ByteApi {
     opts: ByteApiOptions & { auth?: string } = {},
   ): AsyncGenerator<any> {
     const maxAttempts = Math.max(1, opts.maxRetries ?? this.defaults.maxRetries)
+    const inactivityMs = opts.inactivityTimeoutMs ?? STREAM_INACTIVITY_MS
+
+    // One controller drives the whole stream lifetime. Its signal is threaded into the fetch
+    // (combined with the connect timeout in _send) so the inactivity watchdog can tear down a
+    // stalled body. It is only ever aborted by the watchdog AFTER a successful connect, so the
+    // connect phase still relies on the ordinary per-request timeout.
+    const ac = new AbortController()
 
     // Connect phase: retry the open only. The POST has no idempotency key because a
     // partial stream must never be replayed, but a failed connect (no body yet) is safe
@@ -613,10 +699,12 @@ export class ByteApi {
         auth: opts.auth,
         timeoutMs: opts.timeoutMs,
         accept: 'text/event-stream',
+        signal: ac.signal,
       })
       if (error) {
         lastError = this.transportError(error)
-        if (attempt < maxAttempts - 1) {
+        // A local input fault (exit 2) never connects on a retry; surface it at once.
+        if (lastError.exit !== 2 && attempt < maxAttempts - 1) {
           await delay(jitterDelay(attempt))
           continue
         }
@@ -650,24 +738,94 @@ export class ByteApi {
     if (!reader) return
     const decoder = new TextDecoder()
     let buffer = ''
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const parts = buffer.split('\n\n')
-      buffer = parts.pop() ?? ''
-      for (const part of parts) {
-        for (const line of part.split('\n')) {
-          const trimmed = line.trim()
-          if (!trimmed.startsWith('data:')) continue
-          const raw = trimmed.slice(5).trim()
-          if (!raw || raw === '[DONE]') continue
-          try {
-            yield JSON.parse(raw)
-          } catch {
-            /* ignore non-JSON keepalives */
+
+    // Inactivity watchdog (BV-040). A timer that, on firing, both (a) aborts the controller so a
+    // real fetch body tears down (freeing the socket) and (b) resolves a `stall` promise we race
+    // every reader.read() against, so the read is bounded even when the body is not tied to the
+    // abort signal. Every chunk re-arms it; only true silence (no chunk within inactivityMs)
+    // trips it. We tell an inactivity stall (-> BYTE_API_TIMEOUT) apart from a genuine mid-stream
+    // drop (which still propagates as-is, never replayed). The timer is unref'd so it cannot keep
+    // the process alive on its own, and is always cleared in finally.
+    let stalled = false
+    let watchdog: ReturnType<typeof setTimeout> | undefined
+    let onStall: (() => void) | undefined
+    const STALL = Symbol('stall')
+    const arm = (): void => {
+      if (watchdog) clearTimeout(watchdog)
+      if (inactivityMs <= 0 || !Number.isFinite(inactivityMs)) return
+      watchdog = setTimeout(() => {
+        stalled = true
+        ac.abort()
+        onStall?.()
+      }, inactivityMs)
+      // unref() is present on the Node timer object but not on the DOM type tsc resolves.
+      ;(watchdog as { unref?: () => void }).unref?.()
+    }
+    // A promise that resolves to the STALL sentinel when the watchdog fires.
+    const stallPromise = new Promise<typeof STALL>((resolve) => {
+      onStall = () => resolve(STALL)
+    })
+
+    try {
+      arm()
+      for (;;) {
+        let chunk: Awaited<ReturnType<typeof reader.read>>
+        try {
+          // Race the next read against the stall watchdog. Whichever settles first wins; a stall
+          // surfaces as the STALL sentinel, a real reader rejection (a drop) propagates below.
+          const outcome = await Promise.race([reader.read(), stallPromise])
+          if (outcome === STALL) {
+            throw new ByteError(
+              `Stream from ${this.baseUrl} stalled (no data for ${Math.round(inactivityMs / 1000)}s)`,
+              'BYTE_API_TIMEOUT',
+              5,
+            )
+          }
+          chunk = outcome
+        } catch (err) {
+          // The reader rejected. If our watchdog already marked the stream stalled, it was an
+          // inactivity stall: surface a timeout the user can act on, not a raw abort. Any other
+          // rejection is a real mid-stream drop (connection reset) and propagates as-is; a
+          // partial stream is never replayed, exactly as before.
+          if (err instanceof ByteError) throw err
+          if (stalled) {
+            throw new ByteError(
+              `Stream from ${this.baseUrl} stalled (no data for ${Math.round(inactivityMs / 1000)}s)`,
+              'BYTE_API_TIMEOUT',
+              5,
+            )
+          }
+          throw err
+        }
+        const { value, done } = chunk
+        if (done) break
+        arm() // a chunk arrived: reset the inactivity window
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split('\n\n')
+        buffer = parts.pop() ?? ''
+        for (const part of parts) {
+          for (const line of part.split('\n')) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('data:')) continue
+            const raw = trimmed.slice(5).trim()
+            if (!raw || raw === '[DONE]') continue
+            try {
+              yield JSON.parse(raw)
+            } catch {
+              /* ignore non-JSON keepalives */
+            }
           }
         }
+      }
+    } finally {
+      if (watchdog) clearTimeout(watchdog)
+      // Release the reader. On a stall/early-return the read lock is still held and the body is
+      // unconsumed; cancel() frees both. Best-effort: a cancel on an already-closed/aborted body
+      // can reject, which is irrelevant to the outcome we already decided.
+      try {
+        await reader.cancel()
+      } catch {
+        /* already closed/aborted */
       }
     }
   }

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
+import { fmtUsd } from './output'
 import { byteDir } from './paths'
 
 // A `bytevion compare --suite <file>` run: load a prompt set, run direct-vs-Byte on each, and
@@ -19,17 +20,27 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const ACCURACY_EPSILON = 0.005
 
 // Dominance ranked best→worst. A drop in rank (e.g. dominant → neutral) is a regression.
+//
+// BV-030: "not_measured" / "n/a" must rank STRICTLY BELOW "neutral". A measured-neutral baseline
+// degrading to an unmeasured current is a silent loss of the quality signal and must flag, so
+// the unmeasured states sit at rank 1 (below neutral=2) but still ABOVE a real regression
+// (rank 0), since failing to measure is not the same as measuring a loss. An unknown status
+// folds to this same unmeasured rank so a never-seen token can only ever flag a regression, not
+// mask one.
 const DOMINANCE_RANK: Record<string, number> = {
   dominant: 3,
   improved: 3,
   neutral: 2,
-  'n/a': 2,
-  not_measured: 2,
+  'n/a': 1,
+  'n-a': 1,
+  not_measured: 1,
+  unmeasured: 1,
   regressed: 0,
 }
+const UNMEASURED_RANK = 1
 function dominanceRank(status: string): number {
   const r = DOMINANCE_RANK[String(status || 'n/a')]
-  return r === undefined ? 2 : r
+  return r === undefined ? UNMEASURED_RANK : r
 }
 
 export interface SuitePrompt {
@@ -250,7 +261,9 @@ export function formatSuiteText(report: SuiteReport): string {
     const lift = `${r.current.accuracy_lift >= 0 ? '+' : ''}${(r.current.accuracy_lift * 100).toFixed(1)}%`
     const head = `  ${tag} [${r.id}] ${r.prompt.length > 56 ? r.prompt.slice(0, 53) + '…' : r.prompt}`
     lines.push(`${head}`)
-    lines.push(`       dominance ${r.current.dominance} · accuracy ${lift} · saved $${r.current.savings_usd.toFixed(6)}`)
+    // BV-059: savings renders through the ONE shared formatter so the suite report matches the
+    // money shown everywhere else (was a local 6-decimal toFixed).
+    lines.push(`       dominance ${r.current.dominance} · accuracy ${lift} · saved ${fmtUsd(r.current.savings_usd)}`)
     for (const reason of r.reasons) lines.push(`       ↳ ${reason}`)
   }
   lines.push('')

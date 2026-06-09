@@ -18,7 +18,15 @@ def _signup(client: TestClient) -> dict[str, str]:
 
 def test_health_runtime_and_router_catalog() -> None:
     with TestClient(create_app()) as client:
-        health = client.get("/api/v1/health")
+        # BV-019: the verbose engine/adapter/plan/model breakdown is auth-gated; an anonymous
+        # caller only gets a minimal liveness summary.
+        anon = client.get("/api/v1/health")
+        assert anon.status_code == 200
+        assert anon.json()["status"] in {"ready", "degraded"}
+        assert "engine" not in anon.json()
+        # An authenticated org member sees the full breakdown.
+        headers = _signup(client)
+        health = client.get("/api/v1/health", headers=headers)
         assert health.status_code == 200
         assert health.json()["status"] == "ready"
         assert health.json()["engine"]["status"] == "needs_model"

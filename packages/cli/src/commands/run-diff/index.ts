@@ -29,6 +29,11 @@ import * as ui from '../../lib/ui'
 // test asserts the contract string never drifts (any change to the backend wording fails here).
 export const RUN_DIFF_NOTE = 'counterfactual replay with pinned tool results; N-sample CIs, never byte-exact'
 
+// Upper bound on --samples (BV-031). Each sample re-executes the WHOLE recorded trajectory through
+// the real provider path, so it spends real tokens; an unbounded N is a runaway-spend foot-gun. The
+// CI tightens with diminishing returns well before this, so the cap costs nothing statistically.
+export const MAX_RUN_DIFF_SAMPLES = 25
+
 // --- run-diff response types (the backend is authoritative; the CLI renders, it does not compute) ---
 
 // One side of the diff (the recorded `from` model, or the counterfactual `to` model): the model
@@ -142,10 +147,13 @@ export function similarityLabel(value: unknown): string {
 // A short, friendly word for the dominance verdict of the counterfactual `to` side vs the recorded
 // `from` side. Matches the wording used across `prove` so the vocabulary is consistent; an unknown
 // verdict passes through rather than being invented, and a p-value is never implied.
+//
+// BV-029: ONLY the winning token "dominant" maps to "never-worse". The backend's verdict set is
+// dominant | partial | neutral | regressed; the antonym "dominated" (and any other/unknown token)
+// passes through verbatim, so a losing verdict is never collapsed into the positive one.
 export function dominanceWord(status: unknown): string {
   switch (String(status ?? '').toLowerCase()) {
     case 'dominant':
-    case 'dominated':
       return 'never-worse'
     case 'neutral':
       return 'neutral'
@@ -240,8 +248,9 @@ export default class RunDiff extends BaseCommand {
       exclusive: ['to-model'],
     }),
     samples: Flags.integer({
-      description: 'Repeat the replay N times and report the deltas as mean ± 95% CI (more samples tighten the CIs).',
+      description: `Repeat the replay N times and report the deltas as mean ± 95% CI (more samples tighten the CIs). 1-${MAX_RUN_DIFF_SAMPLES}.`,
       min: 1,
+      max: MAX_RUN_DIFF_SAMPLES,
     }),
   }
 

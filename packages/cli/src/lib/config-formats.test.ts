@@ -5,7 +5,7 @@ import { BYTE_TOML_LOSSY, BYTE_TOML_UNPATCHABLE, BYTE_YAML_LOSSY, parseConfig, p
 
 // The Codex config.toml writer must NEVER clobber a user's file. These exercise the
 // structure-preserving raw patcher (patchCodexToml) and the round-trip lossy guard in
-// parseConfig('toml', …) that makes the legacy whole-file writers fall back to manual.
+// parseConfig('toml', ...) that makes the legacy whole-file writers fall back to manual.
 
 const INPUT = { baseUrl: 'https://gw.example.test', alias: 'byte-2-deepseek-chat' }
 
@@ -38,12 +38,18 @@ test('codex: a root key after a [section] is preserved verbatim by the surgical 
   assert.match(out, /base_url = "https:\/\/gw\.example\.test\/v1"/)
 })
 
-// The same fixture, routed through parseConfig as the legacy whole-file path would: the
-// post-section root key makes a parse → re-stringify lossy, so the guard throws and the
-// caller falls back to manual (the file is left untouched) rather than corrupting it.
-test('codex/toml: a config with a post-section root key trips the BYTE_TOML_LOSSY guard', () => {
+// The same fixture through parseConfig: per the TOML spec a key after a [section] header
+// belongs to that section (a blank line does NOT close a table), so `stray_root` parses under
+// `tui` and re-emits to a semantically identical document - the guard (which now tolerates
+// comment/blank-only cosmetic differences) accepts it. No data is lost: the key keeps its
+// table membership and value. Codex's real WRITE path still uses the surgical patcher, which
+// preserves the user's exact blank-line layout verbatim (asserted above).
+test('codex/toml: a post-section key parses under its section and round-trips (no data loss)', () => {
   const raw = ['model = "o3"', '', '[tui]', 'theme = "dark"', '', 'stray_root = "kept"', ''].join('\n')
-  assert.throws(() => parseConfig('toml', raw), (e: Error) => e.message === BYTE_TOML_LOSSY)
+  const parsed = parseConfig('toml', raw)
+  assert.equal(parsed.model, 'o3')
+  assert.equal(parsed.tui.theme, 'dark')
+  assert.equal(parsed.tui.stray_root, 'kept', 'the key keeps its (spec-correct) table membership + value')
 })
 
 // ======================================================================================
@@ -137,11 +143,26 @@ test('codex: a [model_providers] parent table is ambiguous → unpatchable senti
   assert.equal(patchCodexToml(raw, INPUT), BYTE_TOML_UNPATCHABLE)
 })
 
-test('codex: comments are preserved by the surgical writer (the lossy guard would refuse the legacy path)', () => {
+test('codex: comments are preserved verbatim by the surgical writer', () => {
   const raw = ['# my codex config', 'model = "o3"', ''].join('\n')
   const out = patchedText(raw)
   assert.ok(out.includes('# my codex config'), 'comment preserved verbatim')
-  // The legacy whole-file path would drop the comment, so the guard flags it lossy.
+})
+
+// BV-043: a TOML config that differs from the canonical re-emit ONLY by whole-line comments
+// (and blank lines) is no longer refused - it parses so the tool can be wired/unwired. The
+// structural content round-trips; comments are dropped on a whole-file rewrite but the prior
+// `.byte-bak` snapshot preserves the original. Anything the parser truly can't model still trips.
+test('toml: a config with only a whole-line comment now parses (wire/unwire no longer blocked)', () => {
+  const raw = ['# my gptme config', '[env]', 'OPENAI_BASE_URL = "https://gw.example.test/v1"', ''].join('\n')
+  const parsed = parseConfig('toml', raw)
+  assert.equal(parsed.env.OPENAI_BASE_URL, 'https://gw.example.test/v1')
+})
+
+// An INLINE TOML comment still trips the lossy guard: this tiny subset would fold ` # note`
+// into the string value, so we refuse rather than corrupt it (mirrors the YAML inline case).
+test('toml: an inline comment still trips the lossy guard (refused, never mis-parsed)', () => {
+  const raw = ['model = "o3" # note', ''].join('\n')
   assert.throws(() => parseConfig('toml', raw), (e: Error) => e.message === BYTE_TOML_LOSSY)
 })
 
@@ -211,8 +232,27 @@ test('yaml: a value that truly needs quoting (a leading-colon mapping-like strin
   assert.deepEqual(parseConfig('yaml', text), obj)
 })
 
-test('yaml: a config with a comment trips the lossy guard (legacy path falls back to manual)', () => {
-  const raw = ['# my continue config', 'model: o3', ''].join('\n')
+// BV-043: a whole-line comment (the common case for real continue/aider/mods/goose configs)
+// no longer blocks wiring - the file parses, the structural content round-trips, and the tool
+// can be wired/unwired. Comments are dropped only on a whole-file rewrite, with the original
+// preserved in the `.byte-bak` integrate keeps.
+test('yaml: a whole-line comment now parses (continue/aider/mods/goose can be wired)', () => {
+  const raw = ['# my continue config', 'models:', '- provider: openai', '  model: o3', ''].join('\n')
+  const parsed = parseConfig('yaml', raw)
+  assert.equal(parsed.models[0].provider, 'openai')
+  assert.equal(parsed.models[0].model, 'o3')
+})
+
+test('yaml: a comment between keys is tolerated and the structure round-trips', () => {
+  const raw = ['model: o3', '# a note', 'stream: true', ''].join('\n')
+  const parsed = parseConfig('yaml', raw)
+  assert.deepEqual(parsed, { model: 'o3', stream: true })
+})
+
+// An INLINE comment (` #` after content) is still refused: this tiny subset would fold it into
+// the scalar value, so we leave such files to the manual path rather than mis-parse them.
+test('yaml: an inline comment is still refused (left to manual, never mis-parsed)', () => {
+  const raw = ['model: o3  # default', ''].join('\n')
   assert.throws(() => parseConfig('yaml', raw), (e: Error) => e.message === BYTE_YAML_LOSSY)
 })
 
@@ -242,4 +282,88 @@ test('yaml: the guard does NOT fire on a clean config our own writer emits (neve
   // No throw: a config our emitter produced parses back without the lossy guard tripping.
   const parsed = parseConfig('yaml', clean)
   assert.equal(parsed.clients[0].type, 'openai-compatible')
+})
+
+// =======================================================================================
+// BV-062: tomlString must escape control characters (newline/tab/CR + C0/DEL). A newline in a
+// value (e.g. a crafted --model) must NOT be written raw inside the quotes - otherwise the next
+// line would re-parse as a spurious root assignment and corrupt the file.
+// =======================================================================================
+
+test('toml: a value containing a newline is escaped, not written raw (no structural injection)', () => {
+  // A crafted alias with an embedded newline + an injected assignment.
+  const cfg = { model: 'auto\nmodel_provider = "evil"', model_provider: 'byte' }
+  const out = stringifyConfig('toml', cfg)
+  // The newline is escaped to \n inside the quoted scalar; no bare newline appears in the value.
+  assert.match(out, /model = "auto\\nmodel_provider = \\"evil\\""/)
+  assert.ok(!/model = "auto\nmodel_provider/.test(out), 'no raw newline inside the quoted value')
+  // It round-trips byte-stably (the lossy guard does not trip) and the value is intact - the
+  // injected line did NOT become a second root key.
+  const parsed = parseConfig('toml', out)
+  assert.equal(parsed.model, 'auto\nmodel_provider = "evil"')
+  assert.equal(parsed.model_provider, 'byte', 'the injected assignment did not corrupt the root')
+})
+
+test('toml: tab and carriage-return in a value are escaped and round-trip', () => {
+  const cfg = { k: 'a\tb\rc' }
+  const out = stringifyConfig('toml', cfg)
+  assert.match(out, /k = "a\\tb\\rc"/)
+  assert.equal(parseConfig('toml', out).k, 'a\tb\rc')
+})
+
+test('toml: a C0 control becomes a \\uXXXX escape and round-trips', () => {
+  const cfg = { k: 'ab' }
+  const out = stringifyConfig('toml', cfg)
+  assert.match(out, /k = "a\\u0001b"/)
+  assert.equal(parseConfig('toml', out).k, 'ab')
+})
+
+// =======================================================================================
+// BV-007: the JSON branch tolerates JSONC (opencode/Zed allow comments + trailing commas).
+// Comments and trailing commas outside strings are stripped; a `//` or comma INSIDE a string
+// (e.g. a URL) is never touched.
+// =======================================================================================
+
+test('jsonc: // line comments and trailing commas are tolerated (opencode/Zed)', () => {
+  const raw = [
+    '{',
+    '  // the byte provider',
+    '  "provider": {',
+    '    "byte": { "options": { "baseURL": "https://gw.example.test/v1" } }, // trailing comment',
+    '  },',
+    '  "model": "byte/auto",', // trailing comma before }
+    '}',
+  ].join('\n')
+  const parsed = parseConfig('json', raw)
+  assert.equal(parsed.model, 'byte/auto')
+  assert.equal(parsed.provider.byte.options.baseURL, 'https://gw.example.test/v1')
+})
+
+test('jsonc: /* block comments */ are tolerated', () => {
+  const raw = '{\n  /* header\n     block */\n  "a": 1,\n  "b": 2\n}'
+  assert.deepEqual(parseConfig('json', raw), { a: 1, b: 2 })
+})
+
+test('jsonc: a // or comma INSIDE a string value is preserved (never mangled)', () => {
+  const raw = '{ "url": "https://x/v1", "note": "a, b // c" }'
+  const parsed = parseConfig('json', raw)
+  assert.equal(parsed.url, 'https://x/v1', 'the // in the URL is part of the value')
+  assert.equal(parsed.note, 'a, b // c', 'comma + // inside a string survive')
+})
+
+test('jsonc: a comma-then-bracket INSIDE a string is not mistaken for a trailing comma', () => {
+  // `",}"` and `",]"` inside string values must survive the trailing-comma stripper intact.
+  const parsed = parseConfig('json', '{ "a": "x,}", "b": "y,]" }')
+  assert.equal(parsed.a, 'x,}')
+  assert.equal(parsed.b, 'y,]')
+})
+
+test('jsonc: a clean JSON document still parses unchanged (never-worse fast path)', () => {
+  assert.deepEqual(parseConfig('json', '{"a":1,"b":[1,2,3]}'), { a: 1, b: [1, 2, 3] })
+  assert.deepEqual(parseConfig('json', ''), {})
+  assert.deepEqual(parseConfig('json', '   '), {})
+})
+
+test('jsonc: a genuinely malformed document still throws (caller falls back to manual)', () => {
+  assert.throws(() => parseConfig('json', '{ "a": }'))
 })
