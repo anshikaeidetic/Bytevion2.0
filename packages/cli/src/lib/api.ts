@@ -58,6 +58,9 @@ interface RequestOptions extends ByteApiOptions {
   // this to wire an inactivity watchdog (BV-040): aborting it tears down the in-flight body
   // so a stalled stream cannot hang the reader forever.
   signal?: AbortSignal
+  // BV-001: capture the EXACT server response bytes (before JSON.parse collapses 0.0 to 0) so an
+  // exported receipt/proof artifact can be written verbatim and verify offline byte-for-byte.
+  onRaw?: (text: string) => void
 }
 
 // A method is inherently safe to replay when it has no side effects on the server.
@@ -246,6 +249,7 @@ export class ByteApi {
       }
 
       const text = await response.text()
+      if (response.ok) opts.onRaw?.(text)
       let data: any
       if (text) {
         try {
@@ -488,12 +492,12 @@ export class ByteApi {
   // (byte_sk_live_) OR the control token both resolve the same org server-side, so either
   // works as the `auth` override. GET is idempotent, so the resilient client retries it
   // safely; `since`/`until` are only appended when present so the no-window call is clean.
-  receiptExport(byteKeyOrToken: string, opts: { since?: string; until?: string } = {}) {
+  receiptExport(byteKeyOrToken: string, opts: { since?: string; until?: string } = {}, onRaw?: (text: string) => void) {
     const qs = new URLSearchParams()
     if (opts.since) qs.set('since', opts.since)
     if (opts.until) qs.set('until', opts.until)
     const suffix = qs.toString()
-    return this.request('GET', `/api/v1/receipts/export${suffix ? `?${suffix}` : ''}`, { auth: byteKeyOrToken })
+    return this.request('GET', `/api/v1/receipts/export${suffix ? `?${suffix}` : ''}`, { auth: byteKeyOrToken, onRaw })
   }
 
   // --- Byte Agent Workload Planner (BAWP): the cost-based query optimizer for an agent's
@@ -543,14 +547,14 @@ export class ByteApi {
   // the numbers itself. This DOES spend provider tokens (it really runs each task), so it is a
   // plain non-idempotent POST: never auto-replayed. At least one of `suite`/`fromHistory` is
   // sent; both are forwarded when present so the server can decide its source precedence.
-  prove(opts: { suite?: unknown; fromHistory?: number; samples?: number } = {}) {
+  prove(opts: { suite?: unknown; fromHistory?: number; samples?: number } = {}, onRaw?: (text: string) => void) {
     const body: Record<string, unknown> = {}
     if (opts.suite !== undefined) body.suite = opts.suite
     if (typeof opts.fromHistory === 'number' && Number.isFinite(opts.fromHistory)) {
       body.from_history = opts.fromHistory
     }
     if (typeof opts.samples === 'number' && Number.isFinite(opts.samples)) body.samples = opts.samples
-    return this.request('POST', '/api/v1/prove', { body })
+    return this.request('POST', '/api/v1/prove', { body, onRaw })
   }
 
   // --- F-proof recorder (`bytevion runs` / `record` / `run-diff`): the turn-level tool-I/O

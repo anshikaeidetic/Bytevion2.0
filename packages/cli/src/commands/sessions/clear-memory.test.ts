@@ -65,7 +65,7 @@ async function runCapturingLog(argv: string[]): Promise<void> {
 
 test('clear-memory reports the count from deleted.session_memory', async () => {
   reply = () => ({ status: 200, body: { deleted: { session_memory: 4 } } })
-  await runCapturingLog(['sess_abc123'])
+  await runCapturingLog(['sess_abc123', '--yes'])
   assert.equal(calls.length, 1)
   assert.equal(calls[0].method, 'POST')
   assert.equal(calls[0].url, 'https://gw.example.test/api/v1/session-memory/clear')
@@ -76,7 +76,7 @@ test('clear-memory reports the count from deleted.session_memory', async () => {
 
 test('clear-memory --all reports the deleted.session_memory count for all sessions', async () => {
   reply = () => ({ status: 200, body: { deleted: { session_memory: 11 } } })
-  await runCapturingLog(['--all'])
+  await runCapturingLog(['--all', '--yes'])
   assert.equal(calls[0].body.all, true)
   const line = logs.join('\n')
   assert.match(line, /all sessions/)
@@ -85,7 +85,7 @@ test('clear-memory --all reports the deleted.session_memory count for all sessio
 
 test('clear-memory omits the count when the backend does not report one', async () => {
   reply = () => ({ status: 200, body: { deleted: {} } })
-  await runCapturingLog(['sess_x'])
+  await runCapturingLog(['sess_x', '--yes'])
   const line = logs.join('\n')
   assert.match(line, /Cleared conversation memory for session sess_x\./)
   assert.ok(!/record\(s\)/.test(line), 'no parenthetical count when none reported')

@@ -280,19 +280,20 @@ export default class Prove extends BaseCommand {
     const spin = !this.jsonEnabled() && interactive() ? await ui.spinner() : null
     spin?.start('Running the proof (real dual-lane execution, this spends provider tokens)…')
     let envelope: AttestationEnvelope
+    let rawProof = ''
     try {
       envelope = (await this.api(flags).prove({
         suite,
         fromHistory,
         samples: flags.samples,
-      })) as AttestationEnvelope
+      }, (t) => { rawProof = t })) as AttestationEnvelope
     } finally {
       spin?.stop('Proof complete')
     }
 
     // --out writes the raw signed envelope (every byte the offline verifier needs), regardless
     // of --json, so a user can both read the report AND keep the artifact in one run.
-    if (flags.out) this.writeProof(flags.out, envelope)
+    if (flags.out) this.writeProof(flags.out, envelope, rawProof)
 
     // --json returns the raw signed envelope untouched for a machine consumer / redirect. On a
     // refusal we STILL return the envelope (so the artifact round-trips) but throw a coded error
@@ -404,8 +405,10 @@ export default class Prove extends BaseCommand {
   // over CANONICAL json by both sides, so pretty-printing the stored file is purely cosmetic and
   // never affects offline verification (verify re-canonicalizes the payload). A note tells the
   // user how to verify it. Printed to stderr so it never pollutes a `--json > file` redirect.
-  private writeProof(file: string, envelope: AttestationEnvelope): void {
-    writeFileSync(file, JSON.stringify(envelope, null, 2) + '\n', { encoding: 'utf8' })
+  private writeProof(file: string, envelope: AttestationEnvelope, raw?: string): void {
+    // BV-001: write the EXACT server bytes; a JSON.parse -> re-stringify round trip collapses 0.0 to
+    // 0 and breaks offline verify. Fall back to re-serialization only if the raw text was unavailable.
+    writeFileSync(file, (raw || JSON.stringify(envelope, null, 2)) + '\n', { encoding: 'utf8' })
     if (!this.jsonEnabled()) {
       this.log(
         `${ui.theme.ok('Wrote')} ${ui.theme.accent(file)} - verify it offline with \`bytevion prove verify ${file}\`.`,

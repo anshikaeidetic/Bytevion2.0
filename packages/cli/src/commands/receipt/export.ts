@@ -30,16 +30,17 @@ export default class ReceiptExport extends BaseCommand {
     const token = await this.requireToken(flags)
     // The receipt is org-scoped observability, so it authenticates with the control token
     // (same as `requests`/`usage`); the server resolves the org and emits the canonical doc.
-    const receipt: any = await this.api(flags).receiptExport(token, { since: flags.since, until: flags.until })
+    let rawDoc = ''
+    const receipt: any = await this.api(flags).receiptExport(token, { since: flags.since, until: flags.until }, (t) => { rawDoc = t })
 
     // --json returns the receipt object verbatim so a machine consumer (or `> file`) gets
     // every byte the verifier needs, untouched.
     if (this.jsonEnabled()) return receipt
 
-    // Pretty-print 2-space JSON for a file/stdout artifact. The chain hashes are computed
-    // over CANONICAL json (no whitespace) by both sides, so pretty-printing the stored file
-    // is purely cosmetic and never affects verification (verify re-canonicalizes each entry).
-    const text = JSON.stringify(receipt, null, 2)
+    // BV-001: write the EXACT server bytes (raw response) so a 0.0 cost is not collapsed to 0 by a
+    // JSON.parse -> re-stringify round trip, which would break offline verify; fall back to a
+    // re-serialization only if the raw text was somehow unavailable.
+    const text = rawDoc || JSON.stringify(receipt, null, 2)
 
     if (flags.out) {
       writeFileSync(flags.out, text + '\n', { encoding: 'utf8' })
