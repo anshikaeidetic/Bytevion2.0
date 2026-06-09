@@ -61,6 +61,13 @@ class Organization(Base):
     token_limit: Mapped[int] = mapped_column(Integer, default=1_000_000)
     media_pipeline_override: Mapped[str] = mapped_column(String(8), default="unset")
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
+    # Provider supply mode (Wave 3). ``byok`` (default, additive) = the org brings its own provider keys, so
+    # Byte never bills the provider cost: customer_bill = the BCU fee only (provider cost stays informational
+    # on the savings/proof ledger). ``managed`` = Byte procures the provider supply and resells it, so the
+    # invoice carries pass_through (Byte's supplier cost) + a procurement premium (the margin_pct spread) on
+    # top of the BCU fee. Every existing org reads back ``byok`` (the additive server default), so the deploy
+    # is purely additive and never changes an existing customer's bill.
+    provider_mode: Mapped[str] = mapped_column(String(16), default="byok")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -388,6 +395,188 @@ class ByteUsageLedger(Base):
     bcu_rate_snapshot_id: Mapped[str] = mapped_column(String(36), default="")
     invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class BytePlan(Base):
+    """A billable plan template (Wave 3): the recurring platform fee + included BCU + overage rate + seats.
+
+    All money is INTEGER micro-USD (a float never lands in a money column). ``platform_fee_micro_usd`` is the
+    recurring subscription fee Razorpay collects; ``included_bcu_micro`` is the monthly micro-BCU allowance
+    drawn down before overage; ``overage_rate_micro_usd`` is the per-BCU overage price (micro-USD per 1 BCU)
+    once the allowance is exhausted; ``seats`` is the included seat count (a seat/quota gate enforces it).
+    ``provider_mode`` is the plan's default supply mode and ``bcu_tier`` resolves the per-BCU rate. Additive
+    table; empty until plans are provisioned, so the deploy never changes existing behaviour."""
+
+    __tablename__ = "byte_plans"
+    __table_args__ = (UniqueConstraint("slug", name="uq_byte_plans_slug"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slug: Mapped[str] = mapped_column(String(80), index=True)
+    name: Mapped[str] = mapped_column(String(160), default="")
+    platform_fee_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    included_bcu_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    overage_rate_micro_usd: Mapped[int] = mapped_column(BigInteger, default=10_000)
+    seats: Mapped[int] = mapped_column(Integer, default=1)
+    provider_mode: Mapped[str] = mapped_column(String(16), default="byok")
+    bcu_tier: Mapped[str] = mapped_column(String(40), default="list")
+    monthly_value_share_cap_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    currency: Mapped[str] = mapped_column(String(8), default="INR")
+    status: Mapped[str] = mapped_column(String(40), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteSubscription(Base):
+    """One org's subscription to a plan (Wave 3): the local FSM + the Razorpay binding (1:1 per org).
+
+    ``status`` is a finite-state machine: trialing -> active -> past_due -> canceled (the webhook receiver
+    advances it from Razorpay events, never the usage source of truth). ``committed_bcu_micro`` is the
+    high-water mark used for a committed-use floor (``committed = max(committed, metered)``). The Razorpay
+    customer/subscription/plan ids bind this org to exactly one Razorpay customer (org -> customer 1:1).
+    ``invoice_currency`` pins the ONE currency for every invoice + per-request row of this subscription, and
+    ``fx_usd_to_currency_micro`` freezes the USD->invoice-currency FX rate (micro = 1e6 * rate) so a USD
+    micro-cost converts deterministically at the invoice. Unique per org; inert until billing is provisioned."""
+
+    __tablename__ = "byte_subscriptions"
+    __table_args__ = (UniqueConstraint("org_id", name="uq_byte_subscriptions_org"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("byte_plans.id"), index=True)
+    status: Mapped[str] = mapped_column(String(40), default="trialing")
+    current_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    committed_bcu_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    seats_purchased: Mapped[int] = mapped_column(Integer, default=0)
+    razorpay_plan_id: Mapped[str] = mapped_column(String(80), default="")
+    razorpay_subscription_id: Mapped[str] = mapped_column(String(80), default="", index=True)
+    razorpay_customer_id: Mapped[str] = mapped_column(String(80), default="", index=True)
+    invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
+    fx_usd_to_currency_micro: Mapped[int] = mapped_column(BigInteger, default=1_000_000)
+    fx_snapshot_id: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteSeat(Base):
+    """A seat (member) consumed against a subscription's seat quota (Wave 3).
+
+    One row per assigned principal (a user id). The seat/quota gate counts the active rows for an org and
+    refuses (429) to mint a new seat past ``ByteSubscription.seats_purchased`` (or the plan's ``seats``).
+    Additive table; empty until seats are assigned."""
+
+    __tablename__ = "byte_seats"
+    __table_args__ = (UniqueConstraint("org_id", "principal_id", name="uq_byte_seats_org_principal"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    principal_id: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(40), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteUsageMeter(Base):
+    """The integer-cumulative per-(org, period) micro-BCU meter (Wave 3) for included-BCU drawdown + overage.
+
+    A single row per org per billing period accumulates the metered micro-BCU and the metered customer_bill
+    (both INTEGER micro-units). Included-BCU drawdown and the overage bands read this cumulative so the
+    allowance crosses mid-month naturally; ``committed_bcu_micro`` mirrors the subscription high-water mark.
+    Distinct from the append-only ByteUsageLedger (one row per request): this is the rolled-up period meter
+    the enforcement gate reads cheaply. Additive table."""
+
+    __tablename__ = "byte_usage_meter"
+    __table_args__ = (UniqueConstraint("org_id", "period_start", name="uq_byte_usage_meter_org_period"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    metered_bcu_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    metered_customer_bill_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    committed_bcu_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteBillingInvoice(Base):
+    """A monthly invoice assembled from OUR usage ledger (Wave 3) - the local record Razorpay only collects.
+
+    Razorpay has NO Stripe-style metered usage records, so this invoice is built from the immutable
+    ByteUsageLedger (the source of truth) and reconciles to it to the cent. All money is INTEGER: the per-
+    request micro-USD lines roll up here, then ``total_minor_units`` is the ONE conversion to the invoice
+    currency's minor unit (paise/cents) at the FX snapshot + invoice boundary. ``status`` open -> finalized
+    -> paid/failed/refunded; once finalized the invoice is SEALED (the receipt-checkpoint head is the seal
+    boundary - a late webhook event for a sealed period lands in the NEXT period, never reopens this one).
+    ``razorpay_invoice_id`` / ``razorpay_order_id`` bind the collection object. Additive table."""
+
+    __tablename__ = "byte_billing_invoices"
+    __table_args__ = (UniqueConstraint("org_id", "period_start", name="uq_byte_billing_invoices_org_period"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    subscription_id: Mapped[int | None] = mapped_column(ForeignKey("byte_subscriptions.id"), nullable=True, index=True)
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pass_through_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    platform_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    bcu_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    premium_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    value_share_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    customer_bill_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    total_minor_units: Mapped[int] = mapped_column(BigInteger, default=0)
+    invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
+    fx_usd_to_currency_micro: Mapped[int] = mapped_column(BigInteger, default=1_000_000)
+    status: Mapped[str] = mapped_column(String(40), default="open")
+    sealed: Mapped[bool] = mapped_column(Boolean, default=False)
+    ledger_checkpoint_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    razorpay_invoice_id: Mapped[str] = mapped_column(String(80), default="", index=True)
+    razorpay_order_id: Mapped[str] = mapped_column(String(80), default="", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteIdempotency(Base):
+    """The durable money-path idempotency table (Wave 3), replacing the in-memory store for money paths.
+
+    The in-memory idempotency map evicts under load (unsafe for money), so every money mutation (a Razorpay
+    create call, a plan/subscription mutation) records a row here keyed by (scope, org_id, key). A re-issue
+    with the same key + same ``fingerprint`` replays ``response_json``; a different fingerprint is a conflict.
+    Every Razorpay call carries a DETERMINISTIC idempotency key derived from this table so a retried network
+    call never double-charges. ``status`` pending|completed|failed lets an in-flight call be distinguished
+    from a settled one. Append-only/upsert; durable across restarts (unlike the in-memory store)."""
+
+    __tablename__ = "byte_idempotency"
+    __table_args__ = (UniqueConstraint("scope", "org_id", "key", name="uq_byte_idempotency_scope_org_key"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scope: Mapped[str] = mapped_column(String(80), default="", index=True)
+    org_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    key: Mapped[str] = mapped_column(String(200), default="")
+    fingerprint: Mapped[str] = mapped_column(String(128), default="")
+    response_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(40), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteWebhookEvent(Base):
+    """A de-dup ledger of processed Razorpay webhook events (Wave 3).
+
+    The webhook receiver verifies the X-Razorpay-Signature HMAC-SHA256 over the RAW body, then records the
+    Razorpay event id here BEFORE acting. A replayed event whose id already exists is ignored (de-dup), so a
+    Razorpay retry can never double-apply a state transition. ``event_type`` records the kind for audit; only
+    LOCAL subscription/invoice state is updated from an event, never the usage source of truth. Durable so
+    de-dup survives a restart. Append-only."""
+
+    __tablename__ = "byte_webhook_events"
+    __table_args__ = (UniqueConstraint("provider", "event_id", name="uq_byte_webhook_events_provider_event"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40), default="razorpay", index=True)
+    event_id: Mapped[str] = mapped_column(String(120), default="", index=True)
+    event_type: Mapped[str] = mapped_column(String(80), default="")
+    org_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    status: Mapped[str] = mapped_column(String(40), default="processed")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ByteProviderModel(Base):

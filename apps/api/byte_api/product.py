@@ -178,6 +178,7 @@ from .services import (
     optimization_settings_public,
     refresh_pricing_status,
     resolve_alias,
+    revenue_rollup,
     rotate_model_connection_secret,
     serialize_dt,
     update_optimization_settings,
@@ -3268,6 +3269,13 @@ def register_product_routes(app: FastAPI) -> None:
         # route uses; "models" counts only enabled (active) provider models.
         connections = await list_model_connections(session, current.org_id)
         enabled_models = await list_provider_models(session, current.org_id, enabled=True)
+        # Wave 3: the four-ledger REVENUE block, surfaced BESIDE the savings/proof block (every savings_usd-
+        # family key below is kept untouched for backward compat). Gross Billings = pass_through + platform +
+        # bcu + premium + value_share; Net Revenue = gross - pass_through; reconciled to the micro-cent.
+        try:
+            revenue = await revenue_rollup(session, org_id=current.org_id)
+        except Exception:
+            revenue = {}
         return {
             "period": "all",
             "total_requests": total,
@@ -3291,6 +3299,7 @@ def register_product_routes(app: FastAPI) -> None:
             "tokens_saved": tokens_saved,
             "budget_used_pct": 0,
             "error_rate": round((errors / total) * 100, 2) if total else 0,
+            "revenue": revenue,
             **_pricing_counts(rows),
         }
 

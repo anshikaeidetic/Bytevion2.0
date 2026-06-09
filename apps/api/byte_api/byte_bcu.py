@@ -38,9 +38,17 @@ PER-REQUEST-TYPE rules (the edge cases, every type gets an explicit, honest BCU)
   * MEDIA (audio/video/image) : a media BCU on the duration/units actually processed.
 
 The fee math: ``bcu_fee_micro_usd = round(bcu_total_micro * per_bcu_rate_usd)`` via the money module's
-integer path (a float never reaches a stored column). ``customer_bill_micro_usd = pass_through + bcu_fee``
-for Wave 2 (the provider-mode procurement split lands in Wave 3); ``pass_through`` is Byte's provider supply
-cost in micro-USD. All money values returned are INTEGER micro-units.
+integer path (a float never reaches a stored column). ``pass_through`` is Byte's provider supply cost in
+micro-USD. All money values returned are INTEGER micro-units.
+
+PROVIDER-MODE SPLIT (Wave 3) - the invoice composition depends on the org's ``provider_mode``:
+  * BYOK (the org brings its own provider keys): Byte never bills the provider cost, so
+    ``pass_through_micro_usd = 0`` and ``premium = 0``; ``customer_bill = bcu_fee`` (the provider supply cost
+    is informational only - it stays on the savings/proof ledger via ``byte_supplier_cost``, never billed).
+  * MANAGED (Byte procures + resells the provider supply): ``pass_through = byte_supplier_cost`` and a
+    procurement spread ``premium = round(byte_supplier_cost * margin_pct)`` (the ``margin_pct`` config,
+    Decimal per request) are billed on top, so ``customer_bill = pass_through + premium + bcu_fee``.
+``value_share`` (a negative discount rider) is layered by the caller AFTER metering; the meter keeps it 0.
 """
 
 from __future__ import annotations
@@ -68,6 +76,17 @@ ROUTE_CLASS_NONE = "none"
 ROUTE_CLASS_SIMPLE = "simple"
 ROUTE_CLASS_QUALITY = "quality"
 ROUTE_CLASS_MULTI = "multi"
+
+# Provider supply mode (Wave 3). BYOK -> the provider cost is NOT billed (pass_through = premium = 0).
+# MANAGED -> Byte resells the supply, so pass_through + a procurement premium are billed.
+PROVIDER_MODE_BYOK = "byok"
+PROVIDER_MODE_MANAGED = "managed"
+
+
+def normalize_provider_mode(mode: str | None) -> str:
+    """Coerce a provider-mode string to a known mode. Unknown/blank -> BYOK (never bill provider cost by
+    default - the additive, never-charge-more default)."""
+    return PROVIDER_MODE_MANAGED if str(mode or "").strip().lower() == PROVIDER_MODE_MANAGED else PROVIDER_MODE_BYOK
 
 _ROUTE_CLASS_RATE = {
     ROUTE_CLASS_NONE: 0,
@@ -162,6 +181,7 @@ class BcuMeterResult:
     premium_micro_usd: int
     value_share_micro_usd: int
     customer_bill_micro_usd: int
+    provider_mode: str = PROVIDER_MODE_BYOK
     request_type: str = "normal"
     notes: dict[str, Any] = field(default_factory=dict)
 
@@ -181,7 +201,7 @@ class BcuMeterResult:
         }
 
 
-def _zero_result(*, request_type: str, per_bcu_rate_usd: Decimal, route_class: str = ROUTE_CLASS_NONE, notes: dict[str, Any] | None = None) -> BcuMeterResult:
+def _zero_result(*, request_type: str, per_bcu_rate_usd: Decimal, route_class: str = ROUTE_CLASS_NONE, provider_mode: str = PROVIDER_MODE_BYOK, notes: dict[str, Any] | None = None) -> BcuMeterResult:
     """A fully-zeroed, NON-billable meter result (free/dev/internal/probe/errored-no-tokens)."""
     return BcuMeterResult(
         billable=False,
@@ -194,6 +214,7 @@ def _zero_result(*, request_type: str, per_bcu_rate_usd: Decimal, route_class: s
         premium_micro_usd=0,
         value_share_micro_usd=0,
         customer_bill_micro_usd=0,
+        provider_mode=normalize_provider_mode(provider_mode),
         request_type=request_type,
         notes=dict(notes or {}),
     )
@@ -212,6 +233,8 @@ def meter_request(
     eval_tokens: int = 0,
     reuse_tokens: int = 0,
     provider_supplier_cost_micro_usd: int = 0,
+    provider_mode: str = PROVIDER_MODE_BYOK,
+    margin_pct: Decimal | float | int | str = 0,
     request_type: str = "normal",
     billable: bool = True,
     has_provider_tokens: bool = True,
@@ -237,7 +260,7 @@ def meter_request(
     resolved_rate = per_bcu_rate_usd if per_bcu_rate_usd is not None else per_bcu_rate_usd_for_plan(plan)
 
     if not billable:
-        return _zero_result(request_type=request_type, per_bcu_rate_usd=resolved_rate, route_class=route_class, notes=notes)
+        return _zero_result(request_type=request_type, per_bcu_rate_usd=resolved_rate, route_class=route_class, provider_mode=provider_mode, notes=notes)
 
     # Errored with no provider tokens (and no work done) -> 0 BCU. Nothing was computed downstream, so even
     # the gateway SKU is suppressed. (A request that DID generate partial tokens is "cancelled", not this.)
@@ -251,7 +274,7 @@ def meter_request(
         and max(0, reuse_tokens) == 0
     )
     if not has_provider_tokens and (request_type in {"error", "errored"} or no_work):
-        return _zero_result(request_type=request_type or "error", per_bcu_rate_usd=resolved_rate, route_class=ROUTE_CLASS_NONE, notes=notes)
+        return _zero_result(request_type=request_type or "error", per_bcu_rate_usd=resolved_rate, route_class=ROUTE_CLASS_NONE, provider_mode=provider_mode, notes=notes)
 
     route_class = route_class if route_class in _ROUTE_CLASS_RATE else ROUTE_CLASS_SIMPLE
     breakdown: dict[str, int] = {}
@@ -293,9 +316,19 @@ def meter_request(
     # multiplying a micro-BCU integer by the dollars-per-BCU rate yields micro-USD directly. Integer path.
     bcu_fee_micro_usd = money.micro_usd_mul(bcu_total_micro, resolved_rate)
 
-    pass_through = max(0, int(provider_supplier_cost_micro_usd))
-    premium = 0  # Wave 3 (provider-mode procurement spread).
-    value_share = 0  # Wave 3 (value-share rider).
+    # Provider-mode split (Wave 3). The supplier cost is Byte's provider supply cost in micro-USD.
+    #  * BYOK   -> pass_through = 0, premium = 0 (the provider cost is informational, NOT billed).
+    #  * MANAGED -> pass_through = supplier cost, premium = round(supplier_cost * margin_pct) (the
+    #    procurement spread), both billed on top of the BCU fee.
+    supplier_micro = max(0, int(provider_supplier_cost_micro_usd))
+    mode = normalize_provider_mode(provider_mode)
+    if mode == PROVIDER_MODE_MANAGED:
+        pass_through = supplier_micro
+        premium = money.micro_usd_mul(supplier_micro, margin_pct) if supplier_micro > 0 else 0
+    else:
+        pass_through = 0
+        premium = 0
+    value_share = 0  # The value-share rider is layered by the caller AFTER metering (gated on confidence).
     customer_bill = pass_through + bcu_fee_micro_usd + premium + value_share
 
     return BcuMeterResult(
@@ -309,6 +342,7 @@ def meter_request(
         premium_micro_usd=premium,
         value_share_micro_usd=value_share,
         customer_bill_micro_usd=customer_bill,
+        provider_mode=mode,
         request_type=request_type,
         notes=dict(notes or {}),
     )
@@ -320,6 +354,8 @@ def meter_embedding(
     per_bcu_rate_usd: Decimal | None = None,
     input_tokens: int = 0,
     provider_supplier_cost_micro_usd: int = 0,
+    provider_mode: str = PROVIDER_MODE_BYOK,
+    margin_pct: Decimal | float | int | str = 0,
     billable: bool = True,
 ) -> BcuMeterResult:
     """An embedding request's BCU: optimization-input on the input tokens, output 0, a simple route.
@@ -335,6 +371,8 @@ def meter_embedding(
         optimized_input_tokens=max(0, input_tokens),
         output_tokens=0,
         provider_supplier_cost_micro_usd=provider_supplier_cost_micro_usd,
+        provider_mode=provider_mode,
+        margin_pct=margin_pct,
         request_type="embedding",
         billable=billable,
         has_provider_tokens=max(0, input_tokens) > 0,
@@ -359,6 +397,8 @@ def meter_media(
     frames: int = 0,
     multi_candidate: bool = False,
     provider_supplier_cost_micro_usd: int = 0,
+    provider_mode: str = PROVIDER_MODE_BYOK,
+    margin_pct: Decimal | float | int | str = 0,
     billable: bool = True,
 ) -> BcuMeterResult:
     """A media request's BCU on the duration/units actually processed. PURE.
@@ -383,6 +423,8 @@ def meter_media(
         optimized_input_tokens=processed_units,
         output_tokens=0,
         provider_supplier_cost_micro_usd=provider_supplier_cost_micro_usd,
+        provider_mode=provider_mode,
+        margin_pct=margin_pct,
         request_type="media",
         billable=billable,
         has_provider_tokens=processed_units > 0,

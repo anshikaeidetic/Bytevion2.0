@@ -117,3 +117,32 @@ def micro_usd_mul(micro: int, factor: Decimal | float | int | str) -> int:
     with localcontext(_MONEY_CONTEXT):
         scaled = (_to_decimal(int(micro)) * _to_decimal(factor)).quantize(Decimal(1), rounding=ROUND_HALF_UP)
         return int(scaled)
+
+
+# FX is carried as an integer micro-rate: 1 unit-of-invoice-currency per USD == ``MICRO_PER_USD`` micro-rate,
+# so ``fx_micro = round(rate * 1_000_000)``. A USD micro-amount times the micro-rate / 1e6 = the invoice-
+# currency micro-amount. Freezing the rate as an integer keeps the whole FX path off floats.
+FX_MICRO_IDENTITY = MICRO_PER_USD  # rate 1.0 (USD-denominated invoice, no conversion)
+
+
+def fx_micro_from_rate(rate: Decimal | float | int | str) -> int:
+    """A USD->invoice-currency FX rate (currency units per 1 USD) -> the integer micro-rate to freeze.
+
+    Stored on the subscription/invoice as ``fx_usd_to_currency_micro`` so the conversion is deterministic and
+    float-free. A non-positive/blank rate falls back to identity (treat the invoice as USD-denominated)."""
+    with localcontext(_MONEY_CONTEXT):
+        scaled = (_to_decimal(rate) * MICRO_PER_USD).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        value = int(scaled)
+    return value if value > 0 else FX_MICRO_IDENTITY
+
+
+def convert_micro_usd(micro_usd: int, fx_usd_to_currency_micro: int) -> int:
+    """Integer micro-USD -> integer micro-INVOICE-CURRENCY via a frozen integer FX micro-rate (HALF_UP).
+
+    THE FX BOUNDARY. ``fx_usd_to_currency_micro`` is the pinned ``fx_micro_from_rate`` value (e.g. ~83.2 INR
+    per USD -> 83_200_000). The result is still in micro-units of the invoice currency; ``to_cents`` then
+    rounds it ONCE to the currency's minor unit at the invoice. Identity rate leaves the amount unchanged."""
+    rate = int(fx_usd_to_currency_micro) if int(fx_usd_to_currency_micro) > 0 else FX_MICRO_IDENTITY
+    with localcontext(_MONEY_CONTEXT):
+        scaled = (_to_decimal(int(micro_usd)) * Decimal(rate) / MICRO_PER_USD).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        return int(scaled)

@@ -510,6 +510,19 @@ def require_min_role(minimum: str):
 require_admin = require_min_role("admin")
 
 
+# Billing capability (Wave 3 plan/subscription/seat management). The dedicated ``billing`` role plus the
+# admin tier (owner/admin) may manage billing; a plain viewer/member may not. Distinct from a pure rank
+# check so the billing surface is gated on the billing role explicitly, not just rank >= 1.
+BILLING_ROLES = ("owner", "admin", "billing")
+
+
+async def require_billing_role(current: CurrentUser = Depends(require_user)) -> CurrentUser:
+    """403 unless the caller holds a billing-capable role (owner/admin/billing)."""
+    if str(current.role) not in BILLING_ROLES:
+        raise HTTPException(status_code=403, detail="BYTE_FORBIDDEN")
+    return current
+
+
 # --- Google sign-in (server-side authorization-code flow) ------------------------------
 GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"

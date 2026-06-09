@@ -31,3 +31,7 @@ google-auth==2.53.0
 # raises ModuleNotFoundError and silently falls back to the legacy path, so the built intake stages
 # never run. The manylinux wheel bundles ffmpeg, so no system ffmpeg package is required.
 av==13.1.0
+# Razorpay collects the recurring platform-fee subscription + the monthly usage invoice (Wave 3). It is
+# imported lazily only on the charging path, which stays inert behind BYTE_BILLING_ENABLED + the Razorpay
+# keys, so a minimal install / billing-off deploy never loads it.
+razorpay==1.4.2

@@ -239,15 +239,24 @@ def test_media_empty_is_gateway_only() -> None:
 
 def test_customer_bill_equals_pass_through_plus_bcu_fee_exactly() -> None:
     supplier_micro = money.to_micro_usd(Decimal("0.0123"))
+    # Wave 3 made the pass-through MODE-AWARE: pass_through is billed only in MANAGED mode (BYOK never bills
+    # the provider cost). With NO managed premium (margin_pct 0 here) customer_bill == pass_through + bcu_fee
+    # EXACTLY, the Wave 2 composition this test guards.
     result = byte_bcu.meter_request(
         plan="free", route_class="quality", optimized_input_tokens=8000, output_tokens=1200,
-        provider_supplier_cost_micro_usd=supplier_micro,
+        provider_supplier_cost_micro_usd=supplier_micro, provider_mode="managed", margin_pct=0,
     )
-    # Wave 2: premium/value_share are 0; customer_bill == pass_through + bcu_fee EXACTLY.
     assert result.premium_micro_usd == 0
     assert result.value_share_micro_usd == 0
     assert result.pass_through_micro_usd == supplier_micro
     assert result.customer_bill_micro_usd == result.pass_through_micro_usd + result.bcu_fee_micro_usd
+    # And the BYOK default never bills the provider cost: customer_bill == bcu_fee only.
+    byok = byte_bcu.meter_request(
+        plan="free", route_class="quality", optimized_input_tokens=8000, output_tokens=1200,
+        provider_supplier_cost_micro_usd=supplier_micro,
+    )
+    assert byok.pass_through_micro_usd == 0
+    assert byok.customer_bill_micro_usd == byok.bcu_fee_micro_usd
 
 
 def test_bcu_fee_uses_integer_path_no_float() -> None:

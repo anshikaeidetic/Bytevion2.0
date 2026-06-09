@@ -12,7 +12,7 @@ from byte_sandbox import (
     ByteSandboxTimeout,
     ByteSandboxUnavailable,
 )
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
@@ -23,7 +23,7 @@ from byte_api.byte_utils import native_kv_tier
 
 from . import byte_bcu, byte_recorder, byte_run_diff
 from .attachments import register_attachment_routes
-from .auth import CurrentUser, optional_user, require_user_or_dev
+from .auth import CurrentUser, optional_user, require_billing_role, require_user_or_dev
 from .config import get_settings
 from .crypto import decrypt_text
 from .db import SessionLocal, get_session, init_db
@@ -39,10 +39,12 @@ from .models import (
     ByteKVCacheEvent,
     ByteKVCachePolicy,
     ByteModelConnection,
+    BytePlan,
     ByteRequest,
     ByteRouterProfile,
     ByteSandboxProfile,
     ByteSandboxRun,
+    ByteSubscription,
     ByteWorkflowRun,
 )
 from .product import register_product_routes
@@ -91,12 +93,16 @@ from .schemas import (
 from .security import configure_security
 from .services import (
     _org_plan_slug,
+    _org_provider_mode,
     _record_fields_for_columns,
     _resolve_bcu_rate_card,
     anthropic_to_chat_request,
     approx_tokens,
+    assemble_monthly_invoice,
+    assign_seat,
     brand_scan_summary,
     build_workload_plan,
+    collect_invoice_via_razorpay,
     compress_messages,
     compressor_health,
     create_alias,
@@ -122,6 +128,8 @@ from .services import (
     execute_messages_stream,
     execute_sandbox,
     execute_workload_plan,
+    get_subscription,
+    handle_razorpay_webhook,
     idempotency_fingerprint,
     idempotency_lookup,
     idempotency_store,
@@ -142,6 +150,7 @@ from .services import (
     record_usage_ledger,
     resolve_client_key,
     retrain_learned_models,
+    revenue_rollup,
     rotate_client_key,
     run_calibration,
     run_evaluation,
@@ -157,10 +166,12 @@ from .services import (
     stop_engine_runtime,
     stop_sidecar,
     submit_chat_as_batch,
+    subscribe_org,
     train_compressor_model,
     train_global_models,
     train_reranker_model,
     train_router_model,
+    upsert_plan,
     verify_workload_plan,
 )
 
@@ -875,6 +886,7 @@ async def _record_embeddings_usage(
     Never raises into the embeddings response path."""
     try:
         plan = await _org_plan_slug(session, org_id)
+        mode = await _org_provider_mode(session, org_id)
         rate_card = await _resolve_bcu_rate_card(session, org_id, plan)
         preset = str(getattr(api_key, "preset", "") or "").lower()
         billable = preset not in {"free", "dev", "internal"}
@@ -883,6 +895,7 @@ async def _record_embeddings_usage(
             per_bcu_rate_usd=rate_card.get("rate_usd"),
             input_tokens=max(0, int(prompt_tokens)),
             provider_supplier_cost_micro_usd=0,
+            provider_mode=mode,
             billable=billable,
         )
         record_fields = {
@@ -1911,6 +1924,168 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/metrics/summary")
     async def summary(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
         return await metrics_summary(session, org_id=getattr(current, "org_id", None))
+
+    # --- Wave 3: billing (plans / subscriptions / seats / revenue / invoice) + Razorpay webhook --------
+    # Plan-management endpoints are gated on the billing RBAC role (owner/admin/billing). The CHARGING side
+    # stays inert until BYTE_BILLING_ENABLED=1 + Razorpay keys are present; the calc/record/proof + the
+    # revenue rollup are always-on.
+
+    def _plan_public(plan: BytePlan) -> dict[str, Any]:
+        return {
+            "id": plan.id,
+            "slug": plan.slug,
+            "name": plan.name,
+            "platform_fee_micro_usd": int(plan.platform_fee_micro_usd or 0),
+            "included_bcu_micro": int(plan.included_bcu_micro or 0),
+            "overage_rate_micro_usd": int(plan.overage_rate_micro_usd or 0),
+            "seats": int(plan.seats or 0),
+            "provider_mode": plan.provider_mode,
+            "bcu_tier": plan.bcu_tier,
+            "currency": plan.currency,
+            "status": plan.status,
+        }
+
+    def _subscription_public(sub: ByteSubscription | None) -> dict[str, Any]:
+        if sub is None:
+            return {}
+        return {
+            "id": sub.id,
+            "org_id": sub.org_id,
+            "plan_id": sub.plan_id,
+            "status": sub.status,
+            "seats_purchased": int(sub.seats_purchased or 0),
+            "committed_bcu_micro": int(sub.committed_bcu_micro or 0),
+            "invoice_currency": sub.invoice_currency,
+            "fx_usd_to_currency_micro": int(sub.fx_usd_to_currency_micro or 0),
+            "razorpay_customer_id": sub.razorpay_customer_id,
+            "razorpay_subscription_id": sub.razorpay_subscription_id,
+        }
+
+    @app.get("/api/v1/billing/plans")
+    async def list_billing_plans(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        rows = list((await session.execute(select(BytePlan).where(BytePlan.status == "active").order_by(BytePlan.id))).scalars())
+        return {"plans": [_plan_public(plan) for plan in rows]}
+
+    @app.post("/api/v1/billing/plans")
+    async def create_billing_plan(
+        payload: dict[str, Any] = Body(default_factory=dict),
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        slug = str(payload.get("slug") or "").strip()
+        if not slug:
+            raise HTTPException(status_code=400, detail="BYTE_PLAN_SLUG_REQUIRED")
+        plan = await upsert_plan(
+            session,
+            slug=slug,
+            name=str(payload.get("name") or slug),
+            platform_fee_micro_usd=int(payload.get("platform_fee_micro_usd") or 0),
+            included_bcu_micro=int(payload.get("included_bcu_micro") or 0),
+            overage_rate_micro_usd=int(payload.get("overage_rate_micro_usd") or 10_000),
+            seats=int(payload.get("seats") or 1),
+            provider_mode=str(payload.get("provider_mode") or "byok"),
+            bcu_tier=str(payload.get("bcu_tier") or "list"),
+            monthly_value_share_cap_micro_usd=int(payload.get("monthly_value_share_cap_micro_usd") or 0),
+            currency=str(payload.get("currency") or get_settings().billing_currency_default),
+        )
+        await session.commit()
+        return _plan_public(plan)
+
+    @app.get("/api/v1/billing/subscription")
+    async def get_billing_subscription(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        sub = await get_subscription(session, current.org_id)
+        return {"subscription": _subscription_public(sub)}
+
+    @app.post("/api/v1/billing/subscribe")
+    async def subscribe_billing(
+        payload: dict[str, Any] = Body(default_factory=dict),
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        plan_slug = str(payload.get("plan_slug") or "").strip()
+        if not plan_slug:
+            raise HTTPException(status_code=400, detail="BYTE_PLAN_SLUG_REQUIRED")
+        try:
+            sub = await subscribe_org(
+                session,
+                org_id=current.org_id,
+                plan_slug=plan_slug,
+                seats_purchased=int(payload.get("seats_purchased") or 0),
+                invoice_currency=str(payload.get("invoice_currency") or ""),
+                fx_rate=payload.get("fx_rate"),
+            )
+        except ValueError as exc:
+            code = str(exc) or "BYTE_SUBSCRIBE_FAILED"
+            raise HTTPException(status_code=404 if code in {"BYTE_PLAN_NOT_FOUND", "BYTE_ORG_NOT_FOUND"} else 400, detail=code) from exc
+        await session.commit()
+        return {"subscription": _subscription_public(sub)}
+
+    @app.post("/api/v1/billing/seats")
+    async def assign_billing_seat(
+        payload: dict[str, Any] = Body(default_factory=dict),
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        principal = str(payload.get("principal_id") or "").strip()
+        if not principal:
+            raise HTTPException(status_code=400, detail="BYTE_SEAT_PRINCIPAL_REQUIRED")
+        try:
+            seat = await assign_seat(session, org_id=current.org_id, principal_id=principal)
+        except ValueError as exc:
+            code = str(exc) or "BYTE_SEAT_FAILED"
+            # Seat/quota breach -> 429 (quota exceeded), other validation -> 400.
+            raise HTTPException(status_code=429 if code == "BYTE_SEAT_QUOTA_EXCEEDED" else 400, detail=code) from exc
+        await session.commit()
+        return {"seat_id": seat.id, "principal_id": seat.principal_id, "status": seat.status}
+
+    @app.get("/api/v1/billing/revenue")
+    async def billing_revenue(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        return await revenue_rollup(session, org_id=current.org_id)
+
+    @app.post("/api/v1/billing/invoice/assemble")
+    async def assemble_billing_invoice(
+        session: AsyncSession = Depends(get_session),
+        current: CurrentUser = Depends(require_billing_role),
+    ) -> dict[str, Any]:
+        invoice = await assemble_monthly_invoice(session, org_id=current.org_id)
+        collection = await collect_invoice_via_razorpay(session, org_id=current.org_id, invoice=invoice)
+        await session.commit()
+        return {
+            "invoice_id": invoice.id,
+            "period_start": invoice.period_start.isoformat() if invoice.period_start else "",
+            "customer_bill_micro_usd": int(invoice.customer_bill_micro_usd or 0),
+            "platform_micro_usd": int(invoice.platform_micro_usd or 0),
+            "total_minor_units": int(invoice.total_minor_units or 0),
+            "invoice_currency": invoice.invoice_currency,
+            "status": invoice.status,
+            "sealed": bool(invoice.sealed),
+            "collection": collection,
+        }
+
+    @app.post("/api/v1/billing/webhooks/razorpay")
+    async def razorpay_webhook(request: Request, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        # Read the RAW body for the HMAC verification - re-serializing parsed JSON would change the bytes
+        # and break the signature. The handler verifies X-Razorpay-Signature + de-dups on the event id;
+        # an invalid signature is 400, a duplicate is acknowledged (200) without re-applying.
+        raw_body = await request.body()
+        signature = request.headers.get("X-Razorpay-Signature") or request.headers.get("x-razorpay-signature") or ""
+        try:
+            result = await handle_razorpay_webhook(session, raw_body=raw_body, signature=signature)
+        except ValueError as exc:
+            await session.rollback()
+            code = str(exc) or "BYTE_WEBHOOK_FAILED"
+            raise HTTPException(status_code=400, detail=code) from exc
+        await session.commit()
+        return result
 
     register_product_routes(app)
 

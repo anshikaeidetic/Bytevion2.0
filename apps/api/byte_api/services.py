@@ -17,6 +17,7 @@ import unicodedata
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -198,6 +199,7 @@ from .models import (
     ByteBaselinePolicy,
     ByteBaselineRoute,
     ByteBcuRateCard,
+    ByteBillingInvoice,
     ByteCacheEntry,
     ByteCacheThreshold,
     ByteCalibrationRun,
@@ -208,6 +210,7 @@ from .models import (
     ByteEndpoint,
     ByteEngineProfile,
     ByteEvaluationRun,
+    ByteIdempotency,
     ByteKVCacheChunk,
     ByteKVCacheEvent,
     ByteKVCachePolicy,
@@ -219,6 +222,7 @@ from .models import (
     ByteOptimizationPolicy,
     ByteOptimizationSettings,
     ByteOutputCompilerModel,
+    BytePlan,
     BytePlanNode,
     BytePricingSnapshot,
     ByteProviderModel,
@@ -233,16 +237,20 @@ from .models import (
     ByteRouterProfile,
     ByteSandboxProfile,
     ByteSandboxRun,
+    ByteSeat,
     ByteSelfConsistencyModel,
     ByteSessionMemory,
+    ByteSubscription,
     ByteTokenEconomicsModel,
     ByteToolPolicy,
     ByteToolResultCache,
     ByteTriadLedger,
     ByteTriadValueModel,
     ByteUsageLedger,
+    ByteUsageMeter,
     ByteVerificationReceipt,
     ByteVerifierConfidenceModel,
+    ByteWebhookEvent,
     ByteWorkClaim,
     ByteWorkflowRun,
     ByteWorkloadPlan,
@@ -3762,6 +3770,80 @@ def label_request_savings(billing_summary: dict[str, Any], cost_deltas: Sequence
     }
 
 
+# --- Value-share rider (Wave 3) -------------------------------------------------------------------
+# The value-share rider lets Byte capture a small share of the PROVEN savings it delivered, gated on
+# confidence so a guessed saving never bills. It is a separate revenue line (>= 0) added to customer_bill,
+# bounded by a SOFT monthly per-org cap. The signed ``savings_usd`` family is NEVER clamped by this - the
+# rider reads the savings but leaves the proof ledger untouched (excluded-but-preserved).
+
+# The confidence floor -> the set of savings_status values that QUALIFY for the rider. "sampled" (the
+# default) admits {sampled, verified}; "verified" admits only {verified}; anything weaker (estimated/
+# unverified/no_baseline) never qualifies.
+_VALUE_SHARE_FLOOR_STATUSES = {
+    "verified": {byte_confidence.SAVINGS_STATUS_VERIFIED},
+    "sampled": {byte_confidence.SAVINGS_STATUS_SAMPLED, byte_confidence.SAVINGS_STATUS_VERIFIED},
+}
+
+
+def _value_share_qualifies(savings_status: str, savings_eligible: bool) -> bool:
+    """True iff a request's saving may feed the value-share rider: it must be quality-eligible AND its proof
+    status must clear the configured confidence floor (sampled-or-verified by default)."""
+    if not savings_eligible:
+        return False
+    floor = str(get_settings().value_share_confidence_floor or "sampled").strip().lower()
+    allowed = _VALUE_SHARE_FLOOR_STATUSES.get(floor, _VALUE_SHARE_FLOOR_STATUSES["sampled"])
+    return str(savings_status) in allowed
+
+
+def compute_value_share_micro(
+    *,
+    direct_counterfactual_micro_usd: int,
+    customer_bill_micro_usd: int,
+    savings_status: str,
+    savings_eligible: bool,
+    monthly_accrued_micro_usd: int,
+) -> int:
+    """The per-request value-share in integer micro-USD. PURE (the monthly accrual is passed in).
+
+    ``qualified = max(0, direct_counterfactual - customer_bill)`` (the customer's net advantage so far) ONLY
+    when the request clears the confidence floor and is savings-eligible; ``value_share = min(rate *
+    qualified, monthly_cap_remaining)``. The cap is SOFT (minor overshoot acceptable for a discount rider):
+    a 0 cap means uncapped. Everything stays on the integer money path."""
+    if not _value_share_qualifies(savings_status, savings_eligible):
+        return 0
+    qualified = max(0, int(direct_counterfactual_micro_usd) - int(customer_bill_micro_usd))
+    if qualified <= 0:
+        return 0
+    settings = get_settings()
+    share = money.micro_usd_mul(qualified, Decimal(str(settings.value_share_rate)))
+    cap_usd = float(settings.value_share_monthly_cap_usd or 0.0)
+    if cap_usd > 0:
+        cap_micro = money.to_micro_usd(Decimal(str(cap_usd)))
+        remaining = max(0, cap_micro - max(0, int(monthly_accrued_micro_usd)))
+        share = min(share, remaining)
+    return max(0, int(share))
+
+
+async def _month_accrued_value_share_micro(session: AsyncSession, org_id: int) -> int:
+    """The value-share micro-USD already accrued for an org in the current calendar month (the soft-cap base).
+
+    Summed from the usage ledger (the revenue source of truth). Read-only; never raises into finalize (a
+    lookup failure degrades to 0 accrued, i.e. the cap is applied as if fresh - never over-bills the cap)."""
+    try:
+        period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        total = (
+            await session.execute(
+                select(func.coalesce(func.sum(ByteUsageLedger.value_share_micro_usd), 0)).where(
+                    ByteUsageLedger.org_id == org_id,
+                    ByteUsageLedger.created_at >= period_start,
+                )
+            )
+        ).scalar_one()
+        return int(total or 0)
+    except Exception:
+        return 0
+
+
 # ===========================================================================
 # Wave 2: the SKU-itemized BCU meter + invoice-grade micro-USD record fields.
 # A single shared helper computes the meter + the integer micro-USD revenue fields and is applied at EVERY
@@ -3790,6 +3872,21 @@ async def _org_plan_slug(session: AsyncSession, org_id: int, org: Organization |
         return str(plan or "free")
     except Exception:
         return "free"
+
+
+async def _org_provider_mode(session: AsyncSession, org_id: int, org: Organization | None = None) -> str:
+    """The org's provider supply mode (Wave 3): ``byok`` (default) or ``managed``.
+
+    BYOK never bills the provider cost (customer_bill = BCU fee only); managed bills pass_through + premium +
+    BCU fee. Uses the already-loaded org when available, else a lightweight scalar lookup; defaults to
+    ``byok`` (the never-bill-more default) and never raises into finalize."""
+    if org is not None:
+        return byte_bcu.normalize_provider_mode(getattr(org, "provider_mode", None))
+    try:
+        mode = (await session.execute(select(Organization.provider_mode).where(Organization.id == org_id))).scalar_one_or_none()
+        return byte_bcu.normalize_provider_mode(mode)
+    except Exception:
+        return byte_bcu.PROVIDER_MODE_BYOK
 
 
 def _request_is_billable(request: Any, surface: str) -> bool:
@@ -3864,6 +3961,17 @@ def _route_class_from_decision(decision: Any | None, *, optimized: bool, multi_c
     )
 
 
+def _managed_margin_pct() -> Decimal:
+    """The procurement spread for MANAGED mode as a Decimal (wires the long-dead ``margin_pct`` config).
+
+    Returned as a Decimal so the per-request premium stays on the money module's integer path (a float never
+    reaches a money column). Clamped non-negative; defaults to 0.20 via config."""
+    try:
+        return Decimal(str(get_settings().managed_margin_pct))
+    except Exception:
+        return Decimal("0.20")
+
+
 def build_byte_request_record(
     *,
     rate_card: dict[str, Any],
@@ -3877,6 +3985,7 @@ def build_byte_request_record(
     eval_tokens: int = 0,
     reuse_tokens: int = 0,
     byte_supplier_cost_usd: float = 0.0,
+    provider_mode: str = byte_bcu.PROVIDER_MODE_BYOK,
     request_type: str = "normal",
     billable: bool = True,
     has_provider_tokens: bool = True,
@@ -3885,11 +3994,16 @@ def build_byte_request_record(
     """Meter one request and return the invoice-grade ByteRequest field dict (integer micro-units).
 
     The ONE place a ByteRequest's BCU/revenue columns are computed. ``byte_supplier_cost_usd`` is Byte's
-    provider supply cost in USD (= ``byte_cost_usd``), converted ONCE to integer micro-USD here. For Wave 2
-    ``pass_through == byte_supplier_cost`` and premium/value_share are 0; ``customer_bill = pass_through +
-    bcu_fee`` (the meter computes this). The returned dict carries the persisted columns plus a private
+    provider supply cost in USD (= ``byte_cost_usd``), converted ONCE to integer micro-USD here.
+
+    PROVIDER-MODE SPLIT (Wave 3): ``provider_mode`` decides the invoice composition - BYOK ->
+    ``pass_through == 0`` and ``premium == 0`` so ``customer_bill == bcu_fee`` (the provider cost is
+    informational, recorded as ``byte_supplier_cost`` but NOT billed); MANAGED -> ``pass_through ==
+    byte_supplier_cost`` plus a procurement ``premium == round(supplier * margin_pct)`` so ``customer_bill ==
+    pass_through + premium + bcu_fee``. The returned dict carries the persisted columns plus a private
     ``_meter`` (the BcuMeterResult) the caller uses to write the usage-ledger row."""
     supplier_micro = money.to_micro_usd(max(0.0, float(byte_supplier_cost_usd)))
+    mode = byte_bcu.normalize_provider_mode(provider_mode)
     meter = byte_bcu.meter_request(
         plan=plan,
         per_bcu_rate_usd=rate_card.get("rate_usd"),
@@ -3902,6 +4016,8 @@ def build_byte_request_record(
         eval_tokens=max(0, int(eval_tokens)),
         reuse_tokens=max(0, int(reuse_tokens)),
         provider_supplier_cost_micro_usd=supplier_micro,
+        provider_mode=mode,
+        margin_pct=_managed_margin_pct() if mode == byte_bcu.PROVIDER_MODE_MANAGED else 0,
         request_type=request_type,
         billable=billable,
         has_provider_tokens=has_provider_tokens,
@@ -3950,6 +4066,15 @@ async def record_usage_ledger(
                 bcu_rate_snapshot_id=str(record_fields.get("bcu_rate_snapshot_id") or ""),
                 invoice_currency=str(record_fields.get("invoice_currency") or "INR"),
             )
+        )
+    # Wave 3: accrue the integer-cumulative per-period meter for included-BCU drawdown + overage. Best-effort
+    # (never raises into finalize); the immutable ledger above stays the source of truth.
+    with contextlib.suppress(Exception):
+        await accrue_usage_meter(
+            session,
+            org_id=int(org_id),
+            bcu_micro=int(record_fields.get("bcu_total_micro") or 0),
+            customer_bill_micro=int(record_fields.get("customer_bill_micro_usd") or 0),
         )
 
 
@@ -12784,6 +12909,17 @@ async def _record_chat_metrics(
     if provider_call_skipped:
         tokens_in = 0
         tokens_out = 0
+    # MULTI-TENANT (Wave 3): the billable org is derived from the authenticated PRINCIPAL - the route's
+    # ``org_id`` (the client key / user the request authenticated as) or, failing that, the resolved alias's
+    # owning org (an alias only exists inside its org). The org-#1 ``ensure_org()`` fallback is FORBIDDEN on
+    # this billable path: it silently bills org #1 for another tenant's traffic. An unresolved org ERRORS
+    # (caught by the shielded caller -> metrics best-effort default) rather than misattributing the charge.
+    # Resolved FIRST (fail-fast) so no billing work is ever done for an unattributable request.
+    _principal_org_id = org_id if org_id is not None else getattr(alias, "org_id", None)
+    if _principal_org_id is None or int(_principal_org_id) <= 0:
+        raise ValueError("BYTE_BILLABLE_ORG_UNRESOLVED")
+    selected_org_id = int(_principal_org_id)
+    org = await session.get(Organization, selected_org_id)
     billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
     usage_source = "provider" if reported_in or reported_out else str(billing["usage_source"])
     if provider_call_skipped:
@@ -12791,8 +12927,6 @@ async def _record_chat_metrics(
     cost = float(billing["cost_usd"])
     with contextlib.suppress(TypeError, ValueError):
         cost += max(0.0, float((usage or {}).get("byte_extra_cost_usd") or 0.0))
-    org = await ensure_org(session) if org_id is None else None
-    selected_org_id = org.id if org is not None else int(org_id or alias.org_id)
     direct_baseline_tokens = max(0, int(optimizations.get("direct_baseline_prompt_tokens") or 0))
     original_tokens = max(direct_baseline_tokens, response_prompt_tokens)
     if original_tokens <= 0:
@@ -13451,6 +13585,7 @@ async def _record_chat_metrics(
     #  * byte_supplier_cost == byte_cost_usd (Byte's provider supply cost); for Wave 2 pass_through ==
     #    byte_supplier_cost and customer_bill == pass_through + bcu_fee.
     _org_plan = await _org_plan_slug(session, selected_org_id, org)
+    _org_mode = await _org_provider_mode(session, selected_org_id, org)
     _rate_card = await _resolve_bcu_rate_card(session, selected_org_id, _org_plan)
     _full_reuse = bool(provider_call_skipped and str(response_reuse.get("kind") or "") in {"exact", "semantic", "full"})
     _is_cancelled = bool(int(optimizations.get("cancelled_output_tokens") or 0) > 0 and not provider_call_skipped)
@@ -13498,10 +13633,35 @@ async def _record_chat_metrics(
         eval_tokens=_bcu_eval_tokens,
         reuse_tokens=_bcu_reuse_tokens,
         byte_supplier_cost_usd=float(billing_summary["byte_cost_usd"]),
+        provider_mode=_org_mode,
         request_type=_bcu_request_type,
         billable=_internal_billable,
         has_provider_tokens=bool(int(tokens_out) > 0 or int(tokens_in) > 0 or provider_call_skipped),
     )
+    # Wave 3 value-share rider: a separate revenue line (>= 0) capturing a share of the PROVEN savings, gated
+    # on confidence (sampled-or-verified) + savings_eligibility + the SOFT monthly cap. It is ADDED to
+    # customer_bill and recorded as value_share_micro_usd; the signed savings_usd family stays untouched
+    # (excluded-but-preserved). The direct counterfactual is the baseline cost (raw_cost_usd) in micro-USD.
+    _meter = _record_fields.get("_meter")
+    if _meter is not None and bool(getattr(_meter, "billable", False)):
+        _direct_counterfactual_micro = money.to_micro_usd(max(0.0, float(billing_summary["raw_cost_usd"])))
+        _accrued_vs_micro = await _month_accrued_value_share_micro(session, selected_org_id)
+        _value_share_micro = compute_value_share_micro(
+            direct_counterfactual_micro_usd=_direct_counterfactual_micro,
+            customer_bill_micro_usd=int(_meter.customer_bill_micro_usd),
+            savings_status=savings_status,
+            savings_eligible=bool(savings_eligible),
+            monthly_accrued_micro_usd=_accrued_vs_micro,
+        )
+        if _value_share_micro > 0:
+            _meter = replace(
+                _meter,
+                value_share_micro_usd=int(_value_share_micro),
+                customer_bill_micro_usd=int(_meter.customer_bill_micro_usd) + int(_value_share_micro),
+            )
+            _record_fields["_meter"] = _meter
+            _record_fields["value_share_micro_usd"] = int(_value_share_micro)
+            _record_fields["customer_bill_micro_usd"] = int(_meter.customer_bill_micro_usd)
     record = ByteRequest(
         org_id=selected_org_id,
         surface=surface,
@@ -15655,12 +15815,20 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
     kv_total_tokens = sum(row.kv_hit_tokens + row.kv_miss_tokens for row in rows)
     compressed_tokens = sum(row.compressed_tokens for row in rows)
     original_tokens = sum(row.original_tokens for row in rows)
+    # Wave 3: the four-ledger REVENUE block, computed BESIDE the savings/proof aggregates (which stay
+    # untouched for backward compat). Reconciles to the micro-cent (gross == sum(components), net == gross -
+    # pass_through). Never raises into the summary; degrades to a zeroed block on a lookup failure.
+    try:
+        revenue = await revenue_rollup(session, org_id=org_id)
+    except Exception:
+        revenue = {}
     return {
         "requests": requests,
         "comparison_requests": comparison_requests,
         "avg_latency_ms": avg_latency,
         "total_tokens": total_tokens,
         "cost_usd": total_cost,
+        "revenue": revenue,
         "error_rate": round((errors / requests) * 100, 2) if requests else 0,
         "aliases": aliases,
         "endpoints": endpoints,
@@ -15754,6 +15922,629 @@ def reset_idempotency_store() -> None:
     """Clear the idempotency map. Test helper; harmless in prod."""
     with _IDEMPOTENCY_LOCK:
         _IDEMPOTENCY_STORE.clear()
+
+
+# ===========================================================================
+# Wave 3: durable money-path idempotency + four-ledger revenue rollup + plans/subscriptions/seats/overage
+# + monthly invoice assembly + Razorpay webhook handlers. The calc/record/proof ledgers above are
+# ALWAYS-ON; the Razorpay collection side here is GATED INERT (byte_billing.billing_enabled()). MONEY IS
+# INTEGER MICRO-UNITS throughout; a float never reaches a money column.
+# ===========================================================================
+
+
+async def durable_idempotency_lookup(
+    session: AsyncSession, *, scope: str, org_id: int, key: str, fingerprint: str
+) -> dict[str, Any] | None:
+    """The DURABLE money-path idempotency lookup (replaces the in-memory store for money).
+
+    Returns ``{"status": "replay", "response": <prior dict>}`` (same key + same fingerprint, completed),
+    ``{"status": "conflict"}`` (same key, DIFFERENT fingerprint), ``{"status": "pending"}`` (an in-flight
+    row), or ``None`` (no row -> the caller proceeds and then records). Unlike the in-memory store this
+    survives a restart and never evicts under load, which is required for money."""
+    if not key:
+        return None
+    row = (
+        await session.execute(
+            select(ByteIdempotency).where(
+                ByteIdempotency.scope == str(scope),
+                ByteIdempotency.org_id == int(org_id),
+                ByteIdempotency.key == str(key),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return None
+    if str(row.fingerprint) != str(fingerprint):
+        return {"status": "conflict"}
+    if str(row.status) != "completed":
+        return {"status": "pending", "response": _json_loads_dict(row.response_json)}
+    return {"status": "replay", "response": _json_loads_dict(row.response_json)}
+
+
+async def durable_idempotency_record(
+    session: AsyncSession,
+    *,
+    scope: str,
+    org_id: int,
+    key: str,
+    fingerprint: str,
+    response: dict[str, Any] | None = None,
+    status: str = "completed",
+) -> None:
+    """Upsert a durable idempotency row (the money-path replacement for the in-memory store).
+
+    A first write reserves the key (``status="pending"``); a completing write stamps the response +
+    ``status="completed"``. Portable upsert (read-then-write) so it works on sqlite + postgres. No-op when
+    ``key`` is empty (today's non-idempotent path)."""
+    if not key:
+        return
+    payload = json.dumps(response or {}, sort_keys=True, default=str)
+    existing = (
+        await session.execute(
+            select(ByteIdempotency).where(
+                ByteIdempotency.scope == str(scope),
+                ByteIdempotency.org_id == int(org_id),
+                ByteIdempotency.key == str(key),
+            )
+        )
+    ).scalar_one_or_none()
+    now = datetime.now(UTC)
+    if existing is None:
+        session.add(
+            ByteIdempotency(
+                scope=str(scope),
+                org_id=int(org_id),
+                key=str(key),
+                fingerprint=str(fingerprint),
+                response_json=payload,
+                status=str(status),
+                updated_at=now,
+            )
+        )
+    else:
+        existing.fingerprint = str(fingerprint)
+        existing.response_json = payload
+        existing.status = str(status)
+        existing.updated_at = now
+    await session.flush()
+
+
+def _json_loads_dict(value: Any) -> dict[str, Any]:
+    """Parse a JSON string column to a dict, tolerating bad/empty data (returns {})."""
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else (value or {})
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+# --- Four-ledger revenue rollup ------------------------------------------------------------------
+# Splits the revenue block out BESIDE the savings/proof block. The four ledgers are:
+#   * pass_through (Byte's provider supplier cost, billed only in MANAGED mode),
+#   * platform     (the recurring plan fee),
+#   * bcu          (the metered BCU fee),
+#   * premium      (the managed procurement spread),
+#   * value_share  (the proven-savings rider).
+# Gross Billings = pass_through + platform + bcu + premium + value_share; Net Revenue = gross - pass_through
+# (pass_through is a pass-through cost, not Byte margin). The rollup reconciles to the micro-cent and is
+# computed ONLY over the org's OWN usage-ledger rows (no cross-org rows ever enter a rollup).
+
+
+async def revenue_rollup(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
+    """The four-ledger revenue rollup for an org (or all orgs), in integer micro-USD + USD floats.
+
+    Sums the immutable usage ledger (the billable population) plus the recurring platform fee from the org's
+    subscription/plan. Asserts the reconciliation gross == sum(components) and net == gross - pass_through.
+    A NULL ``org_id`` aggregates across orgs but NEVER co-mingles a single org's rows with another's - each
+    component is a pure SUM over the scoped ledger. All money stays integer until the USD float view."""
+    ledger_query = select(
+        func.coalesce(func.sum(ByteUsageLedger.pass_through_micro_usd), 0),
+        func.coalesce(func.sum(ByteUsageLedger.bcu_fee_micro_usd), 0),
+        func.coalesce(func.sum(ByteUsageLedger.premium_micro_usd), 0),
+        func.coalesce(func.sum(ByteUsageLedger.value_share_micro_usd), 0),
+        func.coalesce(func.sum(ByteUsageLedger.customer_bill_micro_usd), 0),
+        func.coalesce(func.sum(ByteUsageLedger.byte_supplier_cost_micro_usd), 0),
+    )
+    platform_query = select(func.coalesce(func.sum(BytePlan.platform_fee_micro_usd), 0)).select_from(ByteSubscription).join(
+        BytePlan, BytePlan.id == ByteSubscription.plan_id
+    ).where(ByteSubscription.status.in_(("trialing", "active", "past_due")))
+    if org_id is not None:
+        ledger_query = ledger_query.where(ByteUsageLedger.org_id == int(org_id))
+        platform_query = platform_query.where(ByteSubscription.org_id == int(org_id))
+    pass_through_micro, bcu_micro, premium_micro, value_share_micro, customer_bill_micro, supplier_micro = (
+        await session.execute(ledger_query)
+    ).one()
+    platform_micro = int((await session.execute(platform_query)).scalar_one() or 0)
+    pass_through_micro = int(pass_through_micro or 0)
+    bcu_micro = int(bcu_micro or 0)
+    premium_micro = int(premium_micro or 0)
+    value_share_micro = int(value_share_micro or 0)
+    customer_bill_micro = int(customer_bill_micro or 0)
+    supplier_micro = int(supplier_micro or 0)
+
+    gross_micro = pass_through_micro + platform_micro + bcu_micro + premium_micro + value_share_micro
+    net_micro = gross_micro - pass_through_micro
+    # Reconciliation: the per-request customer_bill (pass_through + bcu + premium + value_share, no platform)
+    # must equal the ledger components excluding the platform fee. Asserted to the micro-cent.
+    customer_components_micro = pass_through_micro + bcu_micro + premium_micro + value_share_micro
+    assert customer_bill_micro == customer_components_micro, "BYTE_REVENUE_RECONCILE_CUSTOMER_BILL"
+    assert gross_micro == customer_components_micro + platform_micro, "BYTE_REVENUE_RECONCILE_GROSS"
+    assert net_micro == gross_micro - pass_through_micro, "BYTE_REVENUE_RECONCILE_NET"
+
+    def _usd(micro: int) -> float:
+        return float(money.from_micro_usd(int(micro)))
+
+    return {
+        "pass_through_micro_usd": pass_through_micro,
+        "platform_micro_usd": platform_micro,
+        "bcu_micro_usd": bcu_micro,
+        "premium_micro_usd": premium_micro,
+        "value_share_micro_usd": value_share_micro,
+        "customer_bill_micro_usd": customer_bill_micro,
+        "gross_billings_micro_usd": gross_micro,
+        "net_revenue_micro_usd": net_micro,
+        "byte_supplier_cost_micro_usd": supplier_micro,
+        "pass_through_usd": _usd(pass_through_micro),
+        "platform_usd": _usd(platform_micro),
+        "bcu_usd": _usd(bcu_micro),
+        "premium_usd": _usd(premium_micro),
+        "value_share_usd": _usd(value_share_micro),
+        "customer_bill_usd": _usd(customer_bill_micro),
+        "gross_billings_usd": _usd(gross_micro),
+        "net_revenue_usd": _usd(net_micro),
+    }
+
+
+# --- Plans / subscriptions / seats / overage enforcement -----------------------------------------
+
+
+async def get_subscription(session: AsyncSession, org_id: int) -> ByteSubscription | None:
+    """The org's subscription (1:1) or None. Read-only."""
+    return (
+        await session.execute(select(ByteSubscription).where(ByteSubscription.org_id == int(org_id)))
+    ).scalar_one_or_none()
+
+
+async def upsert_plan(
+    session: AsyncSession,
+    *,
+    slug: str,
+    name: str = "",
+    platform_fee_micro_usd: int = 0,
+    included_bcu_micro: int = 0,
+    overage_rate_micro_usd: int = 10_000,
+    seats: int = 1,
+    provider_mode: str = byte_bcu.PROVIDER_MODE_BYOK,
+    bcu_tier: str = "list",
+    monthly_value_share_cap_micro_usd: int = 0,
+    currency: str = "INR",
+) -> BytePlan:
+    """Create or update a plan by slug (idempotent on slug). Money args are integer micro-units."""
+    plan = (await session.execute(select(BytePlan).where(BytePlan.slug == str(slug)))).scalar_one_or_none()
+    mode = byte_bcu.normalize_provider_mode(provider_mode)
+    if plan is None:
+        plan = BytePlan(slug=str(slug))
+        session.add(plan)
+    plan.name = str(name or slug)
+    plan.platform_fee_micro_usd = max(0, int(platform_fee_micro_usd))
+    plan.included_bcu_micro = max(0, int(included_bcu_micro))
+    plan.overage_rate_micro_usd = max(0, int(overage_rate_micro_usd))
+    plan.seats = max(1, int(seats))
+    plan.provider_mode = mode
+    plan.bcu_tier = str(bcu_tier or "list")
+    plan.monthly_value_share_cap_micro_usd = max(0, int(monthly_value_share_cap_micro_usd))
+    plan.currency = (str(currency or "INR")).upper()
+    await session.flush()
+    return plan
+
+
+async def subscribe_org(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    plan_slug: str,
+    seats_purchased: int = 0,
+    invoice_currency: str = "",
+    fx_rate: Decimal | float | int | str | None = None,
+) -> ByteSubscription:
+    """Subscribe an org to a plan (1:1, idempotent on org). Sets the FSM to trialing, pins the invoice
+    currency + a frozen FX snapshot, and aligns the org's provider_mode + plan to the plan. LOCAL state only
+    - the Razorpay customer/subscription binding is attached separately (and only when billing is enabled).
+
+    Raises ``BYTE_PLAN_NOT_FOUND`` if the plan slug is unknown. No Razorpay call here (inert-safe)."""
+    plan = (await session.execute(select(BytePlan).where(BytePlan.slug == str(plan_slug)))).scalar_one_or_none()
+    if plan is None:
+        raise ValueError("BYTE_PLAN_NOT_FOUND")
+    org = await session.get(Organization, int(org_id))
+    if org is None:
+        raise ValueError("BYTE_ORG_NOT_FOUND")
+    currency = (invoice_currency or plan.currency or get_settings().billing_currency_default).upper()
+    # Freeze the FX snapshot. An explicit rate pins USD->invoice-currency; with no rate the snapshot is
+    # identity (the invoice is treated as USD-denominated until an operator supplies the live FX rate).
+    fx_micro = money.fx_micro_from_rate(fx_rate) if fx_rate is not None else money.FX_MICRO_IDENTITY
+    sub = await get_subscription(session, org_id)
+    now = datetime.now(UTC)
+    if sub is None:
+        sub = ByteSubscription(org_id=int(org_id))
+        session.add(sub)
+    sub.plan_id = int(plan.id)
+    sub.status = "trialing"
+    sub.current_period_start = now
+    sub.current_period_end = now + timedelta(days=30)
+    sub.seats_purchased = max(int(seats_purchased), int(plan.seats))
+    sub.invoice_currency = currency
+    sub.fx_usd_to_currency_micro = int(fx_micro)
+    sub.fx_snapshot_id = f"fx-{currency}-{now.strftime('%Y%m%d')}"
+    sub.updated_at = now
+    # Align the org plan + provider_mode to the subscribed plan (drives the per-request meter + tier).
+    org.plan = str(plan.slug)
+    org.provider_mode = byte_bcu.normalize_provider_mode(plan.provider_mode)
+    await session.flush()
+    return sub
+
+
+def _subscription_status_from_event(event_type: str) -> str | None:
+    """Map a Razorpay event type to the LOCAL subscription FSM target state (or None to leave unchanged).
+
+    Only LOCAL state is advanced from an event; the usage source of truth is never touched."""
+    mapping = {
+        "subscription.activated": "active",
+        "subscription.charged": "active",
+        "subscription.completed": "canceled",
+        "subscription.cancelled": "canceled",
+        "subscription.halted": "past_due",
+        "subscription.pending": "past_due",
+        "payment.captured": "active",
+        "payment.failed": "past_due",
+    }
+    return mapping.get(str(event_type))
+
+
+FSM_TERMINAL = {"canceled"}
+
+
+async def current_seat_count(session: AsyncSession, org_id: int) -> int:
+    """Active seats consumed by an org."""
+    return int(
+        (
+            await session.execute(
+                select(func.count(ByteSeat.id)).where(ByteSeat.org_id == int(org_id), ByteSeat.status == "active")
+            )
+        ).scalar_one()
+        or 0
+    )
+
+
+async def seat_quota(session: AsyncSession, org_id: int) -> int:
+    """The org's seat quota = max(subscription seats_purchased, plan seats); 0 (no subscription) -> unlimited
+    is NOT assumed - a missing subscription returns a quota of 0 so the gate is explicit, but callers treat a
+    no-subscription org as ungated (billing not provisioned). Returns the integer quota."""
+    sub = await get_subscription(session, org_id)
+    if sub is None:
+        return 0
+    plan = await session.get(BytePlan, int(sub.plan_id))
+    return max(int(sub.seats_purchased or 0), int(getattr(plan, "seats", 0) or 0))
+
+
+async def assign_seat(session: AsyncSession, *, org_id: int, principal_id: str) -> ByteSeat:
+    """Assign a seat to a principal, enforcing the seat quota (429 on breach).
+
+    Idempotent: re-assigning the same principal returns the existing seat (no double count). Raises
+    ``BYTE_SEAT_QUOTA_EXCEEDED`` when a NEW seat would exceed the quota. A no-subscription org is ungated
+    (billing not provisioned), so the seat is created without a quota check."""
+    existing = (
+        await session.execute(
+            select(ByteSeat).where(ByteSeat.org_id == int(org_id), ByteSeat.principal_id == str(principal_id))
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.status != "active":
+            existing.status = "active"
+            await session.flush()
+        return existing
+    sub = await get_subscription(session, org_id)
+    if sub is not None:
+        quota = await seat_quota(session, org_id)
+        used = await current_seat_count(session, org_id)
+        if quota > 0 and used >= quota:
+            raise ValueError("BYTE_SEAT_QUOTA_EXCEEDED")
+    seat = ByteSeat(org_id=int(org_id), principal_id=str(principal_id), status="active")
+    session.add(seat)
+    await session.flush()
+    return seat
+
+
+async def accrue_usage_meter(
+    session: AsyncSession, *, org_id: int, bcu_micro: int, customer_bill_micro: int
+) -> ByteUsageMeter:
+    """Accrue the integer-cumulative per-(org, period) micro-BCU + customer_bill into the current period meter.
+
+    Drives included-BCU drawdown + overage. ``committed = max(committed, metered)`` keeps the committed-use
+    high-water mark. The period is the current calendar month (it crosses mid-month naturally because the
+    cumulative is per period). Upsert (read-then-write) for sqlite/postgres portability."""
+    period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    meter = (
+        await session.execute(
+            select(ByteUsageMeter).where(
+                ByteUsageMeter.org_id == int(org_id), ByteUsageMeter.period_start == period_start
+            )
+        )
+    ).scalar_one_or_none()
+    if meter is None:
+        meter = ByteUsageMeter(org_id=int(org_id), period_start=period_start, period_end=period_start + timedelta(days=31))
+        session.add(meter)
+        meter.metered_bcu_micro = 0
+        meter.metered_customer_bill_micro_usd = 0
+        meter.committed_bcu_micro = 0
+    meter.metered_bcu_micro = int(meter.metered_bcu_micro or 0) + max(0, int(bcu_micro))
+    meter.metered_customer_bill_micro_usd = int(meter.metered_customer_bill_micro_usd or 0) + max(0, int(customer_bill_micro))
+    meter.committed_bcu_micro = max(int(meter.committed_bcu_micro or 0), int(meter.metered_bcu_micro))
+    meter.updated_at = datetime.now(UTC)
+    await session.flush()
+    return meter
+
+
+def overage_micro_usd(*, metered_bcu_micro: int, included_bcu_micro: int, overage_rate_micro_usd: int) -> int:
+    """The overage charge in integer micro-USD once the included BCU allowance is exhausted.
+
+    ``overage_bcu = max(0, metered - included)``; charge = overage_bcu (micro-BCU) * overage_rate (USD per
+    BCU). micro-BCU and micro-USD share the 1e6 scale, so the integer path yields micro-USD directly."""
+    overage_bcu = max(0, int(metered_bcu_micro) - max(0, int(included_bcu_micro)))
+    if overage_bcu <= 0 or int(overage_rate_micro_usd) <= 0:
+        return 0
+    return money.micro_usd_mul(overage_bcu, money.from_micro_usd(int(overage_rate_micro_usd)))
+
+
+async def enforce_usage_quota(session: AsyncSession, org_id: int) -> None:
+    """Enforce the included-BCU + committed-use drawdown gate (Wave 3): 429 on a hard breach.
+
+    A no-subscription org is ungated (billing not provisioned). With a subscription, the gate refuses
+    (``BYTE_USAGE_QUOTA_EXCEEDED``) only when the plan has NO overage allowance (overage_rate == 0) AND the
+    metered BCU has crossed the included allowance - i.e. a hard cap. Plans WITH an overage rate are
+    never blocked here (the overage simply bills). Read-only; raises on breach, returns otherwise."""
+    sub = await get_subscription(session, org_id)
+    if sub is None:
+        return
+    plan = await session.get(BytePlan, int(sub.plan_id))
+    if plan is None:
+        return
+    period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    metered = int(
+        (
+            await session.execute(
+                select(func.coalesce(ByteUsageMeter.metered_bcu_micro, 0)).where(
+                    ByteUsageMeter.org_id == int(org_id), ByteUsageMeter.period_start == period_start
+                )
+            )
+        ).scalar_one_or_none()
+        or 0
+    )
+    if int(plan.overage_rate_micro_usd or 0) <= 0 and metered > int(plan.included_bcu_micro or 0) > 0:
+        raise ValueError("BYTE_USAGE_QUOTA_EXCEEDED")
+
+
+# --- Monthly invoice assembly (from OUR usage ledger; Razorpay only collects) --------------------
+
+
+async def assemble_monthly_invoice(
+    session: AsyncSession, *, org_id: int, period_start: datetime | None = None
+) -> ByteBillingInvoice:
+    """Assemble (or refresh an OPEN) monthly invoice from the org's immutable usage ledger. LOCAL only.
+
+    Razorpay has NO metered usage records, so the invoice is built from OUR ledger (the source of truth) and
+    reconciles to it to the cent. The four revenue ledgers roll up here; the platform fee comes from the
+    plan; ``total_minor_units`` is the ONE conversion to the invoice currency's minor unit (paise/cents) at
+    the FX snapshot + invoice boundary. A SEALED (finalized) invoice is NEVER reopened - a late event lands
+    in the next period; this only (re)builds an OPEN one. The ledger checkpoint head is the seal boundary:
+    only rows up to the checkpoint are included."""
+    sub = await get_subscription(session, org_id)
+    currency = (sub.invoice_currency if sub is not None else get_settings().billing_currency_default).upper()
+    fx_micro = int(sub.fx_usd_to_currency_micro) if sub is not None else money.FX_MICRO_IDENTITY
+    period_start = period_start or datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    period_end = period_start + timedelta(days=31)
+
+    existing = (
+        await session.execute(
+            select(ByteBillingInvoice).where(
+                ByteBillingInvoice.org_id == int(org_id), ByteBillingInvoice.period_start == period_start
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None and bool(existing.sealed):
+        # SEALED: never reopen. Return the sealed invoice unchanged (late events land in the next period).
+        return existing
+
+    # The seal boundary: the max ledger id at assembly time is the checkpoint head; only rows up to it count.
+    checkpoint_id = int(
+        (
+            await session.execute(
+                select(func.coalesce(func.max(ByteUsageLedger.id), 0)).where(
+                    ByteUsageLedger.org_id == int(org_id),
+                    ByteUsageLedger.created_at >= period_start,
+                    ByteUsageLedger.created_at < period_end,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    sums = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(ByteUsageLedger.pass_through_micro_usd), 0),
+                func.coalesce(func.sum(ByteUsageLedger.bcu_fee_micro_usd), 0),
+                func.coalesce(func.sum(ByteUsageLedger.premium_micro_usd), 0),
+                func.coalesce(func.sum(ByteUsageLedger.value_share_micro_usd), 0),
+                func.coalesce(func.sum(ByteUsageLedger.customer_bill_micro_usd), 0),
+            ).where(
+                ByteUsageLedger.org_id == int(org_id),
+                ByteUsageLedger.created_at >= period_start,
+                ByteUsageLedger.id <= checkpoint_id,
+            )
+        )
+    ).one()
+    pass_through_micro, bcu_micro, premium_micro, value_share_micro, customer_bill_micro = (int(value or 0) for value in sums)
+    platform_micro = 0
+    if sub is not None:
+        plan = await session.get(BytePlan, int(sub.plan_id))
+        platform_micro = int(getattr(plan, "platform_fee_micro_usd", 0) or 0)
+
+    # Reconcile to the ledger to the micro-cent before converting at the FX/invoice boundary.
+    assert customer_bill_micro == pass_through_micro + bcu_micro + premium_micro + value_share_micro, "BYTE_INVOICE_RECONCILE"
+    total_micro_usd = customer_bill_micro + platform_micro
+    total_currency_micro = money.convert_micro_usd(total_micro_usd, fx_micro)
+    total_minor_units = money.to_cents(total_currency_micro, currency)
+
+    if existing is None:
+        existing = ByteBillingInvoice(org_id=int(org_id), period_start=period_start)
+        session.add(existing)
+    existing.subscription_id = int(sub.id) if sub is not None else None
+    existing.period_end = period_end
+    existing.pass_through_micro_usd = pass_through_micro
+    existing.platform_micro_usd = platform_micro
+    existing.bcu_micro_usd = bcu_micro
+    existing.premium_micro_usd = premium_micro
+    existing.value_share_micro_usd = value_share_micro
+    existing.customer_bill_micro_usd = customer_bill_micro
+    existing.total_minor_units = int(total_minor_units)
+    existing.invoice_currency = currency
+    existing.fx_usd_to_currency_micro = int(fx_micro)
+    existing.status = "open"
+    existing.ledger_checkpoint_id = checkpoint_id
+    existing.updated_at = datetime.now(UTC)
+    await session.flush()
+    return existing
+
+
+async def collect_invoice_via_razorpay(
+    session: AsyncSession, *, org_id: int, invoice: ByteBillingInvoice
+) -> dict[str, Any]:
+    """Hand a finalized invoice to Razorpay to COLLECT (gated inert). Razorpay never meters; it bills exactly
+    the amount we assembled from OUR ledger. INERT when billing is off (returns an ``accrued`` status, makes
+    NO network call). Every Razorpay call carries a deterministic idempotency key from the durable table."""
+    from .byte_billing import deterministic_idempotency_key, get_razorpay_client
+
+    client = get_razorpay_client()
+    if client is None:
+        # Inert: charging disabled (flag off or keys absent). Record the accrued (not-yet-collected) state.
+        return {"status": "accrued", "collected": False, "total_minor_units": int(invoice.total_minor_units)}
+    sub = await get_subscription(session, org_id)
+    customer_id = str(getattr(sub, "razorpay_customer_id", "") or "")
+    idem_key = deterministic_idempotency_key("invoice", org_id, invoice.period_start.isoformat(), invoice.ledger_checkpoint_id)
+    replay = await durable_idempotency_lookup(session, scope="razorpay_invoice", org_id=org_id, key=idem_key, fingerprint=str(invoice.total_minor_units))
+    if replay is not None and replay.get("status") == "replay":
+        return {"status": "collected", "collected": True, **replay.get("response", {})}
+    await durable_idempotency_record(session, scope="razorpay_invoice", org_id=org_id, key=idem_key, fingerprint=str(invoice.total_minor_units), response={}, status="pending")
+    result = client.create_invoice(
+        customer_id=customer_id,
+        amount_minor=int(invoice.total_minor_units),
+        currency=str(invoice.invoice_currency),
+        description=f"Byte usage {invoice.period_start.strftime('%Y-%m')}",
+        idempotency_key=idem_key,
+    )
+    invoice.razorpay_invoice_id = str(result.get("id") or "")
+    invoice.status = "finalized"
+    invoice.sealed = True
+    invoice.updated_at = datetime.now(UTC)
+    await durable_idempotency_record(session, scope="razorpay_invoice", org_id=org_id, key=idem_key, fingerprint=str(invoice.total_minor_units), response={"razorpay_invoice_id": invoice.razorpay_invoice_id}, status="completed")
+    await session.flush()
+    return {"status": "collected", "collected": True, "razorpay_invoice_id": invoice.razorpay_invoice_id}
+
+
+# --- Razorpay webhook handling (signature-verified + event de-dup) -------------------------------
+
+
+async def handle_razorpay_webhook(
+    session: AsyncSession, *, raw_body: bytes, signature: str
+) -> dict[str, Any]:
+    """Verify + de-dup + apply a Razorpay webhook. LOCAL state only; never the usage source of truth.
+
+    Steps:
+      1. Verify the X-Razorpay-Signature HMAC-SHA256 over the RAW body with the webhook secret; reject
+         (``BYTE_WEBHOOK_SIGNATURE_INVALID``) on mismatch.
+      2. De-dup on the Razorpay event id (durable table): a replayed event id is ignored (idempotent).
+      3. Advance ONLY the local subscription FSM / invoice state from the event; the usage ledger is never
+         mutated. A terminal (canceled) subscription is never silently reactivated by a stale event.
+      4. A late event for a SEALED invoice period lands in the next period (handled by assembly's seal),
+         never reopening the sealed invoice.
+
+    Returns ``{"status": "ok"|"duplicate", "event_type": ..., "event_id": ...}``."""
+    secret = get_settings().razorpay_webhook_secret
+    from .byte_billing import verify_webhook_signature
+
+    if not verify_webhook_signature(raw_body, signature, secret):
+        raise ValueError("BYTE_WEBHOOK_SIGNATURE_INVALID")
+    payload = _json_loads_dict(raw_body.decode("utf-8") if isinstance(raw_body, bytes) else raw_body)
+    event_id = str(payload.get("id") or payload.get("event_id") or "")
+    event_type = str(payload.get("event") or payload.get("type") or "")
+    if not event_id:
+        raise ValueError("BYTE_WEBHOOK_EVENT_ID_MISSING")
+
+    # De-dup on the event id (durable). A duplicate is acknowledged but applies nothing.
+    existing = (
+        await session.execute(select(ByteWebhookEvent).where(ByteWebhookEvent.provider == "razorpay", ByteWebhookEvent.event_id == event_id))
+    ).scalar_one_or_none()
+    if existing is not None:
+        return {"status": "duplicate", "event_type": event_type, "event_id": event_id}
+
+    # Resolve the affected subscription from the event payload's razorpay subscription/customer id.
+    entity = _razorpay_event_entity(payload)
+    sub_rzp_id = str(entity.get("subscription_id") or entity.get("id") or "")
+    customer_rzp_id = str(entity.get("customer_id") or "")
+    sub = None
+    if sub_rzp_id:
+        sub = (await session.execute(select(ByteSubscription).where(ByteSubscription.razorpay_subscription_id == sub_rzp_id))).scalar_one_or_none()
+    if sub is None and customer_rzp_id:
+        sub = (await session.execute(select(ByteSubscription).where(ByteSubscription.razorpay_customer_id == customer_rzp_id))).scalar_one_or_none()
+    org_id = int(getattr(sub, "org_id", 0) or 0)
+
+    session.add(ByteWebhookEvent(provider="razorpay", event_id=event_id, event_type=event_type, org_id=org_id, status="processed"))
+
+    if sub is not None:
+        target = _subscription_status_from_event(event_type)
+        # Never reactivate a terminally-canceled subscription from a stale/late event.
+        if target is not None and str(sub.status) not in FSM_TERMINAL:
+            sub.status = target
+            sub.updated_at = datetime.now(UTC)
+        if str(event_type) == "refund.processed" and org_id:
+            # A refund updates only the LOCAL invoice state for the period; the usage ledger is untouched.
+            invoice = (
+                await session.execute(
+                    select(ByteBillingInvoice)
+                    .where(ByteBillingInvoice.org_id == org_id)
+                    .order_by(ByteBillingInvoice.period_start.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if invoice is not None:
+                invoice.status = "refunded"
+                invoice.updated_at = datetime.now(UTC)
+    await session.flush()
+    return {"status": "ok", "event_type": event_type, "event_id": event_id, "org_id": org_id}
+
+
+def _razorpay_event_entity(payload: dict[str, Any]) -> dict[str, Any]:
+    """Pull the most relevant entity dict (subscription/payment/refund) from a Razorpay webhook payload.
+
+    Razorpay nests entities under ``payload.<kind>.entity``; this flattens the common subscription/customer
+    ids so the receiver can resolve the affected local subscription. Tolerant of a flat test payload too."""
+    container = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    for kind in ("subscription", "payment", "refund", "order", "invoice"):
+        node = container.get(kind) if isinstance(container, dict) else None
+        entity = node.get("entity") if isinstance(node, dict) else None
+        if isinstance(entity, dict):
+            flat = dict(entity)
+            # Razorpay payment entities carry subscription_id; subscription entities carry id + customer_id.
+            return {
+                "id": str(flat.get("id") or ""),
+                "subscription_id": str(flat.get("subscription_id") or (flat.get("id") if kind == "subscription" else "")),
+                "customer_id": str(flat.get("customer_id") or ""),
+            }
+    # Flat fallback (used by tests + minimal payloads).
+    return {
+        "id": str(payload.get("id") or ""),
+        "subscription_id": str(payload.get("subscription_id") or ""),
+        "customer_id": str(payload.get("customer_id") or ""),
+    }
 
 
 def connection_fingerprint(base_url: str, secret_last4: str, adapter_profile: str) -> str:

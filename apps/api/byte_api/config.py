@@ -448,6 +448,27 @@ class Settings:
         # with this; INR (paise integer minor units) is the default, international currencies supported. The
         # provider-COST currency (USD) stays separate on each request.
         self.billing_currency_default = (os.getenv("BYTE_BILLING_CURRENCY_DEFAULT", "INR").strip().upper() or "INR")
+        # --- Wave 3: Razorpay charging (GATED INERT) -------------------------------------------------
+        # The calc/record/proof ledgers are ALWAYS-ON; only the CHARGING side (creating Razorpay
+        # customers/subscriptions/invoices + assembling+collecting) is gated. Charging requires BOTH the
+        # kill-switch ``BYTE_BILLING_ENABLED=1`` AND a configured key pair; absent either, every Razorpay
+        # call is inert (the client never makes a network call) and the test-mode rzp_test_* default stands.
+        self.billing_enabled = os.getenv("BYTE_BILLING_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
+        self.razorpay_key_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
+        self.razorpay_key_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+        self.razorpay_webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+        # Procurement spread for MANAGED provider mode (a Decimal fraction applied per request to Byte's
+        # supplier cost, recorded as premium_micro_usd). Reuses the long-dead ``margin_pct`` so a managed
+        # invoice = pass_through + premium + bcu_fee. BYOK ignores it (pass_through = premium = 0).
+        self.managed_margin_pct = max(0.0, float(os.getenv("BYTE_MANAGED_MARGIN_PCT", os.getenv("BYTE_MARGIN_PCT", "0.20"))))
+        # Value-share rider (a discount-style rider on PROVEN savings, gated on confidence). ``rate`` is the
+        # share of qualified savings (memo 5-15%, default 0.10); ``monthly_cap_usd`` is a SOFT per-org-per-
+        # month ceiling (minor overshoot acceptable for a discount rider; 0 == uncapped). The confidence
+        # FLOOR below which a request's savings does NOT qualify for the rider (sampled-or-verified): a
+        # request only feeds the rider when savings_eligible AND its confidence_state clears the floor.
+        self.value_share_rate = max(0.0, min(1.0, float(os.getenv("BYTE_VALUE_SHARE_RATE", "0.10"))))
+        self.value_share_monthly_cap_usd = max(0.0, float(os.getenv("BYTE_VALUE_SHARE_MONTHLY_CAP_USD", "0")))
+        self.value_share_confidence_floor = (os.getenv("BYTE_VALUE_SHARE_CONFIDENCE_FLOOR", "sampled").strip().lower() or "sampled")
 
 
 @lru_cache
