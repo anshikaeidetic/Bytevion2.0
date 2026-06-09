@@ -444,6 +444,10 @@ class Settings:
         # A confidence calibration older than this many days is treated as STALE (the calibrated sample
         # exists but is no longer trustworthy); the savings stay recorded but the label degrades.
         self.savings_calibration_stale_after_days = max(1, int(os.getenv("BYTE_SAVINGS_CALIBRATION_STALE_AFTER_DAYS", "30")))
+        # Default INVOICE currency for the BCU/REVENUE ledger (Wave 2). Per-request customer_bill is stamped
+        # with this; INR (paise integer minor units) is the default, international currencies supported. The
+        # provider-COST currency (USD) stays separate on each request.
+        self.billing_currency_default = (os.getenv("BYTE_BILLING_CURRENCY_DEFAULT", "INR").strip().upper() or "INR")
 
 
 @lru_cache

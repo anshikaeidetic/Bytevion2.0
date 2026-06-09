@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -20,7 +21,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from byte_api.byte_utils import native_kv_tier
 
-from . import byte_recorder, byte_run_diff
+from . import byte_bcu, byte_recorder, byte_run_diff
 from .attachments import register_attachment_routes
 from .auth import CurrentUser, optional_user, require_user_or_dev
 from .config import get_settings
@@ -89,6 +90,9 @@ from .schemas import (
 )
 from .security import configure_security
 from .services import (
+    _org_plan_slug,
+    _record_fields_for_columns,
+    _resolve_bcu_rate_card,
     anthropic_to_chat_request,
     approx_tokens,
     brand_scan_summary,
@@ -135,6 +139,7 @@ from .services import (
     maybe_run_agentic,
     metrics_summary,
     poll_chat_batch,
+    record_usage_ledger,
     resolve_client_key,
     retrain_learned_models,
     rotate_client_key,
@@ -850,6 +855,65 @@ def _encode_embedding(vector: list[float], encoding_format: str) -> Any:
         import struct as _struct
         return _b64.b64encode(_struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
     return vector
+
+
+async def _record_embeddings_usage(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    api_key: ByteClientKey,
+    model: str,
+    prompt_tokens: int,
+    served: int,
+) -> None:
+    """Mint a BILLABLE embeddings ByteRequest + usage-ledger row (Wave 2).
+
+    Embeddings wrote NO billable row before - they were free/invisible. This mints an embedding BCU (the
+    input tokens metered at the optimization-input SKU, output 0, a simple route) so embeddings usage is
+    metered uniformly with chat/compare/media. A free/dev client key (a non-empty ``preset`` of free/dev or
+    an inactive key) is recorded billable=False. byte_supplier_cost is 0 here (no priced embeddings alias).
+    Never raises into the embeddings response path."""
+    try:
+        plan = await _org_plan_slug(session, org_id)
+        rate_card = await _resolve_bcu_rate_card(session, org_id, plan)
+        preset = str(getattr(api_key, "preset", "") or "").lower()
+        billable = preset not in {"free", "dev", "internal"}
+        meter = byte_bcu.meter_embedding(
+            plan=plan,
+            per_bcu_rate_usd=rate_card.get("rate_usd"),
+            input_tokens=max(0, int(prompt_tokens)),
+            provider_supplier_cost_micro_usd=0,
+            billable=billable,
+        )
+        record_fields = {
+            **meter.as_record_fields(),
+            "byte_supplier_cost_micro_usd": 0,
+            "bcu_rate_snapshot_id": str(rate_card.get("snapshot_id") or ""),
+            "invoice_currency": get_settings().billing_currency_default.upper(),
+            "_meter": meter,
+        }
+        record = ByteRequest(
+            org_id=org_id,
+            surface="byte_embeddings",
+            alias=str(model or "byte-embeddings"),
+            status="ok",
+            tokens_in=max(0, int(prompt_tokens)),
+            tokens_out=0,
+            cost_usd=0.0,
+            raw_cost_usd=0.0,
+            byte_cost_usd=0.0,
+            savings_usd=0.0,
+            usage_source="embeddings",
+            cache_layer="hit" if int(served or 0) else "miss",
+            **_record_fields_for_columns(record_fields),
+        )
+        session.add(record)
+        await session.flush()
+        await record_usage_ledger(session, org_id=org_id, request_id=record.id, surface="byte_embeddings", record_fields=record_fields)
+        await session.commit()
+    except Exception:
+        with contextlib.suppress(Exception):
+            await session.rollback()
 
 
 def create_app() -> FastAPI:
@@ -1756,6 +1820,8 @@ def create_app() -> FastAPI:
                 for i, vec in enumerate(vectors)
             ]
             prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
+            # Wave 2: mint the billable embeddings BCU row (embeddings wrote no billable row before).
+            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, prompt_tokens=prompt_tokens, served=len(texts) - len(pending_text))
             return {
                 "object": "list",
                 "data": data,
@@ -1771,6 +1837,8 @@ def create_app() -> FastAPI:
                 for i, vec in enumerate(local_vectors)
             ]
             prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
+            # Wave 2: mint the billable embeddings BCU row for the local-embedder path too.
+            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, prompt_tokens=prompt_tokens, served=0)
             return {
                 "object": "list",
                 "data": data,

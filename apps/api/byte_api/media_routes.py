@@ -6,6 +6,7 @@ the existing org-scoped auth (`require_user`).
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -13,8 +14,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import byte_av_dominance, byte_av_preset, byte_media_cache
+from . import byte_av_dominance, byte_av_preset, byte_bcu, byte_media_cache
 from .auth import CurrentUser, require_user
+from .config import get_settings
 from .crypto import decrypt_text
 from .db import get_session
 from .models import (
@@ -22,6 +24,7 @@ from .models import (
     ByteImageArtifact,
     ByteImageRouteDecision,
     ByteOptimizationSettings,
+    ByteRequest,
     ByteVideoChapter,
     ByteVideoKeyframe,
     ByteVideoQualityProbe,
@@ -33,6 +36,12 @@ from .models import (
     ByteVoiceSegment,
     ByteVoiceTranscript,
     Organization,
+)
+from .services import (
+    _org_plan_slug,
+    _record_fields_for_columns,
+    _resolve_bcu_rate_card,
+    record_usage_ledger,
 )
 
 _BOOL_FLAGS = (
@@ -909,6 +918,12 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     )
     attachment.image_tier_last = plan.tier
     await session.commit()
+    # Wave 2: mint the billable media (image) BCU row - one processed frame, metered server-side.
+    await _record_media_usage(
+        session, org_id=org_id, surface="byte_media_image", modality="image",
+        alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_est,
+        frames=1, multi_candidate=False, latency_ms=int(answer.provider_latency_ms or 0),
+    )
     result = {
         "attachment_id": attachment_id,
         "tier": plan.tier,
@@ -1138,6 +1153,13 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         dominance_status=dominance_status,
     ))
     await session.commit()
+    # Wave 2: mint the billable media (video) BCU row - metered on the frames actually uploaded (the
+    # processed units), server-recomputed from byte_cost_usd, never the caller-supplied media cost.
+    await _record_media_usage(
+        session, org_id=org_id, surface="byte_media_video", modality="video",
+        alias=provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
+        frames=int(frames_uploaded or 0), multi_candidate=False, latency_ms=int(elapsed_ms or 0),
+    )
 
     response = {
         "attachment_id": attachment_id,
@@ -1157,6 +1179,76 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
     }
     await byte_media_cache.remember(org_id=org_id, fingerprint=attachment_id, qhash=qhash, payload=response, session=session)
     return response
+
+
+async def _record_media_usage(
+    session: Any,
+    *,
+    org_id: int,
+    surface: str,
+    modality: str,
+    alias: str,
+    attachment_id: str,
+    byte_cost_usd: float,
+    duration_ms: int = 0,
+    frames: int = 0,
+    multi_candidate: bool = False,
+    latency_ms: int = 0,
+) -> None:
+    """Mint a BILLABLE media ByteRequest + usage-ledger row (Wave 2).
+
+    Media (audio/video/image) wrote NO billable ByteRequest before - only probe/route-decision rows. This
+    mints a media BCU on the duration/units actually processed (server-recomputed, never the caller-supplied
+    figure) so media usage is metered uniformly. byte_supplier_cost is recomputed server-side from Byte's
+    own ``byte_cost_usd`` (the coarse caller-supplied media cost is recomputed, never trusted). Never raises
+    into the media response path."""
+    from .money import to_micro_usd
+
+    try:
+        plan = await _org_plan_slug(session, org_id)
+        rate_card = await _resolve_bcu_rate_card(session, org_id, plan)
+        supplier_micro = to_micro_usd(max(0.0, float(byte_cost_usd)))
+        meter = byte_bcu.meter_media(
+            plan=plan,
+            per_bcu_rate_usd=rate_card.get("rate_usd"),
+            modality=modality,
+            duration_ms=max(0, int(duration_ms)),
+            frames=max(0, int(frames)),
+            multi_candidate=multi_candidate,
+            provider_supplier_cost_micro_usd=supplier_micro,
+            billable=True,
+        )
+        record_fields = {
+            **meter.as_record_fields(),
+            "byte_supplier_cost_micro_usd": supplier_micro,
+            "bcu_rate_snapshot_id": str(rate_card.get("snapshot_id") or ""),
+            "invoice_currency": get_settings().billing_currency_default.upper(),
+            "_meter": meter,
+        }
+        record = ByteRequest(
+            org_id=org_id,
+            surface=surface,
+            alias=str(alias or modality),
+            status="ok",
+            latency_ms=max(0, int(latency_ms)),
+            tokens_in=0,
+            tokens_out=0,
+            cost_usd=float(max(0.0, byte_cost_usd)),
+            raw_cost_usd=float(max(0.0, byte_cost_usd)),
+            byte_cost_usd=float(max(0.0, byte_cost_usd)),
+            savings_usd=0.0,
+            usage_source="media",
+            media_modality=modality,
+            media_fingerprint=str(attachment_id or "")[:128],
+            **_record_fields_for_columns(record_fields),
+        )
+        session.add(record)
+        await session.flush()
+        await record_usage_ledger(session, org_id=org_id, request_id=record.id, surface=surface, record_fields=record_fields)
+        await session.commit()
+    except Exception:
+        with contextlib.suppress(Exception):
+            await session.rollback()
 
 
 def _estimate_cost_usd(input_price_per_million: float, bytes_uploaded: int) -> float:

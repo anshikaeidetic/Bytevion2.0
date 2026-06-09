@@ -116,7 +116,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import byte_confidence, byte_recorder
+from . import byte_bcu, byte_confidence, byte_recorder, money
 from .byte_action_router import apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
 from .byte_attest import sign_for_org as byte_attest_sign
@@ -197,6 +197,7 @@ from .models import (
     ByteAuditEvent,
     ByteBaselinePolicy,
     ByteBaselineRoute,
+    ByteBcuRateCard,
     ByteCacheEntry,
     ByteCacheThreshold,
     ByteCalibrationRun,
@@ -239,6 +240,7 @@ from .models import (
     ByteToolResultCache,
     ByteTriadLedger,
     ByteTriadValueModel,
+    ByteUsageLedger,
     ByteVerificationReceipt,
     ByteVerifierConfidenceModel,
     ByteWorkClaim,
@@ -3758,6 +3760,202 @@ def label_request_savings(billing_summary: dict[str, Any], cost_deltas: Sequence
         "baseline_policy_version": int(billing_summary.get("baseline_policy_version") or 0),
         "force_zero": bool(billing_summary.get("no_baseline")),
     }
+
+
+# ===========================================================================
+# Wave 2: the SKU-itemized BCU meter + invoice-grade micro-USD record fields.
+# A single shared helper computes the meter + the integer micro-USD revenue fields and is applied at EVERY
+# ByteRequest construction site so metering is uniform across chat / compare / media / embeddings. MONEY IS
+# INTEGER MICRO-UNITS: a float never reaches a stored money column - every value below comes from
+# byte_bcu/money (Decimal -> int micro-units).
+# ===========================================================================
+
+
+# Surfaces that are internal/sandbox/dev/comparison-probe traffic and are NEVER billed (0 BCU, excluded
+# from the invoice). is_comparison probes (BOTH the direct and the byte side) are measurement, not billable
+# usage - the byte compare side runs through execute_chat under the ``byte_compare`` surface, so it is
+# listed here too, keeping both probe sides at 0 BCU (memo invariant).
+_NON_BILLABLE_SURFACES = frozenset(
+    {"byte_sandbox", "byte_internal", "byte_dev", "byte_warmup", "byte_probe", "byte_eval", "byte_compare", "byte_compare_direct"}
+)
+
+
+async def _org_plan_slug(session: AsyncSession, org_id: int, org: Organization | None = None) -> str:
+    """The org's plan slug (drives the per-BCU rate tier). Uses the already-loaded org when available, else
+    a lightweight scalar lookup; defaults to ``free`` (the list tier) and never raises into finalize."""
+    if org is not None:
+        return str(getattr(org, "plan", "") or "free")
+    try:
+        plan = (await session.execute(select(Organization.plan).where(Organization.id == org_id))).scalar_one_or_none()
+        return str(plan or "free")
+    except Exception:
+        return "free"
+
+
+def _request_is_billable(request: Any, surface: str) -> bool:
+    """Whether a request is BILLABLE (free/dev/internal -> False -> 0 BCU, excluded from the invoice).
+
+    A request is non-billable when its surface is an internal/sandbox/dev surface, or its metadata carries
+    an explicit ``billable=False`` / ``internal``/``free`` flag. Everything else bills normally."""
+    if str(surface or "") in _NON_BILLABLE_SURFACES:
+        return False
+    metadata = getattr(request, "metadata", None) or {}
+    if isinstance(metadata, dict):
+        if metadata.get("billable") is False:
+            return False
+        if bool(metadata.get("internal")) or bool(metadata.get("free")) or bool(metadata.get("dev")):
+            return False
+    return True
+
+
+async def _resolve_bcu_rate_card(session: AsyncSession, org_id: int, plan: str) -> dict[str, Any]:
+    """Resolve the active per-BCU rate for an org: a pinned rate-card snapshot if one exists, else the
+    plan-derived default (list/growth/enterprise). Returns ``{rate_usd: Decimal, snapshot_id, tier}``.
+
+    Read-only and never raises into the finalize hot path - any lookup failure degrades to the plan default
+    so metering always produces a defensible rate. The org-scoped active card wins over the global default
+    card, and a request pins ``snapshot_id`` so re-carding stays forward-only (Wave 3 mints new cards)."""
+    tier = byte_bcu.tier_for_plan(plan)
+    try:
+        row = (
+            await session.execute(
+                select(ByteBcuRateCard)
+                .where(
+                    ByteBcuRateCard.status == "active",
+                    ByteBcuRateCard.tier == tier,
+                    ((ByteBcuRateCard.org_id == org_id) | (ByteBcuRateCard.org_id.is_(None))),
+                )
+                .order_by(ByteBcuRateCard.org_id.is_(None), ByteBcuRateCard.effective_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    except Exception:
+        row = None
+    if row is not None and int(row.per_bcu_micro_usd or 0) > 0:
+        return {
+            "rate_usd": money.from_micro_usd(int(row.per_bcu_micro_usd)),
+            "snapshot_id": str(row.id),
+            "tier": str(row.tier or tier),
+        }
+    return {"rate_usd": byte_bcu.per_bcu_rate_usd_for_plan(plan), "snapshot_id": "", "tier": tier}
+
+
+def _route_class_from_decision(decision: Any | None, *, optimized: bool, multi_candidate: bool = False) -> str:
+    """Derive the EXCLUSIVE BCU route class from a router decision (log-only; never changes a route).
+
+    A multi-candidate compare/select route -> ``multi``; a confidence/workload/quality-scored route ->
+    ``quality``; a single deterministic route -> ``simple``; nothing routed and already-optimal ->
+    ``none`` (gateway-only). ``quality`` is inferred from the decision carrying a confidence/quality/
+    workload signal (the router kinds Byte scores), which the BAWP/quality-constrained lanes set."""
+    routed = decision is not None
+    quality_constrained = False
+    if decision is not None:
+        kind = str(getattr(decision, "router_kind", "") or "").lower()
+        profile = str(getattr(decision, "profile_slug", "") or "").lower()
+        signal = f"{kind} {profile}"
+        quality_constrained = any(
+            token in signal for token in ("quality", "confidence", "workload", "precision", "constrained", "scored")
+        )
+    return byte_bcu.resolve_route_class(
+        routed=routed,
+        multi_candidate=multi_candidate,
+        quality_constrained=quality_constrained,
+        optimized=optimized,
+    )
+
+
+def build_byte_request_record(
+    *,
+    rate_card: dict[str, Any],
+    plan: str,
+    route_class: str,
+    optimized_input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    compression_input_tokens: int = 0,
+    eval_tokens: int = 0,
+    reuse_tokens: int = 0,
+    byte_supplier_cost_usd: float = 0.0,
+    request_type: str = "normal",
+    billable: bool = True,
+    has_provider_tokens: bool = True,
+    invoice_currency: str = "",
+) -> dict[str, Any]:
+    """Meter one request and return the invoice-grade ByteRequest field dict (integer micro-units).
+
+    The ONE place a ByteRequest's BCU/revenue columns are computed. ``byte_supplier_cost_usd`` is Byte's
+    provider supply cost in USD (= ``byte_cost_usd``), converted ONCE to integer micro-USD here. For Wave 2
+    ``pass_through == byte_supplier_cost`` and premium/value_share are 0; ``customer_bill = pass_through +
+    bcu_fee`` (the meter computes this). The returned dict carries the persisted columns plus a private
+    ``_meter`` (the BcuMeterResult) the caller uses to write the usage-ledger row."""
+    supplier_micro = money.to_micro_usd(max(0.0, float(byte_supplier_cost_usd)))
+    meter = byte_bcu.meter_request(
+        plan=plan,
+        per_bcu_rate_usd=rate_card.get("rate_usd"),
+        route_class=route_class,
+        optimized_input_tokens=max(0, int(optimized_input_tokens)),
+        output_tokens=max(0, int(output_tokens)),
+        cache_read_tokens=max(0, int(cache_read_tokens)),
+        cache_write_tokens=max(0, int(cache_write_tokens)),
+        compression_input_tokens=max(0, int(compression_input_tokens)),
+        eval_tokens=max(0, int(eval_tokens)),
+        reuse_tokens=max(0, int(reuse_tokens)),
+        provider_supplier_cost_micro_usd=supplier_micro,
+        request_type=request_type,
+        billable=billable,
+        has_provider_tokens=has_provider_tokens,
+    )
+    fields = meter.as_record_fields()
+    # byte_supplier_cost is recorded even when not billable (a probe still cost Byte provider tokens to
+    # measure), so it is set from the raw supplier figure, not the meter's pass_through.
+    fields["byte_supplier_cost_micro_usd"] = supplier_micro
+    fields["bcu_rate_snapshot_id"] = str(rate_card.get("snapshot_id") or "")
+    fields["invoice_currency"] = (invoice_currency or get_settings().billing_currency_default).upper()
+    fields["_meter"] = meter
+    return fields
+
+
+async def record_usage_ledger(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    request_id: int,
+    surface: str,
+    record_fields: dict[str, Any],
+) -> None:
+    """Append the per-request itemized usage-ledger row for a BILLABLE request (the revenue source of truth).
+
+    Non-billable rows (free/dev/internal/compare-probe) are NOT written, so the ledger is exactly the
+    billable population the monthly invoice reconciles to. Never raises into the finalize path."""
+    meter = record_fields.get("_meter")
+    if meter is None or not bool(getattr(meter, "billable", False)):
+        return
+    with contextlib.suppress(Exception):
+        session.add(
+            ByteUsageLedger(
+                org_id=org_id,
+                request_id=int(request_id or 0),
+                surface=surface,
+                request_type=str(getattr(meter, "request_type", "normal")),
+                route_class=str(getattr(meter, "route_class", "simple")),
+                bcu_total_micro=int(record_fields.get("bcu_total_micro") or 0),
+                bcu_breakdown_json=str(record_fields.get("bcu_breakdown_json") or "{}"),
+                bcu_fee_micro_usd=int(record_fields.get("bcu_fee_micro_usd") or 0),
+                pass_through_micro_usd=int(record_fields.get("pass_through_micro_usd") or 0),
+                premium_micro_usd=int(record_fields.get("premium_micro_usd") or 0),
+                value_share_micro_usd=int(record_fields.get("value_share_micro_usd") or 0),
+                customer_bill_micro_usd=int(record_fields.get("customer_bill_micro_usd") or 0),
+                byte_supplier_cost_micro_usd=int(record_fields.get("byte_supplier_cost_micro_usd") or 0),
+                bcu_rate_snapshot_id=str(record_fields.get("bcu_rate_snapshot_id") or ""),
+                invoice_currency=str(record_fields.get("invoice_currency") or "INR"),
+            )
+        )
+
+
+def _record_fields_for_columns(record_fields: dict[str, Any]) -> dict[str, Any]:
+    """Strip the private ``_meter`` so the dict can be splatted into the ByteRequest constructor."""
+    return {key: value for key, value in record_fields.items() if not key.startswith("_")}
 
 
 async def assert_compare_priced(session: AsyncSession, alias: ByteAlias) -> None:
@@ -13243,6 +13441,67 @@ async def _record_chat_metrics(
         for _key in ("savings_usd", "routing_savings_usd", "compression_savings_usd", "cache_savings_usd", "runtime_savings_usd", "unattributed_savings_usd"):
             billing_summary[_key] = 0.0
         single_model_savings = 0.0
+    # Wave 2: the SKU-itemized BCU meter + the invoice-grade micro-USD revenue fields, computed by the ONE
+    # shared helper so metering is uniform across every construction site. Integer micro-units only.
+    #  * route_class is derived from the (already-final) route decision; a request Byte left already-optimal
+    #    with no route/optimization pays gateway only ("none").
+    #  * per-request-type: a full-response cache reuse bills the reused tokens as a cache-READ (not a full
+    #    per-token generation); a cancelled/truncated stream bills the PARTIAL tokens actually generated; an
+    #    errored request with no provider tokens is 0 BCU; free/dev/internal traffic is billable=False.
+    #  * byte_supplier_cost == byte_cost_usd (Byte's provider supply cost); for Wave 2 pass_through ==
+    #    byte_supplier_cost and customer_bill == pass_through + bcu_fee.
+    _org_plan = await _org_plan_slug(session, selected_org_id, org)
+    _rate_card = await _resolve_bcu_rate_card(session, selected_org_id, _org_plan)
+    _full_reuse = bool(provider_call_skipped and str(response_reuse.get("kind") or "") in {"exact", "semantic", "full"})
+    _is_cancelled = bool(int(optimizations.get("cancelled_output_tokens") or 0) > 0 and not provider_call_skipped)
+    _errored_no_tokens = bool(status != "ok" and int(tokens_out) <= 0 and int(tokens_in) <= 0 and not provider_call_skipped)
+    _internal_billable = _request_is_billable(request, surface)
+    if _full_reuse:
+        _bcu_request_type = "reuse"
+        _bcu_route_class = byte_bcu.ROUTE_CLASS_NONE
+        _bcu_opt_in = 0
+        _bcu_opt_out = 0
+        _bcu_reuse_tokens = max(0, int(reused_output_tokens) + int(response_prompt_tokens))
+        _bcu_compression_in = 0
+        _bcu_cache_read = 0
+        _bcu_cache_write = 0
+    elif _errored_no_tokens:
+        _bcu_request_type = "error"
+        _bcu_route_class = byte_bcu.ROUTE_CLASS_NONE
+        _bcu_opt_in = 0
+        _bcu_opt_out = 0
+        _bcu_reuse_tokens = 0
+        _bcu_compression_in = 0
+        _bcu_cache_read = 0
+        _bcu_cache_write = 0
+    else:
+        _bcu_request_type = "cancelled" if _is_cancelled else "normal"
+        _optimized = bool(decision is not None or int(token_delta) > 0 or str(compression.get("status") or "") not in {"", "skipped", "passthrough"})
+        _bcu_route_class = _route_class_from_decision(decision, optimized=_optimized)
+        _bcu_opt_in = max(0, int(tokens_in))
+        # A cancelled/truncated stream bills only the PARTIAL tokens actually generated.
+        _bcu_opt_out = max(0, int(optimizations.get("cancelled_output_tokens") or 0)) if _is_cancelled else max(0, int(tokens_out))
+        _bcu_reuse_tokens = 0
+        _bcu_compression_in = max(0, int(original_tokens)) if str(compression.get("status") or "") not in {"", "skipped", "passthrough"} else 0
+        _bcu_cache_read = max(0, int(provider_cached_tokens) + int(kv_cache.get("hit_tokens") or 0))
+        _bcu_cache_write = max(0, int(prompt_module.get("cacheable_prefix_tokens") or 0)) if not _bcu_cache_read else 0
+    _bcu_eval_tokens = max(0, int(optimizations.get("shadow_eval_tokens") or 0))
+    _record_fields = build_byte_request_record(
+        rate_card=_rate_card,
+        plan=_org_plan,
+        route_class=_bcu_route_class,
+        optimized_input_tokens=_bcu_opt_in,
+        output_tokens=_bcu_opt_out,
+        cache_read_tokens=_bcu_cache_read,
+        cache_write_tokens=_bcu_cache_write,
+        compression_input_tokens=_bcu_compression_in,
+        eval_tokens=_bcu_eval_tokens,
+        reuse_tokens=_bcu_reuse_tokens,
+        byte_supplier_cost_usd=float(billing_summary["byte_cost_usd"]),
+        request_type=_bcu_request_type,
+        billable=_internal_billable,
+        has_provider_tokens=bool(int(tokens_out) > 0 or int(tokens_in) > 0 or provider_call_skipped),
+    )
     record = ByteRequest(
         org_id=selected_org_id,
         surface=surface,
@@ -13482,9 +13741,14 @@ async def _record_chat_metrics(
         prefix_hash=str((optimizations.get("prefix_immutability_metrics") or {}).get("prefix_hash") or ""),
         adapter_profile=str((optimizations.get("model_capability_profile") or {}).get("adapter_profile") or ""),
         message_count=len(request.messages),
+        # Wave 2 invoice-grade BCU + revenue fields (integer micro-units, computed by the shared meter).
+        **_record_fields_for_columns(_record_fields),
     )
     session.add(record)
     await session.flush()
+    # Wave 2: append the per-request usage-ledger row (the immutable revenue source of truth) for a BILLABLE
+    # request; non-billable (free/dev/internal) rows are skipped so the ledger is exactly the billable set.
+    await record_usage_ledger(session, org_id=selected_org_id, request_id=record.id, surface=surface, record_fields=_record_fields)
     session.add(
         ByteTriadLedger(
             org_id=selected_org_id,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -333,6 +334,60 @@ class BytePricingSnapshot(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteBcuRateCard(Base):
+    """An effective-dated BCU rate-card snapshot (Wave 2), mirroring the BytePricingSnapshot pattern.
+
+    One row freezes a per-BCU USD rate for a tier (list/growth/enterprise) over an effective window. A
+    request pins the rate-card snapshot it was metered against (``bcu_rate_snapshot_id``), so re-carding is
+    forward-only and a historical row keeps quoting its pinned rate. ``status`` active|superseded and
+    ``confidence`` mirror the pricing-snapshot provenance fields. ``org_id`` NULL = the global default card.
+    """
+
+    __tablename__ = "byte_bcu_rate_cards"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("byte_organizations.id"), nullable=True, index=True)
+    tier: Mapped[str] = mapped_column(String(40), default="list", index=True)
+    per_bcu_micro_usd: Mapped[int] = mapped_column(BigInteger, default=10_000)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    status: Mapped[str] = mapped_column(String(40), default="active")
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    source_label: Mapped[str] = mapped_column(String(160), default="Byte BCU Rate Card")
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteUsageLedger(Base):
+    """The per-request itemized BCU usage ledger (Wave 2) - the immutable source of truth for revenue.
+
+    One append-only row per BILLABLE request capturing the metered micro-BCU + the invoice-grade micro-USD
+    decomposition (all INTEGER micro-units; a float never lands here). The monthly Razorpay invoice (Wave 3)
+    is assembled from these rows and must reconcile to them to the cent. Non-billable rows (free/dev/probe)
+    are NOT written here, so the ledger is exactly the billable population.
+    """
+
+    __tablename__ = "byte_usage_ledger"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    request_id: Mapped[int] = mapped_column(Integer, index=True, default=0)
+    surface: Mapped[str] = mapped_column(String(80), default="byte")
+    request_type: Mapped[str] = mapped_column(String(40), default="normal")
+    route_class: Mapped[str] = mapped_column(String(40), default="simple")
+    bcu_total_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    bcu_breakdown_json: Mapped[str] = mapped_column(Text, default="{}")
+    bcu_fee_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    pass_through_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    premium_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    value_share_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    customer_bill_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    byte_supplier_cost_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    bcu_rate_snapshot_id: Mapped[str] = mapped_column(String(36), default="")
+    invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 class ByteProviderModel(Base):
@@ -668,6 +723,26 @@ class ByteRequest(Base):
     prefix_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     adapter_profile: Mapped[str] = mapped_column(String(80), default="")
     message_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Wave 2 invoice-grade BCU + REVENUE ledger (additive, server_default 0/""; forward-only - rows written
+    # before these existed read back as a non-billable 0-BCU request). MONEY IS INTEGER MICRO-UNITS: a float
+    # never lands in any of these columns (all are computed via byte_bcu/money: Decimal -> int micro-units).
+    # ``bcu_total_micro`` is the metered micro-BCU; ``bcu_breakdown_json`` the per-SKU map; the *_micro_usd
+    # columns are the per-request revenue decomposition (pass_through + bcu_fee [+ premium/value_share in
+    # Wave 3] == customer_bill). ``byte_supplier_cost_micro_usd`` is Byte's provider supply cost. ``billable``
+    # is False for free/dev/internal/compare-probe rows (0 BCU, excluded from the invoice).
+    bcu_total_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    bcu_breakdown_json: Mapped[str] = mapped_column(Text, default="{}")
+    bcu_fee_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    customer_bill_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    byte_supplier_cost_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    pass_through_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    premium_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    value_share_micro_usd: Mapped[int] = mapped_column(BigInteger, default=0)
+    bcu_rate_snapshot_id: Mapped[str] = mapped_column(String(36), default="")
+    # The INVOICE currency for this request's customer_bill (default INR; the existing ``billing_currency``
+    # above stays the provider-COST currency, USD). Named distinctly so the two never collide.
+    invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
+    billable: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

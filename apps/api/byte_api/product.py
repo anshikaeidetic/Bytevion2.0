@@ -139,7 +139,10 @@ from .services import (
     AUTO_ROUTER_SELECTOR,
     QUALITY_GATE_PASS_STATES,
     _intent_class,
+    _org_plan_slug,
+    _record_fields_for_columns,
     _required_terms_preserved,
+    _resolve_bcu_rate_card,
     _verify_work_claims,
     approx_tokens,
     assert_compare_priced,
@@ -147,6 +150,7 @@ from .services import (
     auto_pair_roles,
     auto_pair_status,
     billing_quote_for_alias,
+    build_byte_request_record,
     byte_dominance_status,
     byte_quality_gate_v2,
     clear_session_memory,
@@ -2169,6 +2173,14 @@ async def _direct_chat(session: AsyncSession, request: CompareRequest, pair_id: 
     billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
     usage_source = "provider" if usage else str(billing["usage_source"])
     cost = float(billing["cost_usd"])
+    # Wave 2: the direct side of a compare is an is_comparison PROBE - billable=False, 0 BCU, 0
+    # customer_bill (memo invariant). byte_supplier_cost is still recorded (the probe cost provider tokens).
+    _plan = await _org_plan_slug(session, org_id)
+    _rate_card = await _resolve_bcu_rate_card(session, org_id, _plan)
+    _record_fields = build_byte_request_record(
+        rate_card=_rate_card, plan=_plan, route_class="none",
+        byte_supplier_cost_usd=cost, request_type="comparison_probe", billable=False,
+    )
     record = ByteRequest(
         org_id=org_id,
         surface="byte_compare_direct",
@@ -2197,6 +2209,7 @@ async def _direct_chat(session: AsyncSession, request: CompareRequest, pair_id: 
         compare_pair_id=pair_id,
         compare_side="direct",
         error_code=error_code,
+        **_record_fields_for_columns(_record_fields),
     )
     session.add(record)
     await session.commit()
@@ -2340,6 +2353,14 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
     billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
     usage_source = "provider" if telemetry else str(billing["usage_source"])
     cost = float(billing["cost_usd"])
+    # Wave 2: the streamed direct compare side is an is_comparison PROBE - billable=False, 0 BCU, 0
+    # customer_bill (memo invariant). byte_supplier_cost is still recorded.
+    _plan = await _org_plan_slug(session, org_id)
+    _rate_card = await _resolve_bcu_rate_card(session, org_id, _plan)
+    _record_fields = build_byte_request_record(
+        rate_card=_rate_card, plan=_plan, route_class="none",
+        byte_supplier_cost_usd=cost, request_type="comparison_probe", billable=False,
+    )
     record = ByteRequest(
         org_id=org_id,
         surface="byte_compare_direct",
@@ -2371,6 +2392,7 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
         compare_pair_id=pair_id,
         compare_side="direct",
         error_code=error_code,
+        **_record_fields_for_columns(_record_fields),
     )
     session.add(record)
     await session.commit()
