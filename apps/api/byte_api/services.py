@@ -13053,9 +13053,10 @@ async def _record_chat_metrics(
         input_price = float(billing["input_price_per_million"]); cache_savings_usd = (cached_input_tokens / 1_000_000) * input_price * (1.0 - get_settings().provider_cached_input_price_ratio); cost = cost - cache_savings_usd; cache_savings_source = "provider_cached_tokens"
     # Honest net: subtract the 1.25x cache-WRITE premium from the cache savings (plan B / C5). The
     # write was actually billed, so it is also added back to cost; the NET cache benefit (read savings
-    # minus the write premium) lands in runtime_savings_usd. A write that earned no read this request
-    # therefore correctly shows a NEGATIVE net, never a phantom saving. Skipped when the provider call
-    # was skipped entirely (response-reuse path already books the full avoided cost below).
+    # minus the write premium) stays inside cache_savings_usd and is attributed to the cache channel by
+    # request_billing_summary. A write that earned no read this request therefore correctly shows a
+    # NEGATIVE net cache saving, never a phantom saving. Skipped when the provider call was skipped
+    # entirely (response-reuse path already books the full avoided cost below).
     if provider_cache_write_tokens and not provider_call_skipped:
         input_price = float(billing["input_price_per_million"])
         provider_cache_write_premium_usd = (provider_cache_write_tokens / 1_000_000) * input_price * _PROVIDER_CACHE_WRITE_PREMIUM_RATIO
@@ -13094,26 +13095,26 @@ async def _record_chat_metrics(
         actual_cost_usd=cost,
         cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
     )
-    if not provider_call_skipped and (provider_cache_write_tokens or provider_cache_net_savings_usd):
-        # Surface the NET provider-cache benefit (read savings minus the 1.25x write premium) in the
-        # previously-unused runtime_savings_usd slot (plan B / C5). request_billing_summary computed the
-        # unattributed residual with runtime at 0, so re-derive it here after the overwrite: unattributed
-        # is by definition savings_usd minus the four attributed channels, which keeps the breakdown
-        # summing to savings_usd exactly (without this the decomposition over-counts by the net).
-        billing_summary["runtime_savings_usd"] = round(provider_cache_net_savings_usd, 10)
-        billing_summary["unattributed_savings_usd"] = round(
-            float(billing_summary["savings_usd"])
-            - float(billing_summary["routing_savings_usd"])
-            - float(billing_summary["compression_savings_usd"])
-            - float(billing_summary["cache_savings_usd"])
-            - float(billing_summary["runtime_savings_usd"]),
-            10,
-        )
+    # The provider-cache NET benefit (read savings minus the 1.25x write premium) is ALREADY fully booked
+    # in cache_savings_usd: cache_savings_usd was reduced by the write premium above, so it equals the net,
+    # and request_billing_summary attributes it to the cache channel (pulled out of routing). It must NOT
+    # also be added to runtime_savings_usd - that double-books the same dollars in two channels, balanced
+    # only by a compensating negative unattributed. The 5-channel sum still reconciled, but the no_baseline
+    # same-model rebooking (compression + cache + runtime, which drops unattributed) then counted the cache
+    # benefit twice, inflating single_model_savings above cache_savings. The provider-cache net stays a
+    # standalone informational metric (provider_cache_net_savings_usd) without owning a second channel slot.
     if provider_call_skipped:
         # L11 leak fix (Wave 1): the reuse credit is the AMORTIZED cache_savings_usd (the full avoided cost
         # once on the first reuse, 0 thereafter), NOT the full baseline on every hit. byte_cost is 0 (no
         # provider call), so signed savings == the amortized cache credit and the whole saving lands in the
         # cache channel. The canonical decomposition still reconciles to savings_usd exactly.
+        # raw_cost is the AVOIDED cost for this request, not the routing mixture baseline: a full-response
+        # cache hit short-circuits the call BEFORE any model runs, so the counterfactual cost of this exact
+        # request is the served-alias quote we skipped (== cache_savings_usd, the amortized skipped_quote).
+        # With byte_cost 0 that makes savings_pct == 100% on the first reuse (we avoided the entire would-
+        # have-been cost) and a clean 0% once amortized away, instead of mixing the skipped saving against
+        # the priciest route's raw_cost (which understated savings_pct to cheap/priciest).
+        billing_summary["raw_cost_usd"] = float(cache_savings_usd)
         billing_summary["byte_cost_usd"] = 0.0
         billing_summary["savings_usd"] = float(cache_savings_usd)
         billing_summary["routing_savings_usd"] = 0.0
