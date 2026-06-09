@@ -15787,6 +15787,20 @@ def _messages_tools_and_choice(body: dict[str, Any]) -> tuple[list[dict[str, Any
     return converted, choice
 
 
+# The union of roles real Anthropic + OpenAI style clients actually emit. The gateway
+# is a transparent passthrough, so it accepts every one of them: system/developer turns
+# fold into the system context, tool/function results ride a user turn. Anything outside
+# this union is genuinely malformed (the BV-072 role:'banana' case) and still 400s.
+_ANTHROPIC_ROLE_MAP = {
+    "user": "user",
+    "assistant": "assistant",
+    "system": "system",
+    "developer": "system",
+    "tool": "user",
+    "function": "user",
+}
+
+
 def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
     """Translate an Anthropic Messages API body into Byte's ChatRequest.
 
@@ -15801,12 +15815,19 @@ def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
     for msg in body.get("messages") or []:
         if not isinstance(msg, dict):
             continue
-        role = msg.get("role")
-        # Anthropic Messages only allows user/assistant turns. An unknown role
-        # (the BV-072 role:'banana' repro) is a malformed request, not something
-        # to silently coerce to "user" -- reject it 400 so the client sees the bug.
-        if role not in {"user", "assistant"}:
-            raise ValueError("BYTE_MESSAGES_INVALID_ROLE")
+        raw_role = msg.get("role")
+        # A missing role on a content-bearing turn defaults to user (a real client
+        # never omits it on purpose). Known roles map through the table; a non-empty
+        # role outside the union is malformed and rejected 400 so the client sees the
+        # bug (the BV-072 role:'banana' repro) -- but valid system/developer/tool/
+        # function turns are no longer rejected, so Anthropic and OpenAI style clients
+        # (Claude Code included) all work through the gateway.
+        if raw_role in (None, ""):
+            role = "user"
+        else:
+            role = _ANTHROPIC_ROLE_MAP.get(str(raw_role).strip().lower())
+            if role is None:
+                raise ValueError("BYTE_MESSAGES_INVALID_ROLE")
         messages.append({"role": role, "content": _anthropic_flatten_content(msg.get("content"))})
     # A request needs a real user turn for the model to answer. An empty list, or a
     # system-only / assistant-only list, is rejected 400 (mirrors the chat surface).
