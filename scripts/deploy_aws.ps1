@@ -300,6 +300,12 @@ if ($stackExists) {
   } elseif ($existingParameterKeys -contains "CustomDomainName") {
     $stackParameters += @{ ParameterKey = "CustomDomainName"; UsePreviousValue = $true }
   }
+  # Razorpay billing keys are set out-of-band (NoEcho params, never committed); preserve them across deploys.
+  foreach ($rzpKey in @("RazorpayKeyId", "RazorpayKeySecret", "RazorpayWebhookSecret")) {
+    if ($existingParameterKeys -contains $rzpKey) {
+      $stackParameters += @{ ParameterKey = $rzpKey; UsePreviousValue = $true }
+    }
+  }
   $stackParametersPath = Join-Path $env:TEMP "$StackName-stack-parameters.json"
   $stackParameters | ConvertTo-Json -Depth 4 | Set-Content -Path $stackParametersPath -Encoding ascii
   $updateOutput = & aws cloudformation update-stack --region $Region --stack-name $StackName --template-body "file://$templatePath" --capabilities CAPABILITY_NAMED_IAM --parameters "file://$stackParametersPath" 2>&1

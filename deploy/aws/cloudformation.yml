@@ -34,6 +34,18 @@ Parameters:
   CustomDomainName:
     Type: String
     Default: ""
+  RazorpayKeyId:
+    Type: String
+    Default: ""
+    NoEcho: true
+  RazorpayKeySecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+  RazorpayWebhookSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
 
 Conditions:
   UseHttps: !Not [!Equals [!Ref CertificateArn, ""]]
@@ -294,6 +306,18 @@ Resources:
             # (counterfactual replay with pinned tool results). The tee never perturbs stream latency.
             - Name: BYTE_RUN_RECORDER
               Value: "1"
+            # Razorpay billing: the BCU invoice + value-share collection layer. INERT unless
+            # BYTE_BILLING_ENABLED=1 AND both keys are present; the calc/proof/BCU-record ledgers stay
+            # always-on regardless. Keys arrive as NoEcho stack params (never committed to git). For LIVE
+            # keys move these into RuntimeSecret (Secrets Manager) so they are not visible in the task def.
+            - Name: BYTE_BILLING_ENABLED
+              Value: "1"
+            - Name: RAZORPAY_KEY_ID
+              Value: !Ref RazorpayKeyId
+            - Name: RAZORPAY_KEY_SECRET
+              Value: !Ref RazorpayKeySecret
+            - Name: RAZORPAY_WEBHOOK_SECRET
+              Value: !Ref RazorpayWebhookSecret
             # Byte Router phases — prod permits active so default-ON engages. Each is still
             # per-org opt-out (byte_optimization_settings, default on); effective = env AND org.
             # cascade stays the code default (cost = cheap-first savings). Safety guards keep
