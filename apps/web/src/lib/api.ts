@@ -32,7 +32,6 @@ const CLIENT_BASE =
 
 export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;
-export const WS_SUBPROTOCOL = "byte-bearer";
 
 type Method = "GET" | "POST" | "PATCH" | "DELETE";
 
@@ -219,17 +218,6 @@ function normalizeOptimizations(payload: unknown): OptimizationsResponse {
 }
 
 let _accessToken: string | null = null;
-const _tokenListeners = new Set<(token: string | null) => void>();
-
-function notifyTokenListeners(): void {
-  for (const listener of _tokenListeners) {
-    try {
-      listener(_accessToken);
-    } catch {
-      // listener errors must not break callers
-    }
-  }
-}
 
 export function getToken(): string | null {
   return _accessToken;
@@ -237,19 +225,10 @@ export function getToken(): string | null {
 
 export function setToken(token: string): void {
   _accessToken = token;
-  notifyTokenListeners();
 }
 
 export function clearToken(): void {
   _accessToken = null;
-  notifyTokenListeners();
-}
-
-export function subscribeToken(listener: (token: string | null) => void): () => void {
-  _tokenListeners.add(listener);
-  return () => {
-    _tokenListeners.delete(listener);
-  };
 }
 
 async function request<T>(path: string, init: { method?: Method; body?: unknown; token?: string | null } = {}): Promise<T> {
@@ -386,47 +365,6 @@ export async function* streamSSE(
   }
 }
 
-export class ByteSocket {
-  private ws: WebSocket | null = null;
-  private closed = false;
-  private attempts = 0;
-  onMessage?: (data: unknown) => void;
-  onState?: (connected: boolean) => void;
-
-  connect() {
-    if (typeof window === "undefined") return;
-    const token = getToken();
-    const wsBase = API_PREFIX.replace(/^http/, "ws");
-    const url = `${wsBase}/ws/live`;
-    this.closed = false;
-    this.ws = token ? new WebSocket(url, [WS_SUBPROTOCOL, token]) : new WebSocket(url);
-    this.ws.onopen = () => {
-      this.attempts = 0;
-      this.onState?.(true);
-    };
-    this.ws.onmessage = (event) => {
-      try {
-        this.onMessage?.(JSON.parse(event.data) as unknown);
-      } catch {
-        this.onMessage?.(event.data);
-      }
-    };
-    this.ws.onclose = () => {
-      this.onState?.(false);
-      if (this.closed || this.attempts > 6) return;
-      const delay = Math.min(1200 * 2 ** this.attempts, 15000);
-      this.attempts += 1;
-      window.setTimeout(() => this.connect(), delay);
-    };
-  }
-
-  close() {
-    this.closed = true;
-    this.ws?.close();
-    this.ws = null;
-  }
-}
-
 export const ByteAPI = {
   auth: {
     signup: (body: { email: string; password: string; org_name: string }) =>
@@ -472,11 +410,9 @@ export const ByteAPI = {
     check: () => request<HealthResponse>("/health"),
     runtime: () => request<RuntimeResponse>("/runtime"),
     metrics: () => request<MetricsSummary>("/metrics/summary"),
-    internalSummary: () => request<JsonRecord>("/internal/summary"),
   },
   dashboard: {
     summary: () => request<DashboardSummary>("/dashboard/summary"),
-    usage: async (bucket = "day") => unwrapArray<JsonRecord>(await request<JsonRecord>(`/usage/timeseries?granularity=${encodeURIComponent(bucket)}`), "series"),
     routing: () => request<JsonRecord>("/routing/breakdown"),
     costs: () => request<JsonRecord>("/costs/breakdown"),
   },
@@ -490,7 +426,6 @@ export const ByteAPI = {
     list: async (enabled?: boolean) => unwrapArray<ProviderModel>(await request<JsonRecord>(`/models${enabled === undefined ? "" : `?enabled=${enabled}`}`), "models"),
     patch: (id: string, body: Partial<ProviderModel>) => request<ProviderModel>(`/models/${id}`, { method: "PATCH", body }),
     refreshPricing: () => request<JsonRecord>("/pricing/refresh", { method: "POST" }),
-    gatewayModels: () => request<JsonRecord>("/model-gateway/models"),
     capabilities: () => request<JsonRecord>("/model-capabilities"),
   },
   endpoints: {
@@ -606,44 +541,23 @@ export const ByteAPI = {
     startProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${slug}/start`, { method: "POST" }),
     stopProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${slug}/stop`, { method: "POST" }),
   },
-  compatibility: {
-    chat: (body: JsonRecord) => request<JsonRecord>("/model-gateway/chat/completions", { method: "POST", body }),
-  },
   requests: {
     list: (params?: Record<string, string>) => {
       const query = params ? `?${new URLSearchParams(params).toString()}` : "";
       return request<JsonRecord>(`/requests${query}`).then(normalizeRequestList);
     },
     detail: (id: string) => request<JsonRecord>(`/requests/${id}`),
-    decisionTrace: (id: string) => request<JsonRecord>(`/requests/${id}/decision-trace`),
   },
   media: {
     optimizations: () => request<JsonRecord>("/media/optimizations"),
     updateOptimizations: (body: JsonRecord) => request<JsonRecord>("/media/optimizations", { method: "PATCH", body }),
     dominanceSummary: () => request<JsonRecord>("/media/dominance/summary"),
-    dominanceForRequest: (requestId: string | number) => request<JsonRecord>(`/media/dominance/${requestId}`),
-    probe: (body: JsonRecord) => request<JsonRecord>("/media/dominance/probe", { method: "POST", body }),
   },
   voice: {
     transcript: (attachmentId: string) => request<JsonRecord>(`/voice/${attachmentId}/transcript`),
-    segments: (attachmentId: string, params?: { from_ms?: number; to_ms?: number; q?: string }) => {
-      const search = new URLSearchParams();
-      if (params?.from_ms !== undefined) search.set("from_ms", String(params.from_ms));
-      if (params?.to_ms !== undefined) search.set("to_ms", String(params.to_ms));
-      if (params?.q) search.set("q", params.q);
-      const query = search.toString();
-      return request<JsonRecord>(`/voice/${attachmentId}/segments${query ? `?${query}` : ""}`);
-    },
-    search: (attachmentId: string, body: { question: string; k?: number }) =>
-      request<JsonRecord>(`/voice/${attachmentId}/search`, { method: "POST", body }),
-    escalate: (attachmentId: string, body?: { target_tier?: number }) =>
-      request<JsonRecord>(`/voice/${attachmentId}/escalate`, { method: "POST", body: body ?? {} }),
-    routeTrace: (attachmentId: string) => request<JsonRecord>(`/voice/${attachmentId}/route-trace`),
-    reuseStats: () => request<JsonRecord>("/voice/reuse-stats"),
   },
   video: {
     chapters: (attachmentId: string) => request<JsonRecord>(`/video/${attachmentId}/chapters`),
-    scenes: (attachmentId: string) => request<JsonRecord>(`/video/${attachmentId}/scenes`),
     keyframes: (attachmentId: string, params?: { scene_id?: number; limit?: number }) => {
       const search = new URLSearchParams();
       if (params?.scene_id !== undefined) search.set("scene_id", String(params.scene_id));
@@ -651,23 +565,9 @@ export const ByteAPI = {
       const query = search.toString();
       return request<JsonRecord>(`/video/${attachmentId}/keyframes${query ? `?${query}` : ""}`);
     },
-    frameAt: (attachmentId: string, timestamp_ms: number) =>
-      request<JsonRecord>(`/video/${attachmentId}/frame_at?timestamp_ms=${timestamp_ms}`),
-    segmentSearch: (attachmentId: string, body: { question: string; k?: number }) =>
-      request<JsonRecord>(`/video/${attachmentId}/segment_search`, { method: "POST", body }),
-    routeTrace: (attachmentId: string, requestId?: string | number) => {
-      const query = requestId !== undefined ? `?request_id=${requestId}` : "";
-      return request<JsonRecord>(`/video/${attachmentId}/route_trace${query}`);
-    },
   },
   image: {
     preflight: (attachmentId: string) => request<JsonRecord>(`/image/${attachmentId}/preflight`),
     ocr: (attachmentId: string) => request<JsonRecord>(`/image/${attachmentId}/ocr`),
-    routeTrace: (attachmentId: string, requestId?: string | number) => {
-      const query = requestId !== undefined ? `?request_id=${requestId}` : "";
-      return request<JsonRecord>(`/image/${attachmentId}/route_trace${query}`);
-    },
-    question: (attachmentId: string, body: { question: string; image_b64: string }) =>
-      request<JsonRecord>(`/image/${attachmentId}/question`, { method: "POST", body }),
   },
 };
