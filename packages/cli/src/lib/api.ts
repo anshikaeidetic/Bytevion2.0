@@ -538,7 +538,7 @@ export class ByteApi {
 
   // --- F-proof (`bytevion prove`): a signed cost+quality proof on the user's OWN tasks ---
   // Run a dominance proof over a suite of prompts (a file the user supplies) or the last
-  // `from_history` recorded requests, with `samples` repetitions per task, through the real
+  // `from_history` recorded chat prompts (chat/agent sessions), with `samples` repetitions per task, through the real
   // production dual-lane path (real execute_chat + the real verifier). The server returns a
   // byte_attest envelope whose payload is the PROOF document (per-task direct-vs-byte
   // cost/latency + the verifier quality STATE, the dominance pass-rate, never-worse count, n,

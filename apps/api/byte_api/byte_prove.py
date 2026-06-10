@@ -353,7 +353,7 @@ def _resolve_suite(*, suite: Sequence[str] | None, history_prompts: Sequence[str
     sampled = [str(item).strip() for item in (history_prompts or []) if str(item).strip()]
     if sampled:
         return sampled, "history"
-    raise ValueError("prove requires a non-empty suite or at least one historical user prompt")
+    raise ValueError("prove found no prompts to run: pass --suite <file> with your tasks, or build chat-session history first (--from-history replays recorded chat/agent prompts, not gateway API calls)")
 
 
 async def _resolve_lane_context(session: AsyncSession, org_id: int) -> dict[str, Any]:

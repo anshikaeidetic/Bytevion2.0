@@ -21,7 +21,12 @@ _URL_RE = re.compile(r"https?://\S+")
 _DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b")
 _VERSION_RE = re.compile(r"\bv?\d+(?:\.\d+){1,4}(?:[-+][a-z0-9_.-]+)?\b", re.IGNORECASE)
 _HASH_RE = re.compile(r"\b[0-9a-f]{12,}\b", re.IGNORECASE)
-_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)?(?:[\w.-]+[\\/])+[\w.-]+")
+# Bounded, possessive segments ({1,256}+) so a long run of word-chars with no separator
+# (a big token, base64 blob, minified line) fails in O(256) at each start instead of
+# grabbing O(n) chars and catastrophically backtracking -- the prior unbounded greedy form
+# was O(n^2) and blocked the worker for minutes on large prompts. Real path segments are
+# well under 256 chars, so matching is unchanged for genuine paths.
+_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)?(?:[\w.-]{1,256}+[\\/])++[\w.-]{1,256}+")
 _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
 _SPACE_RE = re.compile(r"\s+")
 

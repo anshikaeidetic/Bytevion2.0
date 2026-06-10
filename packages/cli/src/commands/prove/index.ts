@@ -251,7 +251,7 @@ export default class Prove extends BaseCommand {
       exclusive: ['from-history'],
     }),
     'from-history': Flags.integer({
-      description: 'Prove on the last N recorded requests instead of a suite file. Mutually exclusive with --suite.',
+      description: 'Prove on the last N recorded chat prompts from your session history (web chat or agent sessions) instead of a suite file. Gateway API calls are not retained as replayable prompts; use --suite for those. Mutually exclusive with --suite.',
       exclusive: ['suite'],
     }),
     samples: Flags.integer({
