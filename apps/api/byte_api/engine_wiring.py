@@ -85,6 +85,22 @@ async def ensure_provider_fallback_from_enabled_alias(
             selected = (alias, endpoint, endpoint_url, model_ref, secret_key)
             break
     if selected is None:
+        # No eligible alias remains (e.g. the previously-selected fallback alias was disabled).
+        # The persisted profile row still carries the OLD alias's snapshot ciphers with
+        # enabled=True/status=ready, so the fallback ladder would happily keep serving a model
+        # the operator turned off. Disable the stale row before returning None.
+        stale_slug = org_fallback_slug(org_id, base_slug)
+        stale_result = await session.execute(
+            select(ByteEngineProfile)
+            .where(ByteEngineProfile.org_id == org_id)
+            .where(ByteEngineProfile.backend == PROVIDER_FALLBACK_BACKEND)
+            .where(ByteEngineProfile.slug == stale_slug)
+        )
+        stale = stale_result.scalar_one_or_none()
+        if stale is not None and (stale.enabled or stale.status != "disabled"):
+            stale.enabled = False
+            stale.status = "disabled"
+            await session.commit()
         return None
     alias, endpoint, endpoint_url, model_ref, secret_key = selected
     slug = org_fallback_slug(org_id, base_slug)

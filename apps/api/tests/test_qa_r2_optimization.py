@@ -324,8 +324,16 @@ def test_provider_fallback_never_selects_embed_for_chat() -> None:
     async def _run() -> dict[str, Any]:
         async with SessionLocal() as session:
             from byte_api.engine_wiring import ensure_provider_fallback_from_enabled_alias
-            from byte_api.services import create_alias, create_endpoint, ensure_org
-            org = await ensure_org(session)
+            from byte_api.models import Organization
+            from byte_api.services import create_alias, create_endpoint
+            # A FRESH org: ensure_org() returns the process's first org, whose alias pool other
+            # test modules in the same run may have seeded with cheaper chat models — making the
+            # equality assertion below order-dependent. The invariant under test (never select an
+            # embedding-only alias) needs a pool this test fully owns.
+            org = Organization(name=f"r2fb-org-{uuid4().hex[:8]}")
+            session.add(org)
+            await session.commit()
+            await session.refresh(org)
             ep = await create_endpoint(session, f"r2fb-{uuid4().hex[:6]}", "http://127.0.0.1:9/v1", "secret", "byte_compatible", org_id=org.id)
             # The embedding model is the CHEAPEST enabled alias, so a price-only fallback selector
             # would pick it; the chat model is pricier.

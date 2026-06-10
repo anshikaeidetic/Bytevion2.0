@@ -102,6 +102,13 @@ def _determinants(text: str) -> list[str]:
     return sorted(set(values))
 
 
+# Constants pinned into the alias/model slots of the ROUTE-class seed so the hash identifies the
+# WORK regardless of which alias/model served it. Routing attribution needs an alias-invariant key:
+# the same prompt routed to two different aliases must accrue under ONE class, or the baseline
+# mixture P(r | class) can never form. The triad work_class_hash (alias-bound) is unchanged.
+_ROUTE_CLASS_ALIAS = "byte-route-class"
+
+
 def build_work_identity(
     *,
     messages: list[dict[str, Any]],
@@ -114,20 +121,29 @@ def build_work_identity(
     text = _bounded_work_text(text)
     canonical = _canonical_work_text(text)
     determinants = _determinants(text)
-    work_seed = json.dumps(
-        {
-            "alias": alias_name,
-            "contract": _sha(output_contract or intent_class, 24),
-            "intent": intent_class,
-            "model": _sha(model_ref or alias_name, 24),
-            "work": canonical,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+
+    def _seed(alias_value: str, model_value: str) -> str:
+        return json.dumps(
+            {
+                "alias": alias_value,
+                "contract": _sha(output_contract or intent_class, 24),
+                "intent": intent_class,
+                "model": _sha(model_value, 24),
+                "work": canonical,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    work_seed = _seed(alias_name, model_ref or alias_name)
+    # Alias-invariant routing class: the same seed with the alias/model slots pinned to constants,
+    # so ByteTriadLedger/ByteWorkClaim consumers of work_class_hash are untouched while the router
+    # decision/baseline accounting gets a key that survives rerouting.
+    route_seed = _seed(_ROUTE_CLASS_ALIAS, _ROUTE_CLASS_ALIAS)
     determinant_hashes = [_sha(item, 32) for item in determinants]
     return {
         "work_class_hash": _sha(work_seed, 64),
+        "route_class_hash": _sha(route_seed, 64),
         "determinant_hashes": determinant_hashes,
         "determinant_variables": determinants,
         "output_contract_hash": _sha(output_contract or intent_class, 32),
