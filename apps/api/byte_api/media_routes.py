@@ -16,8 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_av_dominance, byte_av_preset, byte_bcu, byte_media_cache
 from .auth import CurrentUser, require_user
+from .byte_utils import approx_tokens
 from .config import get_settings
-from .crypto import decrypt_text
+from .crypto import decrypt_text, encrypt_text
 from .db import get_session
 from .models import (
     ByteAttachment,
@@ -86,6 +87,17 @@ async def _load_settings(session: AsyncSession, org_id: int) -> ByteOptimization
     return row
 
 
+async def _org_flag_enabled(session: AsyncSession, org_id: int, name: str) -> bool:
+    """Read-only org optimization-flag check (default True when the row is missing).
+
+    Unlike `_load_settings` this never inserts a settings row, so it is safe on
+    read-only request paths and inside background ingest sessions."""
+    row = (await session.execute(select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id))).scalar_one_or_none()
+    if row is None:
+        return True
+    return bool(getattr(row, name, True))
+
+
 async def _load_org(session: AsyncSession, org_id: int) -> Organization:
     # `require_user` already verified the org exists; this is a fresh fetch in
     # the request-scoped session so subsequent updates are tracked.
@@ -140,11 +152,7 @@ def register_media_routes(app: FastAPI) -> None:
 
     @app.post("/api/v1/media/dominance/probe")
     async def trigger_media_dominance_probe(payload: dict[str, Any], current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        # Phase 1 stub: real probe scheduling lands once the orchestrator can
-        # actually run an A/V request. Returning a deterministic shape now keeps
-        # the frontend integration honest without faking a result.
-        _ = (payload, session)
-        return {"status": "pending", "org_id": current.org_id, "note": "BYTE_MEDIA_PROBE_PENDING_PHASE_2"}
+        return await _media_dominance_probe_impl(session, org_id=current.org_id, payload=payload)
 
     @app.get("/api/v1/voice/{attachment_id}/transcript")
     async def voice_transcript(attachment_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
@@ -268,6 +276,63 @@ def register_media_routes(app: FastAPI) -> None:
         return await _image_question_impl(session, org_id=current.org_id, attachment_id=attachment_id, payload=payload)
 
 
+async def _media_dominance_probe_impl(session: AsyncSession, *, org_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    """Derive-and-record a cost-estimate `ByteMediaProbe` from persisted route evidence.
+
+    Raw media bytes are not retained post-ingest, so the honest on-demand probe
+    replays the recorded route economics (what a naive direct call would have
+    paid vs what Byte actually paid) instead of issuing new provider calls.
+    Images stay per-question (`ByteImageQualityProbe` already covers them)."""
+    attachment_id = str(payload.get("attachment_id") or "").strip()
+    if not attachment_id:
+        raise HTTPException(status_code=400, detail="BYTE_MEDIA_PROBE_ATTACHMENT_REQUIRED")
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="BYTE_ATTACHMENT_NOT_FOUND")
+    if not await _org_flag_enabled(session, org_id, "av_dominance_probe_enabled"):
+        raise HTTPException(status_code=409, detail="BYTE_MEDIA_PROBE_DISABLED")
+
+    kind = (attachment.file_kind or "").lower()
+    if kind == "audio":
+        decision = (await session.execute(
+            select(ByteVoiceRouteDecision)
+            .where(ByteVoiceRouteDecision.attachment_id == attachment_id, ByteVoiceRouteDecision.tier_chosen >= 1)
+            .order_by(desc(ByteVoiceRouteDecision.created_at), desc(ByteVoiceRouteDecision.id))
+            .limit(1)
+        )).scalar_one_or_none()
+        transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
+        if decision is None or transcript is None:
+            raise HTTPException(status_code=409, detail="BYTE_MEDIA_PROBE_NO_EVIDENCE")
+        transcript_text = decrypt_text(transcript.transcript_text_cipher) if transcript.transcript_text_cipher else ""
+        probe = byte_av_dominance.probe_from_voice_intake(
+            provider_alias=str(decision.provider_chosen or ""),
+            model_ref=str(transcript.model_ref or ""),
+            full_cost_usd=float(decision.direct_cost_estimate_usd or 0.0),
+            byte_cost_usd=float(decision.byte_cost_usd or 0.0),
+            provider_latency_ms=int(decision.provider_latency_ms or 0),
+            duration_ms=int(transcript.duration_ms or 0),
+            spoken_ms=int(transcript.spoken_ms or 0),
+            trim_applied=bool(transcript.spoken_ms and transcript.spoken_ms < transcript.duration_ms),
+            transcript_text=transcript_text,
+        )
+    elif kind == "video":
+        decision = (await session.execute(
+            select(ByteVideoRouteDecision)
+            .where(ByteVideoRouteDecision.attachment_id == attachment_id)
+            .order_by(desc(ByteVideoRouteDecision.created_at), desc(ByteVideoRouteDecision.id))
+            .limit(1)
+        )).scalar_one_or_none()
+        if decision is None:
+            raise HTTPException(status_code=409, detail="BYTE_MEDIA_PROBE_NO_EVIDENCE")
+        probe = byte_av_dominance.probe_from_video_route(decision)
+    else:
+        raise HTTPException(status_code=409, detail="BYTE_MEDIA_PROBE_UNSUPPORTED_MODALITY")
+
+    row = await byte_av_dominance.record_probe(session, org_id=org_id, request_id=None, probe=probe, attachment_id=attachment_id)
+    await session.commit()
+    return {"status": "recorded", "probe": byte_av_dominance.probe_payload(row)}
+
+
 async def _voice_transcript_impl(session: AsyncSession, *, org_id: int, attachment_id: str) -> dict[str, Any]:
     transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
     if transcript is None:
@@ -332,10 +397,12 @@ async def _voice_search_impl(session: AsyncSession, *, org_id: int, attachment_i
         score = _lexical_score(question, text.lower())
         if score > 0:
             scored.append((score, row, text))
-    # Dense re-rank: when a local embedder is available, blend cosine similarity into the score of the
-    # lexically-matched segments. Never-worse: the lexical hit set is unchanged and lexical stays the
-    # floor (a blended score can only raise a segment, never demote it below its lexical score).
-    scored = _blend_dense_rerank(question, scored, text_at=lambda item: item[2])
+    # Dense re-rank: when the org keeps `voice_embed_rag` on AND a local embedder is available, blend
+    # cosine similarity into the score of the lexically-matched segments. Never-worse: the lexical hit
+    # set is unchanged and lexical stays the floor (a blended score can only raise a segment, never
+    # demote it below its lexical score). Flag off -> the pure-lexical path is byte-identical.
+    if await _org_flag_enabled(session, org_id, "voice_embed_rag_enabled"):
+        scored = _blend_dense_rerank(question, scored, text_at=lambda item: item[2])
     scored.sort(key=lambda item: -item[0])
     return {
         "transcript_id": transcript.id,
@@ -353,16 +420,175 @@ async def _voice_search_impl(session: AsyncSession, *, org_id: int, attachment_i
 
 
 async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Tier-3 verify pass: rescore the flagged low-confidence windows via the user's wired alias.
+
+    Raw audio is not persisted post-ingest, so the honest escalate is the rescore
+    pass the confidence gate flags segments for (`needs_rescore`): one provider
+    call over ONLY the flagged windows (+1 neighbor of context each side), strict
+    JSON corrections applied, persisted as a new `verified` transcript version.
+    The user pays for the flagged windows, never the whole transcript."""
+    import time as _time
+
+    _ = payload  # accepted for forward-compat; the rescore pass takes no options today
+    started_ms = int(_time.perf_counter() * 1000)
     transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
     if transcript is None:
         raise HTTPException(status_code=404, detail="BYTE_VOICE_TRANSCRIPT_NOT_FOUND")
-    target_tier = max(transcript.transcript_version + 1, int(payload.get("target_tier") or transcript.transcript_version + 1))
+    if not await _org_flag_enabled(session, org_id, "voice_rescore_enabled"):
+        raise HTTPException(status_code=409, detail="BYTE_VOICE_RESCORE_DISABLED")
+
+    from byte_audio import confidence as voice_confidence
+    from byte_audio import rescorer as voice_rescorer
+    from byte_audio.clean import SegmentLike
+    from byte_image import provider_arb as image_provider_arb
+
+    from byte_api.native_adapters import ByteNativeError
+    from byte_api.native_adapters import complete as _native_complete
+
+    seg_rows = list((await session.execute(
+        select(ByteVoiceSegment).where(ByteVoiceSegment.transcript_id == transcript.id).order_by(ByteVoiceSegment.seq.asc())
+    )).scalars())
+    kept_rows = [row for row in seg_rows if not row.is_hallucination_filtered]
+    flagged_seqs = [row.seq for row in kept_rows if row.needs_rescore]
+    if not flagged_seqs:
+        raise HTTPException(status_code=409, detail="BYTE_VOICE_ESCALATE_NO_FLAGGED_SEGMENTS")
+
+    segments = [
+        SegmentLike(
+            seq=row.seq,
+            start_ms=row.start_ms,
+            end_ms=row.end_ms,
+            text=decrypt_text(row.text_cipher) if row.text_cipher else "",
+            confidence=float(row.confidence or 0.0),
+        )
+        for row in kept_rows
+    ]
+
+    choice = await image_provider_arb.choose(session, org_id=org_id, tier=2)
+    if isinstance(choice, image_provider_arb.ImageProviderFailure):
+        raise HTTPException(status_code=409, detail="BYTE_VOICE_PROVIDER_UNAVAILABLE")
+
+    prompt = voice_rescorer.build_rescore_prompt(segments, flagged_seqs, context_radius=1)
+    call_payload = {
+        "adapter_profile": choice.adapter_profile,
+        "endpoint_url": choice.base_url,
+        "secret_key": choice.secret_key,
+        "model_ref": choice.model_ref,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    t0 = int(_time.perf_counter() * 1000)
+    try:
+        native_result = await _native_complete(call_payload)
+    except ByteNativeError as exc:
+        raise HTTPException(status_code=502, detail=exc.code) from exc
+    provider_latency_ms = int(_time.perf_counter() * 1000) - t0
+
+    outcome = voice_rescorer.apply_corrections(segments, flagged_seqs, native_result.content or "")
+
+    # Reviewed segments were verified by the stronger pass: floor their confidence at tau_1 so the
+    # confidence gate stops flagging them, then recompute the transcript-level stats.
+    reviewed = set(flagged_seqs)
+    tau_1 = float(get_settings().voice_conf_tau_1)
+    for segment in outcome.segments:
+        if segment.seq in reviewed:
+            segment.confidence = max(float(segment.confidence), tau_1)
+    verdict = voice_confidence.evaluate(outcome.segments)
+    corrected_by_seq = {segment.seq: segment for segment in outcome.segments}
+
+    from uuid import uuid4 as _uuid4
+
+    new_transcript_id = _uuid4().hex
+    new_version = int(transcript.transcript_version) + 1
+    new_text = " ".join(segment.text for segment in outcome.segments if segment.text).strip()
+    session.add(ByteVoiceTranscript(
+        id=new_transcript_id,
+        attachment_id=transcript.attachment_id,
+        org_id=org_id,
+        transcript_version=new_version,
+        language=transcript.language,
+        duration_ms=transcript.duration_ms,
+        spoken_ms=transcript.spoken_ms,
+        model_tier="verified",
+        model_ref=choice.model_ref,
+        wer_estimate=transcript.wer_estimate,
+        confidence_mean=verdict.confidence_mean,
+        confidence_min=verdict.confidence_min,
+        hallucination_score=transcript.hallucination_score,
+        segment_count=len(outcome.segments),
+        transcript_text_cipher=encrypt_text(new_text),
+        token_estimate=approx_tokens(new_text),
+    ))
+    await session.flush()
+    for row in seg_rows:
+        corrected = corrected_by_seq.get(row.seq) if not row.is_hallucination_filtered else None
+        session.add(ByteVoiceSegment(
+            transcript_id=new_transcript_id,
+            seq=row.seq,
+            start_ms=row.start_ms,
+            end_ms=row.end_ms,
+            speaker_label=row.speaker_label,
+            text_cipher=encrypt_text(corrected.text) if corrected is not None else row.text_cipher,
+            confidence=float(corrected.confidence) if corrected is not None else float(row.confidence or 0.0),
+            is_hallucination_filtered=row.is_hallucination_filtered,
+            needs_rescore=False if row.seq in reviewed else bool(row.needs_rescore),
+            word_timings_json=row.word_timings_json,
+        ))
+    transcript.superseded_by = new_transcript_id
+
+    previous_tier = -1
+    attachment = await _load_attachment(session, org_id=org_id, attachment_id=attachment_id)
+    if attachment is not None:
+        previous_tier = int(attachment.voice_tier_last if attachment.voice_tier_last is not None else -1)
+        attachment.voice_transcript_id = new_transcript_id
+        attachment.voice_tier_last = 3
+
+    # Cost attribution: byte cost = the flagged-window prompt actually sent; the
+    # direct estimate is rescoring the FULL transcript at the same rate.
+    price = float(getattr(choice, "input_price_per_million", 0.0) or 0.0)
+    full_text = decrypt_text(transcript.transcript_text_cipher) if transcript.transcript_text_cipher else new_text
+    byte_cost_usd = approx_tokens(prompt) / 1_000_000.0 * price
+    direct_cost_estimate_usd = approx_tokens(full_text) / 1_000_000.0 * price
+    cost_delta_usd = direct_cost_estimate_usd - byte_cost_usd
+    dominance_status = "win" if cost_delta_usd > 1e-9 else ("loss" if cost_delta_usd < -1e-9 else "neutral")
+    overhead_ms = max(0, int(_time.perf_counter() * 1000) - started_ms - provider_latency_ms)
+    session.add(ByteVoiceRouteDecision(
+        request_id=None,
+        attachment_id=attachment_id,
+        tier_chosen=3,
+        tier_escalated_from=previous_tier,
+        escalation_reason="needs_rescore",
+        provider_chosen=str(choice.provider_alias or "")[:80],
+        provider_latency_ms=provider_latency_ms,
+        byte_overhead_ms=overhead_ms,
+        direct_cost_estimate_usd=direct_cost_estimate_usd,
+        byte_cost_usd=byte_cost_usd,
+        cost_delta_usd=cost_delta_usd,
+        latency_delta_ms=0,
+        wer_delta=0.0,
+        dominance_status=dominance_status,
+    ))
+    await session.commit()
+
+    # Wave 2: mint the billable media (voice rescore) BCU row - metered on the flagged
+    # windows actually reviewed, server-recomputed from byte_cost_usd.
+    reviewed_span_ms = sum(max(0, segment.end_ms - segment.start_ms) for segment in segments if segment.seq in reviewed)
+    await _record_media_usage(
+        session, org_id=org_id, surface="byte_media_voice", modality="audio",
+        alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
+        duration_ms=reviewed_span_ms, multi_candidate=False, latency_ms=provider_latency_ms,
+    )
+
     return {
-        "transcript_id": transcript.id,
-        "current_version": transcript.transcript_version,
-        "requested_version": target_tier,
-        "status": "queued",
-        "note": "BYTE_VOICE_ESCALATE_PENDING_ORCHESTRATOR",
+        "transcript_id": new_transcript_id,
+        "previous_transcript_id": transcript.id,
+        "transcript_version": new_version,
+        "status": "rescored" if outcome.changed_seqs else "verified_no_changes",
+        "segments_reviewed": len(flagged_seqs),
+        "segments_changed": len(outcome.changed_seqs),
+        "provider_alias": choice.provider_alias,
+        "provider_latency_ms": provider_latency_ms,
+        "cost_usd": byte_cost_usd,
+        "confidence_mean": verdict.confidence_mean,
     }
 
 
@@ -618,14 +844,16 @@ async def _video_segment_search_impl(session: AsyncSession, *, org_id: int, atta
                 "ocr_text": text,
                 "score": round(score, 4),
             }))
-    # Dense re-rank over the lexically-matched chapters/keyframes (never-worse: lexical stays the floor,
-    # the hit set is unchanged). The blended score is written back into each match dict so the surfaced
-    # "score" reflects the final ranking.
-    haystack = _blend_dense_rerank(
-        question, haystack, text_at=lambda item: f"{item[1].get('title', '')} {item[1].get('ocr_text', '')}".strip()
-    )
-    for blended_score, match in haystack:
-        match["score"] = round(float(blended_score), 4)
+    # Dense re-rank over the lexically-matched chapters/keyframes when the org keeps `voice_embed_rag`
+    # on (never-worse: lexical stays the floor, the hit set is unchanged). The blended score is written
+    # back into each match dict so the surfaced "score" reflects the final ranking. Flag off -> the
+    # pure-lexical path is byte-identical.
+    if await _org_flag_enabled(session, org_id, "voice_embed_rag_enabled"):
+        haystack = _blend_dense_rerank(
+            question, haystack, text_at=lambda item: f"{item[1].get('title', '')} {item[1].get('ocr_text', '')}".strip()
+        )
+        for blended_score, match in haystack:
+            match["score"] = round(float(blended_score), 4)
     haystack.sort(key=lambda item: -item[0])
     return {"attachment_id": attachment_id, "matches": [match for _score, match in haystack[:k]]}
 
@@ -943,6 +1171,15 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     return result
 
 
+def _transcript_question_prompt(transcript_text: str, question: str, video_index_block: str = "") -> str:
+    """Tier-1 / transcript-fallback prompt. The compacted video index rides along only
+    when `video_token_compactor_enabled` produced a block — empty block keeps the
+    prompt byte-identical to the pre-compactor shape."""
+    if video_index_block:
+        return f"Transcript:\n{transcript_text[:8000]}\n\nVideo index:\n{video_index_block}\n\nQuestion: {question}"
+    return f"Transcript:\n{transcript_text[:8000]}\n\nQuestion: {question}"
+
+
 async def _video_tier2_answer(
     *,
     choice: Any,
@@ -952,6 +1189,7 @@ async def _video_tier2_answer(
     scene_count: int,
     max_frames: int,
     _native_complete: Any,
+    video_index_block: str = "",
 ) -> tuple[str, int, int, int]:
     """Return (answer_text, frames_uploaded, tokens_avoided, elapsed_ms) for Tier 2/3."""
     import time as _t2
@@ -971,7 +1209,7 @@ async def _video_tier2_answer(
         res = await _native_complete(call_payload)
         return res.content, len(usable_frames), 0, int(_t2.perf_counter() * 1000) - t0
     if transcript_text:
-        prompt = f"Transcript:\n{transcript_text[:8000]}\n\nQuestion: {question}"
+        prompt = _transcript_question_prompt(transcript_text, question, video_index_block)
         call_payload = {
             "adapter_profile": choice.adapter_profile,
             "endpoint_url": choice.base_url,
@@ -1015,6 +1253,70 @@ def _decode_keyframe_frames(kf_rows: list, adapter_profile: str) -> list[dict]:
         except Exception:
             continue
     return result
+
+
+def _scene_motion_band(mean_motion: float) -> str:
+    if mean_motion >= 0.5:
+        return "high"
+    if mean_motion >= 0.2:
+        return "medium"
+    return "low"
+
+
+async def _build_video_index_block(session: AsyncSession, *, attachment_id: str, scene_rows: list) -> str:
+    """Render the token-compacted hierarchical video index for question prompts.
+
+    Feeds `byte_video.token_compactor` with the already-indexed chapters, scenes,
+    and keyframe OCR, budgeted by `BYTE_VIDEO_TOKEN_COMPACTOR_TARGET`. Scenes with
+    no summary and no frame text carry no signal and are skipped; returns "" when
+    nothing remains so the calling prompt stays byte-identical."""
+    from byte_video import token_compactor
+
+    chapter_rows = list((await session.execute(
+        select(ByteVideoChapter).where(ByteVideoChapter.attachment_id == attachment_id).order_by(ByteVideoChapter.ordinal.asc())
+    )).scalars())
+    kf_rows = list((await session.execute(
+        select(ByteVideoKeyframe).where(ByteVideoKeyframe.attachment_id == attachment_id).order_by(ByteVideoKeyframe.timestamp_ms.asc())
+    )).scalars())
+
+    ordinal_by_scene_id = {int(scene.id): int(scene.ordinal) for scene in scene_rows}
+    frames_by_ordinal: dict[int, list[token_compactor.FrameCaption]] = {}
+    for frame in kf_rows:
+        ordinal = ordinal_by_scene_id.get(int(frame.scene_id or 0))
+        if ordinal is None:
+            continue
+        ocr_text = decrypt_text(frame.ocr_text_cipher) if frame.ocr_text_cipher else ""
+        caption = decrypt_text(frame.caption_cipher) if frame.caption_cipher else ""
+        if not ocr_text.strip() and not caption.strip():
+            continue
+        frames_by_ordinal.setdefault(ordinal, []).append(
+            token_compactor.FrameCaption(scene_ordinal=ordinal, timestamp_ms=int(frame.timestamp_ms or 0), caption=caption, ocr_text=ocr_text)
+        )
+
+    scenes: list[token_compactor.SceneSummary] = []
+    for scene in sorted(scene_rows, key=lambda row: int(row.ordinal)):
+        summary = decrypt_text(scene.summary_cipher) if scene.summary_cipher else ""
+        frames = frames_by_ordinal.get(int(scene.ordinal), [])
+        if not summary.strip() and not frames:
+            continue
+        scenes.append(token_compactor.SceneSummary(
+            scene_ordinal=int(scene.ordinal),
+            start_ms=int(scene.start_ms or 0),
+            end_ms=int(scene.end_ms or 0),
+            motion_band=_scene_motion_band(float(scene.mean_motion or 0.0)),
+            summary=summary,
+            frames=frames,
+        ))
+
+    chapter_titles = [str(chapter.title or "").strip() for chapter in chapter_rows if str(chapter.title or "").strip()]
+    if not chapter_titles and not scenes:
+        return ""
+    compacted = token_compactor.compact(
+        chapter_titles=chapter_titles,
+        scenes=scenes,
+        target_tokens=get_settings().video_token_compactor_target,
+    )
+    return token_compactor.render(compacted)
 
 
 async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1074,13 +1376,20 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
     tier_used = plan.tier
     elapsed_ms = 0
 
+    # Compacted hierarchical video index (chapters + scene spans + frame OCR) for the
+    # text prompts below — built only when the org keeps `video_token_compactor` on.
+    # Flag off (or nothing indexed) -> empty block -> prompts byte-identical.
+    video_index_block = ""
+    if transcript_text and await _org_flag_enabled(session, org_id, "video_token_compactor_enabled"):
+        video_index_block = await _build_video_index_block(session, attachment_id=attachment_id, scene_rows=scene_rows)
+
     # Tier 1: transcript-only — no frame upload.
     # The provider receives only text; frame-upload cost avoided entirely.
     if plan.tier == 1 and transcript_text:
         choice = await image_provider_arb.choose(session, org_id=org_id, tier=2)
         if isinstance(choice, image_provider_arb.ImageProviderFailure):
             raise HTTPException(status_code=409, detail=choice.reason or "BYTE_VIDEO_PROVIDER_UNAVAILABLE")
-        prompt = f"Transcript:\n{transcript_text[:8000]}\n\nQuestion: {question}"
+        prompt = _transcript_question_prompt(transcript_text, question, video_index_block)
         call_payload = {
             "adapter_profile": choice.adapter_profile,
             "endpoint_url": choice.base_url,
@@ -1117,6 +1426,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
             scene_count=scene_count,
             max_frames=max_frames,
             _native_complete=_native_complete,
+            video_index_block=video_index_block,
         )
         if not frames_uploaded and transcript_text:
             tier_used = 1

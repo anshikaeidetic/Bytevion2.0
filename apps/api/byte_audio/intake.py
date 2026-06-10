@@ -30,7 +30,7 @@ from byte_api import byte_av_dominance
 from byte_api.crypto import encrypt_text
 from byte_api.models import ByteAttachment, ByteOptimizationSettings, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
 from byte_api.native_adapters import ByteNativeError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import clean as voice_clean
@@ -66,6 +66,16 @@ async def ingest(
     org_id = int(attachment.org_id)
     started_ms = int(perf_counter() * 1000)
 
+    # Org optimization flags — fetched ONCE per ingest and shared by the Tier-0
+    # reuse gate (step 3) and the dominance-probe opt-out (step 8). Missing row
+    # means defaults (everything on).
+    opt_settings = (
+        await session.execute(
+            select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id)
+        )
+    ).scalar_one_or_none()
+    segment_reuse_enabled = opt_settings is None or bool(getattr(opt_settings, "voice_segment_reuse_enabled", True))
+
     # 1. Preflight (PyAV decode)
     try:
         prep = voice_preflight.preflight(audio_bytes)
@@ -78,46 +88,51 @@ async def ingest(
     if spoken_ms <= 0:
         return VoiceIngestResult(ok=False, skipped_reason="silence_only", duration_ms=prep.duration_ms)
 
-    # 3. Acoustic fingerprint + Tier-0 cache hit
+    # 3. Acoustic fingerprint + Tier-0 cache hit. With `voice_segment_reuse` off the
+    # lookups are skipped entirely (always transcribe), but the fingerprint is still
+    # computed and persisted below so reuse resumes the moment the flag is re-enabled.
     acoustic = voice_fingerprint.fingerprint(prep.pcm, sample_rate=prep.sample_rate)
 
     # 3a. Fuzzy SimHash lookup — catches same content in different encodings/bitrates.
     # Query candidates sharing the same bucket (indexed), then compute exact Hamming
     # distance. Threshold of 8/256 bits (~3%) treats near-duplicates as cache hits
     # and avoids a full provider transcription call.
-    _bucket_candidates = (
-        await session.execute(
-            select(ByteVoiceFingerprint).where(
-                ByteVoiceFingerprint.org_id == org_id,
-                ByteVoiceFingerprint.simhash_bucket == acoustic.bucket,
+    if segment_reuse_enabled:
+        _bucket_candidates = (
+            await session.execute(
+                select(ByteVoiceFingerprint).where(
+                    ByteVoiceFingerprint.org_id == org_id,
+                    ByteVoiceFingerprint.simhash_bucket == acoustic.bucket,
+                )
             )
-        )
-    ).scalars().all()
-    for _candidate in _bucket_candidates:
-        if voice_fingerprint.hamming_distance(acoustic.bits, _candidate.acoustic_fingerprint) <= 8:
-            await _bump_attachment_voice_pointer(session, attachment, transcript_id=_candidate.transcript_id, tier=0, duration_ms=prep.duration_ms, fingerprint=_candidate.content_sha256)
-            await voice_dominance.record_voice_route(
-                session,
-                voice_dominance.RouteDecisionRecord(
-                    request_id=None,
-                    attachment_id=attachment.id,
+        ).scalars().all()
+        for _candidate in _bucket_candidates:
+            if voice_fingerprint.hamming_distance(acoustic.bits, _candidate.acoustic_fingerprint) <= 8:
+                await _bump_attachment_voice_pointer(session, attachment, transcript_id=_candidate.transcript_id, tier=0, duration_ms=prep.duration_ms, fingerprint=_candidate.content_sha256)
+                await voice_dominance.record_voice_route(
+                    session,
+                    voice_dominance.RouteDecisionRecord(
+                        request_id=None,
+                        attachment_id=attachment.id,
+                        tier_chosen=0,
+                        provider_chosen="byte_fingerprint_cache",
+                        provider_latency_ms=0,
+                        byte_overhead_ms=int(perf_counter() * 1000) - started_ms,
+                        dominance_status="win",
+                    ),
+                )
+                return VoiceIngestResult(
+                    ok=True,
+                    transcript_id=_candidate.transcript_id,
+                    spoken_ms=spoken_ms,
+                    duration_ms=prep.duration_ms,
                     tier_chosen=0,
                     provider_chosen="byte_fingerprint_cache",
-                    provider_latency_ms=0,
-                    byte_overhead_ms=int(perf_counter() * 1000) - started_ms,
-                    dominance_status="win",
-                ),
-            )
-            return VoiceIngestResult(
-                ok=True,
-                transcript_id=_candidate.transcript_id,
-                spoken_ms=spoken_ms,
-                duration_ms=prep.duration_ms,
-                tier_chosen=0,
-                provider_chosen="byte_fingerprint_cache",
-                fingerprint_reused=True,
-            )
+                    fingerprint_reused=True,
+                )
 
+    # The exact-sha row is fetched even when reuse is off: the fingerprint upsert
+    # below must update it in place (unique per org+sha) instead of inserting a dup.
     content_sha = voice_fingerprint.content_sha256(audio_bytes)
     existing_fp = (
         await session.execute(
@@ -127,7 +142,7 @@ async def ingest(
             )
         )
     ).scalar_one_or_none()
-    if existing_fp is not None:
+    if segment_reuse_enabled and existing_fp is not None:
         await _bump_attachment_voice_pointer(session, attachment, transcript_id=existing_fp.transcript_id, tier=0, duration_ms=prep.duration_ms, fingerprint=content_sha)
         await voice_dominance.record_voice_route(
             session,
@@ -196,13 +211,21 @@ async def ingest(
     cleaned = voice_clean.clean(raw_segments, silence_spans_ms=silence_spans)
     verdict = voice_confidence.evaluate(cleaned.kept)
 
-    # 7. Persist transcript + segments + fingerprint
+    # 7. Persist transcript + segments + fingerprint. The version continues any prior
+    # transcript chain for this attachment — with segment reuse disabled the same
+    # attachment can legitimately be re-transcribed, and (attachment_id, version)
+    # is unique.
+    prior_version = (
+        await session.execute(
+            select(func.max(ByteVoiceTranscript.transcript_version)).where(ByteVoiceTranscript.attachment_id == attachment.id)
+        )
+    ).scalar_one_or_none() or 0
     transcript_id = uuid4().hex
     transcript = ByteVoiceTranscript(
         id=transcript_id,
         attachment_id=attachment.id,
         org_id=org_id,
-        transcript_version=1,
+        transcript_version=int(prior_version) + 1,
         language=bridge_result.language or "",
         duration_ms=prep.duration_ms,
         spoken_ms=spoken_ms,
@@ -248,16 +271,24 @@ async def ingest(
                 word_timings_json="[]",
             )
         )
-    session.add(
-        ByteVoiceFingerprint(
-            org_id=org_id,
-            content_sha256=content_sha,
-            acoustic_fingerprint=acoustic.bits,
-            simhash_bucket=acoustic.bucket,
-            transcript_id=transcript_id,
-            duration_ms=prep.duration_ms,
+    # Fingerprint upsert: with reuse disabled the same bytes can be re-transcribed, so an
+    # existing (org, sha) row is repointed at the newest transcript instead of duplicated.
+    if existing_fp is not None:
+        existing_fp.acoustic_fingerprint = acoustic.bits
+        existing_fp.simhash_bucket = acoustic.bucket
+        existing_fp.transcript_id = transcript_id
+        existing_fp.duration_ms = prep.duration_ms
+    else:
+        session.add(
+            ByteVoiceFingerprint(
+                org_id=org_id,
+                content_sha256=content_sha,
+                acoustic_fingerprint=acoustic.bits,
+                simhash_bucket=acoustic.bucket,
+                transcript_id=transcript_id,
+                duration_ms=prep.duration_ms,
+            )
         )
-    )
     await _bump_attachment_voice_pointer(session, attachment, transcript_id=transcript_id, tier=selection.tier, duration_ms=prep.duration_ms, fingerprint=content_sha)
 
     # 8. Dominance route record.
@@ -289,14 +320,10 @@ async def ingest(
 
     # Sampled dominance proof. The shadow baselines below issue real provider
     # calls (billed to the user), so gate on the 2% sampler first, then honour
-    # the per-org av_dominance_probe_enabled opt-out before spending anything.
+    # the per-org av_dominance_probe_enabled opt-out (read from the settings row
+    # fetched at the top of ingest) before spending anything.
     if byte_av_dominance.should_probe():
-        opt = (
-            await session.execute(
-                select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id)
-            )
-        ).scalar_one_or_none()
-        if opt is None or bool(getattr(opt, "av_dominance_probe_enabled", True)):
+        if opt_settings is None or bool(getattr(opt_settings, "av_dominance_probe_enabled", True)):
             strong_selection = await choose_tier(session, org_id=org_id, duration_ms=prep.duration_ms, slo_class="quality")
             if isinstance(strong_selection, VoiceRouteFailure):
                 strong_selection = None

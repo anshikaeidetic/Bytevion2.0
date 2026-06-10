@@ -98,7 +98,7 @@ def _seed_transcript(org_id: int, *, segments: list[tuple[int, str, float, bool]
                         text_cipher=encrypt_text(text),
                         confidence=conf,
                         is_hallucination_filtered=filtered,
-                        needs_rescore=False,
+                        needs_rescore=(not filtered) and conf < 0.78,
                     )
                 )
             session.add(
@@ -220,21 +220,31 @@ def test_voice_search_impl_ranks_and_handles_edge_cases() -> None:
     asyncio.run(go())
 
 
-def test_voice_escalate_impl_default_and_override() -> None:
+def test_voice_escalate_impl_guard_branches() -> None:
     org_id = _bootstrap_org()
-    attachment_id, _ = _seed_transcript(org_id, segments=[(0, "hello", 0.7, False)])
+    clean_attachment_id, _ = _seed_transcript(org_id, segments=[(0, "hello", 0.9, False)])
+    flagged_attachment_id, _ = _seed_transcript(org_id, segments=[(0, "hello", 0.5, False)])
 
     async def go() -> None:
+        # No flagged segments -> 409 (high confidence keeps needs_rescore False).
         async with SessionLocal() as session:
-            payload = await _voice_escalate_impl(session, org_id=org_id, attachment_id=attachment_id, payload={})
-            assert payload["status"] == "queued"
-            assert payload["requested_version"] == 2
+            with pytest.raises(HTTPException) as excinfo:
+                await _voice_escalate_impl(session, org_id=org_id, attachment_id=clean_attachment_id, payload={})
+            assert excinfo.value.status_code == 409
+            assert excinfo.value.detail == "BYTE_VOICE_ESCALATE_NO_FLAGGED_SEGMENTS"
 
-            payload = await _voice_escalate_impl(session, org_id=org_id, attachment_id=attachment_id, payload={"target_tier": 5})
-            assert payload["requested_version"] == 5
+        # Flagged segment but no provider wired on this org -> 409.
+        async with SessionLocal() as session:
+            with pytest.raises(HTTPException) as excinfo:
+                await _voice_escalate_impl(session, org_id=org_id, attachment_id=flagged_attachment_id, payload={})
+            assert excinfo.value.status_code == 409
+            assert excinfo.value.detail == "BYTE_VOICE_PROVIDER_UNAVAILABLE"
 
-            with pytest.raises(HTTPException):
+        # Unknown attachment -> 404.
+        async with SessionLocal() as session:
+            with pytest.raises(HTTPException) as excinfo:
                 await _voice_escalate_impl(session, org_id=org_id, attachment_id=uuid4().hex, payload={})
+            assert excinfo.value.status_code == 404
 
     asyncio.run(go())
 

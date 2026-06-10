@@ -23,6 +23,7 @@ from byte_api.models import (
     ByteAttachment,
     ByteEndpoint,
     ByteModelConnection,
+    ByteOptimizationSettings,
     ByteProviderModel,
     ByteVoiceFingerprint,
     ByteVoiceRouteDecision,
@@ -211,6 +212,117 @@ def test_intake_tier_zero_hits_fingerprint_cache(monkeypatch: pytest.MonkeyPatch
             assert second.fingerprint_reused is True
             assert second.tier_chosen == 0
             assert call_count["n"] == 1  # bridge called only on the first run
+
+    asyncio.run(go())
+
+
+def _set_segment_reuse_flag(org_id: int, enabled: bool) -> None:
+    async def go() -> None:
+        async with SessionLocal() as session:
+            row = (
+                await session.execute(select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id))
+            ).scalar_one_or_none()
+            if row is None:
+                session.add(ByteOptimizationSettings(org_id=org_id, voice_segment_reuse_enabled=enabled))
+            else:
+                row.voice_segment_reuse_enabled = enabled
+            await session.commit()
+
+    asyncio.run(go())
+
+
+def test_intake_segment_reuse_flag_off_always_transcribes_but_keeps_fingerprint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """voice_segment_reuse off: Tier-0 lookups are skipped (the bridge is billed both
+    times) but the fingerprint row is still persisted so reuse resumes on re-enable."""
+
+    org_id = _bootstrap_org()
+    attachment, raw_audio = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+    _set_segment_reuse_flag(org_id, False)
+
+    call_count = {"n": 0}
+
+    async def fake_transcribe(**kwargs):  # type: ignore[no-untyped-def]
+        call_count["n"] += 1
+        return voice_native_bridge.VoiceTranscribeResult(
+            text="hello byte",
+            language="en",
+            segments=[voice_native_bridge.VoiceSegmentPayload(seq=0, start_ms=0, end_ms=2000, text="hello byte", confidence=0.95)],
+            provider_latency_ms=420,
+            raw={},
+        )
+
+    monkeypatch.setattr(voice_intake.voice_native_bridge, "transcribe", fake_transcribe)
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            first = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw_audio)
+            await session.commit()
+            assert first.ok and not first.fingerprint_reused
+
+            refreshed2 = await session.get(ByteAttachment, attachment.id)
+            second = await voice_intake.ingest(session, attachment=refreshed2, audio_bytes=raw_audio)
+            await session.commit()
+            assert second.ok
+            assert second.fingerprint_reused is False
+            assert second.tier_chosen == 1
+            assert call_count["n"] == 2  # bridge billed both times — no Tier-0 reuse
+
+            fingerprints = list((await session.execute(select(ByteVoiceFingerprint).where(ByteVoiceFingerprint.org_id == org_id))).scalars())
+            assert len(fingerprints) == 1  # still ONE row (updated in place), ready for re-enable
+            assert fingerprints[0].transcript_id == second.transcript_id
+
+    asyncio.run(go())
+
+    # Re-enable: the very next ingest of the same bytes serves Tier-0 from the kept fingerprint.
+    _set_segment_reuse_flag(org_id, True)
+
+    async def reuse_resumes() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            third = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw_audio)
+            await session.commit()
+            assert third.ok
+            assert third.fingerprint_reused is True
+            assert third.tier_chosen == 0
+            assert call_count["n"] == 2  # no new bridge call
+
+    asyncio.run(reuse_resumes())
+
+
+def test_intake_segment_reuse_flag_on_explicit_row_serves_tier0(monkeypatch: pytest.MonkeyPatch) -> None:
+    org_id = _bootstrap_org()
+    attachment, raw_audio = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+    _set_segment_reuse_flag(org_id, True)
+
+    call_count = {"n": 0}
+
+    async def fake_transcribe(**kwargs):  # type: ignore[no-untyped-def]
+        call_count["n"] += 1
+        return voice_native_bridge.VoiceTranscribeResult(
+            text="hello byte",
+            language="en",
+            segments=[voice_native_bridge.VoiceSegmentPayload(seq=0, start_ms=0, end_ms=2000, text="hello byte", confidence=0.95)],
+            provider_latency_ms=420,
+            raw={},
+        )
+
+    monkeypatch.setattr(voice_intake.voice_native_bridge, "transcribe", fake_transcribe)
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            first = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw_audio)
+            await session.commit()
+            assert first.ok and not first.fingerprint_reused
+
+            refreshed2 = await session.get(ByteAttachment, attachment.id)
+            second = await voice_intake.ingest(session, attachment=refreshed2, audio_bytes=raw_audio)
+            await session.commit()
+            assert second.ok
+            assert second.fingerprint_reused is True
+            assert second.tier_chosen == 0
+            assert call_count["n"] == 1
 
     asyncio.run(go())
 

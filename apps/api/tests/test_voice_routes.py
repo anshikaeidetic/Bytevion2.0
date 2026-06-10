@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from uuid import uuid4
 
+import pytest
 from byte_api.app import create_app
 from byte_api.crypto import encrypt_text
 from byte_api.db import SessionLocal
 from byte_api.models import (
     ByteAttachment,
+    ByteRequest,
     ByteUser,
     ByteVoiceFingerprint,
     ByteVoiceRouteDecision,
@@ -218,28 +221,184 @@ def test_voice_transcript_for_missing_attachment_is_404() -> None:
         assert response.json()["detail"] == "BYTE_VOICE_TRANSCRIPT_NOT_FOUND"
 
 
-def test_voice_escalate_returns_queued_marker() -> None:
+# ---------------------------------------------------------------------------
+# Escalate (Tier-3 rescore) — fake provider objects mirroring test_video_question_impl
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _FakeProviderChoice:
+    tier: int = 2
+    provider_alias: str = "byte_test_llm"
+    provider_label: str = "test"
+    adapter_profile: str = "BYTE_COMPATIBLE"
+    base_url: str = "http://fake.local"
+    secret_key: str = "sk-fake"
+    model_ref: str = "byte-test-model"
+    reason: str = "test"
+    input_price_per_million: float = 1.0
+
+
+@dataclass
+class _FakeNativeResult:
+    content: str = '{"corrections": []}'
+    usage: dict = None
+    model: str = "byte-test-model"
+    finish_reason: str = "stop"
+    raw: dict = None
+
+    def __post_init__(self):
+        if self.usage is None:
+            self.usage = {}
+        if self.raw is None:
+            self.raw = {}
+
+
+def test_voice_escalate_rescores_flagged_segments(monkeypatch: pytest.MonkeyPatch) -> None:
     with TestClient(create_app()) as client:
         headers, _, org_id = _signup(client)
-        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.7)])
+        attachment_id, transcript_id = _seed_transcript(
+            org_id=org_id,
+            segments=[
+                (0, "the speaker explained the architecture", 0.95),
+                (1, "weak segment here", 0.50),
+                (2, "closing remarks", 0.93),
+            ],
+        )
+        received: list[dict] = []
+
+        async def fake_choose(session, *, org_id, tier=2):
+            return _FakeProviderChoice()
+
+        async def fake_complete(payload, timeout_seconds=60.0):
+            received.append(dict(payload))
+            return _FakeNativeResult(content='Sure: {"corrections": [{"seq": 1, "text": "weak segment fixed"}]}')
+
+        monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+        monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
+
         response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
         assert response.status_code == 200
         body = response.json()
-        assert body["status"] == "queued"
-        assert body["requested_version"] >= body["current_version"]
+        assert body["status"] == "rescored"
+        assert body["previous_transcript_id"] == transcript_id
+        assert body["transcript_version"] == 2
+        assert body["segments_reviewed"] == 1
+        assert body["segments_changed"] == 1
+        assert body["provider_alias"] == "byte_test_llm"
+        assert body["cost_usd"] > 0
+
+        # The provider saw the flagged window (with neighbors), never the audio.
+        assert len(received) == 1
+        prompt = received[0]["messages"][0]["content"]
+        assert "NEEDS_REVIEW" in prompt
+        assert "weak segment here" in prompt
+        assert "byte_vision_images" not in received[0]
+
+        # The new verified transcript is now the latest version with the corrected text.
+        transcript = client.get(f"/api/v1/voice/{attachment_id}/transcript", headers=headers).json()
+        assert transcript["id"] == body["transcript_id"]
+        assert transcript["transcript_version"] == 2
+        assert transcript["model_tier"] == "verified"
+        assert "weak segment fixed" in transcript["text"]
+
+        # Reviewed segments are no longer flagged on the new version.
+        segments = client.get(f"/api/v1/voice/{attachment_id}/segments", headers=headers).json()["segments"]
+        assert len(segments) == 3
+        assert all(segment["needs_rescore"] is False for segment in segments)
+
+        # Tier-3 route decision recorded with the rescore escalation reason.
+        decisions = client.get(f"/api/v1/voice/{attachment_id}/route-trace", headers=headers).json()["decisions"]
+        assert any(d["tier_chosen"] == 3 and d["escalation_reason"] == "needs_rescore" for d in decisions)
+
+        async def check_rows() -> tuple[str, int, int]:
+            async with SessionLocal() as session:
+                old = await session.get(ByteVoiceTranscript, transcript_id)
+                attachment = await session.get(ByteAttachment, attachment_id)
+                billed = list((await session.execute(
+                    select(ByteRequest).where(ByteRequest.org_id == org_id, ByteRequest.surface == "byte_media_voice")
+                )).scalars())
+                return old.superseded_by, int(attachment.voice_tier_last), len(billed)
+
+        superseded_by, tier_last, billed_rows = asyncio.run(check_rows())
+        assert superseded_by == body["transcript_id"]
+        assert tier_last == 3
+        assert billed_rows == 1
 
 
-def test_voice_escalate_respects_target_tier_override() -> None:
+def test_voice_escalate_verified_no_changes_on_unparseable_response(monkeypatch: pytest.MonkeyPatch) -> None:
     with TestClient(create_app()) as client:
         headers, _, org_id = _signup(client)
-        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.7)])
-        response = client.post(
-            f"/api/v1/voice/{attachment_id}/escalate",
-            headers=headers,
-            json={"target_tier": 5},
-        )
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "solid opening", 0.95), (1, "noisy bit", 0.40)])
+
+        async def fake_choose(session, *, org_id, tier=2):
+            return _FakeProviderChoice()
+
+        async def fake_complete(payload, timeout_seconds=60.0):
+            return _FakeNativeResult(content="no json to be found here")
+
+        monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+        monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
+
+        response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
         assert response.status_code == 200
-        assert response.json()["requested_version"] == 5
+        body = response.json()
+        assert body["status"] == "verified_no_changes"
+        assert body["segments_changed"] == 0
+        assert body["transcript_version"] == 2
+        # The reviewed segment is unflagged even without text changes (it was verified).
+        segments = client.get(f"/api/v1/voice/{attachment_id}/segments", headers=headers).json()["segments"]
+        assert all(segment["needs_rescore"] is False for segment in segments)
+
+
+def test_voice_escalate_409_when_rescore_disabled() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.5)])
+        patched = client.patch("/api/v1/media/optimizations", headers=headers, json={"voice_rescore_enabled": False})
+        assert patched.status_code == 200
+        response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_VOICE_RESCORE_DISABLED"
+
+
+def test_voice_escalate_409_when_nothing_flagged() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "all good", 0.95), (1, "still good", 0.9)])
+        response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_VOICE_ESCALATE_NO_FLAGGED_SEGMENTS"
+
+
+def test_voice_escalate_409_when_no_provider_wired() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        # Fresh org: no provider models wired, so the arbiter returns a failure.
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.5)])
+        response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_VOICE_PROVIDER_UNAVAILABLE"
+
+
+def test_voice_escalate_502_when_provider_call_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "hello", 0.5)])
+
+        async def fake_choose(session, *, org_id, tier=2):
+            return _FakeProviderChoice()
+
+        async def fake_complete(payload, timeout_seconds=60.0):
+            from byte_api.native_adapters import ByteNativeError
+
+            raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", "boom")
+
+        monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+        monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
+
+        response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
+        assert response.status_code == 502
+        assert response.json()["detail"] == "BYTE_NATIVE_REQUEST_FAILED"
 
 
 def test_voice_segments_endpoint_filters_with_only_from_ms() -> None:

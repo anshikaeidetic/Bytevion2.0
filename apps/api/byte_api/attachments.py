@@ -149,7 +149,12 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
                             if record.file_kind == "video":
                                 video_outcome = await byte_video_intake.ingest(session, attachment=record, video_bytes=data)
                                 audio_bytes = None
-                                if byte_video_transcript_router is not None:
+                                # Org flag: `video_transcript_router` gates the video->audio demux
+                                # (and the voice ingest it feeds). Off -> the visual pipeline above
+                                # still runs; the video simply gets no transcript.
+                                from .media_routes import _org_flag_enabled
+
+                                if byte_video_transcript_router is not None and await _org_flag_enabled(session, int(record.org_id), "video_transcript_router_enabled"):
                                     demuxed = byte_video_transcript_router.demux_audio(data)
                                     audio_bytes = demuxed.wav_bytes if demuxed is not None else None
                                 if audio_bytes:
