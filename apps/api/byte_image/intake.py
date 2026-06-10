@@ -13,13 +13,10 @@ provider call when an answer is derivable from the indexed text.
 
 from __future__ import annotations
 
-import base64
-import io
 from dataclasses import dataclass, field
 
 from byte_api.crypto import encrypt_text
 from byte_api.models import ByteAttachment, ByteImageArtifact, ByteImageFingerprint
-from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -93,7 +90,7 @@ async def ingest(
         color_entropy=classification.color_entropy,
         aspect_ratio=classification.aspect_ratio,
         dominant_color_hex=classification.dominant_color_hex,
-        preview_uri=_inline_preview_uri(preflighted.rgb),
+        preview_uri=image_preflight.inline_jpeg_data_uri(preflighted.rgb, max_px=128, quality=70),
     )
     if artifact is None:
         artifact = ByteImageArtifact(attachment_id=attachment.id, **artifact_kwargs)
@@ -164,20 +161,3 @@ async def ingest(
         artifact_id=int(artifact.id),
         fingerprint_match_attachment_id=fingerprint_match_attachment_id,
     )
-
-
-def _inline_preview_uri(rgb) -> str:
-    arr = rgb if hasattr(rgb, "astype") else None
-    if arr is None or getattr(arr, "ndim", 0) < 2:
-        return ""
-    image = Image.fromarray(arr.astype("uint8"))
-    try:
-        image.thumbnail((128, 128))
-        buffer = io.BytesIO()
-        if image.mode not in {"RGB", "L"}:
-            image = image.convert("RGB")
-        image.save(buffer, format="JPEG", quality=70)
-        payload = base64.b64encode(buffer.getvalue()).decode("ascii")
-        return f"data:image/jpeg;base64,{payload}"
-    finally:
-        image.close()

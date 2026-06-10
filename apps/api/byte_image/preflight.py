@@ -12,9 +12,11 @@ spot).
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from PIL import ExifTags, Image, ImageOps
@@ -93,3 +95,24 @@ def preflight(data: bytes, sweet: SweetSpot) -> PreflightResult:
         size_bytes_original=len(data),
         size_bytes_normalized=len(encoded),
     )
+
+
+def inline_jpeg_data_uri(pixels: Any, *, max_px: int, quality: int) -> str:
+    """Inline ``data:image/jpeg;base64,...`` thumbnail of an RGB pixel array.
+
+    Shared by the image intake preview (128px / q70) and the video keyframe thumb
+    (96px / q68). Defensive: returns "" for anything that isn't a 2D+ array."""
+    arr = pixels if hasattr(pixels, "astype") else None
+    if arr is None or getattr(arr, "ndim", 0) < 2:
+        return ""
+    image = Image.fromarray(arr.astype("uint8"))
+    try:
+        image.thumbnail((max_px, max_px))
+        buffer = io.BytesIO()
+        if image.mode not in {"RGB", "L"}:
+            image = image.convert("RGB")
+        image.save(buffer, format="JPEG", quality=quality)
+        payload = base64.b64encode(buffer.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{payload}"
+    finally:
+        image.close()

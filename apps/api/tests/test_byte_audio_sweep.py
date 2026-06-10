@@ -1,11 +1,7 @@
-"""Coverage sweep across byte_audio stubs + thin wrappers.
-
-These modules are intentionally lean in Phase 2 — embed_rag, streamer,
-dominance, segment_reuse — but the coverage gate expects ≥70% per new
-file, so this file exercises every public surface enough to lock the
-contracts that the orchestrator + provider arbiter will fill in.
-(The rescorer grew real prompt/corrections logic — see
-test_byte_audio_rescorer.py.)
+"""Coverage sweep across the lean byte_audio modules that stay thin by design:
+dominance (route-decision writer), the live embed_rag trio (embed/query/cosine
+graceful degradation), and preflight decode. The rescorer's real logic lives in
+test_byte_audio_rescorer.py; Tier-0 reuse is covered by test_byte_audio_intake.py.
 """
 
 from __future__ import annotations
@@ -14,26 +10,13 @@ import asyncio
 from uuid import uuid4
 
 import numpy as np
-from byte_api.crypto import encrypt_text
 from byte_api.db import SessionLocal, engine, init_db
-from byte_api.models import (
-    Base,
-    ByteAttachment,
-    ByteVoiceSegment,
-    ByteVoiceTranscript,
-    Organization,
-)
+from byte_api.models import Base, Organization
 from byte_audio import (
     dominance as voice_dominance,
 )
 from byte_audio import (
     embed_rag as voice_embed_rag,
-)
-from byte_audio import (
-    segment_reuse as voice_segment_reuse,
-)
-from byte_audio import (
-    streamer as voice_streamer,
 )
 from byte_audio.preflight import preflight as voice_preflight
 
@@ -51,55 +34,6 @@ def _bootstrap_org() -> int:
             return int(org.id)
 
     return asyncio.run(setup())
-
-
-def _seed_transcript_and_segment(org_id: int) -> tuple[str, int]:
-    transcript_id = uuid4().hex
-    attachment_id = uuid4().hex
-
-    async def go() -> int:
-        async with SessionLocal() as session:
-            attachment = ByteAttachment(
-                id=attachment_id,
-                org_id=org_id,
-                user_id="",
-                filename="byte-test.wav",
-                mime_type="audio/wav",
-                file_kind="audio",
-                size_bytes=1024,
-                content_sha256=uuid4().hex,
-                status="ready",
-            )
-            session.add(attachment)
-            transcript = ByteVoiceTranscript(
-                id=transcript_id,
-                attachment_id=attachment_id,
-                org_id=org_id,
-                transcript_version=1,
-                language="en",
-                duration_ms=5_000,
-                spoken_ms=4_500,
-                model_tier="provider_cheap",
-                model_ref="whisper-1",
-                segment_count=1,
-                transcript_text_cipher=encrypt_text("hello byte"),
-                token_estimate=2,
-            )
-            session.add(transcript)
-            await session.flush()
-            segment = ByteVoiceSegment(
-                transcript_id=transcript_id,
-                seq=0,
-                start_ms=0,
-                end_ms=4_500,
-                text_cipher=encrypt_text("hello byte"),
-                confidence=0.95,
-            )
-            session.add(segment)
-            await session.commit()
-            return int(segment.id)
-
-    return transcript_id, asyncio.run(go())
 
 
 def test_dominance_record_writes_row() -> None:
@@ -131,50 +65,17 @@ def test_dominance_record_writes_row() -> None:
     asyncio.run(go())
 
 
-def test_embed_rag_stubs_are_noops() -> None:
-    async def go() -> None:
-        await voice_embed_rag.upsert_segment_embedding(org_id=1, segment_id=1, text="hi")
-        matches = await voice_embed_rag.search(org_id=1, attachment_id="x", question="hello")
-        assert matches == []
-
-    asyncio.run(go())
-
-
-def test_streamer_phase_2_stub_yields_nothing() -> None:
-    async def go() -> None:
-        chunks = [chunk async for chunk in voice_streamer.stream(org_id=1, transcript_id="t-1")]
-        assert chunks == []
-
-    asyncio.run(go())
-
-
-def test_segment_reuse_chunk_fingerprint_is_stable() -> None:
-    pcm = (np.sin(np.linspace(0, 1, 4_000)) * 10_000).astype(np.int16)
-    key_a, fp_a = voice_segment_reuse.chunk_fingerprint(pcm.tobytes())
-    key_b, fp_b = voice_segment_reuse.chunk_fingerprint(pcm.tobytes())
-    assert key_a == key_b
-    assert fp_a.bits == fp_b.bits
-
-
-def test_segment_reuse_lookup_and_remember_round_trip() -> None:
-    org_id = _bootstrap_org()
-    _, segment_id = _seed_transcript_and_segment(org_id)
-
-    async def go() -> None:
-        async with SessionLocal() as session:
-            chunk_fp = f"deadbeef-{'00' * 32}"
-            assert await voice_segment_reuse.lookup(session, org_id=org_id, chunk_fp=chunk_fp) is None
-            await voice_segment_reuse.remember(session, org_id=org_id, chunk_fp=chunk_fp, segment_id=segment_id, duration_ms=4_500)
-            hit = await voice_segment_reuse.lookup(session, org_id=org_id, chunk_fp=chunk_fp)
-            assert hit is not None
-            assert hit.segment.id == segment_id
-            # Re-remembering bumps the row in place rather than inserting a duplicate.
-            await voice_segment_reuse.remember(session, org_id=org_id, chunk_fp=chunk_fp, segment_id=segment_id, duration_ms=5_000)
-            hit2 = await voice_segment_reuse.lookup(session, org_id=org_id, chunk_fp=chunk_fp)
-            assert hit2 is not None
-            assert hit2.segment.id == segment_id
-
-    asyncio.run(go())
+def test_embed_rag_live_trio_degrades_gracefully() -> None:
+    # No local embedder on the test box: embed_segments/embed_query signal the
+    # caller to stay on the lexical path; cosine is defensive on bad vectors.
+    assert voice_embed_rag.embed_segments([]) == []
+    assert voice_embed_rag.embed_query("") is None
+    assert voice_embed_rag.embed_query("   ") is None
+    assert voice_embed_rag.cosine(None, [1.0]) == 0.0
+    assert voice_embed_rag.cosine([1.0, 0.0], [1.0]) == 0.0
+    assert voice_embed_rag.cosine([0.0, 0.0], [0.0, 0.0]) == 0.0
+    assert voice_embed_rag.cosine([1.0, 0.0], [1.0, 0.0]) == 1.0
+    assert voice_embed_rag.cosine([1.0, 0.0], [0.0, 1.0]) == 0.0
 
 
 def test_preflight_decodes_synthetic_wav_to_mono_16k() -> None:

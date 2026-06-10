@@ -21,28 +21,14 @@ class OCRResult:
 
 
 def _try_run_rapidocr(frame_rgb) -> str:
-    """Best-effort RapidOCR invocation. Returns '' if the backend isn't available."""
+    """Best-effort RapidOCR invocation. Returns '' if the backend isn't available.
 
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-    except Exception:
-        return ""
-    try:
-        engine = RapidOCR()
-        result, _elapse = engine(frame_rgb)
-    except Exception:
-        return ""
-    if not result:
-        return ""
-    lines: list[str] = []
-    for entry in result:
-        # rapidocr returns [box, text, confidence]
-        text = ""
-        if isinstance(entry, list | tuple) and len(entry) >= 2:
-            text = str(entry[1] or "")
-        if text:
-            lines.append(text)
-    return "\n".join(lines)
+    Delegates to the byte_image wrapper (same backend, plus failure logging);
+    imported lazily so the video pipeline keeps no module-level byte_image dependency."""
+
+    from byte_image.ocr import _try_run_rapidocr as _image_try_run_rapidocr
+
+    return _image_try_run_rapidocr(frame_rgb)
 
 
 def ocr_frame(frame_rgb, *, blur_score: float) -> OCRResult:

@@ -14,17 +14,6 @@ lexical path. Nothing here ever raises on the request path.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-
-
-@dataclass(slots=True)
-class SegmentMatch:
-    segment_id: int
-    transcript_id: str
-    start_ms: int
-    end_ms: int
-    text: str
-    similarity: float
 
 
 def embed_segments(texts: list[str]) -> list[list[float]] | None:
@@ -66,16 +55,3 @@ def cosine(a: list[float] | None, b: list[float] | None) -> float:
     if na <= 0.0 or nb <= 0.0:
         return 0.0
     return dot / (math.sqrt(na) * math.sqrt(nb))
-
-
-async def upsert_segment_embedding(*, org_id: int, segment_id: int, text: str) -> None:
-    """Compute + cache the embedding for one segment (best-effort, records into the cache)."""
-    _ = (org_id, segment_id)
-    embed_query(text)
-
-
-async def search(*, org_id: int, attachment_id: str, question: str, k: int = 4) -> list[SegmentMatch]:
-    # The route-level blend in media_routes owns the ranked search (it already has the segment
-    # rows + the lexical floor); this remains a thin programmatic entry point.
-    _ = (org_id, attachment_id, question, k)
-    return []

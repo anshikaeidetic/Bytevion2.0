@@ -15,7 +15,6 @@ in media_routes. This intake produces the data those handlers read.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from io import BytesIO
 
 from byte_api.config import get_settings
 from byte_api.crypto import encrypt_text
@@ -26,7 +25,7 @@ from byte_api.models import (
     ByteVideoKeyframe,
     ByteVideoScene,
 )
-from PIL import Image
+from byte_image.preflight import inline_jpeg_data_uri
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chapters as video_chapters
@@ -119,7 +118,13 @@ async def ingest(
                 scene_id=scene_id,
                 frame_index=cand.frame_index,
                 timestamp_ms=cand.timestamp_ms,
-                bytes_uri=_inline_thumb_uri(cand.pixels),
+                # Keyframe thumbs are stored VERBATIM as inline JPEG data URIs (NOT
+                # encrypted; no object store wired yet — once
+                # BYTE_FRAME_OBJECT_STORE_BUCKET exists the uploader swaps to signed
+                # URLs). media_routes._decode_keyframe_frames decodes the base64
+                # payload directly, so this contract must hold for vision Q&A to
+                # see any frames.
+                bytes_uri=inline_jpeg_data_uri(cand.pixels, max_px=96, quality=68),
                 phash_8x8=cand.phash,
                 dhash_8x8=cand.dhash,
                 ocr_text_cipher=encrypt_text(ocr_result.text) if ocr_result.text else "",
@@ -189,21 +194,3 @@ async def ingest(
             "container": probe.container,
         },
     )
-
-
-def _inline_thumb_uri(pixels) -> str:
-    """Inline-data URI for a 96px-wide JPEG preview of the keyframe.
-
-    Phase 3 keeps thumbs in-row (data URI) because we don't have an object
-    store wired yet. Once `BYTE_FRAME_OBJECT_STORE_BUCKET` is configured the
-    uploader will swap to signed URLs in a follow-up.
-    """
-
-    image = Image.fromarray(pixels.astype("uint8"))
-    image.thumbnail((96, 96))
-    buffer = BytesIO()
-    image.save(buffer, format="JPEG", quality=68)
-    import base64
-
-    payload = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{payload}"
