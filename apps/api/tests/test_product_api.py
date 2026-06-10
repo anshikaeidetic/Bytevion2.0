@@ -2202,10 +2202,12 @@ def test_settings_max_savings_routes_requested_expensive_alias_to_cheaper_model(
                 assert patched.status_code == 200
                 assert patched.json()["settings"]["routing"] is True
                 assert patched.json()["settings"]["multi_model_routing"] is True
+                # "deep" is a MANAGED contract alias resolving to the strongest (expensive) model.
+                # Only managed selections may be savings-routed; a pinned name is always honored.
                 response = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
-                    json={"messages": [{"role": "user", "content": "Summarize the invoice support queue in one short paragraph."}], "model": baseline["byte_alias"]},
+                    json={"messages": [{"role": "user", "content": "Summarize the invoice support queue in one short paragraph."}], "model": "deep"},
                 )
                 assert response.status_code == 200
                 assert response.json()["choices"][0]["message"]["content"] == "efficient lane"
@@ -2242,10 +2244,11 @@ def test_settings_balanced_routes_simple_work_and_preserves_hard_work() -> None:
 
                 patched = client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "balanced"})
                 assert patched.status_code == 200
+                # Managed "deep" selection: simple work may route to the cheap lane, hard work holds.
                 simple = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
-                    json={"messages": [{"role": "user", "content": "Summarize the invoice support queue in one short paragraph."}], "model": baseline["byte_alias"]},
+                    json={"messages": [{"role": "user", "content": "Summarize the invoice support queue in one short paragraph."}], "model": "deep"},
                 )
                 assert simple.status_code == 200
                 assert simple.json()["choices"][0]["message"]["content"] == "efficient lane"
@@ -2259,7 +2262,7 @@ def test_settings_balanced_routes_simple_work_and_preserves_hard_work() -> None:
                 hard = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
-                    json={"messages": [{"role": "user", "content": hard_prompt}], "model": baseline["byte_alias"]},
+                    json={"messages": [{"role": "user", "content": hard_prompt}], "model": "deep"},
                 )
                 assert hard.status_code == 200
                 assert hard.json()["choices"][0]["message"]["content"] == "baseline lane"
@@ -2298,7 +2301,7 @@ def test_settings_lowest_latency_routes_requested_alias_to_verified_cheaper_lane
                     headers={"Authorization": f"Bearer {key}"},
                     json={
                         "messages": [{"role": "user", "content": "Explain the Byte incident triage workflow with three crisp bullets."}],
-                        "model": baseline["byte_alias"],
+                        "model": "deep",
                     },
                 )
                 assert response.status_code == 200
@@ -2342,7 +2345,7 @@ def test_settings_alias_savings_falls_back_to_requested_model_for_quality() -> N
                     headers={"Authorization": f"Bearer {key}"},
                     json={
                         "messages": [{"role": "user", "content": "Return JSON with status and lane for this quality-sensitive route."}],
-                        "model": baseline["byte_alias"],
+                        "model": "deep",
                         "response_format": {"type": "json_object"},
                     },
                 )
@@ -2351,6 +2354,7 @@ def test_settings_alias_savings_falls_back_to_requested_model_for_quality() -> N
                 latest = asyncio.run(_latest_request(auth["org"]["id"]))
                 assert latest.router_profile == "byte-alias-savings"
                 assert latest.baseline_alias == latest.byte_alias
+                assert latest.byte_alias == baseline["byte_alias"]
                 assert latest.savings_usd < 0
                 detail = client.get(f"/api/v1/requests/{latest.id}", headers=headers).json()
                 assert detail["quality_fallback_state"] == "used"
@@ -2384,7 +2388,7 @@ def test_settings_alias_savings_falls_back_to_requested_model_on_provider_error(
                 response = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
-                    json={"messages": [{"role": "user", "content": "Summarize stable support operations."}], "model": baseline["byte_alias"]},
+                    json={"messages": [{"role": "user", "content": "Summarize stable support operations."}], "model": "deep"},
                 )
                 assert response.status_code == 200
                 assert response.json()["choices"][0]["message"]["content"] == "baseline lane"
@@ -2392,6 +2396,7 @@ def test_settings_alias_savings_falls_back_to_requested_model_on_provider_error(
                 assert latest.status == "ok"
                 assert latest.router_profile == "byte-alias-savings"
                 assert latest.baseline_alias == latest.byte_alias
+                assert latest.byte_alias == baseline["byte_alias"]
                 detail = client.get(f"/api/v1/requests/{latest.id}", headers=headers).json()
                 assert detail["quality_fallback_state"] == "used"
                 assert detail["fallback_status"] == "used"

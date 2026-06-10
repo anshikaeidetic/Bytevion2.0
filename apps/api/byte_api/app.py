@@ -1557,8 +1557,8 @@ def create_app() -> FastAPI:
     async def router_kinds() -> list[dict[str, str]]:
         return [{"kind": kind, "label": label} for kind, label in ROUTER_KIND_LABELS.items()]
 
-    @app.post("/api/v1/router/profiles", response_model=RouterProfileOut, dependencies=[Depends(require_user_or_dev)])
-    async def add_router_profile(payload: RouterProfileCreate, session: AsyncSession = Depends(get_session)) -> RouterProfileOut:
+    @app.post("/api/v1/router/profiles", response_model=RouterProfileOut)
+    async def add_router_profile(payload: RouterProfileCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> RouterProfileOut:
         try:
             item = await create_router_profile(
                 session,
@@ -1570,6 +1570,7 @@ def create_app() -> FastAPI:
                 threshold=payload.threshold,
                 artifact_ref=payload.artifact_ref,
                 artifact_config=payload.artifact_config,
+                org_id=getattr(current, "org_id", 0) or 0,
             )
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_ALIAS_NOT_CONFIGURED")
@@ -1577,23 +1578,23 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         return profile_out(item)
 
-    @app.get("/api/v1/router/profiles", response_model=list[RouterProfileOut], dependencies=[Depends(require_user_or_dev)])
-    async def get_router_profiles(session: AsyncSession = Depends(get_session)) -> list[RouterProfileOut]:
-        return [profile_out(item) for item in await list_router_profiles(session)]
+    @app.get("/api/v1/router/profiles", response_model=list[RouterProfileOut])
+    async def get_router_profiles(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[RouterProfileOut]:
+        return [profile_out(item) for item in await list_router_profiles(session, org_id=getattr(current, "org_id", None))]
 
-    @app.post("/api/v1/router/decide", response_model=RouterDecisionOut, dependencies=[Depends(require_user_or_dev)])
-    async def router_decide(payload: RouterDecisionRequest, session: AsyncSession = Depends(get_session)) -> RouterDecisionOut:
+    @app.post("/api/v1/router/decide", response_model=RouterDecisionOut)
+    async def router_decide(payload: RouterDecisionRequest, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> RouterDecisionOut:
         prompt = next((message.content for message in reversed(payload.messages) if message.role == "user"), payload.messages[-1].content)
         try:
-            decision = await decide_route(session, payload.profile_slug, prompt, "byte_workbench")
+            decision = await decide_route(session, payload.profile_slug, prompt, "byte_workbench", org_id=getattr(current, "org_id", None))
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
         return RouterDecisionOut(**decision.model_dump())
 
-    @app.post("/api/v1/router/calibrations", response_model=CalibrationOut, dependencies=[Depends(require_user_or_dev)])
-    async def create_calibration(payload: CalibrationCreate, session: AsyncSession = Depends(get_session)) -> CalibrationOut:
+    @app.post("/api/v1/router/calibrations", response_model=CalibrationOut)
+    async def create_calibration(payload: CalibrationCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> CalibrationOut:
         try:
-            item = await run_calibration(session, payload.profile_slug, payload.target_strong_route_pct, payload.samples)
+            item = await run_calibration(session, payload.profile_slug, payload.target_strong_route_pct, payload.samples, org_id=getattr(current, "org_id", None))
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
         except ValueError as exc:
@@ -1604,10 +1605,10 @@ def create_app() -> FastAPI:
     async def get_calibrations(session: AsyncSession = Depends(get_session)) -> list[CalibrationOut]:
         return [calibration_out(item) for item in await list_calibration_runs(session)]
 
-    @app.post("/api/v1/router/evaluations", response_model=EvaluationOut, dependencies=[Depends(require_user_or_dev)])
-    async def create_evaluation(payload: EvaluationCreate, session: AsyncSession = Depends(get_session)) -> EvaluationOut:
+    @app.post("/api/v1/router/evaluations", response_model=EvaluationOut)
+    async def create_evaluation(payload: EvaluationCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EvaluationOut:
         try:
-            item = await run_evaluation(session, payload.profile_slug, payload.benchmark_label, payload.samples)
+            item = await run_evaluation(session, payload.profile_slug, payload.benchmark_label, payload.samples, org_id=getattr(current, "org_id", None))
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
         except ValueError as exc:
@@ -1645,17 +1646,20 @@ def create_app() -> FastAPI:
             from_session=(str(payload.get("from_session")) if payload.get("from_session") else None),
         )
 
-    @app.post("/api/v1/plan/{plan_id}/execute", response_model=None)
+    @app.post("/api/v1/plan/{plan_ref}/execute", response_model=None)
     async def execute_workload_plan_endpoint(
-        plan_id: int,
+        plan_ref: str,
         session: AsyncSession = Depends(get_session),
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> dict[str, Any]:
-        """BAWP --execute: run the signed plan + reconcile projected-vs-actual by request_id."""
+        """BAWP --execute: run the signed plan + reconcile projected-vs-actual by request_id.
+
+        ``plan_ref`` accepts the numeric plan id or the 64-hex plan_hash from the dry-run IR,
+        so the CLI's compiled-plan identifier works end to end (a hash used to 422 here)."""
         _planner_enabled_or_404()
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         try:
-            return await execute_workload_plan(session, int(org_id), int(plan_id))
+            return await execute_workload_plan(session, int(org_id), plan_ref)
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_WORKLOAD_PLAN_NOT_FOUND")
 

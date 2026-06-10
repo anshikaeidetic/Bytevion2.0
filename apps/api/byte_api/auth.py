@@ -18,6 +18,7 @@ from .crypto import (
     decode_access_token,
     decrypt_text,
     encrypt_text,
+    equalize_password_timing,
     hash_password,
     hash_secret,
     new_cli_token,
@@ -148,7 +149,12 @@ async def signup_user(session: AsyncSession, *, email: str, password: str, org_n
 async def login_user(session: AsyncSession, *, email: str, password: str) -> tuple[ByteUser, Organization]:
     result = await session.execute(select(ByteUser).where(ByteUser.email == email.lower()))
     user = result.scalar_one_or_none()
-    if not user or not verify_password(password, user.password_hash):
+    if not user:
+        # Burn the same hashing work as a real verification so an unknown email and a wrong
+        # password are indistinguishable by response time, not just by status and body.
+        equalize_password_timing(password)
+        raise ValueError("BYTE_LOGIN_INVALID")
+    if not verify_password(password, user.password_hash):
         raise ValueError("BYTE_LOGIN_INVALID")
     org = await session.get(Organization, user.org_id)
     if org is None:

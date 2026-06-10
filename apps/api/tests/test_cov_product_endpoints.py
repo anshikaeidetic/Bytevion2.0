@@ -782,7 +782,9 @@ def test_health_runtime_brand_scan_and_internal() -> None:
         assert client.get("/api/v1/runtime", headers=headers).status_code == 200
         brand = client.get("/api/v1/router/brand-scan", headers=headers)
         assert brand.status_code == 200
-        assert client.get("/api/v1/internal/summary").status_code == 200
+        # The internal summary aggregates org figures: signed-in only, never anonymous.
+        assert client.get("/api/v1/internal/summary").status_code == 401
+        assert client.get("/api/v1/internal/summary", headers=headers).status_code == 200
         # health works for anonymous callers too (optional_user).
         assert client.get("/api/v1/health").status_code == 200
 

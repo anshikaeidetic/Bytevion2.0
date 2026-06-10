@@ -182,12 +182,13 @@ export interface ProfileView {
   mode?: string
 }
 
-// Last 4 chars of an active-key identity (full secret or its stored 24-char prefix). Used
-// so the profile view shows *which* key is active without printing the secret. Returns
-// undefined when no key is configured.
+// Last 4 chars of the active key's PREFIX identity (the server-stored 24-char key_prefix).
+// `keys list`, `status`, and `profiles list` all display the key_prefix tail, so the profile
+// view must reduce a full secret to the same 24-char prefix before slicing; slicing the raw
+// secret printed a suffix that matched no listing row. Returns undefined when no key is set.
 export function keySuffix(keyOrPrefix?: string): string | undefined {
   if (!keyOrPrefix) return undefined
-  return keyOrPrefix.slice(-4)
+  return keyOrPrefix.slice(0, 24).slice(-4)
 }
 
 // Assemble the static half of the profile view. `keyOrPrefix` is the active key (or its

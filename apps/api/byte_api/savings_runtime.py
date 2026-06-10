@@ -26,6 +26,7 @@ async def maybe_apply_alias_savings_route(
     surface: str,
     optimizations: dict[str, Any],
     stream: bool,
+    managed_selection: bool = False,
     resolve_alias_fn: Callable[..., Awaitable[tuple[ByteAlias, Any]]],
     lowest_cost_enabled_alias_fn: Callable[..., Awaitable[ByteAlias]],
     billing_quote_for_alias_fn: Callable[..., Awaitable[dict[str, Any]]],
@@ -35,13 +36,19 @@ async def maybe_apply_alias_savings_route(
     if requested_model in {"auto", AUTO_ROUTER_SELECTOR} or is_router_selector(requested_model):
         return decision, selected_model
     optimizations["routing_status"] = "single_model"
+    if not managed_selection:
+        # An explicitly pinned model name is a contract: the caller is served and billed
+        # exactly that model. Only managed selections (auto, sentinels, contract aliases,
+        # router selectors) may be rerouted for savings.
+        optimizations["routing_reason"] = "BYTE_PINNED_MODEL"
+        return decision, selected_model
     if not optimizations.get("routing") or str(optimizations.get("preset") or "balanced") not in {"balanced", "max_savings", "lowest_latency", "maximum"}:
         return decision, selected_model
     try:
         alias_decision, baseline_alias, policy = await _decide_alias_savings_route(
             session=session,
             org_id=org_id,
-            requested_model=requested_model,
+            baseline_model=selected_model,
             prompt=prompt,
             surface=surface,
             preset=str(optimizations.get("preset") or "balanced"),
@@ -67,7 +74,7 @@ async def _decide_alias_savings_route(
     *,
     session: Any,
     org_id: int,
-    requested_model: str,
+    baseline_model: str,
     prompt: str,
     surface: str,
     preset: str,
@@ -78,7 +85,9 @@ async def _decide_alias_savings_route(
     record_router_decision_fn: Callable[..., Awaitable[Any]],
     policy_fn: Callable[..., dict[str, Any]],
 ) -> tuple[Any, ByteAlias, dict[str, Any]]:
-    baseline_alias, _ = await resolve_alias_fn(session, requested_model, org_id=org_id)
+    # The baseline is the RESOLVED selection (a contract alias like "deep" has already been
+    # resolved to a concrete enabled alias by the caller), never the raw requested name.
+    baseline_alias, _ = await resolve_alias_fn(session, baseline_model, org_id=org_id)
     efficiency_alias = await lowest_cost_enabled_alias_fn(session, org_id)
     if efficiency_alias.alias == baseline_alias.alias:
         raise LookupError("BYTE_ALIAS_SAVINGS_SINGLE_MODEL")

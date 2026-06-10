@@ -1,7 +1,7 @@
 import { BaseCommand } from '../../base'
 import { fmtNum } from '../../lib/output'
 import * as ui from '../../lib/ui'
-import { num } from '../bill'
+import { fmtMoney, num } from '../bill'
 
 // `bytevion certificate` - the savings CERTIFICATE from GET /api/v1/billing/certificate.
 //
@@ -15,8 +15,17 @@ import { num } from '../bill'
 // the backend emits, so the whole view tests with NO server, and a sparse / OLD-server payload
 // degrades to neutral dashes rather than NaN.
 
-// A 95% confidence interval as a [lo, hi] pair, in percent.
-export type Ci95 = [number, number]
+// A 95% confidence interval: the legacy [lo, hi] percent pair, or the object the backend sends
+// ({mean_usd, low_usd, high_usd, half_width_usd} - USD bounds, null when n is too small).
+export type Ci95 = [number, number] | { mean_usd?: number | null; low_usd?: number | null; high_usd?: number | null; half_width_usd?: number | null }
+
+// The reporting period: the legacy preformatted string, or the {start, end} ISO pair the
+// backend sends.
+export type CertificatePeriod = string | { start?: string; end?: string }
+
+// Excluded traffic: the legacy 0..1 share, or the per-reason count object the backend sends
+// ({unverified, no_baseline, estimated, non_billable}).
+export type ExcludedTraffic = number | Record<string, number>
 
 // The signed envelope head that binds the certificate (we never print the full signature). The
 // fields mirror the attestation envelope: schema, the payload hash head, and the key fingerprint.
@@ -27,23 +36,59 @@ export interface SignedEnvelope {
 }
 
 // The certificate document the backend signs. EVERY field is optional and read with a default so
-// a partial payload renders. savings_ci95 is the CI on the saved-percent; excluded_traffic is the
-// share (0..1) of requests billed but NOT credited to the proof (unverified / no-baseline).
+// a partial payload renders. savings_ci95 is the CI on the savings; excluded_traffic is the
+// traffic billed but NOT credited to the proof (unverified / no-baseline).
 export interface CertificatePayload {
-  period?: string
+  period?: CertificatePeriod
   sample_size?: number
   savings_ci95?: Ci95
   quality_floor?: number | string
-  excluded_traffic?: number
+  excluded_traffic?: ExcludedTraffic
   signed_envelope?: SignedEnvelope
 }
 
-// Render a [lo, hi] 95% CI as "[lo%, hi%]". A missing/garbage bound folds to a dash inside the
-// bracket so a malformed CI is visibly incomplete, never a falsely-confident "[0.0%, 0.0%]".
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+// A compact day for the period line ("Jun 1, 2026") parsed from an ISO timestamp without any
+// timezone math: the certificate's period is a calendar statement, so the date PART is shown
+// verbatim. A garbage value folds to '-'.
+function fmtIsoDay(value: unknown): string {
+  const m = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null
+  if (!m) return '-'
+  const month = MONTHS[Number(m[2]) - 1]
+  if (!month) return '-'
+  return `${month} ${Number(m[3])}, ${m[1]}`
+}
+
+// The reporting period line. The backend sends {start, end}; a preformatted string from an
+// older server passes through; anything else is '-'.
+export function fmtPeriod(period: unknown): string {
+  if (typeof period === 'string' && period) return period
+  if (period && typeof period === 'object') {
+    const p = period as { start?: unknown; end?: unknown }
+    const start = fmtIsoDay(p.start)
+    const end = fmtIsoDay(p.end)
+    if (start !== '-' || end !== '-') return `${start} - ${end}`
+  }
+  return '-'
+}
+
+// Render the savings 95% CI. The backend sends USD bounds ({low_usd, high_usd}, null bounds
+// when the sample is too small for a CI); the legacy [lo, hi] percent pair still renders. A
+// missing/garbage bound folds to a dash inside the bracket so a malformed CI is visibly
+// incomplete, never a falsely-confident "[0.0%, 0.0%]".
 export function fmtCi95(ci: unknown): string {
-  if (!Array.isArray(ci) || ci.length < 2) return '[-, -]'
-  const fmt = (v: unknown): string => (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(1)}%` : '-')
-  return `[${fmt(ci[0])}, ${fmt(ci[1])}]`
+  if (Array.isArray(ci)) {
+    if (ci.length < 2) return '[-, -]'
+    const fmt = (v: unknown): string => (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(1)}%` : '-')
+    return `[${fmt(ci[0])}, ${fmt(ci[1])}]`
+  }
+  if (ci && typeof ci === 'object') {
+    const c = ci as { low_usd?: unknown; high_usd?: unknown }
+    const fmt = (v: unknown): string => (typeof v === 'number' && Number.isFinite(v) ? fmtMoney(v, 'USD') : '-')
+    return `[${fmt(c.low_usd)}, ${fmt(c.high_usd)}]`
+  }
+  return '[-, -]'
 }
 
 // The quality floor the optimized lane had to clear. The backend may send a fraction (0..1), an
@@ -61,11 +106,25 @@ export function fmtQualityFloor(value: unknown): string {
   return `${(n <= 1 ? n * 100 : n).toFixed(1)}%`
 }
 
-// The excluded-traffic share as a percent. A 0..1 fraction scales to a percent; an
-// already-percent value passes through; a missing value is "-". This is the traffic billed but
-// excluded from the savings claim, so showing it honestly is the whole point of the certificate.
+// The excluded traffic line. The backend sends per-reason COUNTS ({unverified, no_baseline,
+// estimated, non_billable}): rendered as the total plus the non-zero reasons. The legacy
+// numeric share still renders as a percent (0..1 scales, already-percent passes through). A
+// missing value is "-". This is the traffic billed but excluded from the savings claim, so
+// showing it honestly is the whole point of the certificate.
 export function fmtExcluded(value: unknown): string {
   if (value === undefined || value === null) return '-'
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const counts = Object.entries(value as Record<string, unknown>)
+      .map(([reason, raw]) => [reason, num(raw, Number.NaN)] as const)
+      .filter(([, n]) => Number.isFinite(n) && n >= 0)
+    if (counts.length === 0) return '-'
+    const total = counts.reduce((sum, [, n]) => sum + n, 0)
+    const reasons = counts
+      .filter(([, n]) => n > 0)
+      .map(([reason, n]) => `${reason.replace(/_/g, ' ')} ${Math.round(n)}`)
+      .join(', ')
+    return reasons ? `${Math.round(total)} requests (${reasons})` : '0 requests'
+  }
   const n = num(value, Number.NaN)
   if (!Number.isFinite(n)) return '-'
   return `${(n <= 1 ? n * 100 : n).toFixed(1)}%`
@@ -97,7 +156,7 @@ export interface CertificateView {
 export function certificateView(payload: CertificatePayload | undefined): CertificateView {
   const p = payload ?? {}
   return {
-    period: typeof p.period === 'string' && p.period ? p.period : '-',
+    period: fmtPeriod(p.period),
     sampleSize: Math.round(num(p.sample_size)),
     savingsCi: fmtCi95(p.savings_ci95),
     qualityFloor: fmtQualityFloor(p.quality_floor),

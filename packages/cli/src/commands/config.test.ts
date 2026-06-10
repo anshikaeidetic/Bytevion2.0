@@ -85,8 +85,8 @@ test('config (--json) returns the full profile view: org, email, key suffix, pre
   assert.equal(view.org_id, 7)
   assert.equal(view.org_name, 'Acme')
   assert.equal(view.email, 'a@acme.test')
-  // Suffix is the last 4 of the active key (never the full secret).
-  assert.equal(view.key_suffix, SECRET.slice(-4))
+  // Suffix is the last 4 of the key PREFIX (matching keys list / status), never the secret tail.
+  assert.equal(view.key_suffix, PFX.slice(-4))
   assert.equal(view.preset, 'balanced') // the active key's bound preset (matched by prefix)
   assert.equal(view.mode, 'maximum') // the org default_mode
 })
@@ -97,7 +97,7 @@ test('config tolerates a control-plane outage: static fields stay, preset/mode g
   assert.equal(view.org_name, 'Acme')
   assert.equal(view.mode, undefined)
   assert.equal(view.preset, undefined)
-  assert.equal(view.key_suffix, SECRET.slice(-4))
+  assert.equal(view.key_suffix, PFX.slice(-4))
 })
 
 // ======================================================================================
@@ -108,7 +108,7 @@ test('env (--json) returns the SDK exports and the active config view', async ()
   assert.equal(res.vars.OPENAI_BASE_URL, 'https://gw.example.test/v1')
   assert.equal(res.vars.OPENAI_API_KEY, SECRET)
   assert.equal(res.config.mode, 'maximum')
-  assert.equal(res.config.key_suffix, SECRET.slice(-4))
+  assert.equal(res.config.key_suffix, PFX.slice(-4))
 })
 
 test('env --show prints the config summary (and the key suffix, not the secret)', async () => {
@@ -125,7 +125,8 @@ test('env --show prints the config summary (and the key suffix, not the secret)'
   }
   const out = chunks.join('')
   assert.match(out, /Acme/)
-  assert.match(out, new RegExp(SECRET.slice(-4)))
+  assert.match(out, new RegExp(PFX.slice(-4)))
   // The full secret must never be printed.
   assert.doesNotMatch(out, /aaaaaaaaaaa/)
+  assert.doesNotMatch(out, new RegExp(SECRET.slice(-4)))
 })

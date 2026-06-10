@@ -170,8 +170,8 @@ def estimated_prompt_tokens(request: ChatRequest) -> int:
 # upstream returns a 404. Conservative: an id that matches no marker is treated as chat-capable.
 _NON_CHAT_MODEL_MARKERS = (
     "whisper", "tts", "text-to-speech", "transcrib", "realtime", "speech-",
-    "embedding", "moderation", "dall-e", "dalle", "gpt-image", "image-generation",
-    "stable-diffusion", "sdxl", "flux-", "imagen", "sora", "rerank",
+    "embed", "moderation", "dall-e", "dalle", "gpt-image", "image-generation",
+    "stable-diffusion", "sdxl", "flux-", "imagen", "sora", "rerank", "voyage",
 )
 
 

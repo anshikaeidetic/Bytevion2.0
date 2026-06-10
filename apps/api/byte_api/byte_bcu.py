@@ -127,6 +127,21 @@ def per_bcu_rate_usd_for_plan(plan: str) -> Decimal:
     return PER_BCU_RATE_USD.get(tier_for_plan(plan), DEFAULT_PER_BCU_RATE_USD)
 
 
+def normalize_tier(tier: str | None) -> str:
+    """A stored plan tier normalized to a known rate tier, or '' when it is not one.
+
+    The contracted ``BytePlan.bcu_tier`` column is authoritative over the slug map, but only a
+    recognized tier may set a rate; anything else falls back to the slug-derived tier so a
+    corrupted value can never invent a price."""
+    candidate = (tier or "").strip().lower()
+    return candidate if candidate in PER_BCU_RATE_USD else ""
+
+
+def per_bcu_rate_usd_for_tier(tier: str) -> Decimal:
+    """The per-BCU USD rate for a resolved tier name. Default list price when the tier is unknown."""
+    return PER_BCU_RATE_USD.get(normalize_tier(tier) or "list", DEFAULT_PER_BCU_RATE_USD)
+
+
 def _per_1k(rate_micro_bcu: int, tokens: int) -> int:
     """A per-1K-token SKU charge in integer micro-BCU, ROUND_HALF_UP. Pure integer-via-Decimal."""
     if tokens <= 0 or rate_micro_bcu <= 0:

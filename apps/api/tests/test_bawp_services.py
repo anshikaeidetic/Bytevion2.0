@@ -136,13 +136,15 @@ def test_plan_end_to_end_over_seeded_ledger_is_calibrated() -> None:
 
     out = asyncio.run(_run())
     ir = out["ir"]
-    # IR contract: exact key set at the top level.
+    # IR contract: exact key set at the top level. plan_id is the numeric identifier the
+    # execute route accepts (alongside the plan_hash), exposed so --execute works end to end.
     expected_keys = {
-        "plan_hash", "status", "cost_model_source", "min_evidence_n", "projected_cost_usd",
+        "plan_id", "plan_hash", "status", "cost_model_source", "min_evidence_n", "projected_cost_usd",
         "projected_latency_ms", "projected_tokens_saved", "baseline_cost_usd", "baseline_latency_ms",
         "dominance_status", "plan_signature", "nodes",
     }
     assert set(ir.keys()) == expected_keys
+    assert isinstance(ir["plan_id"], int) and ir["plan_id"] > 0
     assert out["persisted"] is True
     # Single-step task -> at least one node, each with the node-IR contract keys.
     assert len(ir["nodes"]) >= 1

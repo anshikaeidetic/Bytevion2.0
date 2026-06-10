@@ -69,9 +69,9 @@ export interface PlanIr {
   plan_signature: PlanSignature
   nodes: PlanNode[]
   // The execute response echoes the IR with reconciled nodes; the id is needed to call execute
-  // when the user did not pass one explicitly. The dry-run server returns it as plan_hash; a
-  // dedicated plan_id is honored when present.
-  plan_id?: string
+  // when the user did not pass one explicitly. The server returns a numeric plan_id in the IR
+  // and the execute route also accepts the 64-hex plan_hash, so either identifier works.
+  plan_id?: number | string
 }
 
 // --- coercion / formatting helpers (defensive: a sparse IR must render cleanly, never NaN) ---

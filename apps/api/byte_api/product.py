@@ -3659,11 +3659,14 @@ def register_product_routes(app: FastAPI) -> None:
         if not name or not url:
             raise HTTPException(status_code=400, detail="BYTE_MCP_NAME_URL_REQUIRED")
         headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+        upsert = bool(payload.get("upsert"))
         existing = (await session.execute(select(ByteMcpServer).where(ByteMcpServer.org_id == current.org_id, ByteMcpServer.name == name[:80]))).scalar_one_or_none()
         if existing is not None:
             # Upsert-on-match: a duplicate name whose url + headers already match is an idempotent
             # re-register (e.g. the CLI re-runs `byte mcp add`), so return the existing server 200
-            # instead of the hard 400. A name collision with DIFFERENT url/headers stays a 400.
+            # instead of the hard 400. With upsert requested, a name collision with DIFFERENT
+            # url/headers updates the server in place (the CLI's documented --upsert contract);
+            # without it, the collision stays a 400.
             existing_headers: dict[str, Any] = {}
             if existing.headers_cipher:
                 try:
@@ -3672,6 +3675,14 @@ def register_product_routes(app: FastAPI) -> None:
                     existing_headers = {}
             if existing.url == url[:500] and existing_headers == headers:
                 return {"id": existing.id, "name": existing.name, "url": existing.url, "transport": existing.transport, "enabled": existing.enabled, "reused": True}
+            if upsert:
+                existing.url = url[:500]
+                existing.headers_cipher = encrypt_text(json.dumps(headers)) if headers else ""
+                if payload.get("transport"):
+                    existing.transport = str(payload.get("transport") or "http")[:20]
+                await session.commit()
+                await session.refresh(existing)
+                return {"id": existing.id, "name": existing.name, "url": existing.url, "transport": existing.transport, "enabled": existing.enabled, "updated": True}
             raise HTTPException(status_code=400, detail="BYTE_MCP_SERVER_EXISTS")
         row = ByteMcpServer(
             org_id=current.org_id,
@@ -4760,5 +4771,7 @@ def register_product_routes(app: FastAPI) -> None:
             _ = task.exception() if not task.cancelled() else None
 
     @app.get("/api/v1/internal/summary")
-    async def internal_summary(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        return await metrics_summary(session)
+    async def internal_summary(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        # Signed-in callers only, scoped to their own org: this aggregates request counts,
+        # revenue, and module figures, so it must never serve anonymous or cross-org reads.
+        return await metrics_summary(session, org_id=current.org_id)

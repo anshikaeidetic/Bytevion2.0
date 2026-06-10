@@ -304,6 +304,14 @@ export abstract class BaseCommand extends Command {
         return
       }
       this.logToStderr(renderErrorPanel(friendlyError(err), err.code, err.requestId))
+      if (this.isAuthRejection(err)) {
+        // The recovery above ran a refresh fetch whose libuv handles can still be closing;
+        // a forced exit at that moment aborts the process with a native assertion on Windows
+        // instead of the documented code. Set the exit code and let the loop drain naturally,
+        // exactly like the --json branch (which has always exited cleanly this way).
+        process.exitCode = err.exit
+        return
+      }
       return this.exit(err.exit)
     }
     return super.catch(err)

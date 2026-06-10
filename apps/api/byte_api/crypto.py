@@ -113,6 +113,23 @@ def verify_password(password: str, encoded: str) -> bool:
     return secure_equal(candidate, digest)
 
 
+_TIMING_EQUALIZER_HASH: str | None = None
+
+
+def equalize_password_timing(password: str) -> None:
+    """Burn the same PBKDF2 work as a real verification and discard the result.
+
+    The missing-account login path must cost the same as a wrong-password one: skipping the
+    hash made the 401 an order of magnitude faster for unknown emails, a timing oracle that
+    revealed which addresses have accounts. The throwaway hash is computed once per process
+    (same iteration count as live hashes) and verified against here, so both 401 paths do
+    identical work and return the identical body."""
+    global _TIMING_EQUALIZER_HASH
+    if _TIMING_EQUALIZER_HASH is None:
+        _TIMING_EQUALIZER_HASH = hash_password("byte-timing-equalizer")
+    verify_password(password, _TIMING_EQUALIZER_HASH)
+
+
 def password_needs_rehash(encoded: str) -> bool:
     parts = encoded.split("$")
     if len(parts) != 4 or parts[0] != "pbkdf2_sha256":

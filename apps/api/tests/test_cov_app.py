@@ -395,11 +395,11 @@ def test_create_compressor_and_kv_and_sandbox_profiles() -> None:
 def test_router_profile_create_decide_calibrate_evaluate() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
-        # Router profiles resolve their aliases against the default org, so seed
-        # an alias there directly, then drive create/decide/calibrate/evaluate
-        # through their success paths.
+        # Router profiles resolve their aliases against the AUTHENTICATED org, so
+        # configure the alias as the signed-in user, then drive create/decide/
+        # calibrate/evaluate through their success paths.
         slug = f"cov-router-{uuid4().hex[:6]}"
-        alias = _seed_default_org_alias()
+        alias = _configured_alias(client, headers)
         profile = client.post(
             "/api/v1/router/profiles",
             headers=headers,

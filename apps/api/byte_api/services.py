@@ -2842,7 +2842,9 @@ async def auto_pair_status(session: AsyncSession, org_id: int, *, compare_only: 
     if compare_only:
         query = query.where(ByteProviderModel.compare_enabled.is_(True))
     result = await session.execute(query.order_by(ByteProviderModel.id.desc()))
-    rows = [item for item in result.scalars() if not _is_internal_dev_model(item)]
+    # Chat routing candidates only: an embedding/audio/image-only model must never enter the
+    # pair or N-way pool just because it is the cheapest enabled model.
+    rows = [item for item in result.scalars() if not _is_internal_dev_model(item) and not is_non_chat_model(str(item.model_id or ""))]
     enabled_aliases: dict[int, ByteAlias] = {}
     for item in rows:
         if not item.alias_id:
@@ -2891,7 +2893,9 @@ async def enabled_model_candidates(session: AsyncSession, org_id: int) -> list[d
         ByteProviderModel.pricing_status == "verified",
     )
     result = await session.execute(query.order_by(ByteProviderModel.id.desc()))
-    rows = [item for item in result.scalars() if not _is_internal_dev_model(item)]
+    # Chat routing candidates only: an embedding/audio/image-only model must never enter the
+    # pair or N-way pool just because it is the cheapest enabled model.
+    rows = [item for item in result.scalars() if not _is_internal_dev_model(item) and not is_non_chat_model(str(item.model_id or ""))]
     enabled_aliases: dict[int, ByteAlias] = {}
     for item in rows:
         if not item.alias_id:
@@ -3241,39 +3245,13 @@ async def _apply_nway_route(
         # Never worse than the 2-model decision on any N-way error.
         return decision
 
-async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
-    result = await session.execute(
-        select(ByteAlias)
-        .where(ByteAlias.org_id == org_id)
-        .where(ByteAlias.enabled.is_(True))
-        .order_by(ByteAlias.id.asc())
-        .limit(1)
-    )
-    alias = result.scalar_one_or_none()
-    if alias is None:
-        raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
-    return alias
+async def _chat_capable_enabled_aliases(session: AsyncSession, org_id: int) -> list[ByteAlias]:
+    """The org's enabled aliases that can serve a CHAT completion, in id order.
 
-async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
-    result = await session.execute(
-        select(ByteAlias)
-        .where(ByteAlias.org_id == org_id)
-        .where(ByteAlias.enabled.is_(True))
-        .order_by(ByteAlias.id.asc())
-    )
-    priced: list[tuple[float, int, ByteAlias]] = []
-    for alias in result.scalars().all():
-        quote = await billing_quote_for_alias(session, 1, 1, alias)
-        if quote["pricing_status"] == "verified":
-            priced.append((float(quote["cost_usd"]), int(alias.id or 0), alias))
-    if priced:
-        return min(priced, key=lambda item: (item[0], item[1]))[2]
-    return await first_enabled_alias(session, org_id)
-
-async def strongest_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
-    # "deep"/"code" contract aliases: approximate the most capable enabled model by the
-    # highest output price (stronger models cost more to run). Deterministic on ties (lowest
-    # id), and raises BYTE_ALIAS_NOT_CONFIGURED only when nothing is enabled.
+    Every chat auto-selection (auto router fallback, contract aliases, seamless fallback,
+    alias-savings efficiency candidate) draws from this set, so an embedding/audio/image-only
+    model is never picked to serve a chat request. Conservative like is_non_chat_model: an
+    undecryptable or unknown model id stays in the set."""
     result = await session.execute(
         select(ByteAlias)
         .where(ByteAlias.org_id == org_id)
@@ -3281,6 +3259,32 @@ async def strongest_enabled_alias(session: AsyncSession, org_id: int) -> ByteAli
         .order_by(ByteAlias.id.asc())
     )
     aliases = list(result.scalars().all())
+    return [alias for alias in aliases if not is_non_chat_model(_decrypt_or_empty(alias.model_cipher))]
+
+async def first_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
+    aliases = await _chat_capable_enabled_aliases(session, org_id)
+    if not aliases:
+        raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
+    return aliases[0]
+
+async def lowest_cost_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
+    aliases = await _chat_capable_enabled_aliases(session, org_id)
+    if not aliases:
+        raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
+    priced: list[tuple[float, int, ByteAlias]] = []
+    for alias in aliases:
+        quote = await billing_quote_for_alias(session, 1, 1, alias)
+        if quote["pricing_status"] == "verified":
+            priced.append((float(quote["cost_usd"]), int(alias.id or 0), alias))
+    if priced:
+        return min(priced, key=lambda item: (item[0], item[1]))[2]
+    return aliases[0]
+
+async def strongest_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias:
+    # "deep"/"code" contract aliases: approximate the most capable enabled model by the
+    # highest output price (stronger models cost more to run). Deterministic on ties (lowest
+    # id), and raises BYTE_ALIAS_NOT_CONFIGURED only when nothing chat-capable is enabled.
+    aliases = await _chat_capable_enabled_aliases(session, org_id)
     if not aliases:
         raise LookupError("BYTE_ALIAS_NOT_CONFIGURED")
     return max(aliases, key=lambda a: (float(a.output_price_per_million or 0.0), -(int(a.id or 0))))
@@ -3972,12 +3976,28 @@ def _request_is_billable(request: Any, surface: str) -> bool:
 
 async def _resolve_bcu_rate_card(session: AsyncSession, org_id: int, plan: str) -> dict[str, Any]:
     """Resolve the active per-BCU rate for an org: a pinned rate-card snapshot if one exists, else the
-    plan-derived default (list/growth/enterprise). Returns ``{rate_usd: Decimal, snapshot_id, tier}``.
+    plan's contracted tier (list/growth/enterprise). Returns ``{rate_usd: Decimal, snapshot_id, tier}``.
+
+    The TIER comes from the org's active ``BytePlan.bcu_tier`` when that plan row exists - the contracted
+    tier a custom-slug plan was created with - and only falls back to the slug map for a cold or no-plan
+    org, so a growth/enterprise contract is never billed at the list rate because of its slug spelling.
 
     Read-only and never raises into the finalize hot path - any lookup failure degrades to the plan default
     so metering always produces a defensible rate. The org-scoped active card wins over the global default
     card, and a request pins ``snapshot_id`` so re-carding stays forward-only (Wave 3 mints new cards)."""
     tier = byte_bcu.tier_for_plan(plan)
+    try:
+        plan_tier = (
+            await session.execute(
+                select(BytePlan.bcu_tier)
+                .where(BytePlan.slug == str(plan or ""), BytePlan.status == "active")
+                .order_by(BytePlan.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        tier = byte_bcu.normalize_tier(plan_tier) or tier
+    except Exception:
+        pass
     try:
         row = (
             await session.execute(
@@ -3999,7 +4019,7 @@ async def _resolve_bcu_rate_card(session: AsyncSession, org_id: int, plan: str) 
             "snapshot_id": str(row.id),
             "tier": str(row.tier or tier),
         }
-    return {"rate_usd": byte_bcu.per_bcu_rate_usd_for_plan(plan), "snapshot_id": "", "tier": tier}
+    return {"rate_usd": byte_bcu.per_bcu_rate_usd_for_tier(tier), "snapshot_id": "", "tier": tier}
 
 
 def _route_class_from_decision(decision: Any | None, *, optimized: bool, multi_candidate: bool = False) -> str:
@@ -4694,9 +4714,14 @@ def request_prompt(request: ChatRequest) -> str:
             return message.content
     return request.messages[-1].content if request.messages else ""
 
-async def get_router_profile(session: AsyncSession, slug: str) -> ByteRouterProfile:
-    result = await session.execute(select(ByteRouterProfile).where(ByteRouterProfile.slug == slug))
-    profile = result.scalar_one_or_none()
+async def get_router_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> ByteRouterProfile:
+    query = select(ByteRouterProfile).where(ByteRouterProfile.slug == slug).order_by(ByteRouterProfile.id.asc())
+    if org_id is not None:
+        # Org-scoped lookup for the management routes: a caller can only read or act on its
+        # own org's profiles. Internal callers that pre-resolved the profile pass no org.
+        query = query.where(ByteRouterProfile.org_id == org_id)
+    result = await session.execute(query)
+    profile = result.scalars().first()
     if not profile:
         raise LookupError("BYTE_ROUTER_PROFILE_NOT_FOUND")
     return profile
@@ -4719,14 +4744,18 @@ async def create_router_profile(
     threshold: float,
     artifact_ref: str,
     artifact_config: dict[str, Any],
+    org_id: int | None = None,
 ) -> ByteRouterProfile:
     if router_kind not in ROUTER_KIND_LABELS:
         raise ValueError("BYTE_ROUTER_KIND_INVALID")
-    org = await ensure_org(session)
-    await resolve_alias(session, efficient_alias, org_id=org.id)
-    await resolve_alias(session, strong_alias, org_id=org.id)
+    # Resolve aliases against the AUTHENTICATED caller's org. The first-org fallback is only
+    # for the dev/no-auth mode; using it for a signed-in org made every profile creation 404
+    # on orgs other than the first one.
+    resolved_org_id = int(org_id or 0) or (await ensure_org(session)).id
+    await resolve_alias(session, efficient_alias, org_id=resolved_org_id)
+    await resolve_alias(session, strong_alias, org_id=resolved_org_id)
     item = ByteRouterProfile(
-        org_id=org.id,
+        org_id=resolved_org_id,
         slug=slug,
         label=label,
         router_kind=router_kind,
@@ -6910,8 +6939,8 @@ async def _apply_router_knn(session: AsyncSession, org_id: int, decision: Any, p
     return decision, trace
 
 
-async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run", *, persist: bool = True) -> Any:
-    profile = await get_router_profile(session, profile_slug)
+async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, surface: str = "byte_dry_run", *, persist: bool = True, org_id: int | None = None) -> Any:
+    profile = await get_router_profile(session, profile_slug, org_id=org_id)
     # Phase 5: measured-capability features for this profile's alias pair (efficiency vs strong),
     # threaded through _artifact_with_learned alongside the learned model. '' when the flag is off,
     # so the artifact_config and the resulting decision are unchanged from the Phase-1 path.
@@ -7129,6 +7158,7 @@ def _plan_ir(plan: ByteWorkloadPlan, node_irs: list[dict[str, Any]]) -> dict[str
         except (TypeError, json.JSONDecodeError):
             signature = {}
     return {
+        "plan_id": int(plan.id or 0),
         "plan_hash": plan.plan_hash,
         "status": plan.status,
         "cost_model_source": plan.cost_model_source,
@@ -7299,14 +7329,34 @@ async def get_workload_plan(session: AsyncSession, org_id: int, plan_id: int) ->
     )).scalar_one_or_none()
 
 
-async def execute_workload_plan(session: AsyncSession, org_id: int, plan_id: int) -> dict[str, Any]:
+_PLAN_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+async def resolve_workload_plan_ref(session: AsyncSession, org_id: int, plan_ref: str) -> ByteWorkloadPlan | None:
+    """Resolve a plan by either stable identifier the IR exposes: the numeric row id or the
+    64-hex ``plan_hash``. The hash is what a dry-run client holds (and what the CLI falls back
+    to), so the execute route accepts both; anything else is simply not found."""
+    ref = str(plan_ref or "").strip()
+    if ref.isdigit():
+        return await get_workload_plan(session, org_id, int(ref))
+    if _PLAN_HASH_RE.fullmatch(ref.lower()):
+        return (await session.execute(
+            select(ByteWorkloadPlan).where(ByteWorkloadPlan.plan_hash == ref.lower(), ByteWorkloadPlan.org_id == org_id)
+        )).scalar_one_or_none()
+    return None
+
+
+async def execute_workload_plan(session: AsyncSession, org_id: int, plan_ref: int | str) -> dict[str, Any]:
     """--execute: run the signed plan node-by-node through the normal execute_chat path, then
     reconcile projected-vs-actual by JOINING ByteTriadLedger on the request_id each node's
     execute_chat returned (BLOCKING-4 - request_id, never work_class_hash + a time window).
 
+    ``plan_ref`` is either stable identifier from the plan IR: the numeric plan id or the
+    64-hex plan_hash (what the CLI sends when the dry-run IR predates plan_id).
+
     Returns the plan IR with each node carrying actual_cost_delta_usd / actual_latency_delta_ms and
     reconciled_by: "request_id"."""
-    plan = await get_workload_plan(session, org_id, plan_id)
+    plan = await resolve_workload_plan_ref(session, org_id, str(plan_ref))
     if plan is None:
         raise LookupError("BYTE_WORKLOAD_PLAN_NOT_FOUND")
     nodes = (await session.execute(
@@ -7437,13 +7487,12 @@ def _load_json_obj(value: str | None) -> dict[str, Any]:
         return {}
 
 
-async def run_calibration(session: AsyncSession, profile_slug: str, target_strong_route_pct: float, samples: list[str]) -> ByteCalibrationRun:
-    profile = await get_router_profile(session, profile_slug)
+async def run_calibration(session: AsyncSession, profile_slug: str, target_strong_route_pct: float, samples: list[str], org_id: int | None = None) -> ByteCalibrationRun:
+    profile = await get_router_profile(session, profile_slug, org_id=org_id)
     metrics = calibrate_threshold(samples, profile.router_kind, target_strong_route_pct, profile.artifact_config_json)
     profile.threshold = metrics["threshold"]
-    org = await ensure_org(session)
     item = ByteCalibrationRun(
-        org_id=org.id,
+        org_id=int(org_id or 0) or int(profile.org_id),
         profile_slug=profile.slug,
         target_strong_route_pct=target_strong_route_pct,
         threshold=metrics["threshold"],
@@ -7457,14 +7506,13 @@ async def run_calibration(session: AsyncSession, profile_slug: str, target_stron
     await audit(session, "byte.router.calibrated", profile.slug)
     return item
 
-async def run_evaluation(session: AsyncSession, profile_slug: str, benchmark_label: str, samples: list[str]) -> ByteEvaluationRun:
-    profile = await get_router_profile(session, profile_slug)
+async def run_evaluation(session: AsyncSession, profile_slug: str, benchmark_label: str, samples: list[str], org_id: int | None = None) -> ByteEvaluationRun:
+    profile = await get_router_profile(session, profile_slug, org_id=org_id)
     metrics = evaluate_samples(samples, profile.router_kind, profile.threshold, profile.artifact_config_json)
     chart = list(metrics.get("chart", []))
     metric_body = {key: value for key, value in metrics.items() if key != "chart"}
-    org = await ensure_org(session)
     item = ByteEvaluationRun(
-        org_id=org.id,
+        org_id=int(org_id or 0) or int(profile.org_id),
         profile_slug=profile.slug,
         benchmark_label=benchmark_label,
         sample_count=metrics["sample_count"],
@@ -8804,12 +8852,18 @@ def byte_quality_gate_v2(
     required_terms_preserved: bool,
     enabled: bool,
     verification_results: list | None = None,
+    tool_calls: list | None = None,
 ) -> dict[str, Any]:
     if not enabled:
         return {"state": "not_measured", "score": 0.0, "reasons": ["quality gate disabled"]}
     if status != "ok":
         return {"state": "failed_guard", "score": 0.0, "reasons": ["provider request failed"]}
     if not content.strip():
+        # A tool-call turn legitimately carries no text: the model's whole answer is the
+        # tool_calls block (finish_reason tool_calls). That is a pass, never an empty-output
+        # failure - failing it here made the non-stream path drop the tool call entirely.
+        if tool_calls:
+            return {"state": "quality_held", "score": 0.94, "reasons": ["tool call response"]}
         return {"state": "failed_guard", "score": 0.0, "reasons": ["empty output"]}
     if finish_reason in {"length", "max_tokens", "max_output_tokens"}:
         return {"state": "review", "score": 0.45, "reasons": ["provider stopped on token limit"]}
@@ -11009,7 +11063,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             selected_model = (await lowest_cost_enabled_alias(session, selected_org_id)).alias
             optimizations["routing_status"] = "inactive"
             optimizations["routing_reason"] = "BYTE_LAYER_DISABLED"
-    decision, selected_model = await maybe_apply_alias_savings_route(session=session, org_id=selected_org_id, requested_model=requested_model, selected_model=selected_model, decision=decision, prompt=request_prompt(request), surface=surface, optimizations=optimizations, stream=bool(request.stream), resolve_alias_fn=resolve_alias, lowest_cost_enabled_alias_fn=lowest_cost_enabled_alias, billing_quote_for_alias_fn=billing_quote_for_alias, record_router_decision_fn=record_router_decision, policy_fn=_byte_step_policy)
+    decision, selected_model = await maybe_apply_alias_savings_route(session=session, org_id=selected_org_id, requested_model=requested_model, selected_model=selected_model, decision=decision, prompt=request_prompt(request), surface=surface, optimizations=optimizations, stream=bool(request.stream), managed_selection=managed_selection, resolve_alias_fn=resolve_alias, lowest_cost_enabled_alias_fn=lowest_cost_enabled_alias, billing_quote_for_alias_fn=billing_quote_for_alias, record_router_decision_fn=record_router_decision, policy_fn=_byte_step_policy)
     try:
         alias, endpoint = await resolve_alias(session, selected_model, org_id=selected_org_id)
     except LookupError as exc:
@@ -12171,6 +12225,7 @@ def _quality_gate_preview(
         required_terms_preserved=_required_terms_preserved(request, content, str(optimizations.get("intent_class") or _intent_class(request))),
         enabled=bool(optimizations.get("quality_guard", True)),
         verification_results=verification_results if isinstance(verification_results, list) else None,
+        tool_calls=list((telemetry or {}).get("tool_calls") or []),
     )
 
 async def _maybe_fallback_to_auto_pair_baseline(
@@ -12208,6 +12263,12 @@ async def _maybe_fallback_to_auto_pair_baseline(
     result = await native_complete(_direct_payload_for_alias(request, baseline_alias, endpoint), get_settings().request_timeout_seconds)
     next_telemetry = dict(result.usage)
     next_telemetry["finish_reason"] = str(result.finish_reason or "")
+    # The baseline rerun answers the SAME tool-bearing request, so its tool_calls must ride
+    # the telemetry exactly like the first attempt's would; dropping them here returned an
+    # empty assistant turn for a tool-call response.
+    baseline_tool_calls = list(getattr(result, "tool_calls", None) or [])
+    if baseline_tool_calls:
+        next_telemetry["tool_calls"] = baseline_tool_calls
     next_telemetry["byte_extra_cost_usd"] = float(first_quote["cost_usd"])
     next_telemetry["byte_extra_tokens_in"] = int(first_tokens_in or 0)
     next_telemetry["byte_extra_tokens_out"] = int(first_tokens_out or 0)
@@ -12732,7 +12793,7 @@ async def _maybe_cascade_hedge(
                 verifier_failed = False
                 if settings.router_cascade_verify:
                     required_terms_preserved = _required_terms_preserved(request, eff_result.content, intent_class)
-                    quality_result = byte_quality_gate_v2(request=request, content=eff_result.content, intent_class=intent_class, status="ok", finish_reason=str(eff_result.finish_reason or ""), required_terms_preserved=required_terms_preserved, enabled=bool(optimizations.get("quality_guard", True)))
+                    quality_result = byte_quality_gate_v2(request=request, content=eff_result.content, intent_class=intent_class, status="ok", finish_reason=str(eff_result.finish_reason or ""), required_terms_preserved=required_terms_preserved, enabled=bool(optimizations.get("quality_guard", True)), tool_calls=list(getattr(eff_result, "tool_calls", None) or []))
                     quality_pass = normalize_quality_gate_state(str(quality_result.get("state") or "")) in QUALITY_GATE_PASS_STATES
                     receipts = verifier_receipts_v3(request_prompt(request), eff_result.content, intent_class=intent_class, required_terms_preserved=required_terms_preserved, base_receipts=_verifier_receipts_v2(request, eff_result.content, intent_class, required_terms_preserved))
                     verifier_failed = _verifier_receipt_status(receipts) == "needs_review"
@@ -13330,6 +13391,7 @@ async def _record_chat_metrics(
         required_terms_preserved=required_terms_preserved,
         enabled=bool(optimizations.get("quality_guard", True)),
         verification_results=verification_results,
+        tool_calls=list((usage or {}).get("tool_calls") or []),
     )
     quality_guard_state = normalize_quality_gate_state(str(quality_result["state"]))
     quality_guard_score = float(quality_result["score"])
@@ -14513,6 +14575,7 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
                 finish_reason=finish_reason,
                 required_terms_preserved=required_terms_preserved,
                 enabled=bool(optimizations.get("quality_guard", True)),
+                tool_calls=list(getattr(result, "tool_calls", None) or []),
             )
             quality_pass = normalize_quality_gate_state(str(quality_result.get("state") or "")) in QUALITY_GATE_PASS_STATES
             receipts = verifier_receipts_v3(

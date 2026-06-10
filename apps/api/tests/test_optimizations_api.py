@@ -1479,8 +1479,10 @@ def test_max_savings_repairs_efficient_route_before_expensive_fallback(monkeypat
         )
         assert cheap_alias.status_code == 200
         client.patch("/api/v1/optimizations", headers=headers, json={"default_mode": "max_savings"})
+        # "deep" resolves to the strongest (expensive) alias and is a MANAGED selection, so the
+        # savings route may move it to the cheap lane; a pinned alias name is always honored.
         payload = {
-            "model": expensive,
+            "model": "deep",
             "messages": [{"role": "user", "content": "Write a robust Python function to parse invoices, validate totals, produce a concise error report, include edge cases and tests. " * 20}],
             "optimization_overrides": {"preset": "max_savings", "cache_mode": "hybrid"},
         }
@@ -1525,7 +1527,9 @@ def test_multi_model_route_reuses_verified_cache_across_selected_aliases(monkeyp
         assert client.post("/api/v1/aliases", headers=headers, json={"endpoint_id": endpoint.json()["id"], "alias": cheap, "model_ref": "private-cheap", "input_price_per_million": 0.04, "output_price_per_million": 0.08}).status_code == 200
         prompt = "Summarize the stable Byte invoice cache facts and accuracy guard for the customer support runbook."
         first = client.post("/api/v1/chat/complete", headers=headers, json={"model": expensive, "messages": [{"role": "user", "content": prompt}], "optimization_overrides": {"preset": "manual", "routing": False, "verified_reuse": True}})
-        second = client.post("/api/v1/chat/complete", headers=headers, json={"model": expensive, "messages": [{"role": "user", "content": prompt}], "optimization_overrides": {"preset": "max_savings", "cache_mode": "hybrid"}})
+        # The reuse call rides the MANAGED "deep" selection (strongest = expensive), which the
+        # savings route may move to the cheap lane; a pinned alias is served as pinned.
+        second = client.post("/api/v1/chat/complete", headers=headers, json={"model": "deep", "messages": [{"role": "user", "content": prompt}], "optimization_overrides": {"preset": "max_savings", "cache_mode": "hybrid"}})
         assert first.status_code == 200
         assert second.status_code == 200
         metrics = second.json()["byte"]["metrics"]
