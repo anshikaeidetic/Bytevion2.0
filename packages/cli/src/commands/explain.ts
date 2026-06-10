@@ -1,7 +1,7 @@
 import { Args } from '@oclif/core'
 
 import { BaseCommand } from '../base'
-import { fmtUsd, renderTable } from '../lib/output'
+import { fmtUsd, num, renderTable } from '../lib/output'
 import * as ui from '../lib/ui'
 import {
   confidenceLabel,
@@ -32,10 +32,6 @@ export interface ResidualBlock {
   measured_total_usd?: number
   unattributed_usd?: number
 }
-
-// Coerce any JSON-ish value to a finite number, else 0. Used for signed deltas so a
-// missing field renders as a clean 0 rather than NaN/-.
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 
 // A *_json field on the request detail may arrive already parsed (object) or as a JSON
 // string. Parse strings defensively; never throw on malformed data (a forensic view must

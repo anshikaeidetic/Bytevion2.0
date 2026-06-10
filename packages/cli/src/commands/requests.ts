@@ -1,7 +1,7 @@
 import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../base'
-import { fmtBucket, fmtNum, fmtUsd, renderTable } from '../lib/output'
+import { fmtBucket, fmtNum, fmtUsd, num, renderTable } from '../lib/output'
 
 // Default page size when --limit is omitted: enough to scan recent activity without paging.
 const DEFAULT_LIMIT = 25
@@ -62,11 +62,6 @@ export function extractRequests(res: unknown): any[] {
   if (Array.isArray((res as any)?.requests)) return (res as any).requests
   if (Array.isArray(res)) return res as any[]
   return []
-}
-
-function num(v: unknown): number {
-  const n = typeof v === 'number' ? v : Number(v)
-  return Number.isFinite(n) ? n : 0
 }
 
 function idOf(r: any): string {

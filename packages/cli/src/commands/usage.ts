@@ -1,7 +1,7 @@
 import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../base'
-import { fmtBucket, fmtNum, fmtUsd, pct, renderTable, sparkline } from '../lib/output'
+import { fmtBucket, fmtNum, fmtUsd, num, pct, renderTable, sparkline } from '../lib/output'
 import { effectivePricePerMtok, fmtBcu, fmtPricePerMtok } from './bill'
 
 export default class Usage extends BaseCommand {
@@ -38,10 +38,6 @@ export default class Usage extends BaseCommand {
       return res
     }
 
-    const num = (v: unknown): number => {
-      const n = typeof v === 'number' ? v : Number(v)
-      return Number.isFinite(n) ? n : 0
-    }
     const tokensOf = (p: any): number => num(p.tokens_in) + num(p.tokens_out)
     // BCUs are the headline unit now: read the per-bucket BCU total + customer bill defensively
     // (an OLD server omits them, so they fold to 0 and the column stays "0 BCU" / "$0.0000").

@@ -4,7 +4,16 @@ import { randomUUID } from 'node:crypto'
 import { BaseCommand } from '../../base'
 import { modelWiringWarnings } from '../integrate'
 import { ByteError } from '../../lib/errors'
-import { PROVIDER_PRESETS, findPreset, isChatModel, isLocalPreset, modelPickOptions } from '../../lib/providers'
+import {
+  PROVIDER_PRESETS,
+  type ProviderConnectRequest,
+  connectProviderRequest,
+  findPreset,
+  interpretProviderAddResponse,
+  isChatModel,
+  isLocalPreset,
+  modelPickOptions,
+} from '../../lib/providers'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -96,15 +105,18 @@ export default class ProvidersAdd extends BaseCommand {
     // (a flag/preset value) so a scheme-less or malformed URL fails fast as a usage error.
     baseUrl = validateProviderBaseUrl(baseUrl)
 
-    const body: Record<string, unknown> = { gateway_mode: mode, base_url: baseUrl, auto_fetch: !flags['no-fetch'] }
-    // Local runtimes need no upstream key; send an empty string so the backend stores a
-    // keyless connection rather than rejecting a missing field.
-    body.api_key = apiKey ?? ''
-    if (flags.label) body.label = flags.label
-    // Idempotent by default: re-running `providers add` updates the matching connection in
-    // place instead of creating a duplicate. The --upsert flag stays as a documented
-    // affirmation (no-op since this is already the default).
-    body.upsert = true
+    // The one canonical connect request (upsert lives in connectProviderRequest: re-running
+    // `providers add` updates the matching connection in place instead of creating a duplicate;
+    // the --upsert flag stays as a documented affirmation of that default). Local runtimes need
+    // no upstream key; an empty string makes the backend store a keyless connection rather than
+    // rejecting a missing field.
+    const req: ProviderConnectRequest = {
+      apiKey: apiKey ?? '',
+      gatewayMode: mode,
+      baseUrl,
+      label: flags.label,
+      autoFetch: !flags['no-fetch'],
+    }
     const idempotencyKey = flags['idempotency-key'] || randomUUID()
 
     if (interactive() && !this.jsonEnabled()) {
@@ -112,12 +124,12 @@ export default class ProvidersAdd extends BaseCommand {
       spin.start('Connecting provider…')
       let res: any
       try {
-        res = await api.providersAdd(body, idempotencyKey)
+        res = await connectProviderRequest(api, req, idempotencyKey)
       } catch (err) {
         spin.stop('Connection failed.')
         throw err
       }
-      const models: any[] = res.fetch_result?.models ?? res.models ?? []
+      const { models } = interpretProviderAddResponse(res)
       spin.stop(`Connected. ${models.length} model(s) imported.`)
       if (models.length) {
         // BYTE-1: chat models first, each tagged with its modality; no slice cap (clack
@@ -147,14 +159,13 @@ export default class ProvidersAdd extends BaseCommand {
       return res
     }
 
-    const res: any = await api.providersAdd(body, idempotencyKey)
+    const res: any = await connectProviderRequest(api, req, idempotencyKey)
+    const out = interpretProviderAddResponse(res)
     // Enable the first imported model so the gateway is usable right away.
-    const firstModel = (res.fetch_result?.models ?? res.models ?? [])[0]
+    const firstModel = out.models[0]
     if (firstModel?.id) await api.modelEnable(firstModel.id).catch(() => undefined)
     if (this.jsonEnabled()) return res
-    const id = res.id ?? res.connection?.id
-    const imported = res.fetch_result?.imported ?? res.imported ?? 0
-    this.log(`Provider connection added (id ${id}). Models imported: ${imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)
+    this.log(`Provider connection added (id ${out.connId}). Models imported: ${out.imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)
     // P: warn on the auto-enabled model's quirk families (BYTE-2/3) so the user knows a large
     // max_tokens / reasoning_effort=minimal will be reshaped by the gateway. Non-json only.
     if (firstModel?.byte_alias) for (const w of modelWiringWarnings(firstModel.byte_alias)) this.warn(w)

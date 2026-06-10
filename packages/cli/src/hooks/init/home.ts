@@ -25,7 +25,7 @@ const hook: Hook<'init'> = async function (opts) {
 
   // Live, branded home dashboard. Every cell is best-effort: an unreachable service or a
   // signed-out profile degrades to a dim placeholder rather than blocking the screen.
-  let data: HomeData = { savingsSeries: [], savedTotal: 0, tokensTotal: 0, byteKey, gateway: 'unknown' }
+  let data: HomeData = { savingsSeries: [], savedTotal: 0, tokensTotal: 0, byteKeyMasked: maskKey(byteKey), gateway: 'unknown' }
   if (signedIn) {
     const api = new ByteApi(prof.base_url || DEFAULT_BASE_URL, token)
     const loaded = await loadHomeData(api, byteKey, profile).catch(() => undefined)
@@ -34,12 +34,13 @@ const hook: Hook<'init'> = async function (opts) {
 
   // Full-screen Ink home dashboard + quick-actions menu, when the terminal supports it. Any
   // failure inside the island returns {status:'fallback'} and we drop straight through to the
-  // existing clack dashboard below — nothing regresses.
+  // existing clack dashboard below — nothing regresses. The producer already emits the island's
+  // contract shape (one HomeData), so the data passes straight through.
   const tui = require('../../lib/tui')
   if (tui.useInk()) {
     const res = await tui.renderHomeIsland({
       signedIn,
-      data: { ...data, gateway: data.gateway ?? 'unknown', byteKeyMasked: maskKey(byteKey) },
+      data,
       plainColor: Boolean(process.env.NO_COLOR),
       ascii: tui.computeAscii(),
       version: this.config.version,

@@ -24,7 +24,8 @@ export const theme = {
 
 // The Byte signature: a `›b_` prompt glyph and a cyan→blue gradient wordmark. picocolors
 // has no true gradient, so the letters step across a cyan→blue ramp; degrades to plain
-// text under NO_COLOR/BYTE_PLAIN. Kept in sync with the home dashboard wordmark.
+// text under NO_COLOR/BYTE_PLAIN. The ONE CJS copy: the home dashboard renders this banner
+// too (the Ink island's Brand.tsx is the separate ESM side of the build boundary).
 export function banner(): string {
   const plain = Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
   const mark = `${pc.dim('›')}${pc.bold(pc.cyanBright('b'))}${pc.dim('_')}`

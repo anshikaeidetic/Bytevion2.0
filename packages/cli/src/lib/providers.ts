@@ -1,3 +1,5 @@
+import type { ByteApi } from './api'
+
 // Preset matrix for the top native LLM providers. Each maps to a Byte gateway mode
 // (byte_compatible = OpenAI /v1/chat/completions, byte_messages = Anthropic /v1/messages,
 // byte_generative = Gemini, byte_embeddings = OpenAI-style /v1/embeddings). The advanced
@@ -163,4 +165,66 @@ export function modelPickOptions(models: any[]): ModelPickOption[] {
   }
   const decorated = models.map(decorate)
   return [...decorated.filter((o) => o.chat), ...decorated.filter((o) => !o.chat)]
+}
+
+// ---------------------------------------------------------------------------------------
+// ONE provider-connect flow. Every path that connects an upstream provider (`providers add`,
+// the setup wizard port, setup's interactive clack flow, setup's non-interactive flow) sends
+// the SAME canonical body through connectProviderRequest and reads the response through
+// interpretProviderAddResponse, so the request contract and the response parsing can never
+// drift between entry points again.
+// ---------------------------------------------------------------------------------------
+
+export interface ProviderConnectRequest {
+  // '' is the deliberate keyless form (local runtimes): the backend stores a keyless
+  // connection rather than rejecting a missing field.
+  apiKey: string
+  gatewayMode: string
+  baseUrl?: string
+  // Connection label; only sent when non-empty.
+  label?: string
+  // Import the model list on connect. Defaults to true (every setup path wants the models).
+  autoFetch?: boolean
+}
+
+// What a connect response means, extracted once. Shapes accepted (old and new servers):
+//   models    top-level `models`, falling back to `fetch_result.models`
+//   connId    top-level `id`, falling back to `connection.id`
+//   imported  `fetch_result.imported`, falling back to top-level `imported`, else 0
+//   failed    `fetch_result.status === 'error'` OR a truthy `fetch_error` / `fetch_result.last_error`
+//   errorMessage  `fetch_result.last_error` || `fetch_error`, only when failed; callers supply
+//                 their own context-appropriate fallback line when neither field carries text
+export interface ProviderConnectOutcome {
+  models: any[]
+  connId?: number
+  imported: number
+  failed: boolean
+  errorMessage?: string
+}
+
+export function interpretProviderAddResponse(res: any): ProviderConnectOutcome {
+  const fetchResult = res?.fetch_result ?? {}
+  const models: any[] = res?.models ?? fetchResult.models ?? []
+  const connId = res?.id ?? res?.connection?.id
+  const imported = fetchResult.imported ?? res?.imported ?? 0
+  const failed = fetchResult.status === 'error' || Boolean(res?.fetch_error) || Boolean(fetchResult.last_error)
+  const errorMessage = failed ? String(fetchResult.last_error || res?.fetch_error || '') || undefined : undefined
+  return { models, connId, imported, failed, errorMessage }
+}
+
+// POST the canonical connect body. upsert is ALWAYS true: re-running any connect path updates
+// the matching connection in place, never a duplicate. An optional Idempotency-Key makes the
+// write retry-safe (the server dedupes replays). Returns the raw response so callers that
+// surface it verbatim (`providers add --json`) keep their contract; parse it with
+// interpretProviderAddResponse.
+export function connectProviderRequest(api: ByteApi, req: ProviderConnectRequest, idempotencyKey?: string): Promise<any> {
+  const body: Record<string, unknown> = {
+    api_key: req.apiKey,
+    gateway_mode: req.gatewayMode,
+    base_url: req.baseUrl,
+    auto_fetch: req.autoFetch ?? true,
+    upsert: true,
+  }
+  if (req.label) body.label = req.label
+  return api.providersAdd(body, idempotencyKey)
 }

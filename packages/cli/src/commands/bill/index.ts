@@ -1,5 +1,5 @@
 import { BaseCommand } from '../../base'
-import { renderTable } from '../../lib/output'
+import { num, renderTable } from '../../lib/output'
 import * as ui from '../../lib/ui'
 
 // `bytevion bill` - render the CURRENT-PERIOD accrued bill from GET /api/v1/billing/bill.
@@ -17,14 +17,9 @@ import * as ui from '../../lib/ui'
 
 // --- coercion (defensive: a missing field is a clean 0, never NaN / Infinity / "-") ---
 
-// Coerce any JSON-ish value to a finite number, else the supplied fallback (default 0). The
-// mirror of the existing `byte_cost_usd ?? cost_usd` shielding: an OLD server that never sends
-// the new field, or a null/garbage value, still renders as the neutral default.
-export function num(value: unknown, fallback = 0): number {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback
-  const n = Number(value)
-  return Number.isFinite(n) ? n : fallback
-}
+// The shared coercer now lives in lib/output (every command reads it from there); re-exported
+// here so existing importers of this module's `num` keep working unchanged.
+export { num }
 
 // First finite numeric among the candidates, else 0. Lets a reader prefer a new key but fall
 // back to the legacy one (e.g. customer_bill_usd ?? byte_cost_usd) without repeating the guard.

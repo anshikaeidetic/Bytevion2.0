@@ -45,6 +45,16 @@ export function maskKey(value: string | undefined): string {
   return `${value.slice(0, 16)}...${value.slice(-4)}`
 }
 
+// THE one shared numeric coercer (moved from commands/bill, which re-exports it): coerce any
+// JSON-ish value to a finite number, else the supplied fallback (default 0). The mirror of the
+// existing `byte_cost_usd ?? cost_usd` shielding: an OLD server that never sends the new field,
+// or a null/garbage value, still renders as the neutral default — never NaN / Infinity.
+export function num(value: unknown, fallback = 0): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback
+  const n = Number(value)
+  return Number.isFinite(n) ? n : fallback
+}
+
 // The smallest non-zero money value that still prints as a real number. Anything strictly
 // between 0 and this (in either direction) is below the 4-decimal display floor and would
 // render as a misleading "$0.0000" (a non-zero cost that looks free), so it is shown with the

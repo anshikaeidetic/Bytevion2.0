@@ -1,5 +1,4 @@
 import { BaseCommand } from '../../base'
-import { renderTable } from '../../lib/output'
 
 // Column headers shared by `providers list` and the connection table in `providers show`.
 export const PROVIDER_COLUMNS = ['ID', 'Label', 'Status', 'Secret', 'Models']
@@ -37,21 +36,16 @@ export default class ProvidersList extends BaseCommand {
     const api = this.api(flags)
     const res: any = await api.providersList()
     const rows: any[] = res.connections ?? res ?? []
-    if (this.jsonEnabled()) return rows
-    if (!rows.length) {
-      this.log('No provider connections yet. Add one with `bytevion providers add`.')
-      return rows
-    }
     // Map each connection to its imported aliases (primary first). Best-effort: if the
-    // models fetch fails, every row falls back to "-" and the table still renders.
-    const aliasesByConn = await this.aliasMap(api)
-    this.log(
-      renderTable(
-        PROVIDER_COLUMNS_WITH_ALIAS,
-        rows.map((c) => providerRowWithAlias(c, aliasesByConn.get(c.id) ?? [])),
-      ),
-    )
-    return rows
+    // models fetch fails, every row falls back to "-" and the table still renders. Fetched
+    // only when the table will actually render (runList's json/empty paths return first),
+    // so --json and an empty org never pay the extra models call.
+    const aliasesByConn = this.jsonEnabled() || !rows.length ? new Map<number, string[]>() : await this.aliasMap(api)
+    return this.runList(rows, {
+      empty: 'No provider connections yet. Add one with `bytevion providers add`.',
+      head: PROVIDER_COLUMNS_WITH_ALIAS,
+      row: (c) => providerRowWithAlias(c, aliasesByConn.get(c.id) ?? []),
+    })
   }
 
   // Build connection_id -> [alias, ...] from the models listing. Enabled models sort first

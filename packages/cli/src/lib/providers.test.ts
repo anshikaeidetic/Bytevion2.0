@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { PROVIDER_PRESETS, findPreset, isLocalPreset, presetIds } from './providers'
+import {
+  PROVIDER_PRESETS,
+  connectProviderRequest,
+  findPreset,
+  interpretProviderAddResponse,
+  isLocalPreset,
+  presetIds,
+} from './providers'
 
 // The provider preset matrix drives `bytevion providers add` and setup. It must stay large,
 // internally consistent, and never lose the original 24 ids.
@@ -129,4 +136,101 @@ test('every preset declares a known gateway mode', () => {
 test('findPreset is case-insensitive', () => {
   assert.equal(findPreset('OpenAI')?.id, 'openai')
   assert.equal(findPreset('NVIDIA-NIM')?.id, 'nvidia-nim')
+})
+
+// ======================================================================================
+// The ONE provider-connect flow: every connect entry point (providers add + all three setup
+// paths) parses the POST /model-connections response through interpretProviderAddResponse and
+// sends the canonical body through connectProviderRequest. These pin the response shapes the
+// old inline parsers each handled (and had drifted on).
+// ======================================================================================
+
+test('interpret: top-level models win, fetch_result.models is the fallback, neither folds to []', () => {
+  const models = [{ id: 9, byte_alias: 'byte-chat' }]
+  assert.deepEqual(interpretProviderAddResponse({ id: 7, models }).models, models)
+  assert.deepEqual(interpretProviderAddResponse({ id: 7, fetch_result: { models } }).models, models)
+  assert.deepEqual(interpretProviderAddResponse({ id: 7 }).models, [])
+  assert.deepEqual(interpretProviderAddResponse(undefined).models, [])
+})
+
+test('interpret: connId reads id first, then connection.id', () => {
+  assert.equal(interpretProviderAddResponse({ id: 3 }).connId, 3)
+  assert.equal(interpretProviderAddResponse({ connection: { id: 11 } }).connId, 11)
+  assert.equal(interpretProviderAddResponse({}).connId, undefined)
+})
+
+test('interpret: imported falls back fetch_result.imported -> imported -> 0', () => {
+  assert.equal(interpretProviderAddResponse({ fetch_result: { imported: 4 }, imported: 9 }).imported, 4)
+  assert.equal(interpretProviderAddResponse({ imported: 2 }).imported, 2)
+  assert.equal(interpretProviderAddResponse({}).imported, 0)
+})
+
+test('interpret: status error / fetch_error / last_error each flag failure with its message', () => {
+  const ok = interpretProviderAddResponse({ fetch_result: { status: 'ok', imported: 1 } })
+  assert.equal(ok.failed, false)
+  assert.equal(ok.errorMessage, undefined)
+
+  const statusErr = interpretProviderAddResponse({ fetch_result: { status: 'error', last_error: 'bad key' } })
+  assert.equal(statusErr.failed, true)
+  assert.equal(statusErr.errorMessage, 'bad key')
+
+  const fetchErr = interpretProviderAddResponse({ fetch_error: 'endpoint unreachable' })
+  assert.equal(fetchErr.failed, true)
+  assert.equal(fetchErr.errorMessage, 'endpoint unreachable')
+
+  const lastErr = interpretProviderAddResponse({ fetch_result: { last_error: 'key expired' } })
+  assert.equal(lastErr.failed, true)
+  assert.equal(lastErr.errorMessage, 'key expired')
+})
+
+test('interpret: a failure with no message leaves errorMessage undefined (caller supplies its line)', () => {
+  const bare = interpretProviderAddResponse({ fetch_result: { status: 'error' } })
+  assert.equal(bare.failed, true)
+  assert.equal(bare.errorMessage, undefined)
+})
+
+test('interpret: a failed fetch that still carried models keeps them (retry UX shows the list)', () => {
+  const out = interpretProviderAddResponse({ id: 1, models: [{ id: 5 }], fetch_result: { status: 'error', last_error: 'partial' } })
+  assert.equal(out.failed, true)
+  assert.equal(out.models.length, 1)
+})
+
+test('connectProviderRequest: sends the canonical body (auto_fetch default true, upsert always)', async () => {
+  const seen: Array<{ body: any; idem?: string }> = []
+  const api: any = {
+    providersAdd: async (body: any, idem?: string) => {
+      seen.push({ body, idem })
+      return { id: 1 }
+    },
+  }
+  await connectProviderRequest(api, { apiKey: 'k-1', gatewayMode: 'byte_compatible', baseUrl: 'https://api.example.test/v1' })
+  assert.deepEqual(seen[0].body, {
+    api_key: 'k-1',
+    gateway_mode: 'byte_compatible',
+    base_url: 'https://api.example.test/v1',
+    auto_fetch: true,
+    upsert: true,
+  })
+  assert.equal(seen[0].idem, undefined)
+  assert.ok(!('label' in seen[0].body), 'label is only sent when supplied')
+})
+
+test('connectProviderRequest: forwards label, an explicit autoFetch=false, the keyless form, and the idempotency key', async () => {
+  const seen: Array<{ body: any; idem?: string }> = []
+  const api: any = {
+    providersAdd: async (body: any, idem?: string) => {
+      seen.push({ body, idem })
+      return { id: 2 }
+    },
+  }
+  await connectProviderRequest(
+    api,
+    { apiKey: '', gatewayMode: 'byte_messages', baseUrl: 'https://api.example.test', label: 'work', autoFetch: false },
+    'idem-123',
+  )
+  assert.equal(seen[0].body.api_key, '', 'keyless (local runtime) form sends the empty string')
+  assert.equal(seen[0].body.auto_fetch, false)
+  assert.equal(seen[0].body.label, 'work')
+  assert.equal(seen[0].body.upsert, true)
+  assert.equal(seen[0].idem, 'idem-123')
 })
