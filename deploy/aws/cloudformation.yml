@@ -363,6 +363,29 @@ Resources:
               Value: active
             - Name: BYTE_OUTPUT_COMPILER_LEARNED_MODE
               Value: active
+            # Byte Frontier layers (off|shadow|active). Shipped in SHADOW for the managed deployment:
+            # every layer decides and stamps its evidence on real traffic without acting, so promotion
+            # to active is a per-layer env flip backed by measured request traces. The early exact-hit
+            # fast path is deterministic (provably no-op preflight skips only) and ships on. Each layer
+            # also honors its per-org opt-out toggle, so activation always needs both keys.
+            - Name: BYTE_FAST_EXACT_PATH
+              Value: "1"
+            - Name: BYTE_SALVAGE_MODE
+              Value: shadow
+            - Name: BYTE_TOOLSPACE_MODE
+              Value: shadow
+            - Name: BYTE_PREFIX_FORGE_MODE
+              Value: shadow
+            - Name: BYTE_LOOP_SENTINEL_MODE
+              Value: shadow
+            - Name: BYTE_LOOP_SHORT_CIRCUIT_MODE
+              Value: shadow
+            - Name: BYTE_CONVERSATION_FUTURES_MODE
+              Value: shadow
+            - Name: BYTE_FUTURES_DAILY_BUDGET_USD
+              Value: "1.0"
+            - Name: BYTE_EXCHANGE_MODE
+              Value: shadow
             - Name: BYTE_ROUTER_NWAY_MODE
               Value: active
             - Name: BYTE_ROUTER_KNN_MODE
