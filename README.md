@@ -49,6 +49,12 @@ These are the optimization actions Byte applies on the request path. Each one is
 | Gateway SLO Scheduler | Coalesces and schedules in-flight requests against a latency target. |
 | Batch/Offline Mode | Submits eligible traffic as offline batch jobs for cost-optimized completion. |
 | Runtime Evidence | Attaches a decision trace and method attribution to every request so the outcome is auditable. |
+| Salvage Not Regenerate | Transmutes near-miss drafts (gray-zone cache entries, cascade probe answers, failing outputs, speculative pre-generations) into verified answers via one bounded verdict+edit call instead of regenerating. |
+| Gateway-Virtual Toolspace | Pages absorbed tool results out of agent transcripts behind recall stubs and defers oversized tool/MCP catalogs behind a virtual search tool, both served gateway-side with zero harness changes. |
+| Prefix Forge | Compiles prompts for provider caches: canonical tool serialization, a single cache-aware cost model that governs every prompt mutation, and prefix-affinity grouping. |
+| Loop Sentinel | Reconstructs agentic trajectories from stateless calls, detects tool cycles/error streaks/budget burn, and intervenes with a non-destructive advisory ladder. |
+| Loop Short-Circuit + Futures | Satisfies deterministic tool calls gateway-side so opted-in harness loops skip round trips, and pre-generates measurably dominant next turns under a daily budget (served only through salvage verification). |
+| Byte Exchange | Composes the optimization stack per work class from measured expected-value bids, with memoized plans and regression-driven repricing. |
 
 Several actions are backed by learned layers (routing, compression, reranking, reasoning budget, verifier confidence, and others). These ship in a shadow phase by default: the model runs and logs what it would have decided while a heuristic still drives the request. Promotion to the active phase is per workspace and is gated on measured quality. Cold start always falls back to the heuristic, so an untrained workspace behaves the same as a trained one until there is evidence to do better.
 

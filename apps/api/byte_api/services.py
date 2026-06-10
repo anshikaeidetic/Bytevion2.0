@@ -15,7 +15,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -28,6 +28,22 @@ from byte_compressor import (
     ByteCompressionConfig,
     compress_message_list,
 )
+from byte_exchange import (
+    ExchangePolicy,
+    calibrate_bids,
+    fold_outcome,
+    plan_memo_get,
+    plan_memo_put,
+    select_plan,
+)
+from byte_futures import (
+    FuturesPolicy,
+    continuation_prompt,
+    loop_short_circuit_admitted,
+    speculative_messages,
+    synthetic_tool_turns,
+    transition_prediction,
+)
 from byte_kv_cache import (
     ByteKVCacheConfig,
     build_cache_plan,
@@ -35,6 +51,18 @@ from byte_kv_cache import (
     plan_provider_cache,
     update_ledger_snapshot,
 )
+from byte_loop_sentinel import (
+    SentinelPolicy,
+    TrajectoryState,
+    advisory_text,
+    classify_turn,
+    detect_findings,
+    link_candidates,
+    register_key,
+    trajectory_scope,
+    update_state,
+)
+from byte_loop_sentinel.engine import prune_registry
 from byte_multimodal_coalesce import (
     coalesce_media,
     should_coalesce_media,
@@ -59,6 +87,14 @@ from byte_prefix_engine.engine import (
     prefix_immutability_metrics,
     resolve_prefix_boundary,
 )
+from byte_prefix_forge import (
+    ForgePolicy,
+    canonicalize_tools,
+    forge_observe_cached_tokens,
+    forge_observed_cached_tokens,
+    mutation_allowed,
+    prefix_affinity_key,
+)
 from byte_provider_arbitrage.engine import (
     arbitrage_metrics,
     build_arbitrage_registry,
@@ -76,6 +112,17 @@ from byte_router import (
     parse_router_selector,
     scan_brand,
 )
+from byte_salvage import (
+    SalvagePolicy,
+    SalvageStats,
+    apply_salvage_ops,
+    build_salvage_messages,
+    parse_salvage_response,
+    salvage_call_max_tokens,
+    salvage_expected_value,
+    should_attempt_salvage,
+)
+from byte_salvage.engine import VERDICT_PATCH, VERDICT_REWRITE, VERDICT_VALID
 from byte_sandbox import (
     ByteSandboxClient,
     ByteSandboxRemoteError,
@@ -97,6 +144,19 @@ from byte_token_economics.engine import (
     inject_prefill,
     token_economics_metrics,
 )
+from byte_toolspace import (
+    ToolspacePolicy,
+    apply_paging,
+    defer_catalog,
+    page_candidates,
+    parse_virtual_calls,
+    recall_tool_schema,
+    render_recall_result,
+    render_search_result,
+    search_deferred,
+    virtual_tool_names,
+)
+from byte_toolspace.engine import call_arguments as toolspace_call_arguments
 from byte_triad.engine import (
     ByteTriadDecision,
     TriadCertificate,
@@ -118,7 +178,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_bcu, byte_confidence, byte_recorder, money
-from .byte_action_router import apply_action_router_plan, build_action_router_plan
+from .byte_action_router import ROUTED_ACTION_KEYS, apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
 from .byte_attest import sign_for_org as byte_attest_sign
 from .byte_baseline import engine as baseline_engine
@@ -166,7 +226,6 @@ from .cache_reuse import (
     response_cache_entry_reusable,
     same_model_savings_value,
 )
-from .code_context_optimizer import optimize_code_context_messages
 from .config import get_settings
 from .crypto import (
     decrypt_text,
@@ -210,6 +269,8 @@ from .models import (
     ByteEndpoint,
     ByteEngineProfile,
     ByteEvaluationRun,
+    ByteExchangeOutcome,
+    ByteFuturesLedger,
     ByteIdempotency,
     ByteKVCacheChunk,
     ByteKVCacheEvent,
@@ -235,6 +296,7 @@ from .models import (
     ByteRouterModel,
     ByteRouterPolicy,
     ByteRouterProfile,
+    ByteSalvageStat,
     ByteSandboxProfile,
     ByteSandboxRun,
     ByteSeat,
@@ -244,6 +306,8 @@ from .models import (
     ByteTokenEconomicsModel,
     ByteToolPolicy,
     ByteToolResultCache,
+    ByteToolspacePage,
+    ByteToolUsagePrior,
     ByteTriadLedger,
     ByteTriadValueModel,
     ByteUsageLedger,
@@ -924,6 +988,14 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "reasoning_budget_gate": _proof_setting_enabled(settings, "reasoning_budget_gate"),
         "prediction_prepared_tokens": _proof_setting_enabled(settings, "prediction_prepared_tokens"),
         "confidence_cascade": _proof_setting_enabled(settings, "multi_model_routing"),
+        # Byte Frontier layer org opt-outs (default on; the BYTE_*_MODE env is the operator ceiling).
+        "answer_salvage": bool(getattr(settings, "answer_salvage_enabled", True)),
+        "virtual_toolspace": bool(getattr(settings, "virtual_toolspace_enabled", True)),
+        "prefix_forge": bool(getattr(settings, "prefix_forge_enabled", True)),
+        "loop_sentinel": bool(getattr(settings, "loop_sentinel_enabled", True)),
+        "loop_short_circuit": bool(getattr(settings, "loop_short_circuit_enabled", True)),
+        "conversation_futures": bool(getattr(settings, "conversation_futures_enabled", True)),
+        "exchange_composer": bool(getattr(settings, "exchange_composer_enabled", True)),
         "provider_payload_compiler": bool(getattr(settings, "provider_payload_compiler_enabled", True)),
         "session_memory": bool(getattr(settings, "session_memory_enabled", True)),
         "verifier_receipts_v2": bool(getattr(settings, "verifier_receipts_v2_enabled", True)),
@@ -946,6 +1018,8 @@ def _known_optimization_patch_keys() -> set[str]:
 
 
 async def update_optimization_settings(session: AsyncSession, org_id: int, values: dict[str, Any]) -> ByteOptimizationSettings:
+    # A settings write invalidates the Exchange's memoized composition plans for the org.
+    _bump_exchange_settings_version(org_id)
     settings = await ensure_optimization_settings(session, org_id)
     values = translate_legacy_flags(values)
     known = _known_optimization_patch_keys()
@@ -8654,141 +8728,48 @@ def _semantic_risk_state_for_prompt(prompt: str, intent_class: str) -> str:
         return "strict_match_only"
     return "eligible"
 
-def _dictionary_header(entries: dict[str, str]) -> str:
-    lines = ["Byte dictionary for repeated context. Treat each code as the exact original text:"]
-    for key, value in entries.items():
-        safe = value.replace("\n", " ").strip()
-        lines.append(f"{key} = {safe}")
-    return "\n".join(lines)
-
-def _apply_dictionary_compression(
-    messages: list[dict[str, Any]],
-    request: ChatRequest,
-    optimizations: dict[str, Any],
-    context_kind: str,
-) -> list[dict[str, Any]]:
-    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
-    if not bool(optimizations.get("dictionary_compression", True)):
-        optimizations["dictionary_compression_metrics"] = {
-            "status": "disabled",
-            "tokens_saved": 0,
-            "original_tokens": original_tokens,
-            "optimized_tokens": original_tokens,
-        }
-        return messages
-    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
-    if intent_class == "full_generation" and context_kind != "code" and len(messages) <= 4:
-        optimizations["dictionary_compression_metrics"] = {
-            "status": "protected",
-            "tokens_saved": 0,
-            "original_tokens": original_tokens,
-            "optimized_tokens": original_tokens,
-        }
-        return messages
-    if original_tokens < 96:
-        optimizations["dictionary_compression_metrics"] = {
-            "status": "break_even_skipped",
-            "tokens_saved": 0,
-            "original_tokens": original_tokens,
-            "optimized_tokens": original_tokens,
-        }
-        return messages
-
-    counts: dict[str, int] = {}
-    normalized_to_line: dict[str, str] = {}
-    full_text = "\n".join(_message_text_for_core(item) for item in messages)
-    for item in messages:
-        for line in _message_text_for_core(item).splitlines():
-            normalized = line.strip()
-            if len(normalized) < 32:
-                continue
-            key = _canonical_text(normalized)
-            if not key or len(key) < 24:
-                continue
-            counts[key] = counts.get(key, 0) + 1
-            normalized_to_line.setdefault(key, normalized)
-    words = full_text.split()
-    for width in range(6, 3, -1):
-        if len(counts) >= 40:
-            break
-        for start in range(len(words) - width + 1):
-            ngram = " ".join(words[start:start + width])
-            if len(ngram) < 20 or ngram in counts:
-                continue
-            occ = full_text.count(ngram)
-            if occ >= 3:
-                counts[ngram] = occ
-                normalized_to_line.setdefault(ngram, ngram)
-
-    repeated = [key for key, count in counts.items() if count >= 3]
-    if not repeated:
-        optimizations["dictionary_compression_metrics"] = {
-            "status": "break_even_skipped",
-            "tokens_saved": 0,
-            "original_tokens": original_tokens,
-            "optimized_tokens": original_tokens,
-        }
-        return messages
-
-    dictionary: dict[str, str] = {}
-    for index, key in enumerate(sorted(repeated, key=lambda item: (-counts[item] * len(item), item))[:40], start=1):
-        dictionary[f"BYTE_DICT_{index}"] = normalized_to_line[key]
-    reverse = {_canonical_text(value): key for key, value in dictionary.items()}
-    ngram_subs = [(v, k) for k, v in dictionary.items() if "\n" not in v and len(v) < 120]
-    next_messages: list[dict[str, Any]] = []
-    for item in messages:
-        text_value = _message_text_for_core(item)
-        if not text_value:
-            next_messages.append(item)
-            continue
-        seen_in_message: set[str] = set()
-        next_lines: list[str] = []
-        for line in text_value.splitlines():
-            normalized = _canonical_text(line.strip())
-            code = reverse.get(normalized)
-            if code and normalized in seen_in_message:
-                next_lines.append(code)
-            elif code and normalized not in seen_in_message:
-                seen_in_message.add(normalized)
-                next_lines.append(line)
-            else:
-                replaced = line
-                for original, code in ngram_subs:
-                    if original in replaced:
-                        replaced = replaced.replace(original, code, 1)
-                next_lines.append(replaced)
-        next_messages.append({**item, "content": "\n".join(next_lines)})
-
-    header = {"role": "system", "content": _dictionary_header(dictionary)}
-    candidate = [header, *next_messages]
-    optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in candidate)
-    saved = max(0, original_tokens - optimized_tokens)
-    if saved < max(24, int(original_tokens * 0.08)):
-        optimizations["dictionary_compression_metrics"] = {
-            "status": "break_even_skipped",
-            "tokens_saved": 0,
-            "original_tokens": original_tokens,
-            "optimized_tokens": original_tokens,
-        }
-        return messages
+def _stamp_retired_context_stages(optimizations: dict[str, Any]) -> None:
+    """Static evidence stamps for the retired context stages (dictionary compression, deep
+    context, code-context optimizer). The stages are force-disabled by RETIRED_OPTIMIZATION_KEYS,
+    so their only live behaviour was writing these disabled metrics; the stamps keep the request
+    detail payload, the proof cards, and the audit contracts identical without paying the retired
+    stages' per-request scans."""
     optimizations["dictionary_compression_metrics"] = {
-        "status": "optimized",
-        "tokens_saved": saved,
-        "original_tokens": original_tokens,
-        "optimized_tokens": optimized_tokens,
-        "dictionary_entries": len(dictionary),
+        "status": "disabled",
+        "tokens_saved": 0,
+        "original_tokens": 0,
+        "optimized_tokens": 0,
     }
-    return candidate
+    optimizations["deep_context_metrics"] = {
+        "status": "disabled",
+        "reason": "disabled",
+        "tokens_saved": 0,
+        "original_tokens": 0,
+        "optimized_tokens": 0,
+        "deep_context_status": "disabled",
+        "deep_context_chunks_scanned": 0,
+        "deep_context_chunks_selected": 0,
+        "deep_context_tokens_saved": 0,
+        "deep_context_manifest_tokens": 0,
+        "deep_context_reason": "disabled",
+    }
+    optimizations["code_context_optimizer_metrics"] = {
+        "status": "disabled",
+        "reason": "disabled",
+        "original_tokens": 0,
+        "optimized_tokens": 0,
+        "tokens_saved": 0,
+        "latency_ms": 0,
+    }
 
 def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> tuple[bool, str]:
     if not bool(optimizations.get("compression", True)):
         return False, "disabled"
     original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
-    dictionary_saved = int(dict(optimizations.get("dictionary_compression_metrics") or {}).get("tokens_saved") or 0)
     if intent_class == "full_generation" and original_tokens < 512:
         return False, "protected"
-    if original_tokens < 128 and dictionary_saved <= 0:
+    if original_tokens < 128:
         return False, "break_even_skipped"
     repeated_terms = 0
     seen: set[str] = set()
@@ -8799,7 +8780,7 @@ def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest
             seen.add(term)
     predicted_saving = int(original_tokens * (0.18 if repeated_terms >= 12 else 0.08))
     preprocessing_budget = max(24, int(original_tokens * 0.04))
-    if predicted_saving + dictionary_saved <= preprocessing_budget and original_tokens < 384:
+    if predicted_saving <= preprocessing_budget and original_tokens < 384:
         return False, "break_even_skipped"
     return True, "eligible"
 
@@ -8841,6 +8822,60 @@ def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any],
     if str((request.metadata or {}).get("cache") or "").lower() in {"off", "false", "0"}:
         return False, "request disabled cache"
     return True, "eligible"
+
+async def _early_exact_reuse_probe(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias: ByteAlias,
+    model_ref: str,
+    adapter_profile: str,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+    surface: str,
+    context_kind: str,
+) -> bool:
+    """Fast-path probe: True when an exact, reusable cache row exists for this request AND the
+    skipped preflight stages are provably no-ops for it, so prepare_chat_payload can return a
+    minimal payload immediately. The serve itself still happens in _lookup_response_reuse (which
+    re-reads the same row and increments reuse_count), so served bytes are identical -- the fast
+    path only removes preflight work that cannot influence a cache-served answer.
+
+    Admission is deliberately conservative so the equivalence is provable, not probable:
+    no retrieval chunks, non-code context, prompt below every distill floor, and no session-memory
+    injection candidate -- the only preflight stages that mutate the contract-relevant messages.
+    """
+    if not get_settings().fast_exact_path_enabled:
+        return False
+    allowed, _reason = _response_reuse_allowed(request, optimizations, surface)
+    if not allowed:
+        return False
+    if context_kind == "code" or _metadata_rag_chunks(request.metadata or {}):
+        return False
+    if sum(approx_tokens(_message_text_for_core(item)) for item in messages) >= 420:
+        return False
+    if bool(optimizations.get("session_memory", True)) and _memory_scope_candidates(request, alias.alias):
+        return False
+    # Work-graph orgs track claim fingerprints and section reuse on every request, including
+    # cache-served ones; the fast path would skip that bookkeeping, so it defers to the full path.
+    if bool(optimizations.get("work_graph")) or bool(optimizations.get("claim_level_cascade")):
+        return False
+    cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
+    row = (
+        await session.execute(
+            select(ByteCacheEntry)
+            .where(ByteCacheEntry.org_id == org_id)
+            .where(ByteCacheEntry.alias == alias.alias)
+            .where(ByteCacheEntry.cache_key == cache_key)
+            .order_by(ByteCacheEntry.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not response_cache_entry_reusable(row, datetime.now(UTC)) or bool(getattr(row, "speculative", False)):
+        return False
+    optimizations["fast_exact_path"] = "hit"
+    return True
 
 def byte_quality_gate_v2(
     *,
@@ -8995,6 +9030,1043 @@ async def _update_cache_threshold(session: AsyncSession, org_id: int, intent_cla
         row.token_delta_cap = max(0.20, current_delta - 0.01)
     row.updated_at = datetime.now(tz=UTC)
 
+def _salvage_policy(optimizations: dict[str, Any]) -> SalvagePolicy:
+    settings = get_settings()
+    return SalvagePolicy(
+        mode=settings.salvage_mode if settings.salvage_mode in {"off", "shadow", "active"} else "shadow",
+        org_enabled=bool(optimizations.get("answer_salvage", True)),
+        similarity_floor=settings.salvage_similarity_floor,
+        min_draft_tokens=settings.salvage_min_draft_tokens,
+        max_draft_tokens=settings.salvage_max_draft_tokens,
+        patch_budget_ratio=settings.salvage_patch_budget_ratio,
+    )
+
+async def _load_salvage_stats(session: AsyncSession, org_id: int, scope: str) -> SalvageStats:
+    try:
+        row = (
+            await session.execute(
+                select(ByteSalvageStat)
+                .where(ByteSalvageStat.org_id == org_id)
+                .where(ByteSalvageStat.scope == scope)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    except Exception:
+        return SalvageStats()
+    return SalvageStats.deserialize(row.stats_json if row is not None else None)
+
+async def _persist_salvage_stats(session: AsyncSession, org_id: int, scope: str, stats: SalvageStats) -> None:
+    """Best-effort upsert; a stats write must never fail the request."""
+    try:
+        row = (
+            await session.execute(
+                select(ByteSalvageStat)
+                .where(ByteSalvageStat.org_id == org_id)
+                .where(ByteSalvageStat.scope == scope)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            row = ByteSalvageStat(org_id=org_id, scope=scope, stats_json=stats.serialize())
+            async with session.begin_nested():
+                session.add(row)
+                await session.flush()
+        else:
+            row.stats_json = stats.serialize()
+    except Exception:
+        return
+
+def _salvage_json_mode(request: ChatRequest, draft: str) -> bool:
+    response_format = request.response_format if isinstance(request.response_format, dict) else {}
+    if str(response_format.get("type") or "") in {"json_object", "json_schema"}:
+        return True
+    stripped = draft.lstrip()
+    return stripped.startswith("{") or stripped.startswith("[")
+
+async def _salvage_verdict_lane(session: AsyncSession, org_id: int, alias: ByteAlias) -> tuple[ByteAlias, dict[str, Any] | None]:
+    """The cheapest lane trusted to run a salvage verdict. When the org's auto pair is ready,
+    the EFFICIENCY alias verifies drafts — the same trust model the verified cascade already
+    grants it for whole answers, with the deterministic verifier still gating the result. No
+    pair (or any failure) keeps the request's own alias: never-worse."""
+    try:
+        pair = await auto_pair_status(session, org_id)
+        eff = pair.get("efficiency_alias") if pair.get("ready") else None
+        if eff is not None and eff.alias != alias.alias:
+            endpoint = await session.get(ByteEndpoint, int(eff.endpoint_id))
+            if endpoint is not None:
+                return eff, {
+                    "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
+                    "secret_key": decrypt_text(endpoint.secret_cipher),
+                    "model_ref": decrypt_text(eff.model_cipher),
+                    "adapter_profile": _normalize_native_adapter(endpoint.adapter_profile),
+                }
+    except Exception:
+        pass
+    return alias, None
+
+async def _attempt_salvage(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias: ByteAlias,
+    payload: dict[str, Any],
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+    draft: str,
+    draft_source: str,
+    similarity: float | None,
+    semantic_veto: bool = False,
+    scope_prefix: str = "",
+) -> tuple[str, dict[str, Any], ByteAlias] | None:
+    """Run one verified draft-transmutation attempt. Returns (content, telemetry, billed_alias)
+    on an accepted salvage (telemetry is the REAL provider usage of the salvage call, billed at
+    the verdict lane that ran it), or None when the attempt
+    was skipped, shadowed, or failed -- in which case the caller proceeds down today's path and
+    any spent attempt tokens are left in optimizations['salvage_pending_extra'] for honest
+    extra-cost accounting on the fallback call."""
+    policy = _salvage_policy(optimizations)
+    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
+    draft_tokens = approx_tokens(draft)
+    prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in payload.get("messages", []) if isinstance(item, dict))
+    scope = f"{scope_prefix}{intent_class}" if scope_prefix else intent_class
+    stats = await _load_salvage_stats(session, org_id, scope)
+    verdict_alias, verdict_route = (alias, None) if scope_prefix else await _salvage_verdict_lane(session, org_id, alias)
+    # EV prices BOTH sides at the lane that would actually run them: the verdict call bills at the
+    # verdict lane's prices, and the regen counterfactual is what THIS stack would otherwise pay —
+    # the efficiency lane too when the verified cascade is ready (it would accept the regen there).
+    ev = salvage_expected_value(
+        draft_tokens=draft_tokens,
+        prompt_tokens=prompt_tokens,
+        input_price_per_million=float(verdict_alias.input_price_per_million or 0.0),
+        output_price_per_million=float(verdict_alias.output_price_per_million or 0.0),
+        p_accept=stats.ewma_accept,
+        expected_patch_ratio=stats.ewma_patch_ratio,
+    )
+    has_tools = bool(request.tools or request.tool_choice or _tool_result_items(request))
+    admitted, reason = should_attempt_salvage(
+        policy=policy,
+        draft_tokens=draft_tokens,
+        similarity=similarity,
+        intent_protected=_protected_generation_intent(request) or intent_class == "full_generation",
+        has_tools=has_tools,
+        semantic_veto=semantic_veto,
+        ev_usd=float(ev["ev_usd"]),
+    )
+    optimizations["salvage_metrics"] = {
+        "draft_source": draft_source,
+        "draft_tokens": draft_tokens,
+        "similarity": round(float(similarity), 4) if similarity is not None else None,
+        "scope": scope,
+        "admission": reason,
+        "ev_usd": ev["ev_usd"],
+        "p_accept": round(stats.ewma_accept, 4),
+        "expected_patch_ratio": round(stats.ewma_patch_ratio, 4),
+        "policy": policy.as_dict(),
+    }
+    if not admitted:
+        optimizations["salvage_state"] = f"skipped_{reason}"
+        return None
+    if not policy.active:
+        optimizations["salvage_state"] = "shadow_would_attempt"
+        return None
+    json_mode = _salvage_json_mode(request, draft)
+    salvage_payload = {key: value for key, value in payload.items() if key not in {"tools", "tool_choice", "response_format", "prediction", "stream"}}
+    if verdict_route is not None:
+        salvage_payload.update(verdict_route)
+        optimizations["salvage_metrics"]["verdict_alias"] = verdict_alias.alias
+    salvage_payload["messages"] = build_salvage_messages(payload.get("messages") or [], draft, json_mode=json_mode)
+    capability = dict(optimizations.get("model_capability_profile") or {})
+    salvage_payload["max_tokens"] = salvage_call_max_tokens(draft_tokens, model_output_cap=int(capability.get("max_output_tokens") or 0))
+    salvage_payload["temperature"] = 0
+    started = time.perf_counter()
+    try:
+        result = await native_complete(salvage_payload, get_settings().request_timeout_seconds)
+    except Exception:
+        # Provider-side failure: not evidence about the draft; no stats update, no extra-cost
+        # entry (nothing was billed on a transport failure we can observe).
+        optimizations["salvage_state"] = "fallback_provider_error"
+        return None
+    usage = dict(result.usage or {})
+    salvage_ms = int((time.perf_counter() - started) * 1000)
+    tokens_in = int(usage_count(usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+    tokens_out = int(usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
+    finish_reason = str(result.finish_reason or "")
+    verdict = parse_salvage_response(result.content or "")
+    final_content = ""
+    state = ""
+    if verdict.verdict == VERDICT_VALID:
+        final_content, state = draft, "accepted_valid"
+    elif verdict.verdict == VERDICT_PATCH:
+        patched = apply_salvage_ops(draft, verdict.ops)
+        if patched is not None:
+            final_content, state = patched, "accepted_patched"
+        else:
+            state = "fallback_patch_apply_failed"
+    elif verdict.verdict == VERDICT_REWRITE and finish_reason.lower() not in {"length", "max_tokens", "max_output_tokens"}:
+        final_content, state = verdict.rewrite_content, "rewrite_inline"
+    else:
+        state = f"fallback_{verdict.verdict}"
+    if final_content.strip():
+        verified = _required_terms_preserved(request, final_content, intent_class)
+        if verified:
+            try:
+                verified = bool(evaluate_answer_quality(request=request, content=final_content, intent_class=intent_class).get("passed"))
+            except Exception:
+                verified = True  # verifier crash must not veto; the downstream gates still run
+        if not verified:
+            state = "fallback_verifier_veto"
+            final_content = ""
+    accepted = state in {"accepted_valid", "accepted_patched"}
+    if state != "fallback_provider_error":
+        patch_ratio = (tokens_out / draft_tokens) if accepted and draft_tokens > 0 else None
+        stats.observe(accepted=accepted, patch_ratio=patch_ratio)
+        await _persist_salvage_stats(session, org_id, scope, stats)
+    optimizations["salvage_state"] = state
+    optimizations["salvage_metrics"] = {
+        **dict(optimizations.get("salvage_metrics") or {}),
+        "verdict": verdict.verdict,
+        "verdict_reason": verdict.reason,
+        "patch_ops": len(verdict.ops),
+        "salvage_ms": salvage_ms,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "state": state,
+    }
+    if not final_content.strip():
+        # The attempt is sunk cost; leave it for the fallback call's honest extra-cost accounting.
+        optimizations["salvage_pending_extra"] = {"tokens_in": tokens_in, "tokens_out": tokens_out}
+        return None
+    if accepted:
+        optimizations["output_tokens_avoided"] = max(0, draft_tokens - tokens_out) + int(optimizations.get("output_tokens_avoided") or 0)
+    optimizations["decision_reason"] = f"salvage {state} ({draft_source})"
+    telemetry = dict(usage)
+    telemetry["finish_reason"] = finish_reason or "stop"
+    return final_content, telemetry, verdict_alias
+
+async def _merge_salvage_extra_cost(session: AsyncSession, *, alias: ByteAlias, telemetry: dict[str, Any] | None, optimizations: dict[str, Any]) -> None:
+    """Fold a failed salvage attempt's spend into the fallback call's telemetry so the ledger
+    books the attempt instead of hiding it (mirrors the cascade-escalation pattern)."""
+    pending = optimizations.pop("salvage_pending_extra", None)
+    if not pending or not isinstance(telemetry, dict):
+        return
+    try:
+        tokens_in = int(pending.get("tokens_in") or 0)
+        tokens_out = int(pending.get("tokens_out") or 0)
+        quote = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
+        telemetry["byte_extra_cost_usd"] = float(telemetry.get("byte_extra_cost_usd") or 0.0) + float(quote.get("cost_usd") or 0.0)
+        telemetry["byte_extra_tokens_in"] = int(telemetry.get("byte_extra_tokens_in") or 0) + tokens_in
+        telemetry["byte_extra_tokens_out"] = int(telemetry.get("byte_extra_tokens_out") or 0) + tokens_out
+    except Exception:
+        return
+
+_TRAJECTORY_INDEX: dict[str, TrajectoryState] = {}
+_TRAJECTORY_LINKS: dict[str, str] = {}
+
+def _sentinel_policy(optimizations: dict[str, Any]) -> SentinelPolicy:
+    settings = get_settings()
+    return SentinelPolicy(
+        mode=settings.loop_sentinel_mode if settings.loop_sentinel_mode in {"off", "shadow", "active"} else "shadow",
+        org_enabled=bool(optimizations.get("loop_sentinel", True)),
+        cycle_threshold=settings.loop_sentinel_cycle_threshold,
+        error_streak_threshold=settings.loop_sentinel_error_streak,
+        episode_budget_tokens=settings.loop_sentinel_episode_budget_tokens,
+    )
+
+def _resolve_trajectory(request: ChatRequest, messages: list[dict[str, Any]]) -> TrajectoryState | None:
+    """Reconstruct the agentic trajectory this request belongs to: an explicit session id from
+    the harness (the Byte CLI sends one) or, with no client change, prefix-linking — each agent
+    turn extends the prior transcript, so probing a few prefix hashes finds the parent."""
+    scope = trajectory_scope(request.metadata)
+    if scope:
+        trajectory_id = f"scope:{scope}"
+    else:
+        trajectory_id = ""
+        for candidate in link_candidates(messages):
+            linked = _TRAJECTORY_LINKS.get(candidate)
+            if linked:
+                trajectory_id = linked
+                break
+        if not trajectory_id:
+            # Only tool-bearing transcripts start a trajectory implicitly; plain chat without a
+            # session id stays untracked (no value, no memory growth).
+            if not any(isinstance(m, dict) and (str(m.get("role")) == "tool" or m.get("tool_call_id")) for m in messages):
+                return None
+            trajectory_id = f"link:{register_key(messages)}"
+    state = _TRAJECTORY_INDEX.get(trajectory_id)
+    if state is None:
+        state = TrajectoryState(trajectory_id=trajectory_id)
+        _TRAJECTORY_INDEX[trajectory_id] = state
+        prune_registry(_TRAJECTORY_INDEX)
+    return state
+
+def _sentinel_observe_turn(
+    state: TrajectoryState | None,
+    *,
+    messages: list[dict[str, Any]],
+    telemetry: dict[str, Any] | None,
+    optimizations: dict[str, Any],
+) -> None:
+    """Fold the completed turn into the trajectory and register the link key the NEXT turn's
+    transcript will probe. Best-effort; never raises."""
+    if state is None:
+        return
+    try:
+        tokens = int(usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in") or 0) + int(
+            usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or 0
+        )
+        emitted = telemetry.get("tool_calls") if isinstance(telemetry, dict) else None
+        update_state(state, messages=messages, emitted_tool_calls=emitted if isinstance(emitted, list) else [], tokens_spent=tokens)
+        _TRAJECTORY_LINKS[register_key(messages)] = state.trajectory_id
+        prune_registry(_TRAJECTORY_LINKS)
+        optimizations["loop_sentinel_turns"] = state.turns
+    except Exception:
+        return
+
+def _apply_loop_sentinel(
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+) -> tuple[TrajectoryState | None, list[dict[str, Any]]]:
+    """Prepare-side sentinel: resolve the trajectory, detect loop-health findings, and apply the
+    non-destructive ladder — L0 stamp (shadow), L1 one compact SUFFIX advisory (active; never
+    touches the cache-stable prefix), L2 mark the episode stuck so the cheap-first cascade holds
+    strong for the turn. Returns (state, possibly-extended messages)."""
+    policy = _sentinel_policy(optimizations)
+    if not policy.engaged:
+        return None, messages
+    state = _resolve_trajectory(request, messages)
+    if state is None:
+        return None, messages
+    findings = detect_findings(state, policy)
+    turn_class = classify_turn(messages)
+    optimizations["loop_sentinel_trace"] = {
+        "trajectory_id": state.trajectory_id,
+        "turns": state.turns,
+        "tokens_spent": state.tokens_spent,
+        "turn_class": turn_class,
+        "findings": [{"kind": f.kind, "detail": f.detail, "count": f.count} for f in findings],
+        "policy": policy.as_dict(),
+        "mode": policy.mode,
+    }
+    if findings:
+        optimizations["loop_sentinel_stuck"] = True
+        advisory = advisory_text(findings)
+        if policy.active and advisory and state.advisories_sent < 2:
+            state.advisories_sent += 1
+            optimizations["loop_sentinel_advisory"] = advisory
+            return state, [*messages, {"role": "system", "content": advisory}]
+    return state, messages
+
+_EXCHANGE_SETTINGS_VERSION: dict[int, int] = {}
+
+def _exchange_policy(optimizations: dict[str, Any]) -> ExchangePolicy:
+    settings = get_settings()
+    return ExchangePolicy(
+        mode=settings.exchange_mode if settings.exchange_mode in {"off", "shadow", "active"} else "shadow",
+        org_enabled=bool(optimizations.get("exchange_composer", True)),
+        plan_ttl_seconds=settings.exchange_plan_ttl_seconds,
+        latency_budget_ms=settings.exchange_latency_budget_ms,
+    )
+
+def _exchange_settings_version(org_id: int) -> int:
+    return int(_EXCHANGE_SETTINGS_VERSION.get(int(org_id), 0))
+
+def _bump_exchange_settings_version(org_id: int) -> None:
+    _EXCHANGE_SETTINGS_VERSION[int(org_id)] = _exchange_settings_version(org_id) + 1
+
+async def _exchange_outcomes_for(session: AsyncSession, org_id: int, work_class_hash: str) -> dict[str, dict[str, Any]]:
+    if not work_class_hash:
+        return {}
+    try:
+        result = await session.execute(
+            select(ByteExchangeOutcome)
+            .where(ByteExchangeOutcome.org_id == org_id)
+            .where(ByteExchangeOutcome.work_class_hash == work_class_hash)
+        )
+        return {
+            str(row.action_key): {
+                "samples": int(row.samples or 0),
+                "ewma_tokens_saved": float(row.ewma_tokens_saved or 0.0),
+                "ewma_latency_ms": float(row.ewma_latency_ms or 0.0),
+                "regressions": int(row.regressions or 0),
+            }
+            for row in result.scalars()
+        }
+    except Exception:
+        return {}
+
+async def _exchange_record_outcomes(
+    session: AsyncSession,
+    org_id: int,
+    work_class_hash: str,
+    measured: dict[str, int],
+    *,
+    regression: bool,
+) -> None:
+    """Fold realized per-action token savings back into the exchange's bid calibration."""
+    if not work_class_hash:
+        return
+    for action_key, tokens_saved in measured.items():
+        try:
+            row = (
+                await session.execute(
+                    select(ByteExchangeOutcome)
+                    .where(ByteExchangeOutcome.org_id == org_id)
+                    .where(ByteExchangeOutcome.work_class_hash == work_class_hash)
+                    .where(ByteExchangeOutcome.action_key == action_key)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            current = None
+            if row is not None:
+                current = {
+                    "samples": int(row.samples or 0),
+                    "ewma_tokens_saved": float(row.ewma_tokens_saved or 0.0),
+                    "ewma_latency_ms": float(row.ewma_latency_ms or 0.0),
+                    "regressions": int(row.regressions or 0),
+                }
+            folded = fold_outcome(current, tokens_saved=int(tokens_saved), latency_ms=0, regression=regression)
+            if row is None:
+                async with session.begin_nested():
+                    session.add(
+                        ByteExchangeOutcome(
+                            org_id=org_id,
+                            work_class_hash=work_class_hash,
+                            action_key=action_key,
+                            samples=int(folded["samples"]),
+                            ewma_tokens_saved=float(folded["ewma_tokens_saved"]),
+                            ewma_latency_ms=float(folded["ewma_latency_ms"]),
+                            regressions=int(folded["regressions"]),
+                        )
+                    )
+                    await session.flush()
+            else:
+                row.samples = int(folded["samples"])
+                row.ewma_tokens_saved = float(folded["ewma_tokens_saved"])
+                row.ewma_latency_ms = float(folded["ewma_latency_ms"])
+                row.regressions = int(folded["regressions"])
+        except Exception:
+            continue
+
+async def _apply_exchange_composition(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    work_class_hash: str,
+    plan: dict[str, Any],
+    optimizations: dict[str, Any],
+) -> dict[str, Any]:
+    """The Byte Exchange: reprice the action-router's heuristic bids from measured per-work-class
+    outcomes, compose deterministically under the latency budget, and memoize the winning plan.
+    Shadow stamps the would-be plan next to the legacy plan without acting; an untrained work
+    class (no outcomes) composes identically to the heuristic, so cold start is byte-identical."""
+    policy = _exchange_policy(optimizations)
+    if not policy.engaged:
+        return plan
+    outcomes = await _exchange_outcomes_for(session, org_id, work_class_hash)
+    calibrated = calibrate_bids(list(plan.get("bids") or []), outcomes)
+    activated_routed, skipped_routed = select_plan(calibrated, latency_budget_ms=policy.latency_budget_ms)
+    trace = {
+        "mode": policy.mode,
+        "work_class": work_class_hash,
+        "calibrated_actions": sum(1 for bid in calibrated if bid.get("calibration") == "measured"),
+        "delisted": [bid.get("key") for bid in calibrated if bid.get("delisted")],
+        "selected": activated_routed,
+        "budget_skipped": [item for item in skipped_routed if "budget" in str(item.get("reason") or "")],
+        "policy": policy.as_dict(),
+    }
+    optimizations["exchange_trace"] = trace
+    if not policy.active:
+        return plan
+    routed = set(ROUTED_ACTION_KEYS)
+    legacy_activated = [key for key in plan.get("activated_actions") or []]
+    composed_activated = [key for key in legacy_activated if key not in routed or key in activated_routed]
+    composed_skipped = [item for item in plan.get("skipped_actions") or [] if isinstance(item, dict)]
+    for item in skipped_routed:
+        key = str(item.get("key") or "")
+        if key in routed and key in legacy_activated and key not in activated_routed:
+            composed_skipped.append({"key": key, "reason": f"exchange: {item.get('reason')}"})
+    next_plan = {**plan, "activated_actions": composed_activated, "skipped_actions": composed_skipped, "bids": calibrated, "state": "exchange_composed"}
+    plan_memo_put(org_id, work_class_hash, _exchange_settings_version(org_id), next_plan, ttl_seconds=policy.plan_ttl_seconds)
+    return next_plan
+
+def _futures_policy(optimizations: dict[str, Any]) -> FuturesPolicy:
+    settings = get_settings()
+    return FuturesPolicy(
+        mode=settings.conversation_futures_mode if settings.conversation_futures_mode in {"off", "shadow", "active"} else "shadow",
+        org_enabled=bool(optimizations.get("conversation_futures", True)),
+        daily_budget_usd=settings.futures_daily_budget_usd,
+        min_transition_count=settings.futures_min_transition_count,
+        min_transition_share=settings.futures_min_transition_share,
+        loop_short_circuit_mode=settings.loop_short_circuit_mode if settings.loop_short_circuit_mode in {"off", "shadow", "active"} else "shadow",
+        loop_short_circuit_org_enabled=bool(optimizations.get("loop_short_circuit", True)),
+        max_hops=settings.loop_max_hops,
+    )
+
+async def _lookup_short_circuit_tool_result(session: AsyncSession, org_id: int, tool_name: str, arguments: dict[str, Any]) -> str | None:
+    """An authoritative gateway-side answer for a model tool call, or None. Admission requires a
+    DECLARED-deterministic tool (the allowlist the tool-result cache itself uses) plus a fresh
+    bound result: the in-process deterministic cache first, then a ready un-expired DB row."""
+    if not tool_name:
+        return None
+    from byte_tool_cache import is_deterministic_tool, lookup_tool_result
+
+    if not is_deterministic_tool(tool_name):
+        return None
+    hit = lookup_tool_result(tool_name, arguments, org_id=org_id)
+    if hit is not None:
+        return str(hit.result)
+    try:
+        args_hash = hashlib.sha256(json.dumps(arguments, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        row = (
+            await session.execute(
+                select(ByteToolResultCache)
+                .where(ByteToolResultCache.org_id == org_id)
+                .where(ByteToolResultCache.tool_name == tool_name)
+                .where(ByteToolResultCache.args_hash == args_hash)
+                .where(ByteToolResultCache.status == "ready")
+                .order_by(ByteToolResultCache.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        expires_at = getattr(row, "expires_at", None)
+        if expires_at is not None and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at is not None and expires_at <= datetime.now(UTC):
+            return None
+        return decrypt_text(row.result_cipher)
+    except Exception:
+        return None
+
+_SESSION_LAST_TURN: dict[str, dict[str, Any]] = {}
+_SESSION_LAST_TURN_CAP = 2048
+
+async def _futures_transitions_for(session: AsyncSession, org_id: int, from_hash: str) -> list[tuple[str, int]]:
+    try:
+        result = await session.execute(
+            select(ByteFuturesLedger.to_hash, ByteFuturesLedger.count)
+            .where(ByteFuturesLedger.org_id == org_id)
+            .where(ByteFuturesLedger.kind == "transition")
+            .where(ByteFuturesLedger.from_hash == from_hash)
+        )
+        return [(str(to_hash), int(count or 0)) for to_hash, count in result.all()]
+    except Exception:
+        return []
+
+async def _futures_record_transition(session: AsyncSession, org_id: int, from_hash: str, to_hash: str) -> None:
+    if not from_hash or not to_hash:
+        return
+    try:
+        row = (
+            await session.execute(
+                select(ByteFuturesLedger)
+                .where(ByteFuturesLedger.org_id == org_id)
+                .where(ByteFuturesLedger.kind == "transition")
+                .where(ByteFuturesLedger.from_hash == from_hash)
+                .where(ByteFuturesLedger.to_hash == to_hash)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            async with session.begin_nested():
+                session.add(ByteFuturesLedger(org_id=org_id, kind="transition", from_hash=from_hash, to_hash=to_hash, count=1))
+                await session.flush()
+        else:
+            row.count = int(row.count or 0) + 1
+    except Exception:
+        return
+
+async def _futures_budget_remaining(session: AsyncSession, org_id: int, daily_budget_usd: float) -> float:
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    try:
+        row = (
+            await session.execute(
+                select(ByteFuturesLedger)
+                .where(ByteFuturesLedger.org_id == org_id)
+                .where(ByteFuturesLedger.kind == "spend")
+                .where(ByteFuturesLedger.day == day)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        spent = float(row.spend_usd or 0.0) if row is not None else 0.0
+        return max(0.0, float(daily_budget_usd) - spent)
+    except Exception:
+        return 0.0
+
+async def _futures_accrue_spend(session: AsyncSession, org_id: int, cost_usd: float) -> None:
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    try:
+        row = (
+            await session.execute(
+                select(ByteFuturesLedger)
+                .where(ByteFuturesLedger.org_id == org_id)
+                .where(ByteFuturesLedger.kind == "spend")
+                .where(ByteFuturesLedger.day == day)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            async with session.begin_nested():
+                session.add(ByteFuturesLedger(org_id=org_id, kind="spend", day=day, spend_usd=max(0.0, float(cost_usd))))
+                await session.flush()
+        else:
+            row.spend_usd = float(row.spend_usd or 0.0) + max(0.0, float(cost_usd))
+    except Exception:
+        return
+
+async def _speculate_next_turn(
+    *,
+    org_id: int,
+    alias_name: str,
+    payload_template: dict[str, Any],
+    request_messages: list[dict[str, Any]],
+    answer: str,
+    intent_class: str,
+    bound_session: AsyncSession | None = None,
+) -> None:
+    """Speculative pre-generation of the predicted next turn. In background mode it owns its DB
+    session (and commit); in inline mode it rides the request's session so SQLite's single-writer
+    lock is never contended. Every failure path is silent (speculation is strictly best-effort).
+    The output is stored flagged ``speculative`` and can only ship through the salvage lane."""
+    try:
+        from byte_api.db import SessionLocal
+
+        async with contextlib.AsyncExitStack() as stack:
+            own_session = bound_session if bound_session is not None else await stack.enter_async_context(SessionLocal())
+            settings_now = get_settings()
+            follow_up = continuation_prompt(intent_class)
+            spec_messages = speculative_messages(request_messages, answer, follow_up)
+            alias_row = (
+                await own_session.execute(select(ByteAlias).where(ByteAlias.alias == alias_name).where(ByteAlias.org_id == org_id).limit(1))
+            ).scalar_one_or_none()
+            if alias_row is None:
+                return
+            remaining = await _futures_budget_remaining(own_session, org_id, settings_now.futures_daily_budget_usd)
+            if remaining <= 0.0:
+                return
+            spec_payload = {key: value for key, value in payload_template.items() if key in {"endpoint_url", "secret_key", "model_ref", "adapter_profile"}}
+            spec_payload["messages"] = spec_messages
+            spec_payload["temperature"] = 0
+            spec_payload["max_tokens"] = 700
+            result = await native_complete(spec_payload, get_settings().request_timeout_seconds)
+            spec_content = str(result.content or "").strip()
+            if not spec_content:
+                return
+            tokens_in = int(usage_count(result.usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+            tokens_out = int(usage_count(result.usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
+            quote = await billing_quote_for_alias(own_session, tokens_in, tokens_out, alias_row)
+            cost = float(quote.get("cost_usd") or 0.0)
+            if cost > remaining:
+                return  # never blow the budget on the boundary
+            synth_request = ChatRequest(model=alias_name, messages=[{"role": "user", "content": follow_up}])
+            cache_key = _response_cache_key(alias_name, str(spec_payload.get("model_ref") or ""), str(spec_payload.get("adapter_profile") or ""), spec_messages, synth_request)
+            prompt_text = "\n".join(_message_text_for_core(item) for item in spec_messages if str(item.get("role") or "") != "system")
+            prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in spec_messages)
+            now = datetime.now(UTC)
+            existing = (
+                await own_session.execute(
+                    select(ByteCacheEntry).where(ByteCacheEntry.org_id == org_id).where(ByteCacheEntry.alias == alias_name).where(ByteCacheEntry.cache_key == cache_key).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                async with own_session.begin_nested():
+                    own_session.add(
+                        ByteCacheEntry(
+                            org_id=org_id,
+                            cache_key=cache_key,
+                            alias=alias_name,
+                            answer_cipher=encrypt_text(spec_content),
+                            prompt_hash=_response_cache_key("", "", "", spec_messages, synth_request),
+                            prompt_cipher=encrypt_text(prompt_text) if prompt_text else "",
+                            semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
+                            speculative=True,
+                            prompt_tokens=int(prompt_tokens or 0),
+                            completion_tokens=int(tokens_out or approx_tokens(spec_content)),
+                            quality_guard_state="quality_held",
+                            expires_at=now + timedelta(hours=12),
+                        )
+                    )
+                    await own_session.flush()
+            await _futures_accrue_spend(own_session, org_id, cost)
+            if bound_session is None:
+                await own_session.commit()  # inline mode commits with the request's own lifecycle
+    except Exception:
+        return
+
+async def _futures_after_response(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    request: ChatRequest,
+    payload: dict[str, Any],
+    content: str,
+    optimizations: dict[str, Any],
+) -> None:
+    """Post-response futures hook: record the session's work-class transition and, when one
+    continuation measurably dominates and the budget allows, pre-generate it in the background."""
+    policy = _futures_policy(optimizations)
+    if not policy.engaged:
+        return
+    session_id = trajectory_scope(request.metadata)
+    if not session_id or request.tools or request.tool_choice:
+        return
+    work_class = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
+    if not work_class:
+        return
+    key = f"{org_id}:{session_id}"
+    previous = _SESSION_LAST_TURN.get(key)
+    if previous and str(previous.get("work_class") or ""):
+        await _futures_record_transition(session, org_id, str(previous["work_class"]), work_class)
+    if key not in _SESSION_LAST_TURN and len(_SESSION_LAST_TURN) >= _SESSION_LAST_TURN_CAP:
+        _SESSION_LAST_TURN.pop(next(iter(_SESSION_LAST_TURN)), None)
+    request_messages = optimizations.get("response_reuse_lookup_messages") if isinstance(optimizations.get("response_reuse_lookup_messages"), list) else []
+    _SESSION_LAST_TURN[key] = {"work_class": work_class, "intent": str(optimizations.get("intent_class") or "")}
+    transitions = await _futures_transitions_for(session, org_id, work_class)
+    prediction = transition_prediction(transitions, min_count=policy.min_transition_count, min_share=policy.min_transition_share)
+    optimizations["futures_metrics"] = {
+        "session": session_id,
+        "work_class": work_class,
+        "transitions_observed": sum(count for _, count in transitions),
+        "prediction": {"to_hash": prediction[0], "share": prediction[1]} if prediction else None,
+        "mode": policy.mode,
+    }
+    if prediction is None or not content.strip() or not request_messages:
+        return
+    if not policy.active:
+        optimizations["futures_metrics"]["state"] = "shadow_would_speculate"
+        return
+    optimizations["futures_metrics"]["state"] = "speculation_scheduled"
+    if get_settings().futures_inline:
+        # Deterministic mode (tests / low-traffic deployments): ride the request's session.
+        await _speculate_next_turn(
+            org_id=org_id,
+            alias_name=alias_name,
+            payload_template=dict(payload),
+            request_messages=[dict(item) for item in request_messages],
+            answer=content,
+            intent_class=str(optimizations.get("intent_class") or ""),
+            bound_session=session,
+        )
+    else:
+        task = asyncio.create_task(
+            _speculate_next_turn(
+                org_id=org_id,
+                alias_name=alias_name,
+                payload_template=dict(payload),
+                request_messages=[dict(item) for item in request_messages],
+                answer=content,
+                intent_class=str(optimizations.get("intent_class") or ""),
+            )
+        )
+        _BACKGROUND_FUTURES_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_FUTURES_TASKS.discard)
+
+_BACKGROUND_FUTURES_TASKS: set[asyncio.Task[None]] = set()
+
+def _toolspace_policy(optimizations: dict[str, Any]) -> ToolspacePolicy:
+    settings = get_settings()
+    return ToolspacePolicy(
+        mode=settings.toolspace_mode if settings.toolspace_mode in {"off", "shadow", "active"} else "shadow",
+        org_enabled=bool(optimizations.get("virtual_toolspace", True)),
+        page_min_tokens=settings.toolspace_page_min_tokens,
+        page_keep_recent=settings.toolspace_page_keep_recent,
+        catalog_budget_tokens=settings.toolspace_catalog_budget_tokens,
+        catalog_keep_top=settings.toolspace_catalog_keep_top,
+        max_hops=settings.toolspace_max_hops,
+    )
+
+async def _store_toolspace_pages(session: AsyncSession, org_id: int, pages: list[dict[str, Any]]) -> int:
+    """Persist paged-out tool results (encrypted, TTL-bound). Best-effort; a failed write keeps
+    the original message un-paged (the caller only applies stubs for stored handles)."""
+    stored = 0
+    expires = datetime.now(UTC) + timedelta(hours=24)
+    for page in pages:
+        handle = str(page.get("handle") or "")
+        content = str(page.get("content") or "")
+        if not handle or not content:
+            continue
+        try:
+            existing = (
+                await session.execute(
+                    select(ByteToolspacePage).where(ByteToolspacePage.org_id == org_id).where(ByteToolspacePage.handle == handle).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                async with session.begin_nested():
+                    session.add(
+                        ByteToolspacePage(
+                            org_id=org_id,
+                            handle=handle,
+                            content_cipher=encrypt_text(content),
+                            token_count=int(page.get("tokens") or 0),
+                            expires_at=expires,
+                        )
+                    )
+                    await session.flush()
+            else:
+                existing.expires_at = expires
+            stored += 1
+        except Exception:
+            continue
+    return stored
+
+async def _load_toolspace_page(session: AsyncSession, org_id: int, handle: str) -> str | None:
+    try:
+        row = (
+            await session.execute(
+                select(ByteToolspacePage).where(ByteToolspacePage.org_id == org_id).where(ByteToolspacePage.handle == handle).limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        row.recalls = int(row.recalls or 0) + 1
+        return decrypt_text(row.content_cipher)
+    except Exception:
+        return None
+
+async def _toolspace_usage_ranks(session: AsyncSession, org_id: int) -> dict[str, float]:
+    """Org-wide measured tool-usage counts for the deferred-catalog ranking."""
+    try:
+        result = await session.execute(
+            select(ByteToolUsagePrior.tool_name, func.sum(ByteToolUsagePrior.calls))
+            .where(ByteToolUsagePrior.org_id == org_id)
+            .group_by(ByteToolUsagePrior.tool_name)
+        )
+        return {str(name): float(count or 0) for name, count in result.all()}
+    except Exception:
+        return {}
+
+async def _record_tool_usage_priors(session: AsyncSession, org_id: int, work_class_hash: str, tool_calls: list[dict[str, Any]]) -> None:
+    """Fold this request's emitted tool calls into the usage priors. Best-effort."""
+    now = datetime.now(UTC)
+    for call in tool_calls or []:
+        if not isinstance(call, dict):
+            continue
+        func_block = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = str(func_block.get("name") or "")
+        if not name or name in virtual_tool_names():
+            continue
+        try:
+            row = (
+                await session.execute(
+                    select(ByteToolUsagePrior)
+                    .where(ByteToolUsagePrior.org_id == org_id)
+                    .where(ByteToolUsagePrior.work_class_hash == work_class_hash)
+                    .where(ByteToolUsagePrior.tool_name == name)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                async with session.begin_nested():
+                    session.add(ByteToolUsagePrior(org_id=org_id, work_class_hash=work_class_hash, tool_name=name, calls=1, last_called_at=now))
+                    await session.flush()
+            else:
+                row.calls = int(row.calls or 0) + 1
+                row.last_called_at = now
+        except Exception:
+            continue
+
+def _tool_choice_pinned_names(request: ChatRequest) -> set[str]:
+    choice = request.tool_choice
+    if isinstance(choice, dict):
+        func_block = choice.get("function") if isinstance(choice.get("function"), dict) else choice
+        name = str(func_block.get("name") or "")
+        return {name} if name else set()
+    return set()
+
+async def _apply_virtual_toolspace(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    payload: dict[str, Any],
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+) -> None:
+    """Prepare-side toolspace work: page absorbed tool results behind recall stubs and defer an
+    over-budget catalog behind the virtual search tool. Shadow stamps the would-be effect only;
+    active mutates the payload and injects the virtual tools the interception loop serves."""
+    policy = _toolspace_policy(optimizations)
+    if not policy.engaged:
+        return
+    settings_now = get_settings()
+    if settings_now.parallel_hedging_enabled and str(optimizations.get("preset") or "") == "lowest_latency":
+        optimizations["toolspace_metrics"] = {"status": "skipped_parallel_hedge"}
+        return
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+    existing_names = { str((t.get("function") if isinstance(t.get("function"), dict) else t).get("name") or "") for t in tools if isinstance(t, dict) }
+    if existing_names & virtual_tool_names():
+        optimizations["toolspace_metrics"] = {"status": "skipped_name_collision"}
+        return
+    metrics: dict[str, Any] = {"status": "engaged", "policy": policy.as_dict()}
+    inject_recall = False
+    # --- context paging ---------------------------------------------------------------
+    candidates = page_candidates(messages, min_tokens=policy.page_min_tokens, keep_recent=policy.page_keep_recent)
+    if candidates:
+        forge = _forge_policy(optimizations)
+        observed = forge_observed_cached_tokens(_forge_scope(org_id, alias_name))
+        pageable_tokens = sum(int(c.get("tokens") or 0) for c in candidates)
+        allowed, reason, detail = mutation_allowed(
+            predicted_savings_tokens=pageable_tokens,
+            observed_cached_tokens=observed,
+            cache_discount=forge.cache_discount,
+        )
+        metrics["paging"] = {"candidates": len(candidates), "pageable_tokens": pageable_tokens, "cache_gate": reason, **detail}
+        if allowed and policy.active:
+            stored = await _store_toolspace_pages(session, org_id, candidates)
+            stored_handles = {str(c["handle"]) for c in candidates[:stored]} if stored < len(candidates) else {str(c["handle"]) for c in candidates}
+            applied = [c for c in candidates if str(c["handle"]) in stored_handles]
+            if applied:
+                payload["messages"] = apply_paging(messages, applied)
+                messages = payload["messages"]
+                inject_recall = True
+                metrics["paging"]["applied"] = len(applied)
+                metrics["paging"]["tokens_paged_out"] = sum(int(c.get("tokens") or 0) for c in applied)
+        elif candidates and not policy.active:
+            metrics["paging"]["applied"] = 0
+            metrics["paging"]["shadow_would_page"] = len(candidates)
+    # --- catalog deferral -------------------------------------------------------------
+    if tools and not _tool_choice_pinned_names(request) and str(request.tool_choice or "auto") in {"auto", "", "None"}:
+        ranks = await _toolspace_usage_ranks(session, org_id)
+        inline, deferred, defer_metrics = defer_catalog(
+            tools,
+            budget_tokens=policy.catalog_budget_tokens,
+            keep_top=policy.catalog_keep_top,
+            usage_ranks=ranks,
+            pinned=set(),
+        )
+        metrics["catalog"] = defer_metrics
+        if deferred and policy.active:
+            payload["tools"] = inline
+            optimizations["toolspace_deferred_tools"] = deferred
+        elif deferred:
+            metrics["catalog"]["shadow_would_defer"] = len(deferred)
+    if inject_recall:
+        payload["tools"] = [*list(payload.get("tools") or []), recall_tool_schema()]
+        optimizations["toolspace_recall_injected"] = True
+    optimizations["toolspace_metrics"] = metrics
+
+async def _resolve_virtual_tool_loop(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    payload: dict[str, Any],
+    request: ChatRequest,
+    surface: str,
+    optimizations: dict[str, Any],
+    content: str,
+    telemetry: dict[str, Any],
+    error_code: str,
+    fallback: dict[str, Any],
+    selected_alias: ByteAlias,
+) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
+    """The gateway-side interception loop: when the model calls a VIRTUAL tool (recall/search),
+    serve it locally, append the synthetic turns, and re-call the provider — the harness never
+    sees the virtual machinery. Hop-capped; cumulative usage is summed into the final telemetry
+    so billing reflects every hop honestly."""
+    policy = _toolspace_policy(optimizations)
+    futures_policy = _futures_policy(optimizations)
+    short_circuit = loop_short_circuit_admitted(request.metadata, futures_policy)
+    if not policy.active and not short_circuit:
+        return content, telemetry, error_code, fallback, selected_alias
+    max_hops = max(1, policy.max_hops if policy.active else futures_policy.max_hops)
+    hops = 0
+    trace: list[dict[str, Any]] = []
+    total_in = int(usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+    total_out = int(usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or 0)
+    while hops < max_hops:
+        tool_calls = telemetry.get("tool_calls") if isinstance(telemetry, dict) else None
+        virtual, real = parse_virtual_calls(tool_calls if isinstance(tool_calls, list) else [])
+        if not policy.active:
+            virtual = []  # toolspace off: only the opt-in short circuit may absorb hops
+        # Loop short-circuit: a REAL tool call whose result the gateway can produce
+        # authoritatively (declared-deterministic + fresh bound cache entry) never travels back
+        # to the harness. Opt-in per request; every absorbed call is itemized in the loop trace.
+        resolved_real: dict[str, str] = {}
+        if short_circuit and real:
+            for call in real:
+                func_block = call.get("function") if isinstance(call.get("function"), dict) else call
+                name = str(func_block.get("name") or "")
+                cached = await _lookup_short_circuit_tool_result(session, org_id, name, toolspace_call_arguments(call))
+                if cached is None:
+                    resolved_real = {}
+                    break  # ALL real calls must resolve or the whole block returns to the harness
+                call_id = str(call.get("id") or f"byte-sc-{hops}-{len(resolved_real)}")
+                call.setdefault("id", call_id)
+                resolved_real[call_id] = cached
+        if not virtual and not resolved_real:
+            break
+        hops += 1
+        results: dict[str, str] = {}
+        sources: dict[str, str] = {}
+        promoted: list[Any] = []
+        for call in virtual:
+            call_id = str(call.get("id") or f"byte-virtual-{hops}-{len(results)}")
+            call.setdefault("id", call_id)
+            func_block = call.get("function") if isinstance(call.get("function"), dict) else call
+            name = str(func_block.get("name") or "")
+            arguments = toolspace_call_arguments(call)
+            if name == "byte_recall":
+                handle = str(arguments.get("handle") or "").strip()
+                page_content = await _load_toolspace_page(session, org_id, handle) if handle else None
+                results[call_id] = render_recall_result(page_content, handle)
+                sources[call_id] = "toolspace_page" if page_content else "toolspace_page_miss"
+            else:
+                query = str(arguments.get("query") or "")
+                deferred = list(optimizations.get("toolspace_deferred_tools") or [])
+                matches = search_deferred(query, deferred)
+                results[call_id] = render_search_result(matches)
+                sources[call_id] = "toolspace_catalog"
+                promoted.extend(matches)
+        all_calls = list(virtual)
+        if real and resolved_real:
+            # Short-circuit: every real call resolved against a fresh deterministic binding; the
+            # gateway satisfies them itself and the harness round trip disappears.
+            for call in real:
+                call_id = str(call.get("id") or "")
+                results[call_id] = resolved_real.get(call_id, "")
+                sources[call_id] = "tool_result_cache"
+            all_calls = [*virtual, *real]
+        elif real:
+            # Real calls cannot be satisfied gateway-side mid-hop; answer them with an explicit
+            # re-issue note so the model repeats them once the virtual context is in hand.
+            for call in real:
+                call_id = str(call.get("id") or f"byte-real-{hops}-{len(results)}")
+                call.setdefault("id", call_id)
+                results[call_id] = "[byte] This call was not executed; re-issue it now that the recalled context is available."
+                sources[call_id] = "deferred_to_model"
+            all_calls = [*virtual, *real]
+        messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        payload["messages"] = [*messages, *synthetic_tool_turns(content or "", all_calls, results)]
+        if promoted:
+            existing = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+            existing_names = {str((t.get("function") if isinstance(t.get("function"), dict) else t).get("name") or "") for t in existing if isinstance(t, dict)}
+            payload["tools"] = [*existing, *[tool for tool in promoted if str((tool.get("function") if isinstance(tool.get("function"), dict) else tool).get("name") or "") not in existing_names]]
+        trace.append({"hop": hops, "satisfied": [{"id": cid, "source": sources.get(cid, "")} for cid in results], "promoted": len(promoted)})
+        content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
+            session,
+            payload=payload,
+            original_alias=selected_alias,
+            org_id=org_id,
+            request=request,
+            surface=surface,
+            optimizations=optimizations,
+            fallback_enabled=False,
+        )
+        total_in += int(usage_count(telemetry, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+        total_out += int(usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or 0)
+    if trace:
+        telemetry = dict(telemetry or {})
+        telemetry["prompt_tokens"] = total_in
+        telemetry["completion_tokens"] = total_out
+        optimizations["toolspace_loop_trace"] = trace
+        optimizations["toolspace_hops"] = hops
+    return content, telemetry, error_code, fallback, selected_alias
+
 async def _lookup_response_reuse(
     session: AsyncSession,
     *,
@@ -9039,18 +10111,63 @@ async def _lookup_response_reuse(
     )
     exact = exact_result.scalar_one_or_none()
     if response_cache_entry_reusable(exact, now):
-        exact.reuse_count = int(exact.reuse_count or 0) + 1
-        exact.last_hit_at = now
-        return {
-            **base,
-            "status": "hit",
-            "kind": "exact",
-            "reason": "exact response reuse",
-            "content": decrypt_text(exact.answer_cipher),
-            "completion_tokens": int(exact.completion_tokens or 0),
-            "semantic_risk_state": "safe_exact",
-            "reuse_count": int(exact.reuse_count or 0),
-        }
+        if bool(getattr(exact, "speculative", False)):
+            # Speculative pre-generations are NEVER blind-served, even on an exact key match:
+            # they enter only as salvage drafts so the live model signs off before anything ships.
+            if _salvage_policy(optimizations).engaged:
+                return {
+                    **base,
+                    "status": "salvage_candidate",
+                    "kind": "salvage_draft",
+                    "reason": "speculative pre-generation admitted as salvage draft",
+                    "content": decrypt_text(exact.answer_cipher),
+                    "completion_tokens": int(exact.completion_tokens or 0),
+                    "similarity": 1.0,
+                    "draft_source": "speculative",
+                    "semantic_veto": False,
+                }
+        else:
+            exact.reuse_count = int(exact.reuse_count or 0) + 1
+            exact.last_hit_at = now
+            return {
+                **base,
+                "status": "hit",
+                "kind": "exact",
+                "reason": "exact response reuse",
+                "content": decrypt_text(exact.answer_cipher),
+                "completion_tokens": int(exact.completion_tokens or 0),
+                "semantic_risk_state": "safe_exact",
+                "reuse_count": int(exact.reuse_count or 0),
+            }
+    if _salvage_pol_early := _salvage_policy(optimizations):
+        if _salvage_pol_early.engaged:
+            # Cross-alias speculative match (routed orgs store speculation under the alias that
+            # served the primer): a fresh pre-generation for this exact prompt enters as a salvage
+            # DRAFT — never a blind serve — regardless of which alias it was generated on.
+            spec_row = (
+                await session.execute(
+                    select(ByteCacheEntry)
+                    .where(ByteCacheEntry.org_id == org_id)
+                    .where(ByteCacheEntry.prompt_hash == prompt_hash)
+                    .where(ByteCacheEntry.speculative.is_(True))
+                    .order_by(ByteCacheEntry.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if response_cache_entry_reusable(spec_row, now):
+                spec_content = decrypt_text(spec_row.answer_cipher)
+                if spec_content.strip():
+                    return {
+                        **base,
+                        "status": "salvage_candidate",
+                        "kind": "salvage_draft",
+                        "reason": "speculative pre-generation admitted as salvage draft",
+                        "content": spec_content,
+                        "completion_tokens": int(spec_row.completion_tokens or 0),
+                        "similarity": 1.0,
+                        "draft_source": "speculative",
+                        "semantic_veto": False,
+                    }
     shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens)
     if shortcut is not None:
         return {**base, **shortcut}
@@ -9097,12 +10214,17 @@ async def _lookup_response_reuse(
     # lexical Jaccard, byte-identically. The lexical score is ALSO computed and kept as a conservative
     # pre-filter even on the dense path, so a high-cosine/low-overlap polarity flip stays gated.
     _query_vector = _embed_prompt_vector(prompt_text or request_prompt(request))
+    _salvage_pol = _salvage_policy(optimizations)
     best_row: ByteCacheEntry | None = None
     best_score = 0.0
     best_vector: list[float] | None = None
+    salvage_row: ByteCacheEntry | None = None
+    salvage_score = 0.0
     for row in candidate_result.scalars():
         if row.cache_key == cache_key:
             continue
+        if bool(getattr(row, "speculative", False)) and not _salvage_pol.engaged:
+            continue  # speculative entries only enter through the salvage lane
         row_expires_at = row.expires_at
         if row_expires_at is not None and row_expires_at.tzinfo is None:
             row_expires_at = row_expires_at.replace(tzinfo=UTC)
@@ -9130,12 +10252,18 @@ async def _lookup_response_reuse(
         # Calibrated, false-reuse-bounded decision (replaces the flat >= learned_threshold floor).
         # delta tightens for higher-risk intents; explore=0.0 keeps the hot path deterministic (the
         # exploration label-gathering happens on the dedicated learning path, not the serve path).
-        if score > best_score and _semantic_calibrator.should_reuse(
+        # Speculative entries never blind-serve, even above the calibrated boundary.
+        if not bool(getattr(row, "speculative", False)) and score > best_score and _semantic_calibrator.should_reuse(
             score, delta=_calibrator_delta(semantic_risk_state, learned_threshold), explore=0.0,
         ):
             best_score = score
             best_row = row
             best_vector = row_vector
+        elif _salvage_pol.engaged and score > salvage_score and score >= _salvage_pol.similarity_floor:
+            # Gray zone: too far for a verified blind serve, close enough that the cached answer
+            # is a usable DRAFT for the salvage lane (model-verified before anything ships).
+            salvage_score = score
+            salvage_row = row
     if best_row is None:
         # Last-resort: in-memory semantic cache (cosine on hashed bag-of-words).
         # Opt-in via settings.semantic_cache_enabled; the floor is conservative
@@ -9214,6 +10342,21 @@ async def _lookup_response_reuse(
                     # The detector judged this unverified in-memory reuse below the false-reuse-bounded
                     # threshold: regenerate fresh instead of serving it (safe — only removes a reuse).
                     return {**base, "reason": "in-memory semantic reuse declined by learned validity gate", "semantic_risk_state": "collision_rejected"}
+                if _salvage_pol.active:
+                    # The in-memory lane was the ONLY serve path with no on-hit verifier. With
+                    # salvage active that unverified blind serve is retired: the candidate becomes
+                    # a DRAFT the salvage call verifies (or patches) before anything ships.
+                    return {
+                        **base,
+                        "status": "salvage_candidate",
+                        "kind": "salvage_draft",
+                        "reason": "in-memory candidate demoted to salvage draft",
+                        "content": sem_hit.content,
+                        "completion_tokens": sem_hit.completion_tokens,
+                        "similarity": round(float(sem_hit.similarity), 4),
+                        "draft_source": "semantic_inmem",
+                        "semantic_veto": False,
+                    }
                 return {
                     **base,
                     "status": "hit",
@@ -9223,6 +10366,31 @@ async def _lookup_response_reuse(
                     "completion_tokens": sem_hit.completion_tokens,
                     "similarity": round(sem_hit.similarity, 4),
                     "semantic_risk_state": "safe_semantic",
+                }
+        if salvage_row is not None and _salvage_pol.engaged:
+            # Gray-zone DB candidate: not similar enough to serve, similar enough to transmute.
+            # The stored prompt (when present) feeds the polarity/entity/number veto so attempts
+            # that MUST change substance are skipped before any spend.
+            draft_content = decrypt_text(salvage_row.answer_cipher)
+            salvage_veto = False
+            try:
+                cached_prompt = decrypt_text(salvage_row.prompt_cipher) if getattr(salvage_row, "prompt_cipher", "") else ""
+                if cached_prompt:
+                    from byte_answer_change.equivalence import critical_change, equivalence_signals
+                    salvage_veto = critical_change(equivalence_signals(prompt_text or request_prompt(request), cached_prompt, intent_class=intent_class))
+            except Exception:
+                salvage_veto = False
+            if draft_content.strip():
+                return {
+                    **base,
+                    "status": "salvage_candidate",
+                    "kind": "salvage_draft",
+                    "reason": "gray-zone cached answer admitted as salvage draft",
+                    "content": draft_content,
+                    "completion_tokens": int(salvage_row.completion_tokens or 0),
+                    "similarity": round(salvage_score, 4),
+                    "draft_source": "speculative" if bool(getattr(salvage_row, "speculative", False)) else "semantic_gray_zone",
+                    "semantic_veto": salvage_veto,
                 }
         return {**base, "semantic_risk_state": "collision_rejected" if semantic_risk_state == "strict_match_only" else "miss"}
     reused_content = decrypt_text(best_row.answer_cipher)
@@ -9368,6 +10536,7 @@ async def _store_response_reuse(
             alias=alias.alias,
             answer_cipher=encrypt_text(content),
             prompt_hash=_response_cache_key("", "", "", messages, request),
+            prompt_cipher=encrypt_text(prompt_text) if prompt_text else "",
             semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
             vector_json=_store_vector_json,
             prompt_tokens=int(prompt_tokens or 0),
@@ -9397,12 +10566,15 @@ async def _store_response_reuse(
     if not inserted and row is not None:
         row.answer_cipher = encrypt_text(content)
         row.prompt_hash = _response_cache_key("", "", "", messages, request)
+        if prompt_text:
+            row.prompt_cipher = encrypt_text(prompt_text)
         row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
         if _store_vector_json is not None:
             row.vector_json = _store_vector_json
         row.prompt_tokens = int(prompt_tokens or 0)
         row.completion_tokens = int(completion_tokens or 0)
         row.quality_guard_state = "quality_held"
+        row.speculative = False  # a verified live answer supersedes any speculative pre-generation
         row.expires_at = now + timedelta(hours=ttl_hours)
     semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text, intent_class)
     await _update_cache_threshold(session, org_id, intent_class, semantic_risk_state, quality_passed=True)
@@ -9587,6 +10759,29 @@ async def _apply_session_memory_context(
     next_messages = list(messages)
     status = "miss"
     explicit = {str(item) for item in optimizations.get("explicit_optimization_overrides") or []}
+    # Forge cache-coherence gate: compaction REWRITES the conversation prefix, which forfeits the
+    # provider's cached-input discount on a warm scope. When the forge is active and the measured
+    # discount outweighs the compaction's predicted savings, hold the mutation (one governed
+    # decision instead of a per-layer heuristic). Cold scopes observe 0 -> always allowed.
+    _forge = _forge_policy(optimizations)
+    if _forge.active and original_tokens > 1200:
+        _observed = forge_observed_cached_tokens(_forge_scope(org_id, alias_name))
+        _older_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in body_messages[:-6]) if len(body_messages) > 6 else 0
+        _allowed, _reason, _detail = mutation_allowed(
+            predicted_savings_tokens=max(0, _older_tokens - 120),
+            observed_cached_tokens=_observed,
+            cache_discount=_forge.cache_discount,
+        )
+        if not _allowed:
+            optimizations["session_memory_metrics"] = {
+                "status": "held_cache_coherence",
+                "facts_used": 0,
+                "tokens_saved": 0,
+                "original_tokens": original_tokens,
+                "optimized_tokens": original_tokens,
+                "forge": _detail,
+            }
+            return messages
     if manifest:
         memory_message = {"role": "system", "content": manifest}
         if original_tokens > 1200 and len(body_messages) > 8:
@@ -10234,288 +11429,6 @@ async def clear_session_memory(
     result = await session.execute(query)
     return {"session_memory": int(result.rowcount or 0)}
 
-@dataclass(frozen=True)
-class ByteDeepContextChunk:
-    chunk_id: str
-    role: str
-    kind: str
-    path: str
-    label: str
-    content: str
-    tokens: int
-    terms: tuple[str, ...]
-    priority: int
-    source_index: int
-
-def _deep_context_metrics(
-    optimizations: dict[str, Any],
-    *,
-    status: str,
-    reason: str,
-    original_tokens: int,
-    optimized_tokens: int | None = None,
-    chunks_scanned: int = 0,
-    chunks_selected: int = 0,
-    manifest_tokens: int = 0,
-    started_at: float | None = None,
-) -> None:
-    optimized = original_tokens if optimized_tokens is None else max(0, int(optimized_tokens))
-    tokens_saved = max(0, int(original_tokens) - optimized)
-    metrics = {
-        "status": status,
-        "reason": reason,
-        "tokens_saved": tokens_saved,
-        "original_tokens": int(original_tokens),
-        "optimized_tokens": int(optimized),
-        "deep_context_status": status,
-        "deep_context_chunks_scanned": max(0, int(chunks_scanned)),
-        "deep_context_chunks_selected": max(0, int(chunks_selected)),
-        "deep_context_tokens_saved": tokens_saved,
-        "deep_context_manifest_tokens": max(0, int(manifest_tokens)),
-        "deep_context_reason": reason,
-    }
-    optimizations["deep_context_metrics"] = metrics
-    if started_at is not None:
-        timings = dict(optimizations.get("stage_timings_ms") or {})
-        timings["deep_context_ms"] = max(0, int((time.perf_counter() - started_at) * 1000))
-        optimizations["stage_timings_ms"] = timings
-
-def _path_terms(path: str) -> set[str]:
-    if not path:
-        return set()
-    return {
-        item
-        for item in re.split(r"[^a-zA-Z0-9]+", path.lower())
-        if len(item) >= 2 and item not in {"src", "app", "lib", "test", "tests", "main", "index"}
-    }
-
-def _code_terms(value: str, limit: int = 80) -> set[str]:
-    terms = set(semantic_terms(value, limit=limit))
-    for pattern in (
-        r"\b(?:class|def|function|interface|type|const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)",
-        r"\b(?:import|from|require)\s+[\"']?([@A-Za-z0-9_./-]+)",
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-    ):
-        for match in re.findall(pattern, value or ""):
-            for term in re.split(r"[^a-zA-Z0-9]+", str(match).lower()):
-                if len(term) >= 3:
-                    terms.add(term)
-                if len(terms) >= limit:
-                    return terms
-    return terms
-
-def _deep_chunk_kind(text_value: str, path: str, role: str) -> str:
-    lowered = text_value.lower()
-    if path:
-        if any(token in lowered for token in ("traceback", "exception", "error:", "failed", "stack trace")):
-            return "error"
-        if re.search(r"\b(import|from|require|class|def|function|interface|const|let|var)\b", text_value):
-            return "code"
-        return "file"
-    if any(token in lowered for token in ("traceback", "exception", "error:", "failed", "stack trace")):
-        return "error"
-    if "```" in text_value or re.search(r"\b(class|def|function|interface|const|let|var)\b", text_value):
-        return "code"
-    if role == "user" and any(token in lowered for token in ("must", "require", "constraint", "do not", "preserve", "exact")):
-        return "constraint"
-    return role or "context"
-
-def _make_deep_chunks(
-    text_value: str,
-    *,
-    role: str,
-    path: str = "",
-    source_index: int = 0,
-    chunk_prefix: str = "chat",
-    priority: int = 0,
-    max_chars: int = 2200,
-) -> list[ByteDeepContextChunk]:
-    text_value = (text_value or "").strip()
-    if not text_value:
-        return []
-    lines = text_value.splitlines() or [text_value]
-    chunks: list[ByteDeepContextChunk] = []
-    buffer: list[str] = []
-    start_line = 1
-    for index, line in enumerate(lines, start=1):
-        next_text = "\n".join([*buffer, line]).strip()
-        if buffer and len(next_text) > max_chars:
-            content = "\n".join(buffer).strip()
-            end_line = index - 1
-            label = f"{path}:L{start_line}-L{end_line}" if path else f"{role}#{source_index}:L{start_line}-L{end_line}"
-            kind = _deep_chunk_kind(content, path, role)
-            terms = tuple(sorted((_code_terms(content) if kind in {"code", "file", "error"} else set(semantic_terms(content))) | _path_terms(path)))
-            chunks.append(
-                ByteDeepContextChunk(
-                    chunk_id=f"{chunk_prefix}-{source_index}-{len(chunks) + 1}",
-                    role=role,
-                    kind=kind,
-                    path=path,
-                    label=label,
-                    content=content,
-                    tokens=approx_tokens(content),
-                    terms=terms,
-                    priority=priority,
-                    source_index=source_index,
-                )
-            )
-            buffer = [line]
-            start_line = index
-        else:
-            buffer.append(line)
-    if buffer:
-        content = "\n".join(buffer).strip()
-        end_line = len(lines)
-        label = f"{path}:L{start_line}-L{end_line}" if path else f"{role}#{source_index}:L{start_line}-L{end_line}"
-        kind = _deep_chunk_kind(content, path, role)
-        terms = tuple(sorted((_code_terms(content) if kind in {"code", "file", "error"} else set(semantic_terms(content))) | _path_terms(path)))
-        chunks.append(
-            ByteDeepContextChunk(
-                chunk_id=f"{chunk_prefix}-{source_index}-{len(chunks) + 1}",
-                role=role,
-                kind=kind,
-                path=path,
-                label=label,
-                content=content,
-                tokens=approx_tokens(content),
-                terms=terms,
-                priority=priority,
-                source_index=source_index,
-            )
-        )
-    return chunks
-
-def _deep_context_query_terms(request: ChatRequest, messages: list[dict[str, Any]], context_kind: str) -> set[str]:
-    metadata = request.metadata or {}
-    prompt = str(metadata.get("task") or request_prompt(request) or "")
-    terms = set(semantic_terms(prompt, limit=96))
-    active_path = str(metadata.get("active_path") or "")
-    selected_paths = [str(path) for path in metadata.get("selected_paths") or []]
-    terms |= _path_terms(active_path)
-    for path in selected_paths:
-        terms |= _path_terms(path)
-    if context_kind == "code":
-        active_content = str(metadata.get("active_content") or "")
-        if not active_content:
-            files = metadata.get("files") if isinstance(metadata.get("files"), dict) else {}
-            active_content = str(files.get(active_path) or "")
-        terms |= _code_terms(active_content, limit=120)
-    for message in messages[-4:]:
-        if str(message.get("role") or "") == "user":
-            terms |= set(semantic_terms(_message_text_for_core(message), limit=48))
-    return {term for term in terms if len(term) >= 3}
-
-def _deep_context_score(
-    chunk: ByteDeepContextChunk,
-    *,
-    query_terms: set[str],
-    active_path: str,
-    selected_paths: set[str],
-    latest_source_index: int,
-) -> float:
-    chunk_terms = set(chunk.terms)
-    overlap = len(query_terms & chunk_terms)
-    score = float(chunk.priority) + overlap * 3.0
-    if chunk.path and chunk.path == active_path:
-        score += 18.0
-    elif chunk.path and chunk.path in selected_paths:
-        score += 10.0
-    elif chunk.path and (_path_terms(chunk.path) & query_terms):
-        score += 4.0
-    if chunk.kind == "error":
-        score += 8.0
-    elif chunk.kind == "constraint":
-        score += 7.0
-    elif chunk.kind == "code":
-        score += 5.0
-    elif chunk.kind == "file":
-        score += 2.0
-    if latest_source_index and chunk.source_index >= latest_source_index - 4 and (overlap or chunk.kind in {"constraint", "error"}):
-        score += 4.0
-    if chunk.tokens > 900 and overlap <= 1 and chunk.path != active_path:
-        score -= 4.0
-    return score
-
-def _deep_context_manifest(selected: list[ByteDeepContextChunk], *, context_kind: str) -> str:
-    lines = [
-        "Byte Deep Context Manifest",
-        "Use the source spans below as the compact context for this request.",
-        "Preserve filenames, quoted terms, code fences, errors, and user constraints.",
-        f"Context kind: {context_kind}",
-        "Selected spans:",
-    ]
-    for chunk in selected:
-        path = chunk.path or chunk.role
-        lines.append(f"- [{chunk.chunk_id}] {chunk.kind} {path} {chunk.label} ({chunk.tokens} tokens)")
-    lines.append("")
-    lines.append("Source spans:")
-    for chunk in selected:
-        lines.append(f"\n[{chunk.chunk_id}] {chunk.label}\n{chunk.content}")
-    return "\n".join(lines).strip()
-
-def _deep_context_code_task_message(request: ChatRequest) -> str:
-    metadata = request.metadata or {}
-    task = str(metadata.get("task") or request_prompt(request) or "").strip()
-    active_path = str(metadata.get("active_path") or "").strip()
-    selected_paths = [str(path) for path in metadata.get("selected_paths") or []]
-    action = str(metadata.get("assist_action") or "").strip()
-    lines = ["Use Byte Deep Context spans to answer the code workspace request."]
-    if action:
-        lines.append(f"Action: {action}")
-    if active_path:
-        lines.append(f"Active file: {active_path}")
-    if selected_paths:
-        lines.append(f"Selected paths: {', '.join(selected_paths[:16])}")
-    if task:
-        lines.append(f"Task: {task}")
-    return "\n".join(lines)
-
-def _metadata_deep_chunks(request: ChatRequest) -> list[ByteDeepContextChunk]:
-    metadata = request.metadata or {}
-    chunks: list[ByteDeepContextChunk] = []
-    files = metadata.get("files") if isinstance(metadata.get("files"), dict) else {}
-    active_path = str(metadata.get("active_path") or "")
-    selected_paths = {str(path) for path in metadata.get("selected_paths") or []}
-    source_index = 10_000
-    for path, content in sorted(files.items()):
-        safe_path = str(path)[:240]
-        priority = 1
-        if safe_path == active_path:
-            priority = 12
-        elif safe_path in selected_paths:
-            priority = 8
-        chunks.extend(
-            _make_deep_chunks(
-                str(content or ""),
-                role="file",
-                path=safe_path,
-                source_index=source_index,
-                chunk_prefix="file",
-                priority=priority,
-                max_chars=2600,
-            )
-        )
-        source_index += 1
-    terminal_parts: list[str] = []
-    for key in ("terminal_output", "recent_errors", "stdout", "stderr", "stdin"):
-        value = metadata.get(key)
-        if value:
-            terminal_parts.append(f"{key}:\n{value}")
-    args = metadata.get("args")
-    if args:
-        terminal_parts.append(f"args: {json.dumps(args, ensure_ascii=False)}")
-    if terminal_parts:
-        chunks.extend(
-            _make_deep_chunks(
-                "\n\n".join(terminal_parts),
-                role="terminal",
-                source_index=20_000,
-                chunk_prefix="terminal",
-                priority=7,
-                max_chars=2200,
-            )
-        )
-    return chunks
 
 def _apply_typed_context(
     messages: list[dict[str, Any]],
@@ -10584,143 +11497,6 @@ def _apply_typed_context(
         }
     return remaining
 
-def _apply_deep_context(
-    messages: list[dict[str, Any]],
-    request: ChatRequest,
-    optimizations: dict[str, Any],
-    context_kind: str,
-) -> list[dict[str, Any]]:
-    started_at = time.perf_counter()
-    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
-    enabled = bool(optimizations.get("deep_context", True))
-    if not enabled:
-        _deep_context_metrics(
-            optimizations,
-            status="disabled",
-            reason="disabled",
-            original_tokens=original_tokens,
-            started_at=started_at,
-        )
-        return messages
-
-    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
-    metadata_chunks = _metadata_deep_chunks(request) if context_kind == "code" else []
-    if intent_class == "full_generation" and not metadata_chunks:
-        _deep_context_metrics(
-            optimizations,
-            status="protected",
-            reason="full generation protected",
-            original_tokens=original_tokens,
-            started_at=started_at,
-        )
-        return messages
-
-    system_messages = [item for item in messages if str(item.get("role") or "") == "system"]
-    non_system = [item for item in messages if str(item.get("role") or "") != "system"]
-    if context_kind == "code" and metadata_chunks:
-        recent_messages: list[dict[str, Any]] = [{"role": "user", "content": _deep_context_code_task_message(request)}]
-        old_messages: list[dict[str, Any]] = []
-    else:
-        recent_count = 2 if len(non_system) > 10 else 4 if len(non_system) > 6 else 3
-        old_messages = non_system[:-recent_count]
-        recent_messages = non_system[-recent_count:]
-
-    chunks: list[ByteDeepContextChunk] = []
-    for source_index, item in enumerate(old_messages):
-        role = str(item.get("role") or "user")
-        chunks.extend(
-            _make_deep_chunks(
-                _message_text_for_core(item),
-                role=role,
-                source_index=source_index,
-                chunk_prefix="chat",
-                priority=2 if role == "user" else 1,
-            )
-        )
-    chunks.extend(metadata_chunks)
-
-    chunks_scanned = len(chunks)
-    if chunks_scanned < 3 or original_tokens < 360:
-        _deep_context_metrics(
-            optimizations,
-            status="skipped",
-            reason="small context",
-            original_tokens=original_tokens,
-            chunks_scanned=chunks_scanned,
-            started_at=started_at,
-        )
-        return messages
-
-    query_terms = _deep_context_query_terms(request, messages, context_kind)
-    active_path = str((request.metadata or {}).get("active_path") or "")
-    selected_paths = {str(path) for path in (request.metadata or {}).get("selected_paths") or []}
-    latest_source_index = max([chunk.source_index for chunk in chunks], default=0)
-    scored = [
-        (_deep_context_score(chunk, query_terms=query_terms, active_path=active_path, selected_paths=selected_paths, latest_source_index=latest_source_index), chunk)
-        for chunk in chunks
-    ]
-    scored.sort(key=lambda item: (item[0], item[1].priority, -item[1].tokens), reverse=True)
-    minimum_score = 6.0 if context_kind == "code" else 4.0
-    budget = max(640, min(9000 if context_kind == "code" else 6000, int(original_tokens * 0.52)))
-    selected: list[ByteDeepContextChunk] = []
-    selected_tokens = 0
-    seen_ids: set[str] = set()
-    for score, chunk in scored:
-        if score < minimum_score:
-            continue
-        if chunk.chunk_id in seen_ids:
-            continue
-        if selected_tokens + chunk.tokens > budget and selected:
-            continue
-        selected.append(chunk)
-        seen_ids.add(chunk.chunk_id)
-        selected_tokens += chunk.tokens
-        if len(selected) >= (14 if context_kind == "code" else 10):
-            break
-    selected.sort(key=lambda chunk: (chunk.path or "", chunk.source_index, chunk.chunk_id))
-
-    if not selected:
-        _deep_context_metrics(
-            optimizations,
-            status="skipped",
-            reason="no relevant chunks",
-            original_tokens=original_tokens,
-            chunks_scanned=chunks_scanned,
-            started_at=started_at,
-        )
-        return messages
-
-    manifest = _deep_context_manifest(selected, context_kind=context_kind)
-    next_messages = [*system_messages, {"role": "system", "content": manifest}, *recent_messages]
-    optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
-    break_even_tokens = max(80, int(original_tokens * 0.12))
-    if optimized_tokens + break_even_tokens >= original_tokens:
-        _deep_context_metrics(
-            optimizations,
-            status="break_even_skipped",
-            reason="savings below break-even",
-            original_tokens=original_tokens,
-            optimized_tokens=original_tokens,
-            chunks_scanned=chunks_scanned,
-            chunks_selected=len(selected),
-            manifest_tokens=approx_tokens(manifest),
-            started_at=started_at,
-        )
-        return messages
-
-    _deep_context_metrics(
-        optimizations,
-        status="optimized",
-        reason="selected relevant spans",
-        original_tokens=original_tokens,
-        optimized_tokens=optimized_tokens,
-        chunks_scanned=chunks_scanned,
-        chunks_selected=len(selected),
-        manifest_tokens=approx_tokens(manifest),
-        started_at=started_at,
-    )
-    return next_messages
-
 _SELF_EVIDENT_PARAMS = {"id", "name", "type", "url", "query", "path", "key", "value", "data", "text", "message", "title", "description", "content", "format", "status", "limit", "offset", "page", "sort", "order", "filter", "count", "size", "index", "token", "model", "input", "output"}
 
 def _compress_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
@@ -10784,6 +11560,12 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
     if get_settings().agentic_tool_carveout_enabled and request.tool_choice in (None, "auto", "required"):
         optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="agentic_carve_out", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=True, tool_gate_skipped=True)
         return
+    # Toolspace supersedes list NARROWING: deferral keeps every tool reachable through the virtual
+    # search tool, while narrowing can drop the one tool the request needed. When the toolspace is
+    # active the contract gate keeps only its schema/binding role here.
+    if _toolspace_policy(optimizations).active:
+        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="superseded_by_toolspace", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
+        return
     if request.tool_choice not in (None, "auto"):
         optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="preserved", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
         return
@@ -10828,43 +11610,6 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
     # Stage the prediction source for the single writer; do NOT write payload["prediction"] here.
     optimizations["_code_delta_active_content"] = predicted
     optimizations["code_delta_metrics"] = {"status": "prepared", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0, "predicted_tokens": approx_tokens(predicted)}
-
-def _apply_provider_cache_plan_hints(payload: dict[str, Any], kv_cache: dict[str, Any], capability: dict[str, Any], optimizations: dict[str, Any]) -> None:
-    """Thread the amortization-gated provider-cache plan onto the outbound payload (plan B / C3, C6).
-
-    Anthropic: surface the multi-breakpoint set + TTL class so ``_messages_payload`` emits cache_control
-    on tools/system instead of a single system breakpoint. OpenAI: pin the plan's ONE stable per-route
-    ``prompt_cache_key`` (kills the governor-vs-prefix key churn — plan B / L7). Only acts when the
-    planner emitted (emit=True); otherwise leaves today's behaviour untouched (never-worse), and the
-    whole helper is gated by the provider_cache_signals opt-out at the call site."""
-    plan = kv_cache.get("provider_cache_plan") if isinstance(kv_cache, dict) else None
-    if not isinstance(plan, dict) or not plan.get("emit"):
-        return
-    hint = str(plan.get("provider_hint") or "")
-    if hint == "anthropic" and capability.get("supports_prompt_cache_control"):
-        payload["prompt_cache_enabled"] = True
-        payload["prompt_cache_breakpoints"] = list(plan.get("breakpoints") or [])
-        payload["prompt_cache_ttl"] = str(plan.get("ttl_class") or "")
-        optimizations["provider_cache_plan_state"] = "anthropic_multi_breakpoint"
-    elif hint == "openai" and capability.get("supports_prompt_cache_key"):
-        # One canonical sticky key from the planner; defer the governor/prefix writers to it so the
-        # provider's auto-prefix routing stops churning (the single authoritative cache key).
-        stable_key = str(plan.get("cache_key") or "")
-        if stable_key:
-            payload["prompt_cache_key"] = stable_key
-            optimizations["provider_cache_plan_state"] = "openai_stable_key"
-
-
-def _apply_prefix_cache_hints(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
-    if not bool(optimizations.get("prefix_cache", True)):
-        optimizations["prefix_cache_state"] = "disabled"
-        return
-    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
-    prefix = _canonical_messages(messages[: max(1, min(len(messages), 4))])
-    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-    metadata["byte_prefix_cache_key"] = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:32]
-    payload["metadata"] = metadata
-    optimizations["prefix_cache_state"] = "prepared"
 
 def _direct_baseline_prompt_tokens(request: ChatRequest, messages: list[dict[str, Any]]) -> int:
     message_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
@@ -10982,8 +11727,6 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         if getattr(overrides, "preset", None) is not None:
             explicit_overrides.add("preset")
     optimizations["explicit_optimization_overrides"] = sorted(explicit_overrides)
-    if not get_settings().code_context_optimizer_enabled:
-        optimizations["code_context_optimizer"] = False
     optimizations["routing_reason"] = ""
     # A model is MANAGED-SELECTED when Byte chose the alias for the caller: the
     # auto router, a generic sentinel (normalized to "auto"), a public contract
@@ -11185,6 +11928,70 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         optimizations=optimizations,
         explicit_overrides=explicit_overrides,
     )
+    fast_path_started = time.perf_counter()
+    if await _early_exact_reuse_probe(
+        session,
+        org_id=selected_org_id,
+        alias=alias,
+        model_ref=model_ref,
+        adapter_profile=_normalize_native_adapter(endpoint.adapter_profile),
+        request=request,
+        messages=request_messages,
+        optimizations=optimizations,
+        surface=surface,
+        context_kind=context_kind,
+    ):
+        # Exact cache row confirmed and all skipped stages are no-ops for this request: build the
+        # minimal payload and return. The serve happens in _lookup_response_reuse exactly as on the
+        # slow path; the answer the caller receives is byte-identical, just without the preflight.
+        _stamp_retired_context_stages(optimizations)
+        _conciseness = conciseness_system_prompt(request_messages, intent_class, str(optimizations.get("preset") or "balanced")) if optimizations.get("reasoning_budget_gate") else None
+        contract_messages = [{"role": "system", "content": _conciseness}, *list(request_messages)] if _conciseness else request_messages
+        if _conciseness:
+            optimizations["conciseness_injection"] = True
+        if get_settings().output_compiler_enabled:
+            fast_contract = compile_output_contract(
+                messages=contract_messages,
+                intent_class=intent_class,
+                preset=str(optimizations.get("preset") or "balanced"),
+                has_response_format=bool(request.response_format) if hasattr(request, "response_format") else False,
+                context_kind=context_kind,
+            )
+            optimizations["output_compiler_contract"] = fast_contract
+            optimizations["output_compiler_metrics"] = output_compiler_metrics(fast_contract, {"status": "pending"})
+        with contextlib.suppress(Exception):
+            # Cached turns still teach the futures transition model: stamp the work class.
+            optimizations["work_class_hash"] = str(
+                build_work_identity(
+                    messages=request_messages,
+                    intent_class=intent_class,
+                    output_contract="",
+                    alias_name=alias.alias,
+                    model_ref=model_ref,
+                ).get("work_class_hash")
+                or ""
+            )
+        optimizations["stage_timings_ms"] = {
+            **dict(optimizations.get("stage_timings_ms") or {}),
+            "fast_exact_path_ms": int((time.perf_counter() - fast_path_started) * 1000),
+        }
+        fast_payload = {
+            "endpoint_url": endpoint_url,
+            "secret_key": secret_key,
+            "model_ref": model_ref,
+            "messages": [dict(item) for item in request_messages],
+            "adapter_profile": _normalize_native_adapter(endpoint.adapter_profile),
+        }
+        _append_generation_fields(fast_payload, request)
+        return (
+            decision,
+            requested_model,
+            alias,
+            fast_payload,
+            _passthrough_compression(request_messages, "fast_path_exact_hit"),
+            _passthrough_kv_cache(request_messages, "fast_path_exact_hit"),
+            optimizations,
+        )
     request_messages = await _apply_session_memory_context(
         session,
         org_id=selected_org_id,
@@ -11201,6 +12008,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         messages=request_messages,
         optimizations=optimizations,
     )
+    _sentinel_state, request_messages = _apply_loop_sentinel(request, request_messages, optimizations)
+    optimizations["_sentinel_state"] = _sentinel_state
     original_messages = list(request_messages)
     output_contract = str((request.metadata or {}).get("output_contract") or "")
     triad_identity = build_work_identity(
@@ -11251,15 +12060,32 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     )
     _apply_triad_plan(optimizations, triad_decision)
     action_router_started = time.perf_counter()
-    action_router_plan = build_action_router_plan(
-        request=request,
-        messages=request_messages,
-        surface=surface,
-        flags=optimizations,
-        intent_class=intent_class,
-        context_kind=context_kind,
-        output_contract=output_contract,
+    _exchange_work_class = str(triad_identity.get("work_class_hash") or "")
+    _exchange_memo_plan = (
+        plan_memo_get(selected_org_id, _exchange_work_class, _exchange_settings_version(selected_org_id))
+        if _exchange_policy(optimizations).active
+        else None
     )
+    if _exchange_memo_plan is not None:
+        action_router_plan = _exchange_memo_plan
+        optimizations["exchange_trace"] = {"mode": "active", "memo": "hit", "work_class": _exchange_work_class}
+    else:
+        action_router_plan = build_action_router_plan(
+            request=request,
+            messages=request_messages,
+            surface=surface,
+            flags=optimizations,
+            intent_class=intent_class,
+            context_kind=context_kind,
+            output_contract=output_contract,
+        )
+        action_router_plan = await _apply_exchange_composition(
+            session,
+            org_id=selected_org_id,
+            work_class_hash=_exchange_work_class,
+            plan=action_router_plan,
+            optimizations=optimizations,
+        )
     apply_action_router_plan(optimizations, action_router_plan, explicit_overrides=explicit_overrides)
     action_router_ms = int((time.perf_counter() - action_router_started) * 1000)
     optimizations["shared_preflight_ms"] = action_router_ms
@@ -11281,8 +12107,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         if _candidate is not None and getattr(_candidate, "source", "") == "trained":
             _reranker_model = _candidate
     original_messages = _apply_rag_budget_controller(original_messages, request, optimizations, reranker_model=_reranker_model)
-    original_messages = _apply_dictionary_compression(original_messages, request, optimizations, context_kind)
-    original_messages = _apply_deep_context(original_messages, request, optimizations, context_kind)
+    _stamp_retired_context_stages(optimizations)
     if optimizations.get("work_graph"):
         try:
             new_claims = extract_claims(
@@ -11394,15 +12219,6 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         original_messages = _apply_typed_context(original_messages, intent_class=intent_class, optimizations=optimizations)
     elif not optimizations.get("typed_context"):
         optimizations["typed_context_metrics"] = {"status": "disabled", "tokens_saved": 0, "manifest_tokens": 0}
-    context_optimizer = optimize_code_context_messages(
-        original_messages,
-        enabled=bool(optimizations.get("code_context_optimizer", True)),
-        max_chars=get_settings().code_context_optimizer_max_chars,
-        context_kind=context_kind,
-        binary_path=get_settings().code_context_optimizer_bin,
-    )
-    optimizations["code_context_optimizer_metrics"] = context_optimizer.metrics()
-    original_messages = context_optimizer.messages
     _conciseness = conciseness_system_prompt(original_messages, intent_class, str(optimizations.get("preset") or "balanced")) if optimizations.get("reasoning_budget_gate") else None
     if _conciseness:
         original_messages = [{"role": "system", "content": _conciseness}, *list(original_messages)]
@@ -11545,7 +12361,6 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     _reserve_reasoning_output_budget(payload, capability_profile, optimizations)
     _apply_tool_contract(payload, request, optimizations)
     _apply_code_delta(payload, request, optimizations, context_kind)
-    _apply_prefix_cache_hints(payload, optimizations)
     _apply_output_budget_shaping(payload, request, optimizations)
     payload.update(
         apply_prompt_hints(
@@ -11556,13 +12371,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             request.metadata,
         )
     )
-    compressed_messages = _apply_prefix_immutability(payload, compressed_messages, capability_profile, optimizations)
-    # Apply the amortization-gated provider-cache plan LAST among the cache-key writers so its single
-    # canonical sticky key wins over the governor (apply_prompt_hints) and prefix (apply_prefix_to_payload)
-    # writers — killing the key churn (plan B / L7) — and so the Anthropic multi-breakpoint set + TTL
-    # reaches _messages_payload. Gated on the provider_cache_signals opt-out (never-worse when OFF).
-    if bool(optimizations.get("provider_cache_signals", True)):
-        _apply_provider_cache_plan_hints(payload, kv_cache, capability_profile, optimizations)
+    compressed_messages = _apply_prefix_forge(payload, compressed_messages, kv_cache, capability_profile, optimizations)
+    await _apply_virtual_toolspace(session, org_id=selected_org_id, alias_name=alias.alias, payload=payload, request=request, optimizations=optimizations)
     compressed_messages = await _apply_token_economics(session, selected_org_id, alias, payload, compressed_messages, capability_profile, optimizations, intent_class, request)
     _apply_output_stop_sequences(payload, optimizations)
     _apply_interceptor_stop_sequences(payload, optimizations)
@@ -11771,17 +12581,88 @@ def _freeze_prefix_region(messages: list[dict[str, Any]], capability: dict[str, 
     return min(protected, max(0, len(messages) - 1))
 
 
-def _apply_prefix_immutability(payload: dict[str, Any], messages: list[dict[str, Any]], capability: dict[str, Any], optimizations: dict[str, Any]) -> list[dict[str, Any]]:
-    if not get_settings().prefix_immutability_enabled:
-        return messages
-    try:
-        result = compute_prefix_immutability(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability)
-        if result.status == "immutable":
-            payload.update(apply_prefix_to_payload(payload, result, capability))
-            messages = result.messages
-        optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
-    except Exception:
-        optimizations["prefix_immutability_metrics"] = {"status": "error"}
+def _forge_policy(optimizations: dict[str, Any]) -> ForgePolicy:
+    settings = get_settings()
+    return ForgePolicy(
+        mode=settings.prefix_forge_mode if settings.prefix_forge_mode in {"off", "shadow", "active"} else "shadow",
+        org_enabled=bool(optimizations.get("prefix_forge", True)),
+        cache_discount=settings.prefix_forge_cache_discount,
+    )
+
+def _forge_scope(org_id: int, alias_name: str) -> str:
+    return f"{int(org_id)}:{alias_name}"
+
+def _apply_prefix_forge(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    kv_cache: dict[str, Any],
+    capability: dict[str, Any],
+    optimizations: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """The Prefix Forge: Byte's single cache-physics writer on the outbound payload. Subsumes
+    the three layers that used to write provider-cache state independently (the prefix-key hint,
+    prefix immutability, and the amortization-gated provider cache plan — each kept byte-for-byte
+    under its own platform env), and adds the forge's own behaviours when its mode allows:
+    canonical tool serialization (equal catalogs become byte-equal so they share the provider's
+    cached prefix across requests and callers) and the prefix-affinity key (so schedulers and
+    provider prefix routers can group same-prefix requests inside a cache TTL window).
+
+    Writer ordering is preserved: the provider cache PLAN stays the LAST cache-key writer so its
+    single canonical sticky key wins over the governor and prefix writers (kills key churn) and
+    the multi-breakpoint set + TTL reaches the messages payload."""
+    forge = _forge_policy(optimizations)
+    forge_metrics: dict[str, Any] = {"policy": forge.as_dict()}
+    # Forge-new: canonical tool serialization. Active reorders; shadow only measures the delta.
+    tools = payload.get("tools") if isinstance(payload.get("tools"), list) else None
+    if tools and forge.engaged:
+        canonical_tools, tool_metrics = canonicalize_tools(tools)
+        forge_metrics["tool_canonicalization"] = {**tool_metrics, "applied": forge.active and tool_metrics.get("changed", False)}
+        if forge.active and tool_metrics.get("changed"):
+            payload["tools"] = canonical_tools
+    # Legacy behaviour 1 (own org flag): the stable prefix-key metadata hint.
+    if bool(optimizations.get("prefix_cache", True)):
+        hint_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        prefix = _canonical_messages(hint_messages[: max(1, min(len(hint_messages), 4))])
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        metadata["byte_prefix_cache_key"] = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:32]
+        payload["metadata"] = metadata
+        optimizations["prefix_cache_state"] = "prepared"
+    else:
+        optimizations["prefix_cache_state"] = "disabled"
+    # Legacy behaviour 2 (own platform env): prefix immutability.
+    if get_settings().prefix_immutability_enabled:
+        try:
+            result = compute_prefix_immutability(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability)
+            if result.status == "immutable":
+                payload.update(apply_prefix_to_payload(payload, result, capability))
+                messages = result.messages
+            optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
+        except Exception:
+            optimizations["prefix_immutability_metrics"] = {"status": "error"}
+    # Legacy behaviour 3 (provider_cache_signals opt-out): the provider cache plan, LAST writer.
+    if bool(optimizations.get("provider_cache_signals", True)):
+        plan = kv_cache.get("provider_cache_plan") if isinstance(kv_cache, dict) else None
+        if isinstance(plan, dict) and plan.get("emit"):
+            hint = str(plan.get("provider_hint") or "")
+            if hint == "anthropic" and capability.get("supports_prompt_cache_control"):
+                payload["prompt_cache_enabled"] = True
+                payload["prompt_cache_breakpoints"] = list(plan.get("breakpoints") or [])
+                payload["prompt_cache_ttl"] = str(plan.get("ttl_class") or "")
+                optimizations["provider_cache_plan_state"] = "anthropic_multi_breakpoint"
+            elif hint == "openai" and capability.get("supports_prompt_cache_key"):
+                stable_key = str(plan.get("cache_key") or "")
+                if stable_key:
+                    payload["prompt_cache_key"] = stable_key
+                    optimizations["provider_cache_plan_state"] = "openai_stable_key"
+    # Forge-new: the prefix-affinity key for same-prefix grouping.
+    if forge.engaged:
+        affinity = prefix_affinity_key(payload.get("messages") if isinstance(payload.get("messages"), list) else messages, model_ref=str(payload.get("model_ref") or ""))
+        forge_metrics["affinity_key"] = affinity
+        if forge.active:
+            metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+            metadata["byte_prefix_affinity"] = affinity
+            payload["metadata"] = metadata
+    optimizations["prefix_forge_metrics"] = forge_metrics
     return messages
 
 async def _apply_token_economics(
@@ -13270,6 +14151,16 @@ async def _record_chat_metrics(
         if cache_savings_source == "none":
             cache_savings_source = "provider_cache_write_only"
     provider_cached_tokens = cached_input_tokens
+    # Feed the Prefix Forge's per-(org, alias) cache observation: the mutation cost model holds
+    # prompt rewrites only where the provider is measurably returning cached tokens.
+    if not provider_call_skipped:
+        with contextlib.suppress(Exception):
+            forge_observe_cached_tokens(_forge_scope(selected_org_id, alias.alias), int(provider_cached_tokens or 0))
+    # Feed the Toolspace usage priors: which tools this workspace's traffic actually calls drives
+    # the deferred-catalog ranking.
+    if isinstance(usage, dict) and usage.get("tool_calls"):
+        with contextlib.suppress(Exception):
+            await _record_tool_usage_priors(session, selected_org_id, str(optimizations.get("work_class_hash") or ""), list(usage.get("tool_calls") or []))
     # Replace the fictional estimated_cache_hit_ratio (a static coverage fraction that reported "high"
     # precisely when missing) with the OBSERVED prefix hit ratio from the real cache_read_input_tokens
     # over the cacheable prefix region (plan C / C6, A8). Additive: the estimate stays for back-compat.
@@ -13618,6 +14509,24 @@ async def _record_chat_metrics(
             action=_bandit_action,
             reward_value=_bandit_reward,
         )
+    # Feed the Exchange's bid calibration: each activated routed action's REALIZED token savings,
+    # with the quality verdict as the regression signal, repriced per work class.
+    if not provider_call_skipped and _exchange_policy(optimizations).engaged:
+        with contextlib.suppress(Exception):
+            _activated_for_exchange = {str(item) for item in optimizations.get("activated_actions") or []}
+            _exchange_measured = {
+                "context_distill": int(context_distill_tokens_saved or 0),
+                "rag_budget_controller": int(retrieval_tokens_saved or 0),
+                "tool_contract_gate": int(schema_tokens_avoided or 0),
+                "output_bound": int(output_tokens_avoided or 0),
+            }
+            await _exchange_record_outcomes(
+                session,
+                selected_org_id,
+                str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or ""),
+                {key: value for key, value in _exchange_measured.items() if key in _activated_for_exchange},
+                regression=normalize_quality_gate_state(quality_guard_state) not in QUALITY_GATE_PASS_STATES,
+            )
     method_exact_hit_tokens = exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0))
     method_semantic_hit_tokens = max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0)
     byte_method_trace = build_byte_method_trace(
@@ -13703,6 +14612,17 @@ async def _record_chat_metrics(
         "verifier_receipts": verifier_v2_results,
         "adaptive_policy": {**adaptive_policy, "version": calibration_policy_version},
         "capability": {"reason": capability_route_reason, "score": capability_score},
+        "fast_path": str(optimizations.get("fast_exact_path") or ""),
+        "loop_sentinel": dict(optimizations.get("loop_sentinel_trace") or {}),
+        "toolspace": dict(optimizations.get("toolspace_metrics") or {}),
+        "loop_trace": list(optimizations.get("toolspace_loop_trace") or []),
+        "prefix_forge": dict(optimizations.get("prefix_forge_metrics") or {}),
+        "futures": dict(optimizations.get("futures_metrics") or {}),
+        "exchange": dict(optimizations.get("exchange_trace") or {}),
+        "salvage": {
+            "state": str(optimizations.get("salvage_state") or ""),
+            **{k: v for k, v in dict(optimizations.get("salvage_metrics") or {}).items() if k in {"draft_source", "draft_tokens", "similarity", "verdict", "patch_ops", "tokens_in", "tokens_out", "salvage_ms", "ev_usd", "admission", "scope"}},
+        },
         "output_contract": output_contract_compiler,
         "byte_method_controls": {
             "byte_step_policy": dict(optimizations.get("auto_route_policy") or {}),
@@ -14525,6 +15445,12 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
     if settings.agentic_tool_carveout_enabled and _carve_tools and request.tool_choice in (None, "auto", "required"):
         optimizations["cascade_state"] = "agentic_carve_out"
         return None
+    # Loop Sentinel L2: a measurably STUCK episode (tool cycles, error streaks, blown budget)
+    # never gets a cheap-first probe — the strong model takes the turn directly, so the probe
+    # spend isn't added to a failing loop.
+    if optimizations.get("loop_sentinel_stuck") and _sentinel_policy(optimizations).active:
+        optimizations["cascade_state"] = "sentinel_stuck_force_strong"
+        return None
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     policy = CascadePolicy.for_escalation(
         preset=str(optimizations.get("preset") or "balanced"),
@@ -14626,6 +15552,7 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
                 probe_finish_reason=finish_reason,
                 optimizations=optimizations,
                 reason=reason,
+                probe_draft=str(result.content or ""),
             )
             if escalated is not None:
                 return escalated
@@ -14673,11 +15600,14 @@ async def _cascade_escalate(
     probe_finish_reason: str,
     optimizations: dict[str, Any],
     reason: str,
+    probe_draft: str = "",
 ) -> tuple[str, dict[str, Any], ByteAlias] | None:
-    """Route a failed cheap probe up to the strong alias. The discarded probe cost is
-    carried as byte_extra_cost so savings accounting stays honest (mirrors
-    _maybe_fallback_to_auto_pair_baseline). Returns None when no distinct strong alias
-    resolves or the escalation budget is spent, so the caller defers to the strong path."""
+    """Route a failed cheap probe up to the strong alias. With salvage active the probe's draft
+    is HANDED TO the strong model under the verdict+edit contract instead of being discarded, so
+    escalation pays for verification (or an inline rewrite in the same call) rather than an
+    unconditional from-scratch regeneration. The probe cost is carried as byte_extra_cost either
+    way so savings accounting stays honest. Returns None when no distinct strong alias resolves
+    or the escalation budget is spent, so the caller defers to the strong path."""
     strong_alias = await routing_baseline_alias(
         session=session,
         org_id=org_id,
@@ -14700,28 +15630,59 @@ async def _cascade_escalate(
         optimizations["cascade_state"] = "escalation_no_target"
         return None
     started = time.perf_counter()
-    strong_result = await native_complete(_direct_payload_for_alias(request, strong_alias, strong_endpoint), get_settings().request_timeout_seconds)
-    telemetry = dict(strong_result.usage)
-    telemetry["finish_reason"] = str(strong_result.finish_reason or "")
+    strong_payload = _direct_payload_for_alias(request, strong_alias, strong_endpoint)
+    handoff: tuple[str, dict[str, Any]] | None = None
+    if probe_draft.strip():
+        handoff = await _attempt_salvage(
+            session,
+            org_id=org_id,
+            alias=strong_alias,
+            payload=strong_payload,
+            request=request,
+            optimizations=optimizations,
+            draft=probe_draft,
+            draft_source="cascade_probe",
+            similarity=None,
+            scope_prefix="escalation:",
+        )
+    if handoff is not None:
+        content, telemetry, _handoff_alias = handoff
+        escalation_mode = f"draft_handoff_{optimizations.get('salvage_state') or 'accepted'}"
+    else:
+        strong_result = await native_complete(strong_payload, get_settings().request_timeout_seconds)
+        content = strong_result.content
+        telemetry = dict(strong_result.usage)
+        telemetry["finish_reason"] = str(strong_result.finish_reason or "")
+        escalation_mode = "full_regeneration"
+        # A failed handoff attempt is sunk spend on the strong alias: book it now (the cascade
+        # branch returns before the store-side merge runs for this telemetry object).
+        pending = optimizations.pop("salvage_pending_extra", None)
+        if pending:
+            with contextlib.suppress(Exception):
+                extra_quote = await billing_quote_for_alias(session, int(pending.get("tokens_in") or 0), int(pending.get("tokens_out") or 0), strong_alias)
+                telemetry["byte_extra_cost_usd"] = float(telemetry.get("byte_extra_cost_usd") or 0.0) + float(extra_quote.get("cost_usd") or 0.0)
+                telemetry["byte_extra_tokens_in"] = int(telemetry.get("byte_extra_tokens_in") or 0) + int(pending.get("tokens_in") or 0)
+                telemetry["byte_extra_tokens_out"] = int(telemetry.get("byte_extra_tokens_out") or 0) + int(pending.get("tokens_out") or 0)
     probe_tokens_in = int(usage_count(probe_usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
     probe_tokens_out = int(usage_count(probe_usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
     probe_quote = await billing_quote_for_alias(session, probe_tokens_in, probe_tokens_out, probe_alias)
-    telemetry["byte_extra_cost_usd"] = float(probe_quote.get("cost_usd") or 0.0)
-    telemetry["byte_extra_tokens_in"] = probe_tokens_in
-    telemetry["byte_extra_tokens_out"] = probe_tokens_out
+    telemetry["byte_extra_cost_usd"] = float(telemetry.get("byte_extra_cost_usd") or 0.0) + float(probe_quote.get("cost_usd") or 0.0)
+    telemetry["byte_extra_tokens_in"] = int(telemetry.get("byte_extra_tokens_in") or 0) + probe_tokens_in
+    telemetry["byte_extra_tokens_out"] = int(telemetry.get("byte_extra_tokens_out") or 0) + probe_tokens_out
     optimizations["cascade_escalated"] = True
     optimizations["cascade_state"] = "escalated"
     optimizations["verification_status"] = "escalated"
     optimizations["routing_status"] = "cascade_escalated"
-    optimizations["decision_reason"] = f"cascade probe {reason}; escalated to {strong_alias.alias}"
+    optimizations["decision_reason"] = f"cascade probe {reason}; escalated to {strong_alias.alias} ({escalation_mode})"
     optimizations["cascade_escalation"] = {
         "from_alias": probe_alias.alias,
         "to_alias": strong_alias.alias,
         "reason": reason,
         "probe_finish_reason": probe_finish_reason,
+        "escalation_mode": escalation_mode,
         "escalate_ms": int((time.perf_counter() - started) * 1000),
     }
-    return strong_result.content, telemetry, strong_alias
+    return content, telemetry, strong_alias
 
 async def _skeleton_generate(request: ChatRequest, payload: dict[str, Any], optimizations: dict[str, Any], timeout: float) -> tuple[str, dict[str, Any]] | None:
     intent = str(optimizations.get("intent_class") or _intent_class(request))
@@ -14913,9 +15874,25 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                 optimizations["triad_mode"] = "section_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified section reuse")
         else:
-            spec_hit = await _speculative_attachment_cascade(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations)
+            salvage_hit = None
+            if reuse.get("status") == "salvage_candidate" and not request.stream:
+                salvage_started = time.perf_counter()
+                salvage_hit = await _attempt_salvage(
+                    session,
+                    org_id=int(org_id or alias.org_id),
+                    alias=alias,
+                    payload=payload,
+                    request=request,
+                    optimizations=optimizations,
+                    draft=str(reuse.get("content") or ""),
+                    draft_source=str(reuse.get("draft_source") or "semantic_gray_zone"),
+                    similarity=float(reuse.get("similarity") or 0.0),
+                    semantic_veto=bool(reuse.get("semantic_veto")),
+                )
+                optimizations["stage_timings_ms"]["salvage_ms"] = int((time.perf_counter() - salvage_started) * 1000)
+            spec_hit = None if salvage_hit is not None else await _speculative_attachment_cascade(session, request=request, alias=alias, org_id=int(org_id or alias.org_id), optimizations=optimizations)
             hedge_hit = None
-            if spec_hit is None:
+            if salvage_hit is None and spec_hit is None:
                 hedge_hit = await _maybe_parallel_hedge(
                     session,
                     request=request,
@@ -14925,7 +15902,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     optimizations=optimizations,
                     decision=decision,
                 )
-            if spec_hit is not None:
+            if salvage_hit is not None:
+                content, telemetry, selected_alias = salvage_hit
+            elif spec_hit is not None:
                 content, telemetry, selected_alias = spec_hit
             elif hedge_hit is not None:
                 content, telemetry, selected_alias = hedge_hit
@@ -14943,6 +15922,19 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                         provider_started = time.perf_counter()
                         content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
                             session, payload=payload, original_alias=alias, org_id=int(org_id or alias.org_id), request=request, surface=surface, optimizations=optimizations, fallback_enabled=bool(optimizations.get("provider_fallback", True)),
+                        )
+                        content, telemetry, error_code, fallback, selected_alias = await _resolve_virtual_tool_loop(
+                            session,
+                            org_id=int(org_id or alias.org_id),
+                            payload=payload,
+                            request=request,
+                            surface=surface,
+                            optimizations=optimizations,
+                            content=content,
+                            telemetry=telemetry,
+                            error_code=error_code,
+                            fallback=fallback,
+                            selected_alias=selected_alias,
                         )
                         optimizations["stage_timings_ms"]["provider_call_ms"] = int((time.perf_counter() - provider_started) * 1000)
                         content, telemetry = await _maybe_self_consistency(
@@ -14998,6 +15990,51 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                                     optimizations["repair_cost_usd"] = 0.0
                         except Exception:
                             pass  # repair is best-effort; a failure leaves the original verdict intact
+                    if (
+                        any(not bool(getattr(item, "passed", False)) for item in pre_results)
+                        and bool(optimizations.get("repair_not_retry", True))
+                        and not request.stream
+                        and not optimizations.get("provider_call_skipped")
+                        and (not optimizations.get("salvage_state") or str(optimizations.get("salvage_state")).startswith("skipped_"))
+                        and _salvage_policy(optimizations).active
+                    ):
+                        # Salvage micro-patch (T3): the deterministic ladder could not fix the
+                        # failing answer. One bounded verdict+edit call patches it instead of
+                        # paying a full retry; kept ONLY when the patched answer re-verifies
+                        # completely, with the call booked as extra cost either way.
+                        _t3 = await _attempt_salvage(
+                            session,
+                            org_id=int(org_id or alias.org_id),
+                            alias=selected_alias or alias,
+                            payload=payload,
+                            request=request,
+                            optimizations=optimizations,
+                            draft=content,
+                            draft_source="failed_verification",
+                            similarity=None,
+                            scope_prefix="repair:",
+                        )
+                        if _t3 is not None:
+                            _t3_content, _t3_tel, _t3_alias = _t3
+                            _rintent3 = str(optimizations.get("intent_class") or _intent_class(request))
+                            _rcontract3 = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+                            _t3_claims = _work_claims_for_response(request=request, optimizations=optimizations, output_content=_t3_content, intent_class=_rintent3)
+                            _t3_results = _verify_work_claims(request=request, claims=_t3_claims, output_content=_t3_content, intent_class=_rintent3, output_contract=_rcontract3)
+                            _t3_in = int(usage_count(_t3_tel, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+                            _t3_out = int(usage_count(_t3_tel, "completion_tokens", "output_tokens", "tokens_out") or 0)
+                            if _t3_results and all(bool(getattr(item, "passed", False)) for item in _t3_results):
+                                content = _t3_content
+                                pre_claims = _t3_claims
+                                pre_results = _t3_results
+                                optimizations["pre_work_claims"] = pre_claims
+                                optimizations["pre_verification_results"] = pre_results
+                                optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                                optimizations["repair_status"] = "repaired_salvage"
+                            # Either way the call happened: book it on the extra-cost channel.
+                            optimizations["salvage_pending_extra"] = {
+                                "tokens_in": _t3_in + int((optimizations.get("salvage_pending_extra") or {}).get("tokens_in") or 0),
+                                "tokens_out": _t3_out + int((optimizations.get("salvage_pending_extra") or {}).get("tokens_out") or 0),
+                            }
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
                 except Exception:
                     optimizations["verification_status"] = "error"
@@ -15017,7 +16054,16 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     optimizations["pre_work_claims"] = []
                     optimizations["pre_verification_results"] = []
                     optimizations["verification_status"] = "direct_baseline"
-            if selected_alias.alias == alias.alias and not (isinstance(telemetry, dict) and telemetry.get("tool_calls")):
+            # Honest accounting for any sunk salvage attempt (T1 reject or T3 micro-patch): fold
+            # the attempt's real token spend into this request's extra-cost channel.
+            await _merge_salvage_extra_cost(session, alias=selected_alias or alias, telemetry=telemetry, optimizations=optimizations)
+            # Store same-alias answers AND verified cascade-accepted answers. A cascade accept is a
+            # quality-gated answer from the efficiency alias — refusing to cache it made the
+            # orchestrator fight the reuse layer (every repeat re-probed the cheap model). The
+            # route-scoped lookup (prompt_hash) serves it back to the strong-aliased repeats. The
+            # provider-FALLBACK case (selected alias changed because of an outage) still skips.
+            _store_allowed_alias = selected_alias.alias == alias.alias or str(optimizations.get("cascade_state") or "") == "accepted"
+            if _store_allowed_alias and not (isinstance(telemetry, dict) and telemetry.get("tool_calls")):
                 store_started = time.perf_counter()
                 await _store_response_reuse(
                     session,
@@ -15086,6 +16132,23 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             optimizations["output_contract_tokens_saved"] = 0
     latency_ms = int((time.perf_counter() - started) * 1000)
     tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+    _sentinel_observe_turn(
+        optimizations.pop("_sentinel_state", None),
+        messages=optimizations.get("response_reuse_lookup_messages") if isinstance(optimizations.get("response_reuse_lookup_messages"), list) else [],
+        telemetry=telemetry,
+        optimizations=optimizations,
+    )
+    if status == "ok":
+        with contextlib.suppress(Exception):
+            await _futures_after_response(
+                session,
+                org_id=int(org_id or alias.org_id),
+                alias_name=selected_alias.alias,
+                request=request,
+                payload=payload,
+                content=content,
+                optimizations=optimizations,
+            )
     metrics = await _record_chat_metrics(
         session,
         request=request,
@@ -15393,6 +16456,26 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         )
         optimizations["stage_timings_ms"]["cache_lookup_ms"] = int((time.perf_counter() - cache_started) * 1000)
         optimizations["response_reuse"] = reuse
+        salvage_burst: tuple[str, dict[str, Any]] | None = None
+        if reuse.get("status") == "salvage_candidate":
+            # Stream Transplant, burst mode (commit horizon = 0): the short verdict call runs
+            # first, then the verified/patched draft streams at full speed -- the stream finishes
+            # in O(patch) instead of O(answer-decode) time. Any failure falls through to the
+            # ordinary live stream below.
+            salvage_started = time.perf_counter()
+            salvage_burst = await _attempt_salvage(
+                session,
+                org_id=int(org_id or alias.org_id),
+                alias=alias,
+                payload={key: value for key, value in payload.items() if key != "stream"},
+                request=request,
+                optimizations=optimizations,
+                draft=str(reuse.get("content") or ""),
+                draft_source=str(reuse.get("draft_source") or "semantic_gray_zone"),
+                similarity=float(reuse.get("similarity") or 0.0),
+                semantic_veto=bool(reuse.get("semantic_veto")),
+            )
+            optimizations["stage_timings_ms"]["salvage_ms"] = int((time.perf_counter() - salvage_started) * 1000)
         if reuse.get("status") == "hit":
             cached_content = str(reuse.get("content") or "")
             telemetry.update(
@@ -15421,6 +16504,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             first_delta_at = time.perf_counter()
             for index in range(0, len(cached_content), 96):
                 delta = cached_content[index : index + 96]
+                content_parts.append(delta)
+                yield {"done": False, "delta": delta}
+        elif salvage_burst is not None:
+            salvaged_content, salvage_telemetry, selected_alias = salvage_burst
+            telemetry.update(salvage_telemetry)
+            first_delta_at = time.perf_counter()
+            for index in range(0, len(salvaged_content), 96):
+                delta = salvaged_content[index : index + 96]
                 content_parts.append(delta)
                 yield {"done": False, "delta": delta}
         else:
@@ -15731,6 +16822,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     optimizations["output_contract_tokens_saved"] = 0
             tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
             _record_stream_interceptor(optimizations, _si_state, tokens_out)
+            if selected_alias is not None:
+                await _merge_salvage_extra_cost(session, alias=selected_alias, telemetry=telemetry, optimizations=optimizations)
+            _sentinel_observe_turn(
+                optimizations.pop("_sentinel_state", None),
+                messages=optimizations.get("response_reuse_lookup_messages") if isinstance(optimizations.get("response_reuse_lookup_messages"), list) else [],
+                telemetry=telemetry,
+                optimizations=optimizations,
+            )
             # Shield the terminal write: if the client already disconnected, the request
             # task is being cancelled — letting the DB write be cancelled mid-flight corrupts
             # the aiosqlite connection (SQLAlchemy then logs "Exception terminating

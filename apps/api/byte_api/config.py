@@ -252,11 +252,55 @@ class Settings:
         self.sandbox_compile_memory_limit = int(os.getenv("BYTE_SANDBOX_COMPILE_MEMORY_LIMIT", "536870912"))
         self.sandbox_run_memory_limit = int(os.getenv("BYTE_SANDBOX_RUN_MEMORY_LIMIT", "268435456"))
         self.sandbox_output_preview_chars = int(os.getenv("BYTE_SANDBOX_OUTPUT_PREVIEW_CHARS", "4096"))
-        self.code_context_optimizer_enabled = os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_ENABLED", "1") == "1"
-        self.code_context_optimizer_max_chars = int(os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_MAX_CHARS", "24000"))
-        self.code_context_optimizer_source_dir = os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_SOURCE_DIR", ".tools/engine-source/byte-code-context-source").strip()
-        self.code_context_optimizer_bin = os.getenv("BYTE_CODE_CONTEXT_OPTIMIZER_BIN", "").strip()
         self.deep_context_enabled = os.getenv("BYTE_DEEP_CONTEXT_ENABLED", "1") == "1"
+        # Early exact-hit fast path: when an exact, reusable cache row already exists for a request
+        # whose skipped preflight stages are provably no-ops, prepare returns a minimal payload and
+        # the cached answer is served without paying the planning stages. Deterministic kill-switch.
+        self.fast_exact_path_enabled = os.getenv("BYTE_FAST_EXACT_PATH", "1") == "1"
+        # --- Byte Frontier layer modes (off|shadow|active; default shadow = decide + stamp, never
+        # act). Each layer also honors its per-org opt-out column; activation needs both keys.
+        # Salvage Not Regenerate: verified draft transmutation for gray-zone cache hits, cascade
+        # escalations, failed-verification micro-patches, and speculative drafts.
+        self.salvage_mode = os.getenv("BYTE_SALVAGE_MODE", "shadow").strip().lower() or "shadow"
+        self.salvage_similarity_floor = float(os.getenv("BYTE_SALVAGE_SIMILARITY_FLOOR", "0.60"))
+        self.salvage_min_draft_tokens = int(os.getenv("BYTE_SALVAGE_MIN_DRAFT_TOKENS", "24"))
+        self.salvage_max_draft_tokens = int(os.getenv("BYTE_SALVAGE_MAX_DRAFT_TOKENS", "1600"))
+        self.salvage_patch_budget_ratio = float(os.getenv("BYTE_SALVAGE_PATCH_BUDGET_RATIO", "0.45"))
+        # Gateway-Virtual Toolspace: absorbed tool-result paging behind recall stubs + deferred
+        # tool catalogs behind a virtual search tool, both served gateway-side.
+        self.toolspace_mode = os.getenv("BYTE_TOOLSPACE_MODE", "shadow").strip().lower() or "shadow"
+        self.toolspace_page_min_tokens = int(os.getenv("BYTE_TOOLSPACE_PAGE_MIN_TOKENS", "320"))
+        self.toolspace_page_keep_recent = int(os.getenv("BYTE_TOOLSPACE_PAGE_KEEP_RECENT", "2"))
+        self.toolspace_catalog_budget_tokens = int(os.getenv("BYTE_TOOLSPACE_CATALOG_BUDGET_TOKENS", "2400"))
+        self.toolspace_catalog_keep_top = int(os.getenv("BYTE_TOOLSPACE_CATALOG_KEEP_TOP", "10"))
+        self.toolspace_max_hops = int(os.getenv("BYTE_TOOLSPACE_MAX_HOPS", "3"))
+        # Prefix Forge: prompt physical design for provider caches (canonical serialization,
+        # change-frequency layout, the single mutation cost model, prefix-affinity scheduling).
+        self.prefix_forge_mode = os.getenv("BYTE_PREFIX_FORGE_MODE", "shadow").strip().lower() or "shadow"
+        self.prefix_forge_cache_discount = float(os.getenv("BYTE_PREFIX_FORGE_CACHE_DISCOUNT", "0.1"))
+        # Loop Sentinel: trajectory health detection + the non-destructive intervention ladder +
+        # turn-level model arbitrage for agentic episodes.
+        self.loop_sentinel_mode = os.getenv("BYTE_LOOP_SENTINEL_MODE", "shadow").strip().lower() or "shadow"
+        self.loop_sentinel_cycle_threshold = int(os.getenv("BYTE_LOOP_SENTINEL_CYCLE_THRESHOLD", "3"))
+        self.loop_sentinel_error_streak = int(os.getenv("BYTE_LOOP_SENTINEL_ERROR_STREAK", "4"))
+        self.loop_sentinel_episode_budget_tokens = int(os.getenv("BYTE_LOOP_SENTINEL_EPISODE_BUDGET_TOKENS", "0"))
+        # Loop Short-Circuit: gateway-side continuation of agentic loops over deterministic
+        # cached/virtual tool results (opt-in per request via metadata/header).
+        self.loop_short_circuit_mode = os.getenv("BYTE_LOOP_SHORT_CIRCUIT_MODE", "shadow").strip().lower() or "shadow"
+        self.loop_max_hops = int(os.getenv("BYTE_LOOP_MAX_HOPS", "3"))
+        # Conversation Futures: speculative next-turn pre-generation under a daily budget,
+        # served only through salvage verification.
+        self.conversation_futures_mode = os.getenv("BYTE_CONVERSATION_FUTURES_MODE", "shadow").strip().lower() or "shadow"
+        self.futures_daily_budget_usd = float(os.getenv("BYTE_FUTURES_DAILY_BUDGET_USD", "1.0"))
+        # Run speculation inline with the request instead of as a background task. Deterministic
+        # mode for tests and low-traffic deployments; default off (speculation never adds latency).
+        self.futures_inline = os.getenv("BYTE_FUTURES_INLINE", "0") == "1"
+        self.futures_min_transition_count = int(os.getenv("BYTE_FUTURES_MIN_TRANSITION_COUNT", "3"))
+        self.futures_min_transition_share = float(os.getenv("BYTE_FUTURES_MIN_TRANSITION_SHARE", "0.5"))
+        # Byte Exchange: calibrated EV bids + memoized per-work-class composition plans.
+        self.exchange_mode = os.getenv("BYTE_EXCHANGE_MODE", "shadow").strip().lower() or "shadow"
+        self.exchange_plan_ttl_seconds = int(os.getenv("BYTE_EXCHANGE_PLAN_TTL_SECONDS", "300"))
+        self.exchange_latency_budget_ms = int(os.getenv("BYTE_EXCHANGE_LATENCY_BUDGET_MS", "150"))
         self.work_graph_enabled = os.getenv("BYTE_WORK_GRAPH_ENABLED", "0") == "1"
         self.answer_change_detector_enabled = os.getenv("BYTE_ANSWER_CHANGE_DETECTOR_ENABLED", "0") == "1"
         self.claim_level_cascade_enabled = os.getenv("BYTE_CLAIM_LEVEL_CASCADE_ENABLED", "0") == "1"

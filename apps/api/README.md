@@ -78,7 +78,7 @@ Learned layers (router, compressor, reranker, reasoning budget, verifier confide
 
 ## Configuration
 
-`config.py` reads every setting from `BYTE_*` env vars at startup. Notable groups: core and identity (`BYTE_SECRET`, `BYTE_DATABASE_URL`, `BYTE_ENV`, `BYTE_REQUIRE_AUTH`), sessions and sign-in, networking and CORS, pricing and margin, the gateway and sidecar, provider fallback, the per-layer optimization modes, and the feature kill switches. `.env.example` at the repository root lists the full set with defaults.
+`config.py` reads every setting from `BYTE_*` env vars at startup. Notable groups: core and identity (`BYTE_SECRET`, `BYTE_DATABASE_URL`, `BYTE_ENV`, `BYTE_REQUIRE_AUTH`), sessions and sign-in, networking and CORS, pricing and margin, the gateway and sidecar, provider fallback, the per-layer optimization modes, the Byte Frontier layer modes (`BYTE_SALVAGE_MODE`, `BYTE_TOOLSPACE_MODE`, `BYTE_PREFIX_FORGE_MODE`, `BYTE_LOOP_SENTINEL_MODE`, `BYTE_LOOP_SHORT_CIRCUIT_MODE`, `BYTE_CONVERSATION_FUTURES_MODE`, `BYTE_EXCHANGE_MODE` — all `off|shadow|active`, default shadow, each paired with a per-org opt-out toggle), and the feature kill switches. `.env.example` at the repository root lists the full set with defaults. `scripts/byte_frontier_benchmark.py` runs the three-lane dominance proof (direct vs orchestration vs frontier) through the real execute path.
 
 ## Migrations
 

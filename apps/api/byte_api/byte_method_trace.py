@@ -58,6 +58,12 @@ METHOD_FAMILY_DEFS: tuple[dict[str, Any], ...] = (
         "attribution_keys": ("request_coalescing", "batch_scheduling", "slo_scheduling"),
         "runtime_policy": "Byte coalesces duplicate work, records queue impact, and keeps batch traffic on the same signed ledger.",
     },
+    {
+        "id": "method:verified_draft_salvage",
+        "family": "Verified draft salvage",
+        "attribution_keys": ("draft_salvage",),
+        "runtime_policy": "Byte transmutes near-miss drafts (gray-zone cache, cascade probes, failing answers, speculative futures) into verified answers via bounded verdict+edit calls instead of regenerating.",
+    },
 )
 
 METHOD_IDS_BY_FAMILY = {str(item["family"]): str(item["id"]) for item in METHOD_FAMILY_DEFS}
@@ -163,6 +169,7 @@ def _active_attribution(values: Mapping[str, Any]) -> dict[str, bool]:
         "request_coalescing": _any(_as_int(values.get("coalesced_requests")) > 0, _as_int(values.get("stream_coalesced_subscribers")) > 0),
         "batch_scheduling": bool(values.get("batch_job_id")),
         "slo_scheduling": _any(values.get("slo_class"), _as_int(values.get("queue_wait_ms")) > 0),
+        "draft_salvage": _status_in(optimizations.get("salvage_state"), {"accepted_valid", "accepted_patched", "rewrite_inline"}),
     }
 
 

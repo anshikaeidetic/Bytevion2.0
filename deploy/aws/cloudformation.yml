@@ -279,8 +279,6 @@ Resources:
               Value: "1"
             - Name: BYTE_NATIVE_OUTCOME_ENABLED
               Value: "1"
-            - Name: BYTE_CODE_CONTEXT_OPTIMIZER_ENABLED
-              Value: "1"
             - Name: BYTE_DEEP_CONTEXT_ENABLED
               Value: "1"
             - Name: BYTE_WORK_GRAPH_ENABLED

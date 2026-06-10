@@ -85,6 +85,15 @@ OPTIMIZATION_FIELDS = {
     # Same-model provider arbitrage: the master switch is a platform env; the org-level viability
     # gate (health/floor checks before any switch) is this column.
     "provider_arbitrage_viability": "provider_arbitrage_viability_enabled",
+    # Byte Frontier layers — per-org opt-out toggles (default on); the BYTE_*_MODE env is the
+    # operator ceiling (off|shadow|active), so a layer acts only when both agree.
+    "answer_salvage": "answer_salvage_enabled",
+    "virtual_toolspace": "virtual_toolspace_enabled",
+    "prefix_forge": "prefix_forge_enabled",
+    "loop_sentinel": "loop_sentinel_enabled",
+    "loop_short_circuit": "loop_short_circuit_enabled",
+    "conversation_futures": "conversation_futures_enabled",
+    "exchange_composer": "exchange_composer_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {

@@ -69,6 +69,9 @@ async def lookup_route_response_cache(
         select(ByteCacheEntry)
         .where(ByteCacheEntry.org_id == org_id)
         .where(ByteCacheEntry.prompt_hash == prompt_hash)
+        # Speculative pre-generations never blind-serve on any lane; they reach a response only
+        # through the salvage verification path.
+        .where(ByteCacheEntry.speculative.is_(False))
         .where(ByteCacheEntry.quality_guard_state.in_(list(CACHE_PASS_STATES)))
         .order_by(ByteCacheEntry.reuse_count.desc(), ByteCacheEntry.id.desc())
         .limit(24)

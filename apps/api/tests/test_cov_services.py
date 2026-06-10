@@ -533,10 +533,14 @@ def test_semantic_risk_state() -> None:
     assert svc._semantic_risk_state_for_prompt("simple stable query", "explanation") in {"eligible", "volatile", "collision_rejected", "strict_match_only"}
 
 
-def test_dictionary_header() -> None:
-    header = svc._dictionary_header({"§1": "repeated text\nhere"})
-    assert header.startswith("Byte dictionary")
-    assert "§1 = repeated text here" in header
+def test_retired_context_stage_stamps() -> None:
+    optimizations: dict[str, Any] = {}
+    svc._stamp_retired_context_stages(optimizations)
+    assert optimizations["dictionary_compression_metrics"]["status"] == "disabled"
+    assert optimizations["deep_context_metrics"]["deep_context_status"] == "disabled"
+    assert optimizations["deep_context_metrics"]["deep_context_chunks_scanned"] == 0
+    assert optimizations["code_context_optimizer_metrics"]["status"] == "disabled"
+    assert optimizations["code_context_optimizer_metrics"]["tokens_saved"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -870,54 +874,6 @@ def test_tool_result_items_and_safe() -> None:
     assert svc._tool_result_items(_request()) == []
 
 
-# ---------------------------------------------------------------------------
-# Deep context helpers (no DB)
-# ---------------------------------------------------------------------------
-
-
-def test_path_and_code_terms_and_chunk_kind() -> None:
-    assert "components" in svc._path_terms("src/components/Widget.tsx")
-    assert svc._path_terms("") == set()
-    terms = svc._code_terms("def handler():\n    import os\n    return os")
-    assert "handler" in terms or "import" in str(terms)
-    assert svc._deep_chunk_kind("Traceback (most recent call last)", "x.py", "user") == "error"
-    assert svc._deep_chunk_kind("import os", "x.py", "user") == "code"
-    assert svc._deep_chunk_kind("plain notes", "x.py", "user") == "file"
-    assert svc._deep_chunk_kind("must preserve exact value", "", "user") == "constraint"
-
-
-def test_make_deep_chunks_and_score_and_manifest() -> None:
-    chunks = svc._make_deep_chunks("def a():\n    pass\n" * 30, role="user", path="m.py", source_index=0, max_chars=200)
-    assert chunks
-    score = svc._deep_context_score(chunks[0], query_terms={"def"}, active_path="m.py", selected_paths=set(), latest_source_index=1)
-    assert isinstance(score, float)
-    manifest = svc._deep_context_manifest(chunks[:2], context_kind="code")
-    assert "Byte Deep Context Manifest" in manifest
-    assert svc._make_deep_chunks("", role="user") == []
-
-
-def test_deep_context_query_terms_and_task_message() -> None:
-    req = _request("fix the bug", metadata={"task": "fix the bug", "active_path": "src/app.py", "selected_paths": ["src/util.py"]})
-    terms = svc._deep_context_query_terms(req, [{"role": "user", "content": "the bug in app"}], "code")
-    assert isinstance(terms, set)
-    msg = svc._deep_context_code_task_message(req)
-    assert "Active file: src/app.py" in msg
-
-
-def test_metadata_deep_chunks() -> None:
-    req = _request("review", metadata={"files": {"a.py": "def f():\n    return 1\n" * 10}, "active_path": "a.py"})
-    chunks = svc._metadata_deep_chunks(req)
-    assert isinstance(chunks, list)
-
-
-def test_deep_context_metrics_helper() -> None:
-    optimizations: dict[str, Any] = {}
-    svc._deep_context_metrics(optimizations, status="optimized", reason="ok", original_tokens=100, optimized_tokens=60, chunks_scanned=5, chunks_selected=3, started_at=0.0)
-    metrics = optimizations["deep_context_metrics"]
-    assert metrics["tokens_saved"] == 40
-    assert "deep_context_ms" in optimizations["stage_timings_ms"]
-
-
 def test_apply_typed_context() -> None:
     optimizations: dict[str, Any] = {}
     messages = [
@@ -927,14 +883,6 @@ def test_apply_typed_context() -> None:
     out = svc._apply_typed_context(messages, intent_class="code_example", optimizations=optimizations)
     assert optimizations["typed_context_metrics"]["status"] in {"prepared", "skipped"}
     assert isinstance(out, list)
-
-
-def test_apply_deep_context_disabled_and_protected() -> None:
-    optimizations: dict[str, Any] = {"deep_context": False}
-    messages = [{"role": "user", "content": "hi"}]
-    out = svc._apply_deep_context(messages, _request(), optimizations, "chat")
-    assert out == messages
-    assert optimizations["deep_context_metrics"]["deep_context_status"] == "disabled"
 
 
 # ---------------------------------------------------------------------------

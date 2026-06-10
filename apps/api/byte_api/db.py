@@ -174,6 +174,13 @@ async def init_db() -> None:
                 "adaptive_calibration_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "capability_route_planner_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "output_contract_compiler_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "answer_salvage_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "virtual_toolspace_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "prefix_forge_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "loop_sentinel_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "loop_short_circuit_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "conversation_futures_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "exchange_composer_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "compressor_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "rag_reranker_learned_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "compressor_pruner_enabled": "BOOLEAN NOT NULL DEFAULT 1",
@@ -714,7 +721,9 @@ async def init_db() -> None:
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_optimization_policies_action_key ON byte_optimization_policies (action_key)"))
             await add_missing_columns("byte_cache_entries", {
                 "prompt_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "prompt_cipher": "TEXT NOT NULL DEFAULT ''",
                 "semantic_terms_json": "TEXT NOT NULL DEFAULT '[]'",
+                "speculative": "BOOLEAN NOT NULL DEFAULT 0",
                 "prompt_tokens": "INTEGER NOT NULL DEFAULT 0",
                 "completion_tokens": "INTEGER NOT NULL DEFAULT 0",
                 "quality_guard_state": "VARCHAR(40) NOT NULL DEFAULT 'quality_held'",

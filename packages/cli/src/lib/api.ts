@@ -651,8 +651,17 @@ export class ByteApi {
   }
 
   // --- gateway (authenticated with a byte_sk_live_ key, not the control token) ---
-  chat(byteKey: string, body: Record<string, unknown>) {
-    return this.request('POST', '/v1/chat/completions', { body, auth: byteKey })
+  // The CLI is a Byte-aware harness: it stamps a stable session id (so the gateway's loop
+  // sentinel and conversation futures can track the trajectory) and opts into gateway loop
+  // short-circuiting (deterministic cached tool calls are satisfied server-side with a full
+  // audit trace instead of a client round trip). Caller-provided metadata always wins.
+  chat(byteKey: string, body: Record<string, unknown>, sessionId?: string) {
+    const metadata = {
+      ...(sessionId ? { byte_session: sessionId, byte_loop: 'gateway' } : {}),
+      ...((body.metadata as Record<string, unknown> | undefined) ?? {}),
+    }
+    const nextBody = Object.keys(metadata).length ? { ...body, metadata } : body
+    return this.request('POST', '/v1/chat/completions', { body: nextBody, auth: byteKey })
   }
 
   // Embeddings via the gateway, authenticated with a Byte key. Embeddings are pure
