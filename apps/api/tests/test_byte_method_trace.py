@@ -12,9 +12,9 @@ from byte_api.byte_method_trace import (
 def test_byte_method_catalog_is_byte_native() -> None:
     catalog = byte_method_catalog()
     summary = byte_method_summary()
-    assert summary["total_methods"] == 9
-    assert summary["implemented_methods"] == 9
-    assert len(catalog) == 9
+    assert summary["total_methods"] == 10
+    assert summary["implemented_methods"] == 10
+    assert len(catalog) == 10
     assert {item["id"] for item in catalog} == {item["id"] for item in METHOD_FAMILY_DEFS}
     assert all(item["runtime_policy"].startswith("Byte ") for item in catalog)
 
@@ -31,6 +31,7 @@ def test_byte_method_catalog_is_byte_native() -> None:
         ({"rag_budget_status": "optimized", "retrieval_tokens_saved": 400}, "Tool/RAG spend elimination", "rag_budget"),
         ({"provider_call_skipped": True, "exact_hit_tokens": 120}, "Verified output prediction and response reuse", "cache_hit"),
         ({"coalesced_requests": 3, "slo_class": "interactive"}, "Request batching and scheduling", "request_coalescing"),
+        ({"optimizations": {"salvage_state": "accepted_patched"}}, "Verified draft salvage", "draft_salvage"),
     ],
 )
 def test_every_byte_method_family_has_executable_trace_path(values: dict[str, object], family: str, active_key: str) -> None:

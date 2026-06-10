@@ -626,17 +626,19 @@ def test_apply_code_delta_branches() -> None:
     assert optimizations2["_code_delta_active_content"].startswith("def f():")
 
 
-def test_apply_prefix_cache_hints() -> None:
+def test_apply_prefix_forge_carries_the_legacy_hint_behaviours() -> None:
     optimizations: dict[str, Any] = {"prefix_cache": False}
-    payload: dict[str, Any] = {"messages": [{"role": "user", "content": "x"}]}
-    svc._apply_prefix_cache_hints(payload, optimizations)
+    payload: dict[str, Any] = {"messages": [{"role": "user", "content": "x"}], "adapter_profile": "byte_compatible"}
+    svc._apply_prefix_forge(payload, list(payload["messages"]), {}, {}, optimizations)
     assert optimizations["prefix_cache_state"] == "disabled"
 
     optimizations2: dict[str, Any] = {"prefix_cache": True}
-    payload2: dict[str, Any] = {"messages": [{"role": "user", "content": "x"}]}
-    svc._apply_prefix_cache_hints(payload2, optimizations2)
+    payload2: dict[str, Any] = {"messages": [{"role": "user", "content": "x"}], "adapter_profile": "byte_compatible"}
+    out = svc._apply_prefix_forge(payload2, list(payload2["messages"]), {}, {}, optimizations2)
+    assert isinstance(out, list)
     assert optimizations2["prefix_cache_state"] == "prepared"
     assert "byte_prefix_cache_key" in payload2["metadata"]
+    assert "prefix_forge_metrics" in optimizations2
 
 
 def test_direct_baseline_prompt_tokens() -> None:
@@ -1039,11 +1041,12 @@ def test_create_and_record_stream_interceptor() -> None:
     svc._record_stream_interceptor(optimizations, None, 0)
 
 
-def test_apply_prefix_immutability_and_token_economics() -> None:
+def test_apply_prefix_forge_and_token_economics() -> None:
     optimizations: dict[str, Any] = {"preset": "balanced"}
     messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
-    out = svc._apply_prefix_immutability({"adapter_profile": "byte_compatible"}, messages, {}, optimizations)
+    out = svc._apply_prefix_forge({"adapter_profile": "byte_compatible"}, messages, {}, {}, optimizations)
     assert isinstance(out, list)
+    assert "prefix_immutability_metrics" in optimizations
 
     async def _run() -> list[dict[str, Any]]:
         async with SessionLocal() as session:
