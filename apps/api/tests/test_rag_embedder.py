@@ -156,3 +156,36 @@ def test_model_key_falls_back_to_path_hash() -> None:
     assert key_a != key_b
     # Stable for the same path.
     assert key_a == embedder._model_key("", "/models/a.onnx")
+
+
+# ---------------------------------------------------------------------------
+# B13: the cache key is versioned by the on-disk file (size + mtime), so a
+# same-path model swap can never serve the old model's vectors as cache hits.
+# ---------------------------------------------------------------------------
+
+def test_model_key_changes_when_same_path_file_is_swapped(tmp_path) -> None:
+    target = tmp_path / "encoder.onnx"
+    target.write_bytes(b"generation-one-weights")
+    key_one = embedder._model_key("", str(target))
+    assert key_one.startswith("byte-rag-embedder:")
+    # Same file untouched -> stable key.
+    assert embedder._model_key("", str(target)) == key_one
+    # Swap a different file in at the SAME path (different size guarantees a new version stamp).
+    target.write_bytes(b"generation-two-weights-with-a-longer-body")
+    key_two = embedder._model_key("", str(target))
+    assert key_two != key_one
+
+
+def test_model_key_explicit_ref_is_versioned_for_real_files(tmp_path) -> None:
+    # A pinned logical name still carries the file-version suffix, so the swap invalidates the
+    # vectors recorded under that name too.
+    target = tmp_path / "encoder.onnx"
+    target.write_bytes(b"v1")
+    key_one = embedder._model_key("pinned-name", str(target))
+    assert key_one.startswith("pinned-name@")
+    target.write_bytes(b"v2-different-size")
+    key_two = embedder._model_key("pinned-name", str(target))
+    assert key_two.startswith("pinned-name@")
+    assert key_two != key_one
+    # A path that cannot be stat'ed keeps the bare ref (degraded, matches the no-file shape).
+    assert embedder._model_key("pinned-name", str(tmp_path / "missing.onnx")) == "pinned-name"

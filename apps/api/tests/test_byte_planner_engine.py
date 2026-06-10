@@ -221,3 +221,66 @@ def test_choose_cost_model_source_mixed() -> None:
     assert result.cost_model_source == "mixed"
     # min evidence across nodes.
     assert result.min_evidence_n == 1
+
+
+# ---------------------------------------------------------------------------
+# E14: projected cost is based on the SELECTED alias's prices (+delta);
+# the strong-alias baseline stays comparator-only.
+# ---------------------------------------------------------------------------
+
+
+def test_cost_node_carries_selected_cost_from_cold_estimate() -> None:
+    node = pe.PlanNode(node_id="n0", kind=pe.NODE_KIND_ROUTE, depends_on=(), subtask_text="t")
+    cold = _cold(baseline_cost=0.02)
+    cold["selected_cost_usd"] = 0.004
+    costed = pe.cost_node(node, work_class_hash="wch", calibration=None, cold_estimate=cold, evidence_floor=5)
+    assert costed.selected_cost_usd == 0.004
+    assert costed.baseline_cost_usd == 0.02
+
+
+def test_cost_plan_projects_from_selected_alias_not_strong_baseline() -> None:
+    """A node the dry-run routed to a CHEAP alias must project that alias's dollars (+delta), not
+    the strong baseline's. Before the fix the projected cost was baseline + delta = 0.019, erasing
+    the routing savings entirely."""
+    node = pe.PlannedNode(
+        node_id="n0", kind=pe.NODE_KIND_ROUTE, depends_on=(), work_class_hash="w", selected_alias="eff",
+        selected_lane="efficiency", layer_plan={}, projected_cost_delta_usd=-0.001, projected_latency_delta_ms=0,
+        cache_hit_probability=0.0, evidence_n=0, cost_model_source="cold",
+        baseline_cost_usd=0.02, baseline_latency_ms=100, projected_tokens_saved=0,
+        selected_cost_usd=0.004,
+    )
+    proj_cost, _latency, _saved = pe.cost_plan([node])
+    assert proj_cost == round(0.004 - 0.001, 8)
+    # The baseline comparator is untouched by the selected-cost projection.
+    base_cost, _bl = pe.cost_baseline([node])
+    assert base_cost == 0.02
+    result = pe.choose([node], plan_hash="h", dominance_fn=byte_dominance_status, quality_state="held")
+    assert result.projected_cost_usd == round(0.004 - 0.001, 8)
+    assert result.baseline_cost_usd == 0.02
+
+
+def test_cost_plan_without_selected_cost_falls_back_to_baseline() -> None:
+    # An orchestrator that supplies no selected cost keeps the pre-fix projection exactly.
+    node = pe.PlannedNode(
+        node_id="n0", kind=pe.NODE_KIND_ROUTE, depends_on=(), work_class_hash="w", selected_alias="eff",
+        selected_lane="efficiency", layer_plan={}, projected_cost_delta_usd=-0.001, projected_latency_delta_ms=0,
+        cache_hit_probability=0.0, evidence_n=0, cost_model_source="cold",
+        baseline_cost_usd=0.02, baseline_latency_ms=100, projected_tokens_saved=0,
+    )
+    proj_cost, _latency, _saved = pe.cost_plan([node])
+    assert proj_cost == round(0.02 - 0.001, 8)
+
+
+def test_choose_baseline_fallback_keeps_projected_equal_to_baseline_with_selected_cost() -> None:
+    # Regressed plan -> baseline rendered as plan. The rendered nodes run the strong alias
+    # directly, so projected == baseline even though the optimized node carried a selected cost.
+    node = pe.PlannedNode(
+        node_id="n0", kind=pe.NODE_KIND_ROUTE, depends_on=(), work_class_hash="w", selected_alias="eff",
+        selected_lane="efficiency", layer_plan={}, projected_cost_delta_usd=+0.05, projected_latency_delta_ms=+500,
+        cache_hit_probability=0.0, evidence_n=0, cost_model_source="cold",
+        baseline_cost_usd=0.02, baseline_latency_ms=100, projected_tokens_saved=0,
+        selected_cost_usd=0.04,
+    )
+    result = pe.choose([node], plan_hash="h", dominance_fn=byte_dominance_status, quality_state="held")
+    assert result.chosen_baseline is True
+    assert result.projected_cost_usd == result.baseline_cost_usd == 0.02

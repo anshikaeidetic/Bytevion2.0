@@ -116,6 +116,11 @@ class PlannedNode:
     baseline_cost_usd: float = 0.0
     baseline_latency_ms: int = 0
     projected_tokens_saved: int = 0
+    # Absolute direct cost of THIS node on the alias the dry-run route actually SELECTED (its own
+    # prices), the base the projected deltas apply to. The strong-alias ``baseline_cost_usd`` is the
+    # comparator ONLY — projecting deltas off it erased the routing savings whenever a node routed
+    # to a cheaper alias. 0.0 (orchestrator did not supply it) falls back to the baseline figure.
+    selected_cost_usd: float = 0.0
 
     def to_ir(self) -> dict[str, Any]:
         return {
@@ -335,9 +340,12 @@ def cost_node(
     layer_plan = dict(cold_estimate.get("layer_plan", {}) or {})
     # The absolute baseline cost/latency for this node are precomputed by the orchestrator from the
     # node's triad-evidence token counts + the STRONG alias prices (BLOCKING-3); cost_node just carries
-    # them onto the PlannedNode so cost_plan/cost_baseline can sum them.
+    # them onto the PlannedNode so cost_plan/cost_baseline can sum them. The SELECTED-alias absolute
+    # cost (same token counts, the routed alias's own prices) is the base the projected delta applies
+    # to; when the orchestrator did not supply it, cost_plan falls back to the baseline figure.
     baseline_cost = float(cold_estimate.get("baseline_cost_usd", 0.0) or 0.0)
     baseline_latency = int(cold_estimate.get("baseline_latency_ms", 0) or 0)
+    selected_cost = float(cold_estimate.get("selected_cost_usd", 0.0) or 0.0)
 
     if calibration and count >= floor:
         # Calibrated: the realized average. Single source of truth - no re-discounting.
@@ -372,6 +380,7 @@ def cost_node(
         baseline_cost_usd=baseline_cost,
         baseline_latency_ms=baseline_latency,
         projected_tokens_saved=proj_saved,
+        selected_cost_usd=selected_cost,
     )
 
 
@@ -406,14 +415,18 @@ def _critical_path_latency(nodes: list[PlannedNode], latency_of: Callable[[Plann
 def cost_plan(nodes: list[PlannedNode]) -> tuple[float, int, int]:
     """Roll a costed node list up to ``(projected_cost_usd, projected_latency_ms, tokens_saved)``.
 
-    Cost is the SUM of per-node projected absolute cost (baseline_cost + cost_delta, floored at 0 so a
-    node can never bill negative). Latency is the CRITICAL PATH over absolute per-node latency
-    (baseline_latency + latency_delta), so parallel fan-out overlaps. Tokens-saved is the plain sum of
-    per-node projected tokens saved."""
+    Cost is the SUM of per-node projected absolute cost: the SELECTED alias's direct cost plus the
+    projected delta, floored at 0 so a node can never bill negative. The strong-alias baseline cost
+    is the never-worse COMPARATOR only — using it as the projection base erased routing savings
+    (a node routed to a cheaper alias still projected strong-alias dollars). A node without a
+    supplied selected cost falls back to its baseline figure (identical to the pre-fix projection).
+    Latency is the CRITICAL PATH over absolute per-node latency (baseline_latency + latency_delta),
+    so parallel fan-out overlaps. Tokens-saved is the plain sum of per-node projected tokens saved."""
     proj_cost = 0.0
     saved = 0
     for n in nodes:
-        proj_cost += max(0.0, float(n.baseline_cost_usd) + float(n.projected_cost_delta_usd))
+        selected_base = float(n.selected_cost_usd) if float(n.selected_cost_usd) > 0.0 else float(n.baseline_cost_usd)
+        proj_cost += max(0.0, selected_base + float(n.projected_cost_delta_usd))
         saved += int(n.projected_tokens_saved)
     latency = _critical_path_latency(
         nodes, lambda n: int(n.baseline_latency_ms) + int(n.projected_latency_delta_ms)
@@ -465,6 +478,9 @@ def _baseline_planned_nodes(nodes: list[PlannedNode]) -> tuple[PlannedNode, ...]
             baseline_cost_usd=n.baseline_cost_usd,
             baseline_latency_ms=n.baseline_latency_ms,
             projected_tokens_saved=0,
+            # The rendered baseline runs the STRONG alias directly, so its selected cost IS the
+            # baseline cost (projected == baseline by construction).
+            selected_cost_usd=n.baseline_cost_usd,
         ))
     return tuple(out)
 

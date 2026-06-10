@@ -25,6 +25,12 @@ _MIN_QUALITY_FLOOR = 0.05
 _DEFAULT_COLD_N = 30
 # Division guard for the quality-per-cost / quality-per-latency objective.
 _EPS = 1e-9
+# Pessimistic latency prior (ms) for the lowest_latency objective when NO candidate carries a
+# measured latency. With measurements present, an unmeasured candidate is scored at 1.5x the worst
+# measured latency instead — never at a dollar denominator, which is a different unit entirely and
+# made any new alias's objective ~1e6x larger than every measured one.
+_UNMEASURED_LATENCY_PRIOR_MS = 30_000.0
+_UNMEASURED_LATENCY_PRIOR_FACTOR = 1.5
 
 # Presets whose objective is quality-per-dollar (cost in the denominator).
 _COST_PRESETS = frozenset({"cost", "balanced", "max_savings", "maximum"})
@@ -90,6 +96,18 @@ def rank_models(
             return 1.0
         return _clamp((unit_cost - unit_costs[0]) / span)
 
+    # lowest_latency denominator for unmeasured candidates: pessimistic and in the SAME unit
+    # (milliseconds). A candidate with no latency evidence must never win the quality-per-second
+    # argmax on a unit mixup; it is scored as slower than every measured candidate, and with no
+    # measurements anywhere all candidates share the prior so predicted quality decides.
+    measured_latencies = [float(c.get("avg_latency_ms", 0.0) or 0.0) for c in candidates]
+    measured_latencies = [value for value in measured_latencies if value > 0.0]
+    latency_prior_ms = (
+        max(measured_latencies) * _UNMEASURED_LATENCY_PRIOR_FACTOR
+        if measured_latencies
+        else _UNMEASURED_LATENCY_PRIOR_MS
+    )
+
     ranked: list[RankedCandidate] = []
     for cand in candidates:
         alias = str(cand.get("alias", ""))
@@ -112,8 +130,9 @@ def rank_models(
         predicted_quality_adj = _clamp(predicted_quality * (1.0 - w) + w * difficulty_lift)
 
         if preset_name == "lowest_latency":
-            # quality-per-second; fall back to the cost proxy when latency is unmeasured (0).
-            denom = avg_latency_ms if avg_latency_ms > 0 else max(_EPS, cost_usd)
+            # quality-per-second; an unmeasured latency (0) takes the pessimistic latency prior so
+            # the argmax never mixes per-dollar and per-millisecond denominators.
+            denom = avg_latency_ms if avg_latency_ms > 0 else latency_prior_ms
             objective = predicted_quality_adj / max(_EPS, denom)
         elif preset_name == "reliability_first":
             # Quality alone (ties broken toward lower cost in the sort key below).

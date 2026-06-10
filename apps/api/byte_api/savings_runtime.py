@@ -127,7 +127,10 @@ async def _decide_alias_savings_route(
         decision = replace(decision, selected_alias=efficiency_alias.alias, selected_lane="efficiency", threshold=1.0)
     elif policy["selected_policy"] == "precision" and decision.selected_alias == efficiency_alias.alias:
         decision = replace(decision, selected_alias=baseline_alias.alias, selected_lane="precision", threshold=0.0)
-    await record_router_decision_fn(session, decision, surface)
+    # Attribute the decision row to the CALLER's org. Omitting org_id here fell back to the seed
+    # org (org 1), so every alias-savings lane decision (cheap/fast/deep/code) cross-tenant-wrote
+    # another org's router corpus, prompt_hash included.
+    await record_router_decision_fn(session, decision, surface, org_id=org_id)
     return decision, baseline_alias, policy
 
 

@@ -57,7 +57,7 @@ async def _ensure_schema() -> None:
 
 async def _seed_session_with_assistant(
     *, content: str = ASSISTANT_ANSWER, metrics: dict[str, Any] | None = None, model_used: str = "", tokens_out: int = 0
-) -> str:
+) -> tuple[str, int]:
     async with SessionLocal() as session:
         org = Organization(name=f"o-{uuid4().hex[:8]}", slug=f"o-{uuid4().hex[:8]}")
         session.add(org)
@@ -79,7 +79,7 @@ async def _seed_session_with_assistant(
         )
         session.add(msg)
         await session.commit()
-        return chat.id
+        return chat.id, int(org.id)
 
 
 # ===========================================================================
@@ -231,30 +231,34 @@ def test_metrics_reusable_falls_back_to_model_used() -> None:
 # Async DB paths
 # ===========================================================================
 def test_assistant_for_content_matches_decrypted() -> None:
-    async def _run() -> tuple[Any, Any]:
+    async def _run() -> tuple[Any, Any, Any]:
         await _ensure_schema()
-        session_id = await _seed_session_with_assistant(content=ASSISTANT_ANSWER)
+        session_id, org_id = await _seed_session_with_assistant(content=ASSISTANT_ANSWER)
         async with SessionLocal() as session:
-            found = await sr._assistant_for_content(session, session_id, ASSISTANT_ANSWER)
-            missing = await sr._assistant_for_content(session, session_id, "nope different content")
-            return found, missing
+            found = await sr._assistant_for_content(session, org_id, session_id, ASSISTANT_ANSWER)
+            missing = await sr._assistant_for_content(session, org_id, session_id, "nope different content")
+            # Org-ownership join (D10): a different org asking about this session id sees nothing,
+            # even with the exact content in hand.
+            foreign = await sr._assistant_for_content(session, org_id + 999_999, session_id, ASSISTANT_ANSWER)
+            return found, missing, foreign
 
-    found, missing = asyncio.run(_run())
+    found, missing, foreign = asyncio.run(_run())
     assert found is not None
     assert found.content == ASSISTANT_ANSWER
     assert missing is None
+    assert foreign is None
 
 
 def test_lookup_session_turn_replay_hit() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
-        session_id = await _seed_session_with_assistant(
+        session_id, org_id = await _seed_session_with_assistant(
             content=ASSISTANT_ANSWER, metrics={"tokens_out": 17, "selected_alias": "alias-a"}
         )
         request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
         async with SessionLocal() as session:
             return await sr._lookup_session_turn_replay(
-                session, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=42
+                session, org_id=org_id, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=42
             )
 
     result = asyncio.run(_run())
@@ -266,13 +270,30 @@ def test_lookup_session_turn_replay_hit() -> None:
     assert result["semantic_risk_state"] == "safe_exact"
 
 
+def test_lookup_session_turn_replay_foreign_org_session_is_ignored() -> None:
+    # D10 regression: the session row's org must match the CALLER org. A foreign org presenting a
+    # valid session_id (client-controlled metadata) must not get a replay decision from it.
+    async def _run() -> dict[str, Any] | None:
+        await _ensure_schema()
+        session_id, org_id = await _seed_session_with_assistant(
+            content=ASSISTANT_ANSWER, metrics={"tokens_out": 17, "selected_alias": "alias-a"}
+        )
+        request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
+        async with SessionLocal() as session:
+            return await sr._lookup_session_turn_replay(
+                session, org_id=org_id + 999_999, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=42
+            )
+
+    assert asyncio.run(_run()) is None
+
+
 def test_lookup_session_turn_replay_no_session_id() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
         request = FakeRequest(_to_fake(_replayable_messages()), metadata={})
         async with SessionLocal() as session:
             return await sr._lookup_session_turn_replay(
-                session, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=10
+                session, org_id=1, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=10
             )
 
     assert asyncio.run(_run()) is None
@@ -281,7 +302,7 @@ def test_lookup_session_turn_replay_no_session_id() -> None:
 def test_lookup_session_turn_replay_no_replay_content() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
-        session_id = await _seed_session_with_assistant()
+        session_id, org_id = await _seed_session_with_assistant()
         # Messages with no prior identical user turn -> content empty -> None.
         messages = [
             {"role": "user", "content": "a totally unique single question here"},
@@ -289,7 +310,7 @@ def test_lookup_session_turn_replay_no_replay_content() -> None:
         request = FakeRequest(_to_fake(messages), metadata={"session_id": session_id})
         async with SessionLocal() as session:
             return await sr._lookup_session_turn_replay(
-                session, alias_name="alias-a", request=request, messages=messages, prompt_tokens=10
+                session, org_id=org_id, alias_name="alias-a", request=request, messages=messages, prompt_tokens=10
             )
 
     assert asyncio.run(_run()) is None
@@ -299,11 +320,11 @@ def test_lookup_session_turn_replay_assistant_missing() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
         # Seed a session whose stored assistant content differs from the replay content.
-        session_id = await _seed_session_with_assistant(content="some other stored answer entirely")
+        session_id, org_id = await _seed_session_with_assistant(content="some other stored answer entirely")
         request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
         async with SessionLocal() as session:
             return await sr._lookup_session_turn_replay(
-                session, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=10
+                session, org_id=org_id, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=10
             )
 
     assert asyncio.run(_run()) is None
@@ -312,13 +333,13 @@ def test_lookup_session_turn_replay_assistant_missing() -> None:
 def test_lookup_session_turn_replay_metrics_not_reusable() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
-        session_id = await _seed_session_with_assistant(
+        session_id, org_id = await _seed_session_with_assistant(
             content=ASSISTANT_ANSWER, metrics={"status": "error", "selected_alias": "alias-a"}
         )
         request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
         async with SessionLocal() as session:
             return await sr._lookup_session_turn_replay(
-                session, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=10
+                session, org_id=org_id, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=10
             )
 
     assert asyncio.run(_run()) is None
@@ -328,11 +349,11 @@ def test_lookup_session_turn_replay_completion_tokens_fallback_to_approx() -> No
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
         # No tokens_out in metrics and message tokens_out == 0 -> approx_tokens(content).
-        session_id = await _seed_session_with_assistant(content=ASSISTANT_ANSWER, metrics={"selected_alias": "alias-a"}, tokens_out=0)
+        session_id, org_id = await _seed_session_with_assistant(content=ASSISTANT_ANSWER, metrics={"selected_alias": "alias-a"}, tokens_out=0)
         request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
         async with SessionLocal() as session:
             return await sr._lookup_session_turn_replay(
-                session, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=5
+                session, org_id=org_id, alias_name="alias-a", request=request, messages=_replayable_messages(), prompt_tokens=5
             )
 
     result = asyncio.run(_run())
@@ -347,7 +368,7 @@ def test_lookup_session_turn_replay_completion_tokens_fallback_to_approx() -> No
 def test_lookup_response_shortcut_session_replay_branch() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
-        session_id = await _seed_session_with_assistant(
+        session_id, org_id = await _seed_session_with_assistant(
             content=ASSISTANT_ANSWER, metrics={"tokens_out": 9, "selected_alias": "alias-a"}
         )
         request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
@@ -355,7 +376,7 @@ def test_lookup_response_shortcut_session_replay_branch() -> None:
             # multi_model False -> route cache miss -> falls through to replay.
             return await sr.lookup_response_shortcut(
                 session,
-                org_id=1,
+                org_id=org_id,
                 prompt_hash="",
                 current_alias="alias-a",
                 requested_model="gpt-4",
@@ -373,17 +394,42 @@ def test_lookup_response_shortcut_session_replay_branch() -> None:
     assert result["completion_tokens"] == 9
 
 
+def test_lookup_response_shortcut_replay_requires_caller_org() -> None:
+    # D10 regression through the public entry point: same session_id, wrong org -> no shortcut.
+    async def _run() -> dict[str, Any] | None:
+        await _ensure_schema()
+        session_id, org_id = await _seed_session_with_assistant(
+            content=ASSISTANT_ANSWER, metrics={"tokens_out": 9, "selected_alias": "alias-a"}
+        )
+        request = FakeRequest(_to_fake(_replayable_messages()), metadata={"session_id": session_id})
+        async with SessionLocal() as session:
+            return await sr.lookup_response_shortcut(
+                session,
+                org_id=org_id + 999_999,
+                prompt_hash="",
+                current_alias="alias-a",
+                requested_model="gpt-4",
+                routing_status="inactive",
+                multi_model=False,
+                request=request,
+                messages=_replayable_messages(),
+                prompt_tokens=33,
+            )
+
+    assert asyncio.run(_run()) is None
+
+
 def test_lookup_response_shortcut_returns_none_when_nothing_matches() -> None:
     async def _run() -> dict[str, Any] | None:
         await _ensure_schema()
-        session_id = await _seed_session_with_assistant(content="unrelated stored answer text here")
+        session_id, org_id = await _seed_session_with_assistant(content="unrelated stored answer text here")
         # Current message has no prior duplicate -> no replay, no route hit.
         messages = [{"role": "user", "content": "a brand new never-seen-before question goes here"}]
         request = FakeRequest(_to_fake(messages), metadata={"session_id": session_id})
         async with SessionLocal() as session:
             return await sr.lookup_response_shortcut(
                 session,
-                org_id=1,
+                org_id=org_id,
                 prompt_hash="",
                 current_alias="alias-a",
                 requested_model="gpt-4",

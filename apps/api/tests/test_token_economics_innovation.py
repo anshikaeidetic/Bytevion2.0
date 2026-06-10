@@ -112,14 +112,31 @@ def test_tokenizer_shim_with_model_ref_uses_count_text_tokens(monkeypatch) -> No
 # R2: realized savings
 # ---------------------------------------------------------------------------
 
-def test_realized_prediction_positive_when_mostly_accepted() -> None:
+def test_realized_prediction_accepted_tokens_book_zero_dollars() -> None:
+    # E12: predicted-output acceptance is a LATENCY feature — the provider bills accepted predicted
+    # tokens at the normal completion price, so they must book ZERO realized dollars. The old code
+    # credited 0.9375x output price per accepted token, inflating dashboards and training labels.
+    usage = {"prediction_accepted_tokens": 1000, "prediction_rejected_tokens": 0, "completion_tokens": 1000}
+    out = realized_token_economics(usage, input_price_per_million=5.0, output_price_per_million=15.0)
+    assert out["prediction_savings_usd"] == 0.0
+    assert out["realized_savings_usd"] == 0.0
+    assert out["net_negative"] is False
+    # The latency-side telemetry still reports the acceptance.
+    assert math.isclose(out["prediction_acceptance_rate"], 1.0, rel_tol=1e-9)
+    assert math.isclose(out["output_token_reduction"], 1000 / 2000, rel_tol=1e-9)
+
+
+def test_realized_prediction_rejection_penalty_only() -> None:
+    # Rejected predicted tokens are billed as completion output ON TOP of the final answer: a pure
+    # penalty. Accepted tokens contribute no dollar credit to offset it.
     usage = {"prediction_accepted_tokens": 1000, "prediction_rejected_tokens": 10, "completion_tokens": 1000}
     out = realized_token_economics(usage, input_price_per_million=5.0, output_price_per_million=15.0)
     out_price = 15.0 / 1_000_000
-    expected = 1000 * out_price * (1 - 0.0625) - 10 * out_price
+    expected = -(10 * out_price)
+    assert math.isclose(out["prediction_savings_usd"], expected, rel_tol=1e-9)
     assert math.isclose(out["realized_savings_usd"], expected, rel_tol=1e-9)
-    assert out["realized_savings_usd"] > 0
-    assert out["net_negative"] is False
+    assert out["realized_savings_usd"] < 0
+    assert out["net_negative"] is True
     assert math.isclose(out["prediction_acceptance_rate"], 1000 / 1010, rel_tol=1e-9)
 
 
@@ -129,7 +146,7 @@ def test_realized_prediction_net_negative_is_surfaced_not_hidden() -> None:
     usage = {"prediction_accepted_tokens": 50, "prediction_rejected_tokens": 950, "completion_tokens": 2000}
     out = realized_token_economics(usage, input_price_per_million=1.0, output_price_per_million=10.0)
     out_price = 10.0 / 1_000_000
-    expected = 50 * out_price * (1 - 0.0625) - 950 * out_price
+    expected = -(950 * out_price)
     assert expected < 0
     assert math.isclose(out["realized_savings_usd"], expected, rel_tol=1e-9)
     assert out["realized_savings_usd"] < 0
@@ -138,14 +155,33 @@ def test_realized_prediction_net_negative_is_surfaced_not_hidden() -> None:
 
 
 def test_realized_cache_read_and_write_premium() -> None:
+    # E12: the cache READ discount uses the authoritative settings ratio (default 0.5), not the old
+    # hardcoded 0.1 that valued reads at 0.9x input price (a ~1.8x overstatement at the default).
     usage = {"cached_input_tokens": 10000, "cache_creation_tokens": 2000}
     out = realized_token_economics(usage, input_price_per_million=3.0, output_price_per_million=6.0)
     in_price = 3.0 / 1_000_000
-    read_savings = 10000 * in_price * (1 - 0.1)
+    read_savings = 10000 * in_price * (1 - 0.5)
     write_premium = 2000 * in_price * (1.25 - 1.0)
     assert math.isclose(out["cache_read_savings_usd"], read_savings, rel_tol=1e-9)
     assert math.isclose(out["cache_write_premium_usd"], write_premium, rel_tol=1e-9)
     assert math.isclose(out["realized_savings_usd"], read_savings - write_premium, rel_tol=1e-9)
+
+
+def test_realized_cache_read_ratio_follows_settings(monkeypatch) -> None:
+    # The ratio is read from get_settings().provider_cached_input_price_ratio so realized numbers
+    # always match the billing path's ratio, env-overridable.
+    from byte_api import config as byte_config
+
+    monkeypatch.setenv("BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO", "0.25")
+    byte_config.get_settings.cache_clear()
+    try:
+        usage = {"cached_input_tokens": 1000}
+        out = realized_token_economics(usage, input_price_per_million=2.0, output_price_per_million=4.0)
+        in_price = 2.0 / 1_000_000
+        assert math.isclose(out["cache_read_savings_usd"], 1000 * in_price * (1 - 0.25), rel_tol=1e-9)
+    finally:
+        monkeypatch.delenv("BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO", raising=False)
+        byte_config.get_settings.cache_clear()
 
 
 def test_realized_cache_write_only_is_net_negative() -> None:
