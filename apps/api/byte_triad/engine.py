@@ -30,6 +30,22 @@ _PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)?(?:[\w.-]{1,256}+[\\/])++[\w.-]{1,256}
 _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
 _SPACE_RE = re.compile(r"\s+")
 
+# The work-identity fingerprint scans the prompt with several regex passes (canonicalization +
+# determinant extraction), and build_work_identity is called multiple times per request. The cost
+# is linear (~9s/MB) but unbounded, so a single valid multi-MB prompt within the gateway's body cap
+# could monopolize a worker for over a minute (a trivial DoS). A fingerprint does not need the whole
+# body: bound the scanned text to a head+tail sample. A prompt under the cap is processed verbatim,
+# so its work_class_hash is byte-identical to before (no cache/calibration churn); only oversized
+# prompts (the DoS vector) get the bounded sample, which is still deterministic and discriminative.
+_WORK_TEXT_CAP = 200_000
+
+
+def _bounded_work_text(text: str) -> str:
+    if len(text) <= _WORK_TEXT_CAP:
+        return text
+    half = _WORK_TEXT_CAP // 2
+    return text[:half] + "\n<byte-work-identity-elided>\n" + text[-half:]
+
 
 def _sha(value: str, length: int = 64) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
@@ -95,6 +111,7 @@ def build_work_identity(
     model_ref: str,
 ) -> dict[str, Any]:
     text = "\n".join(_content_from_message(message) for message in messages if str(message.get("role") or "") != "system")
+    text = _bounded_work_text(text)
     canonical = _canonical_work_text(text)
     determinants = _determinants(text)
     work_seed = json.dumps(

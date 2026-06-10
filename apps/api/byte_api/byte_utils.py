@@ -210,6 +210,75 @@ def approx_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+def normalize_tool_message_pairing(messages: list[Any]) -> list[Any]:
+    """Final outbound backstop so no optimization layer can emit a transcript a provider rejects
+    with "Messages with role 'tool' must be a response to a preceding message with 'tool_calls'".
+
+    Guarantees on the returned OpenAI-dialect list:
+    - every ``tool`` message sits in the block immediately after the assistant ``tool_calls`` turn
+      that declared its ``tool_call_id`` (orphan tool turns, e.g. a cache-injected result with no
+      preceding assistant turn, are dropped);
+    - every retained assistant ``tool_calls`` turn has all of its kept call ids answered by the
+      following tool block (an assistant turn whose answers were truncated away is rewritten to keep
+      only the answered calls, or has ``tool_calls`` stripped entirely when none survive).
+
+    A transcript that is already well paired passes through with identical message content (only the
+    container dicts are rebuilt), so this is never-worse for correct callers. Pure and synchronous."""
+    msgs = [m for m in (messages or [])]
+    out: list[Any] = []
+    i = 0
+    n = len(msgs)
+    while i < n:
+        m = msgs[i]
+        role = m.get("role") if isinstance(m, dict) else None
+        if role == "tool":
+            # A tool turn with no preceding assistant tool_calls block opening it: drop the orphan.
+            i += 1
+            continue
+        if role == "assistant" and isinstance(m, dict) and m.get("tool_calls"):
+            calls = [c for c in (m.get("tool_calls") or []) if isinstance(c, dict)]
+            j = i + 1
+            answered: dict[str, Any] = {}
+            while j < n and isinstance(msgs[j], dict) and msgs[j].get("role") == "tool":
+                cid = str(msgs[j].get("tool_call_id") or "")
+                if cid and cid not in answered:
+                    answered[cid] = msgs[j]
+                j += 1
+            kept_calls = [c for c in calls if str(c.get("id") or "") in answered]
+            kept_ids = {str(c.get("id") or "") for c in kept_calls}
+            if kept_calls:
+                out.append({**m, "tool_calls": kept_calls})
+                for k in range(i + 1, j):
+                    tm = msgs[k]
+                    if isinstance(tm, dict) and str(tm.get("tool_call_id") or "") in kept_ids:
+                        out.append(tm)
+            else:
+                stripped = {key: val for key, val in m.items() if key != "tool_calls"}
+                if str(stripped.get("content") or "").strip():
+                    out.append(stripped)
+            i = j
+            continue
+        out.append(m)
+        i += 1
+    return out
+
+
+def safe_tail_window(body_messages: list[Any], window: int) -> list[Any]:
+    """The last ``window`` messages, but never starting in the middle of an assistant tool_calls
+    group. If the cut would land on a ``tool`` message (its opening assistant turn already dropped),
+    walk the start backward to include that assistant turn, so the kept tail is provider-valid."""
+    if window <= 0 or len(body_messages) <= window:
+        return list(body_messages)
+    start = len(body_messages) - window
+    while start > 0:
+        msg = body_messages[start]
+        if isinstance(msg, dict) and msg.get("role") == "tool":
+            start -= 1
+            continue
+        break
+    return list(body_messages[start:])
+
+
 def prompt_hash(text: str, *, length: int = 16) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
 

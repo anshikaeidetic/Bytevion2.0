@@ -14,6 +14,8 @@ from typing import Any
 
 import httpx
 
+from .byte_utils import normalize_tool_message_pairing
+
 logger = logging.getLogger("byte.native_adapters")
 
 BYTE_AUTO = "byte_auto"
@@ -913,9 +915,14 @@ def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
 def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
     model_ref = str(payload.get("model_ref") or "")
     generation = _generation(payload)
+    # Final outbound backstop: guarantee tool messages are paired to their assistant tool_calls
+    # turn before any provider sees the body. Every OpenAI-dialect call (main, baseline, fallback,
+    # agentic, consistency) flows through here, so no upstream optimization layer can emit an
+    # orphan tool turn and trip a provider 400. A well-paired transcript is unchanged.
+    raw_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     body: dict[str, Any] = {
         "model": model_ref,
-        "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+        "messages": normalize_tool_message_pairing(raw_messages),
     }
     body.update(generation)
     for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name", "response_schema", "response_mime_type"):

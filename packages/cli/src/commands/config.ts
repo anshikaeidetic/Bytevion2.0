@@ -16,7 +16,9 @@ export default class Config extends BaseCommand {
     // when only that was kept (e.g. a key set via `keys use` without the secret).
     const keyOrPrefix = getByteKey(profile) ?? getByteKeyPrefix(profile)
     const dynamic = await resolveActiveKeyContext(this.api(flags), profile)
-    const view = profileView(profile, keyOrPrefix, dynamic)
+    // Show the base URL the HTTP client actually resolved (honoring --base-url / BYTE_BASE_URL),
+    // not just the stored profile value, so `config` agrees with doctor/whoami (P1-02).
+    const view = profileView(profile, keyOrPrefix, dynamic, { base_url: this.baseUrlFrom(flags) })
     if (!this.jsonEnabled()) this.log(formatProfileView(view))
     return view
   }

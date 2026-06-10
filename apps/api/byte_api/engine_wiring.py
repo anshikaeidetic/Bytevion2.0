@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .crypto import decrypt_text
 from .models import ByteAlias, ByteEndpoint, ByteEngineProfile
 from .native_adapters import BYTE_COMPATIBLE, normalize_adapter_profile
+from .provider_capabilities import is_non_chat_model
 
 PROVIDER_FALLBACK_BACKEND = "byte_provider"
 
@@ -74,6 +75,12 @@ async def ensure_provider_fallback_from_enabled_alias(
         endpoint_url = _decrypt_config(endpoint.endpoint_cipher).rstrip("/")
         model_ref = _decrypt_config(alias.model_cipher)
         secret_key = _decrypt_config(endpoint.secret_cipher)
+        # The provider fallback serves CHAT traffic, so never pick an embedding/audio/image-only
+        # model just because it is the cheapest enabled alias (it would 404 or, worse, answer a
+        # chat call from an embeddings endpoint). Mirrors the chat-capability filter the primary
+        # selectors use.
+        if is_non_chat_model(model_ref):
+            continue
         if endpoint_url and model_ref and secret_key:
             selected = (alias, endpoint, endpoint_url, model_ref, secret_key)
             break

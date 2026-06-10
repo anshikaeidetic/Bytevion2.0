@@ -347,6 +347,13 @@ def _lookup_error_response(exc: LookupError, *, anthropic: bool = False) -> JSON
         if anthropic:
             return _anthropic_error(code, 404, message=message)
         return _openai_error(code, 404, message=message)
+    if code == "BYTE_ROUTER_PROFILE_NOT_FOUND":
+        # A router selector naming an unknown profile is a permanent 404, not a transient 503:
+        # a 503 invites client retries on a misconfiguration that will never resolve.
+        message = "the requested router profile does not exist"
+        if anthropic:
+            return _anthropic_error(code, 404, message=message)
+        return _openai_error(code, 404, message=message)
     if anthropic:
         return _anthropic_error("BYTE_ALIAS_NOT_CONFIGURED", 503)
     return _openai_error("BYTE_ALIAS_NOT_CONFIGURED", 503)

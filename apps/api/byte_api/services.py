@@ -215,6 +215,7 @@ from .byte_utils import (
     native_kv_tier,
     normalize_quality_gate_state,
     prompt_hash,
+    safe_tail_window,
     semantic_terms,
     term_similarity,
     translate_legacy_flags,
@@ -3229,7 +3230,7 @@ async def decide_auto_route(
             preset=preset_name,
             policy_trace=policy_trace,
         )
-    recorded = await record_router_decision(session, decision, surface)
+    recorded = await record_router_decision(session, decision, surface, org_id=org_id)
     return replace(decision, decision_id=int(getattr(recorded, "id", 0) or 0))
 
 
@@ -5441,10 +5442,13 @@ async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> d
         "provider_cache_state": "reported" if any(row.hit_tokens for row in latest) else "not_reported",
     }
 
-async def record_router_decision(session: AsyncSession, decision: Any, surface: str) -> ByteRouterDecision:
-    org = await ensure_org(session)
+async def record_router_decision(session: AsyncSession, decision: Any, surface: str, org_id: int | None = None) -> ByteRouterDecision:
+    # Attribute the decision to the CALLER's org. The ensure_org() fallback (first org) is only
+    # for the legacy no-org path; using it for every decision wrote all orgs' rows under org 1,
+    # which both polluted org 1's bandit corpus and starved every other org's learned calibration.
+    resolved_org_id = int(org_id or 0) or (await ensure_org(session)).id
     item = ByteRouterDecision(
-        org_id=org.id,
+        org_id=resolved_org_id,
         profile_slug=decision.profile_slug,
         router_kind=decision.router_kind,
         selected_alias=decision.selected_alias,
@@ -7041,7 +7045,7 @@ async def decide_route(session: AsyncSession, profile_slug: str, prompt: str, su
     # keeps every existing caller byte-for-byte unchanged.
     if not persist:
         return replace(decision, decision_id=0)
-    recorded = await record_router_decision(session, decision, surface)
+    recorded = await record_router_decision(session, decision, surface, org_id=int(profile.org_id))
     return replace(decision, decision_id=int(getattr(recorded, "id", 0) or 0))
 
 
@@ -10790,7 +10794,7 @@ async def _apply_session_memory_context(
             compact_block = ""
             if compact_facts:
                 compact_block = "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
-            next_messages = [*system_messages, {**memory_message, "content": manifest + compact_block}, *body_messages[-6:]]
+            next_messages = [*system_messages, {**memory_message, "content": manifest + compact_block}, *safe_tail_window(body_messages, 6)]
             status = "compacted"
         elif "session_memory" in explicit:
             next_messages = [*system_messages, memory_message, *body_messages]
@@ -10805,7 +10809,7 @@ async def _apply_session_memory_context(
                 "role": "system",
                 "content": "Byte compacted session context:\n" + "\n".join(f"- {item}" for item in compact_facts),
             }
-            next_messages = [*system_messages, compact_message, *body_messages[-6:]]
+            next_messages = [*system_messages, compact_message, *safe_tail_window(body_messages, 6)]
             status = "compacted"
     optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
     tokens_saved = max(0, original_tokens - optimized_tokens)
@@ -11162,8 +11166,25 @@ async def _apply_tool_result_cache(
             record_tool_cost(org_id, tool_name, float(latency_ms), float(item.get("usd") or 0.0))
     reused_count = len(bound_turns) + len(reused_hints)
     if bound_turns:
-        # Inject the bound tool turns at the front so they answer the prior assistant tool_calls.
-        messages = [*bound_turns, *messages]
+        # Place each bound tool result immediately AFTER the assistant tool_calls turn that declared
+        # its id, so the provider sees a well-paired transcript. Prepending to the front (the old
+        # behaviour) produced an orphan tool turn at index 0 and tripped the provider 400
+        # "Messages with role 'tool' must be a response to a preceding message with 'tool_calls'".
+        # A bound result whose assistant tool_calls turn is not present in this request is surfaced
+        # as a reused-result hint instead of an unpairable role:tool message.
+        declared: dict[str, int] = {}
+        for idx, msg in enumerate(messages):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                for call in msg.get("tool_calls") or []:
+                    if isinstance(call, dict) and call.get("id"):
+                        declared[str(call.get("id"))] = idx
+        placeable = [t for t in bound_turns if str(t.get("tool_call_id") or "") in declared]
+        messages = list(messages)
+        for turn in sorted(placeable, key=lambda t: declared[str(t.get("tool_call_id"))], reverse=True):
+            messages.insert(declared[str(turn.get("tool_call_id"))] + 1, turn)
+        for turn in bound_turns:
+            if str(turn.get("tool_call_id") or "") not in declared:
+                reused_hints.append(f"tool {turn.get('tool_call_id')}: {turn.get('content')}")
     if reused_hints:
         messages = [
             {"role": "system", "content": "Byte reused deterministic tool results:\n" + "\n\n".join(reused_hints[:6])},
@@ -11799,7 +11820,11 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     optimizations["routing_status"] = "inactive"
                     optimizations["routing_reason"] = str(exc) or "BYTE_AUTO_PAIR_INCOMPLETE"
             else:
-                decision = await decide_route(session, profile_slug, request_prompt(request), surface)
+                # Scope the profile lookup to the caller's org: without org_id, get_router_profile
+                # resolves a same-slug profile from ANY org (a cross-tenant read of another org's
+                # private routing profile + its learned model). Round-1 0901 scoped the management
+                # routes; this is the gateway hot path it missed.
+                decision = await decide_route(session, profile_slug, request_prompt(request), surface, org_id=selected_org_id)
                 selected_model = decision.selected_alias
                 optimizations["routing_status"] = "active"
         else:
@@ -14736,7 +14761,17 @@ async def _record_chat_metrics(
     _rate_card = await _resolve_bcu_rate_card(session, selected_org_id, _org_plan)
     _full_reuse = bool(provider_call_skipped and str(response_reuse.get("kind") or "") in {"exact", "semantic", "full"})
     _is_cancelled = bool(int(optimizations.get("cancelled_output_tokens") or 0) > 0 and not provider_call_skipped)
-    _errored_no_tokens = bool(status != "ok" and int(tokens_out) <= 0 and int(tokens_in) <= 0 and not provider_call_skipped)
+    # A failed request that produced NO usable output bills nothing. Keyed off no successful output
+    # (tokens_out<=0 and no partial/cancelled output), NOT off tokens_in<=0: the gateway always
+    # estimates input tokens, so the old tokens_in<=0 guard never fired and an errored 5xx still
+    # billed the customer. A request that did stream partial output before failing falls through to
+    # the cancelled/normal branch and bills only the partial tokens it actually produced.
+    _errored_no_tokens = bool(
+        status != "ok"
+        and int(tokens_out) <= 0
+        and int(optimizations.get("cancelled_output_tokens") or 0) <= 0
+        and not provider_call_skipped
+    )
     _internal_billable = _request_is_billable(request, surface)
     if _full_reuse:
         _bcu_request_type = "reuse"
@@ -14783,7 +14818,11 @@ async def _record_chat_metrics(
         provider_mode=_org_mode,
         request_type=_bcu_request_type,
         billable=_internal_billable,
-        has_provider_tokens=bool(int(tokens_out) > 0 or int(tokens_in) > 0 or provider_call_skipped),
+        # An errored request with no usable output has no real provider tokens, even though the
+        # gateway estimated input tokens: report has_provider_tokens=False so the meter suppresses
+        # even the gateway SKU (request_type "error" + no work -> 0 BCU). Without this, the estimated
+        # tokens_in flipped this True and a failed 5xx still billed the customer.
+        has_provider_tokens=(not _errored_no_tokens) and bool(int(tokens_out) > 0 or int(tokens_in) > 0 or provider_call_skipped),
     )
     # Wave 3 value-share rider: a separate revenue line (>= 0) capturing a share of the PROVEN savings, gated
     # on confidence (sampled-or-verified) + savings_eligibility + the SOFT monthly cap. It is ADDED to
@@ -16131,7 +16170,10 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         except Exception:
             optimizations["output_contract_tokens_saved"] = 0
     latency_ms = int((time.perf_counter() - started) * 1000)
-    tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+    # On an error there is no billable output: the placeholder "Byte request failed." must not be
+    # counted as generated tokens (that estimate flipped the errored-request zero-bill guard off and
+    # billed a failed 5xx). Real output tokens always come from telemetry on the success path.
+    tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if status == "ok" else 0)
     _sentinel_observe_turn(
         optimizations.pop("_sentinel_state", None),
         messages=optimizations.get("response_reuse_lookup_messages") if isinstance(optimizations.get("response_reuse_lookup_messages"), list) else [],
@@ -16820,7 +16862,9 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             }
                 except Exception:
                     optimizations["output_contract_tokens_saved"] = 0
-            tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
+            # On an error there is no billable output: do not count the placeholder failure text as
+            # generated tokens (it would bill a failed stream). Real tokens come from telemetry.
+            tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if status == "ok" else 0)
             _record_stream_interceptor(optimizations, _si_state, tokens_out)
             if selected_alias is not None:
                 await _merge_salvage_extra_cost(session, alias=selected_alias, telemetry=telemetry, optimizations=optimizations)

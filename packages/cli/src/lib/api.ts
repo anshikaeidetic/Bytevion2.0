@@ -892,3 +892,43 @@ export async function resolveActiveKeyContext(
   }
   return out
 }
+
+// True when a keys-list row is a live, usable key: the server `active` flag is not explicitly
+// false AND any `expires_at` it carries is still in the future. A row with no `active` field is
+// treated as active (older rows predate the flag), and a missing/garbage `expires_at` is treated
+// as no expiry rather than as expired, so the check never under-reports a usable key.
+function keyRowActive(row: any): boolean {
+  if (row?.active === false) return false
+  const exp = row?.expires_at
+  if (exp !== undefined && exp !== null) {
+    const at = typeof exp === 'number' ? exp : Date.parse(String(exp))
+    if (Number.isFinite(at) && at <= Date.now()) return false
+  }
+  return true
+}
+
+// Resolve whether the profile's active Byte key is configured and currently usable. A Byte key
+// is org-scoped, not model-scoped, so this answers "is the profile's active key live right now"
+// (which, combined with a model's org-level enabled flag, decides whether that model is servable
+// under the key). `configured` is false when no key prefix is stored for the profile at all.
+// `active` is true only when a keys-list row matches that prefix AND that row is live (see
+// keyRowActive: not active===false, not past expires_at). Best-effort: on any API error it
+// returns configured from the local prefix and active=false, so a caller's column degrades to
+// "no"/"-" and never throws.
+export async function resolveActiveKeyState(
+  api: ByteApi,
+  profile: string,
+): Promise<{ configured: boolean; active: boolean; keyPrefix?: string }> {
+  const keyPrefix = getByteKeyPrefix(profile)
+  const configured = Boolean(keyPrefix)
+  if (!configured) return { configured: false, active: false }
+  try {
+    const rows: any[] = await api.keysList()
+    const match = Array.isArray(rows) ? rows.find((k) => k?.key_prefix === keyPrefix) : undefined
+    return { configured: true, active: Boolean(match) && keyRowActive(match), keyPrefix }
+  } catch {
+    // Offline / outage: we still know a key is configured locally, but cannot confirm it is
+    // live, so report it as not-active (never-worse: the column reads "no", never throws).
+    return { configured: true, active: false, keyPrefix }
+  }
+}

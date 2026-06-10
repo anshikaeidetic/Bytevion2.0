@@ -41,7 +41,9 @@ export default class Env extends BaseCommand {
     // preset/mode needs the control plane, so it is best-effort and never blocks the exports.
     const profile = this.profileFrom(flags)
     const dynamic = await resolveActiveKeyContext(this.api(flags), profile)
-    const view = profileView(profile, key, dynamic)
+    // The summary's API line must match the base the exports point at (and the client uses),
+    // not just the stored profile value, when --base-url / BYTE_BASE_URL is set (P1-02).
+    const view = profileView(profile, key, dynamic, { base_url: base })
 
     if (!this.jsonEnabled()) {
       if (flags.show) {

@@ -193,16 +193,22 @@ export function keySuffix(keyOrPrefix?: string): string | undefined {
 
 // Assemble the static half of the profile view. `keyOrPrefix` is the active key (or its
 // stored prefix); `dynamic` carries the preset/mode the caller resolved from the API.
+// `overrides` lets the caller substitute the base/dashboard the HTTP client ACTUALLY resolved
+// (e.g. from --base-url / BYTE_BASE_URL via baseUrlFrom), so `config`/`env` display the same
+// endpoint the request goes to instead of the stored profile value (P1-02). When an override
+// is absent the stored profile (or the built-in default) is used, so behavior is unchanged for
+// a profile with no env/flag override.
 export function profileView(
   profile: string,
   keyOrPrefix?: string,
   dynamic: { preset?: string; mode?: string } = {},
+  overrides: { base_url?: string; dashboard_url?: string } = {},
 ): ProfileView {
   const p = getProfile(profile)
   return {
     profile,
-    base_url: p.base_url || DEFAULT_BASE_URL,
-    dashboard_url: p.dashboard_url || DEFAULT_DASHBOARD_URL,
+    base_url: overrides.base_url || p.base_url || DEFAULT_BASE_URL,
+    dashboard_url: overrides.dashboard_url || p.dashboard_url || DEFAULT_DASHBOARD_URL,
     org_id: p.org_id,
     org_name: p.org_name,
     email: p.email,
