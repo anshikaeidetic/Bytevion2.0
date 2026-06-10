@@ -121,6 +121,82 @@ def test_update_router_policy_upsert() -> None:
 
 
 # ----------------------------------------------------------------------------------------------
+# Lane-aware updates (E4): a single strong-lane pass must never book a dueling efficiency win.
+# ----------------------------------------------------------------------------------------------
+
+def test_single_strong_observation_updates_strong_arm_only() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = await ensure_org(session)
+            scope = dict(intent_class="lane-single", risk_state="eligible", preset="balanced", kind="byte_matrix")
+
+            # A clean precision-lane pass (positive reward, e.g. quality held) observed ALONE.
+            # The old dueling table read this as "efficiency won / strong lost" and bumped
+            # beta_strong + alpha_eff — evidence about an arm that never ran.
+            await _update_router_policy(session, org_id=org.id, action="route_strong", reward_value=0.6, observed="single", **scope)
+            await session.commit()
+            row = (await session.execute(
+                select(ByteRouterPolicy).where(ByteRouterPolicy.org_id == org.id, ByteRouterPolicy.intent_class == "lane-single")
+            )).scalar_one()
+            assert row.alpha_strong > 1.0          # the strong arm's SUCCESS was recorded
+            assert row.beta_strong == 1.0          # ...not a strong loss
+            assert row.alpha_eff == 1.0 and row.beta_eff == 1.0  # efficiency arm untouched
+            assert row.wins == 0 and row.losses == 0             # no dueling label fabricated
+            assert row.nudge_bias == 0.0                         # no preference nudge either
+            assert row.n_samples == 1
+
+            # A failing strong-lane pass observed alone penalizes the strong arm only.
+            await _update_router_policy(session, org_id=org.id, action="route_strong", reward_value=-0.4, observed="single", **scope)
+            await session.commit()
+            await session.refresh(row)
+            assert row.beta_strong > 1.0
+            assert row.alpha_eff == 1.0 and row.beta_eff == 1.0
+            assert row.wins == 0 and row.losses == 0
+
+    asyncio.run(run())
+
+
+def test_single_efficiency_observation_keeps_dueling_table() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = await ensure_org(session)
+            scope = dict(intent_class="lane-eff", risk_state="eligible", preset="balanced", kind="byte_matrix")
+            # The efficiency lane ran and HELD quality: that IS the dueling question
+            # ("was strong worth it?" — no), so the dueling update is kept.
+            await _update_router_policy(session, org_id=org.id, action="route_efficiency", reward_value=0.5, observed="single", **scope)
+            await session.commit()
+            row = (await session.execute(
+                select(ByteRouterPolicy).where(ByteRouterPolicy.org_id == org.id, ByteRouterPolicy.intent_class == "lane-eff")
+            )).scalar_one()
+            assert row.alpha_eff > 1.0 and row.beta_strong > 1.0
+            assert row.wins == 1
+
+    asyncio.run(run())
+
+
+def test_paired_observation_keeps_dueling_table_for_strong_action() -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = await ensure_org(session)
+            scope = dict(intent_class="lane-pair", risk_state="eligible", preset="balanced", kind="byte_matrix")
+            # A compare pair ran BOTH lanes: the dueling update is the right label even when the
+            # reward says the strong lane won (regression guard for the compare finalizer).
+            await _update_router_policy(session, org_id=org.id, action="route_strong", reward_value=-0.6, observed="paired", **scope)
+            await session.commit()
+            row = (await session.execute(
+                select(ByteRouterPolicy).where(ByteRouterPolicy.org_id == org.id, ByteRouterPolicy.intent_class == "lane-pair")
+            )).scalar_one()
+            assert row.alpha_strong > 1.0 and row.beta_eff > 1.0
+            assert row.losses == 1
+            assert row.nudge_bias > 0.0
+
+    asyncio.run(run())
+
+
+# ----------------------------------------------------------------------------------------------
 # decide_auto_route integration: off == identical (regression guard); active perturbs bounded;
 # shadow writes but does not route.
 # ----------------------------------------------------------------------------------------------

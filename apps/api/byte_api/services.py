@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -349,7 +350,7 @@ from .native_adapters import (
 from .native_adapters import (
     stream as native_stream,
 )
-from .provider_capabilities import filter_candidates_by_capability, is_non_chat_model
+from .provider_capabilities import estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
 from .request_metrics import build_layer_deltas, build_optimization_layers
 from .route_repair import attempt_verified_efficient_route_repair
 from .savings_runtime import (
@@ -3136,6 +3137,37 @@ async def decide_auto_route(
         raise LookupError("BYTE_AUTO_PAIR_INCOMPLETE")
     efficiency_alias = status["efficiency_alias"].alias
     baseline_alias = status["baseline_alias"].alias
+    preset_name = str(preset or "balanced")
+    if preset_name == "reliability_first":
+        # The preset's contract is the STRONG baseline — its own comment elsewhere reads
+        # "reliability_first = strong baseline". The old path gave it savings_floor=1.0, which
+        # always raised BYTE_AUTO_PAIR_SAVINGS_FLOOR, and the caller's LookupError fallback then
+        # served the CHEAPEST alias with routing_status=inactive — the exact inversion of the
+        # preset (and an inactive status also disarmed cascade escalation + quality fallback).
+        # Branch BEFORE every floor/quote gate: pin the baseline, record the decision, return a
+        # live routed decision so routing_status stays "active" and the escalation edge plus the
+        # quality fallback remain armed. Bandit/kNN/N-way perturbation is deliberately skipped —
+        # a quality pin must not be explored away.
+        decision = make_decision(
+            profile_slug=AUTO_ROUTER_PROFILE,
+            router_kind="byte_matrix",
+            efficient_alias=efficiency_alias,
+            strong_alias=baseline_alias,
+            threshold=AUTO_ROUTER_THRESHOLD,
+            prompt=prompt,
+            artifact_config={},
+        )
+        decision = replace(decision, selected_alias=baseline_alias, selected_lane="precision", threshold=0.0)
+        if policy_trace is not None:
+            policy_trace.update({
+                "policy": "Byte Step Policy",
+                "preset": preset_name,
+                "selected_policy": "precision",
+                "selected_reason": "reliability_first_baseline_pin",
+                "verified_route_floor": VERIFIED_ROUTE_SAVINGS_FLOOR,
+            })
+        recorded = await record_router_decision(session, decision, surface, org_id=org_id)
+        return replace(decision, decision_id=int(getattr(recorded, "id", 0) or 0))
     prompt_tokens = approx_tokens(prompt)
     expected_output_tokens = max(16, min(2048, int(prompt_tokens * 0.65) or 16))
     baseline_quote = await billing_quote_for_alias(session, prompt_tokens, expected_output_tokens, status["baseline_alias"])
@@ -3144,9 +3176,10 @@ async def decide_auto_route(
     efficiency_cost = float(efficiency_quote["cost_usd"])
     if efficiency_cost >= baseline_cost:
         raise LookupError("BYTE_AUTO_PAIR_NO_SAVINGS")
-    preset_name = str(preset or "balanced")
     savings_pct = ((baseline_cost - efficiency_cost) / baseline_cost) if baseline_cost > 0 else 0.0
-    savings_floor = VERIFIED_ROUTE_SAVINGS_FLOOR if preset_name in {"balanced", "max_savings", "lowest_latency", "maximum"} else 1.0
+    # "manual" routes like balanced (the org's per-layer toggles rule, not a poisoned floor): the
+    # old 1.0 floor sent every manual-preset auto request down the same cheapest-alias fallback.
+    savings_floor = VERIFIED_ROUTE_SAVINGS_FLOOR if preset_name in {"balanced", "max_savings", "lowest_latency", "maximum", "manual"} else 1.0
     if savings_pct < savings_floor:
         raise LookupError("BYTE_AUTO_PAIR_SAVINGS_FLOOR")
     threshold = 0.86 if preset_name == "balanced" else AUTO_ROUTER_THRESHOLD
@@ -3380,13 +3413,19 @@ def _normalize_default_model(model: str | None) -> str:
 
 
 async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> list[dict[str, Any]]:
+    # Endpoints are loaded EXPLICITLY via the join: the old lazy ``alias.endpoint`` access only
+    # resolved when the endpoint already sat in the session's identity map (true for the incumbent,
+    # loaded by resolve_alias) — any OTHER endpoint's lazy load raised under the async session and
+    # the caller's catch-all silently reported the whole arbitrage layer as "error" for every
+    # multi-endpoint org.
     result = await session.execute(
-        select(ByteAlias)
+        select(ByteAlias, ByteEndpoint)
+        .join(ByteEndpoint, ByteAlias.endpoint_id == ByteEndpoint.id)
         .where(ByteAlias.org_id == org_id)
         .where(ByteAlias.enabled.is_(True))
     )
-    aliases = list(result.scalars().all())
-    alias_names = [a.alias for a in aliases]
+    pairs = list(result.all())
+    alias_names = [alias.alias for alias, _endpoint in pairs]
     # Bulk-join the per-alias MEASURED health (verifier pass-rate / error-rate / request-count /
     # avg-latency) from ByteModelCapabilityObservation and the model's context_window from
     # ByteProviderModel, so the best-execution viability build does not issue an N+1 of per-alias
@@ -3406,14 +3445,21 @@ async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> lis
         )).all()
         ctx_by_alias = {str(name): int(cw or 0) for name, cw in prov_rows if name}
     candidates: list[dict[str, Any]] = []
-    for alias in aliases:
-        endpoint = alias.endpoint
+    for alias, endpoint in pairs:
         if endpoint is None:
+            continue
+        model_ref = decrypt_text(alias.model_cipher)
+        # UNCONDITIONAL chat-capability drop: canonicalisation is a fuzzy `.search()`, so a non-chat
+        # sibling (a speech/embedding/image variant sharing the chat model's name stem) can register
+        # as the chat model's arbitrage twin. The capability planner also filters non-chat, but that
+        # filter is org-toggleable AND returns the UNFILTERED list when filtering empties it — this
+        # layer must never see a non-chat candidate regardless.
+        if is_non_chat_model(model_ref):
             continue
         obs = obs_by_alias.get(alias.alias)
         candidates.append({
             "alias": alias.alias,
-            "model_ref": decrypt_text(alias.model_cipher),
+            "model_ref": model_ref,
             "input_price_per_million": float(alias.input_price_per_million or 0.0),
             "output_price_per_million": float(alias.output_price_per_million or 0.0),
             "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
@@ -3709,18 +3755,17 @@ async def _resolve_baseline_policy(
     }
 
 
-async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias) -> ByteAlias:
+async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decision: Any | None, alias: ByteAlias, *, work_class_hash: str = "") -> ByteAlias:
     """The dominant baseline ALIAS for a request via the versioned org-constrained policy (Wave 1).
 
     Kept as a thin alias-returning helper for the legacy callers; the full mixture counterfactual lives
-    in ``request_billing_summary``. Resolves the highest-probability route of the request's work class,
-    then HARD-ASSERTS the alias belongs to the org and is enabled (Invariant #1) before returning it - a
-    single-provider org can NEVER be handed a foreign model. Falls back to the served ``alias`` when no
-    policy can be formed (cold/no-baseline), which yields a same-model baseline (routing savings 0)."""
-    work_class_hash = ""
-    if decision is not None:
-        work_class_hash = str(getattr(getattr(decision, "evidence", None), "work_class_hash", "") or "")
-    resolved = await _resolve_baseline_policy(session, org_id, work_class_hash)
+    in ``request_billing_summary``. Resolves the highest-probability route of the request's work class
+    (the EXPLICIT alias-invariant ``work_class_hash`` kwarg — ByteDecision carries no evidence object,
+    so the old getattr chain always resolved ""), then HARD-ASSERTS the alias belongs to the org and is
+    enabled (Invariant #1) before returning it - a single-provider org can NEVER be handed a foreign
+    model. Falls back to the served ``alias`` when no policy can be formed (cold/no-baseline), which
+    yields a same-model baseline (routing savings 0)."""
+    resolved = await _resolve_baseline_policy(session, org_id, str(work_class_hash or ""))
     routes = resolved.get("routes") or []
     alias_map = resolved.get("alias_map") or {}
     if routes:
@@ -3745,23 +3790,25 @@ async def request_billing_summary(
     actual_cost_usd: float,
     cache_savings_usd: float = 0.0, baseline_alias_name: str = "",
     compression_engaged: bool | None = None,
+    work_class_hash: str = "",
 ) -> dict[str, Any]:
     """The SAVINGS/PROOF ledger for one request (Wave 1, leak-proof).
 
     Direct Counterfactual = sum_r P(r | work_class_hash, policy_version) * billing_quote_for_alias(r) over
-    the org's OWN frozen route mixture (NO fictional model). Savings stays SIGNED (never clamped). The
-    channel split (routing/compression/cache/runtime/unattributed) is the SINGLE canonical decomposition
-    that reconciles to ``savings_usd`` to the cent. A DUAL-VERIFIED gate marks ``savings_status``:
-    ``signed savings counts as proof only when BOTH the baseline mixture and the byte side are verified
-    with a snapshot; else it is recorded but flagged unverified. The baseline pricing status is persisted
-    too (fixes the L8 provenance gap).
+    the org's OWN frozen route mixture (NO fictional model). The mixture key is the EXPLICIT
+    alias-invariant ``work_class_hash`` kwarg: ByteDecision carries no evidence object, so the old
+    getattr chain always resolved "" and the mixture stayed permanently degenerate. Savings stays
+    SIGNED (never clamped). The channel split (routing/compression/cache/runtime/unattributed) is the
+    SINGLE canonical decomposition that reconciles to ``savings_usd`` to the cent. A DUAL-VERIFIED
+    gate marks ``savings_status``: signed savings counts as proof only when BOTH the baseline mixture
+    and the byte side are verified with a snapshot; else it is recorded but flagged unverified. The
+    baseline pricing status is persisted too (fixes the L8 provenance gap).
 
     Back-compat: an explicit ``baseline_alias_name`` (the legacy compare/override path) still pins a single
-    same-model baseline, which the engine treats as a degenerate P(r)=1 mixture.
+    same-model baseline, which the engine treats as a degenerate P(r)=1 mixture. ``decision`` stays in
+    the signature for the route-aware fields callers may thread later; it is no longer a hash source.
     """
-    work_class_hash = ""
-    if decision is not None:
-        work_class_hash = str(getattr(getattr(decision, "evidence", None), "work_class_hash", "") or "")
+    work_class_hash = str(work_class_hash or "")
 
     in_full = max(0, original_tokens)
     in_compressed = max(0, billed_tokens_in)
@@ -5442,7 +5489,7 @@ async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> d
         "provider_cache_state": "reported" if any(row.hit_tokens for row in latest) else "not_reported",
     }
 
-async def record_router_decision(session: AsyncSession, decision: Any, surface: str, org_id: int | None = None) -> ByteRouterDecision:
+async def record_router_decision(session: AsyncSession, decision: Any, surface: str, org_id: int | None = None, *, work_class_hash: str = "") -> ByteRouterDecision:
     # Attribute the decision to the CALLER's org. The ensure_org() fallback (first org) is only
     # for the legacy no-org path; using it for every decision wrote all orgs' rows under org 1,
     # which both polluted org 1's bandit corpus and starved every other org's learned calibration.
@@ -5458,9 +5505,14 @@ async def record_router_decision(session: AsyncSession, decision: Any, surface: 
         prompt_tokens=decision.prompt_tokens,
         prompt_hash=decision.prompt_hash,
         surface=surface,
-        # Stamp the deterministic intent class so the versioned baseline engine can estimate the
-        # empirical route mixture P(r | work_class_hash) over the org's OWN incumbent-lane history.
-        work_class_hash=str(getattr(getattr(decision, "evidence", None), "work_class_hash", "") or ""),
+        # The deterministic ROUTE class (alias-invariant) lets the versioned baseline engine
+        # estimate the empirical route mixture P(r | work_class_hash) over the org's OWN
+        # incumbent-lane history. It is an EXPLICIT kwarg: ByteDecision carries no evidence
+        # object (the old getattr chain silently stored "" on every row, so the mixture never
+        # accrued and the baseline stayed degenerate-priciest forever). Decision-time callers
+        # that have not computed the class yet pass "" and the metrics finalizer backfills the
+        # row by decision_id once build_work_identity has run.
+        work_class_hash=str(work_class_hash or ""),
     )
     session.add(item)
     await session.commit()
@@ -6913,12 +6965,28 @@ async def _update_router_policy(
     kind: str,
     action: str,
     reward_value: float,
+    observed: str = "paired",
 ) -> int:
     """Upsert the (intent_class, risk_state, preset) posterior from a realized reward, modeled on
-    _update_cache_threshold / _update_adaptive_policy. A non-negative reward is an efficiency win
-    (strong was not worth it); a negative reward is a strong win. The chosen arm's Beta params are
-    bumped by 1 + |reward| and the online nudge is moved toward the reward, both clamped. Returns
-    the new version. Does not commit (the caller's finalizer / compare commit covers it)."""
+    _update_cache_threshold / _update_adaptive_policy. Lane-aware (the served lane decides WHICH
+    posterior the evidence may touch):
+
+    * ``observed="paired"`` — a compare pair ran BOTH lanes, so the reward is a true preference
+      label: the dueling update bumps both arms (a non-negative reward = efficiency win, negative
+      = strong win), exactly the historical table.
+    * ``observed="single"`` + ``action="route_strong"`` — only the strong lane ran. The outcome
+      says NOTHING about the efficiency arm, so only the STRONG arm's Beta is updated
+      (reward >= 0 -> alpha_strong, else beta_strong) with NO efficiency bump, NO dueling
+      wins/losses and NO nudge — the old unconditional dueling update booked every clean
+      precision-lane pass as an efficiency WIN + strong LOSS, dragging active Thompson routing
+      toward efficiency on confounded evidence.
+    * ``observed="single"`` + ``action="route_efficiency"`` — the efficiency lane ran and the
+      reward measures whether it held quality vs the baseline projection: that IS the dueling
+      question, so the dueling table is kept.
+
+    The chosen arm's Beta params are bumped by 1 + |reward| and (dueling only) the online nudge is
+    moved toward the reward, both clamped. Returns the new version. Does not commit (the caller's
+    finalizer / compare commit covers it)."""
     from byte_router import bandit
     scope_hash = _router_bandit_scope(org_id, intent_class, risk_state, preset, kind)
     row = (await session.execute(
@@ -6935,22 +7003,32 @@ async def _update_router_policy(
         session.add(row)
     reward = max(-1.0, min(1.0, float(reward_value)))
     magnitude = 1.0 + abs(reward)
-    efficiency_won = bandit.to_action(reward) == 1
-    if efficiency_won:
-        # Efficiency held quality at lower cost -> the strong lane was not worth it: the strong
-        # arm "lost" and the efficiency arm "won".
-        row.beta_strong = float(row.beta_strong or 1.0) + magnitude
-        row.alpha_eff = float(row.alpha_eff or 1.0) + magnitude
-        row.wins = int(row.wins or 0) + 1
+    single_strong = str(observed or "paired") == "single" and str(action or "") == "route_strong"
+    if single_strong:
+        # Single-lane strong observation: update the strong arm alone. A good outcome (reward >= 0)
+        # is a strong-arm success, a bad one a strong-arm failure; the efficiency posterior is
+        # untouched because it was never observed.
+        if reward >= 0.0:
+            row.alpha_strong = float(row.alpha_strong or 1.0) + magnitude
+        else:
+            row.beta_strong = float(row.beta_strong or 1.0) + magnitude
     else:
-        # The strong lane was worth it (efficiency regressed) -> the strong arm won.
-        row.alpha_strong = float(row.alpha_strong or 1.0) + magnitude
-        row.beta_eff = float(row.beta_eff or 1.0) + magnitude
-        row.losses = int(row.losses or 0) + 1
-    # Nudge the Phase 1 score additively toward routing strong when the strong lane keeps winning
-    # (negative reward) and away from it when efficiency keeps holding (positive reward).
-    nudge = float(row.nudge_bias or 0.0) - _ROUTER_NUDGE_LR * reward
-    row.nudge_bias = max(-_ROUTER_NUDGE_CAP, min(_ROUTER_NUDGE_CAP, nudge))
+        efficiency_won = bandit.to_action(reward) == 1
+        if efficiency_won:
+            # Efficiency held quality at lower cost -> the strong lane was not worth it: the strong
+            # arm "lost" and the efficiency arm "won".
+            row.beta_strong = float(row.beta_strong or 1.0) + magnitude
+            row.alpha_eff = float(row.alpha_eff or 1.0) + magnitude
+            row.wins = int(row.wins or 0) + 1
+        else:
+            # The strong lane was worth it (efficiency regressed) -> the strong arm won.
+            row.alpha_strong = float(row.alpha_strong or 1.0) + magnitude
+            row.beta_eff = float(row.beta_eff or 1.0) + magnitude
+            row.losses = int(row.losses or 0) + 1
+        # Nudge the Phase 1 score additively toward routing strong when the strong lane keeps winning
+        # (negative reward) and away from it when efficiency keeps holding (positive reward).
+        nudge = float(row.nudge_bias or 0.0) - _ROUTER_NUDGE_LR * reward
+        row.nudge_bias = max(-_ROUTER_NUDGE_CAP, min(_ROUTER_NUDGE_CAP, nudge))
     row.n_samples = int(row.n_samples or 0) + 1
     row.reward_sum = float(row.reward_sum or 0.0) + reward
     row.version = int(row.version or 1) + 1
@@ -7104,10 +7182,11 @@ async def _resolve_plan_profile(session: AsyncSession, org_id: int, model: str |
     """MED-8 resolver. The router profile the planner uses to dry-run-route each node. Preference:
     an explicit `byte-router/<slug>` model selector; else the org's most-recent router profile; else
     None (no profile configured -> the planner costs nodes on the org's cheapest enabled alias with
-    no routing, a valid degraded plan)."""
+    no routing, a valid degraded plan). Org-scoped: an unscoped selector lookup resolved a same-slug
+    profile from ANY org (a foreign org's aliases/threshold/learned model steering this org's plan)."""
     if model and is_router_selector(model):
         try:
-            return await get_router_profile(session, parse_router_selector(model))
+            return await get_router_profile(session, parse_router_selector(model), org_id=org_id)
         except (LookupError, ValueError):
             return None
     rows = (await session.execute(
@@ -7174,10 +7253,11 @@ async def _plan_cold_estimate(
     selected_alias = efficiency_alias.alias
     selected_lane = "efficiency"
     # Dry-run route to pick the node's lane/alias when a profile exists. persist=False so this NEVER
-    # writes a ByteRouterDecision row (BLOCKING-1).
+    # writes a ByteRouterDecision row (BLOCKING-1). Org-scoped: the unscoped slug lookup inside
+    # decide_route could resolve another org's same-slug profile and steer this plan with it.
     if profile is not None:
         try:
-            routed = await decide_route(session, profile.slug, node.subtask_text or "", surface="byte_plan_dry_run", persist=False)
+            routed = await decide_route(session, profile.slug, node.subtask_text or "", surface="byte_plan_dry_run", persist=False, org_id=org_id)
             selected_alias = str(getattr(routed, "selected_alias", selected_alias) or selected_alias)
             selected_lane = str(getattr(routed, "selected_lane", selected_lane) or selected_lane)
         except (LookupError, ValueError):
@@ -7208,6 +7288,11 @@ async def _plan_cold_estimate(
     strong_in = float(strong_alias.input_price_per_million or 0.0)
     strong_out = float(strong_alias.output_price_per_million or 0.0)
     baseline_cost = (prompt_tokens * strong_in + expected_output_tokens * strong_out) / 1_000_000.0
+    # The SELECTED alias's absolute direct cost on the same token counts: the base the engine's
+    # projected delta applies to (the triad deltas were computed at the selected alias's prices).
+    # Projecting off the strong baseline erased the routing savings whenever the dry run routed
+    # the node to a cheaper alias; the baseline stays the comparator only.
+    selected_cost = (prompt_tokens * in_price + expected_output_tokens * out_price) / 1_000_000.0
     # A serial single-model latency floor proportional to the tokens (the naive agent has no plan and
     # no overlap). Deterministic; only used to render the baseline latency comparator.
     baseline_latency = int(max(1, prompt_tokens * 2 + expected_output_tokens * 3))
@@ -7224,6 +7309,7 @@ async def _plan_cold_estimate(
         "expected_output_tokens": expected_output_tokens,
         "baseline_cost_usd": float(baseline_cost),
         "baseline_latency_ms": int(baseline_latency),
+        "selected_cost_usd": float(selected_cost),
     }
 
 
@@ -11377,6 +11463,7 @@ async def _update_capability_observation(
     status: str,
     quality_guard_state: str,
     reason: str,
+    endpoint_url: str = "",
 ) -> tuple[str, float]:
     result = await session.execute(
         select(ByteModelCapabilityObservation)
@@ -11417,11 +11504,15 @@ async def _update_capability_observation(
     # latency/error EWMA the arbitrage viability layer reads. Latency-only, process-local, best-effort
     # (never raises -- finalize must not fail on telemetry); a restart simply falls back to the
     # cold-start parity prior. ``ok`` == a clean success (no transport/provider/quality-hard failure).
+    # The channel is keyed by the REAL endpoint URL (the same key the viability READ path uses): the
+    # old empty-URL write bucketed every outcome under the adapter profile's default channel, so
+    # per-channel EWMAs were cross-contaminated on the write side and permanently cold on the read
+    # side — wrong viability holds/admits both ways.
     with contextlib.suppress(Exception):
         from byte_provider_arbitrage.engine import detect_provider_channel
 
         from byte_api.arbitrage_health import record_channel_outcome
-        provider_channel = detect_provider_channel("", adapter_profile)
+        provider_channel = detect_provider_channel(str(endpoint_url or ""), adapter_profile)
         ok = status == "ok" and normalize_quality_gate_state(quality_guard_state) in QUALITY_GATE_PASS_STATES
         record_channel_outcome(
             canonical_model_name(model_ref), provider_channel, float(max(0, latency_ms)), ok,
@@ -11907,25 +11998,37 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 equivalence_overrides=equivalence_overrides,
             )
             optimizations["provider_arbitrage_metrics"] = arbitrage_metrics(arb_result)
-            # Real context-window gate: never move to a channel whose model context_window is smaller
-            # than the incumbent's when the request needs the room. A candidate with an unknown (0)
-            # window is treated as "no smaller" (today's behaviour: we did not gate on it at all).
+            # Real context-window gate: never move to a channel whose model context_window cannot fit
+            # the request. The estimate uses the shared estimated_prompt_tokens (messages + tools +
+            # rag chunks; list-content messages are read by their TEXT — the old inline sum counted a
+            # content-block list as len(list) characters). The gate keys on the SELECTED channel's
+            # window ALONE: whether the incumbent's window is known is irrelevant to whether the
+            # request fits the destination (the old incumbent-known requirement let an oversized
+            # request move onto a too-small channel whenever the incumbent window was unknown).
+            # A selected candidate with an unknown (0) window is still treated as "no smaller"
+            # (today's behaviour: nothing measurable to gate on).
             if arb_result.status == "arbitraged" and arb_result.selected_alias != alias.alias:
-                prompt_tokens_estimate = sum(approx_tokens(getattr(m, "content", "") or "") for m in request.messages)
-                incumbent_ctx = next((int(c.get("context_window") or 0) for c in arb_aliases if c.get("alias") == alias.alias), 0)
+                prompt_tokens_estimate = estimated_prompt_tokens(request)
                 selected_ctx = next((int(c.get("context_window") or 0) for c in arb_aliases if c.get("alias") == arb_result.selected_alias), 0)
-                if selected_ctx and incumbent_ctx and selected_ctx < incumbent_ctx and prompt_tokens_estimate > selected_ctx:
+                if selected_ctx and prompt_tokens_estimate > selected_ctx:
                     optimizations["provider_arbitrage_metrics"]["status"] = "held_context_window"
                     arb_result = None  # type: ignore[assignment]
             if arb_result is not None and arb_result.status == "arbitraged" and arb_result.selected_alias != alias.alias:
                 try:
                     arb_alias, arb_endpoint = await resolve_alias(session, arb_result.selected_alias, org_id=selected_org_id)
-                    alias = arb_alias
-                    endpoint = arb_endpoint
-                    endpoint_url = decrypt_text(arb_endpoint.endpoint_cipher)
-                    secret_key = decrypt_text(arb_endpoint.secret_cipher)
-                    model_ref = decrypt_text(arb_alias.model_cipher)
-                    optimizations["provider_arbitrage_applied"] = True
+                    arb_model_ref = decrypt_text(arb_alias.model_cipher)
+                    # Post-rebind recheck: equivalence overrides / registry curation can still pair a
+                    # chat model with a non-chat twin. Whatever upstream filtering missed, a chat
+                    # request must never be rebound onto a non-chat model.
+                    if is_non_chat_model(arb_model_ref):
+                        optimizations["provider_arbitrage_metrics"]["status"] = "held_non_chat_candidate"
+                    else:
+                        alias = arb_alias
+                        endpoint = arb_endpoint
+                        endpoint_url = decrypt_text(arb_endpoint.endpoint_cipher)
+                        secret_key = decrypt_text(arb_endpoint.secret_cipher)
+                        model_ref = arb_model_ref
+                        optimizations["provider_arbitrage_applied"] = True
                 except LookupError:
                     optimizations["provider_arbitrage_metrics"]["status"] = "resolve_failed"
             # Persist a ByteArbitrageLedger row for the decision (additive telemetry; never changes
@@ -12044,6 +12147,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         alias_name=alias.alias,
         model_ref=model_ref,
     )
+    # Alias-invariant ROUTE class for routing attribution: the metrics finalizer backfills the
+    # request's ByteRouterDecision row with it (by decision_id) and keys the baseline mixture on it,
+    # so the same work routed to different aliases accrues under one class.
+    optimizations["route_class_hash"] = str(triad_identity.get("route_class_hash") or "")
     verified_claims = await _verified_claim_count(session, selected_org_id, alias.alias, str(triad_identity.get("work_class_hash") or ""))
     triad_certificates = await _triad_certificates(session, selected_org_id, alias.alias, surface, str(triad_identity.get("work_class_hash") or ""))
     # Learned triad value model (calibrated savings + P90 output head) + a uniform-prior explore
@@ -12800,7 +12907,13 @@ def _schema_from_response_format_payload(response_format: Any) -> dict[str, Any]
 def _provider_retryable(code: str) -> bool:
     return code in PROVIDER_FALLBACK_RETRYABLE_ERRORS
 
-async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected_alias: str) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
+def _endpoint_host(url: str) -> str:
+    return urllib.parse.urlsplit(str(url or "")).netloc.lower()
+
+
+async def _ready_provider_fallbacks(
+    session: AsyncSession, org_id: int, selected_alias: str, *, failed_endpoint_url: str = ""
+) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
     await ensure_provider_fallback_from_enabled_alias(session, org_id, exclude_alias=selected_alias)
     result = await session.execute(
         select(ByteEngineProfile)
@@ -12809,12 +12922,29 @@ async def _ready_provider_fallbacks(session: AsyncSession, org_id: int, selected
         .where(ByteEngineProfile.enabled.is_(True))
         .order_by(ByteEngineProfile.rank.asc(), ByteEngineProfile.id.desc())
     )
+    # The profile rows carry SNAPSHOT ciphers; their auto_alias must still be a live enabled alias
+    # on this org or the ladder serves an operator-disabled model from a stale snapshot.
+    enabled_alias_names = {
+        str(name)
+        for name in (await session.execute(
+            select(ByteAlias.alias).where(ByteAlias.org_id == org_id, ByteAlias.enabled.is_(True))
+        )).scalars()
+    }
+    failed_host = _endpoint_host(failed_endpoint_url)
     profiles: list[tuple[ByteEngineProfile, dict[str, Any]]] = []
     for profile in result.scalars():
         plan = _provider_fallback_plan(profile)
         if not plan["ready"] or plan["alias"] == selected_alias:
             continue
-        profiles.append((profile, provider_fallback_config(profile)))
+        if plan["alias"] and plan["alias"] not in enabled_alias_names:
+            continue
+        config = provider_fallback_config(profile)
+        # Same-host skip: the ladder used to exclude only the alias NAME, so the "fallback" could
+        # retry the exact host that just failed. A candidate on the failed endpoint's host is no
+        # fallback at all.
+        if failed_host and _endpoint_host(config.get("provider_base_url") or "") == failed_host:
+            continue
+        profiles.append((profile, config))
     return profiles
 
 def _fallback_payload(base_payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
@@ -12853,13 +12983,21 @@ def _required_terms_preserved(request: ChatRequest, content: str, intent_class: 
         )
     return all(not (term and term not in output) for term in quoted_terms[:12])
 
-async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias) -> ByteAlias:
+async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias, fallback: dict[str, Any] | None = None) -> ByteAlias:
     if not alias_name:
         return original
     try:
         fallback_alias, _ = await resolve_alias(session, alias_name, org_id=org_id)
         return fallback_alias
     except LookupError:
+        # The serving fallback alias no longer resolves (disabled/renamed between the readiness
+        # check and the serve). The result was produced by the FALLBACK provider's snapshot, so
+        # attributing it to the original alias is a misattribution — never do it silently: stamp
+        # the telemetry so metrics/billing carry the truth alongside the unavoidable relabel
+        # (billing needs a real alias row to quote against).
+        if fallback is not None:
+            fallback["alias_attribution"] = "fallback_alias_unresolved"
+            fallback["unresolved_alias"] = str(alias_name)
         return original
 
 _BUDGET_FINISH_REASONS = {"length", "max_tokens", "max_output_tokens"}
@@ -12908,7 +13046,7 @@ async def _complete_with_provider_fallback(
         fallback["reason"] = exc.code
         last_error = exc
 
-    for _profile, config in await _ready_provider_fallbacks(session, org_id, original_alias.alias):
+    for _profile, config in await _ready_provider_fallbacks(session, org_id, original_alias.alias, failed_endpoint_url=str(payload.get("endpoint_url") or "")):
         fallback["attempts"] = int(fallback["attempts"]) + 1
         fallback["alias"] = str(config["alias"])
         try:
@@ -12928,7 +13066,7 @@ async def _complete_with_provider_fallback(
         if tool_calls:
             telemetry["tool_calls"] = tool_calls
         fallback["status"] = "used"
-        selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias)
+        selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias, fallback)
         return result.content, telemetry, "", fallback, selected_alias
 
     fallback["status"] = "failed" if fallback["attempts"] else "unavailable"
@@ -14495,18 +14633,30 @@ async def _record_chat_metrics(
             model_ref_for_observation = decrypt_text(alias.model_cipher)
         except Exception:
             model_ref_for_observation = alias.alias
+        # The REAL endpoint URL + adapter profile of the served alias, so the channel-health EWMA
+        # write keys the SAME channel the arbitrage viability read derives from the candidate's
+        # endpoint URL (the old hardcoded empty-URL/BYTE_COMPATIBLE pair bucketed everything under
+        # one default channel).
+        observation_endpoint_url = ""
+        observation_adapter_profile = BYTE_COMPATIBLE
+        with contextlib.suppress(Exception):
+            _obs_endpoint = await session.get(ByteEndpoint, int(alias.endpoint_id))
+            if _obs_endpoint is not None:
+                observation_endpoint_url = decrypt_text(_obs_endpoint.endpoint_cipher)
+                observation_adapter_profile = _normalize_native_adapter(_obs_endpoint.adapter_profile)
         capability_route_reason, capability_score = await _update_capability_observation(
             session,
             org_id=selected_org_id,
             alias=alias,
             model_ref=model_ref_for_observation,
-            adapter_profile=BYTE_COMPATIBLE,
+            adapter_profile=observation_adapter_profile,
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
             cost_usd=cost,
             status=status,
             quality_guard_state=quality_guard_state,
             reason=triad_reason or str(optimizations.get("decision_reason") or ""),
+            endpoint_url=observation_endpoint_url,
         )
     # Phase 3 online router policy: fold the realized outcome into the per-scope posterior. Only
     # on the byte path (never direct) and only when a routing decision was actually made, scoped
@@ -16725,9 +16875,9 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             if not fallback["reason"]:
                                 fallback["reason"] = exc.code
                             if index == 0 and bool(optimizations.get("provider_fallback", True)):
-                                for _profile, config in await _ready_provider_fallbacks(session, int(org_id or alias.org_id), alias.alias):
+                                for _profile, config in await _ready_provider_fallbacks(session, int(org_id or alias.org_id), alias.alias, failed_endpoint_url=str(payload.get("endpoint_url") or "")):
                                     fallback_alias = str(config["alias"])
-                                    resolved_alias = await _alias_for_optional_fallback(session, fallback_alias, int(org_id or alias.org_id), alias)
+                                    resolved_alias = await _alias_for_optional_fallback(session, fallback_alias, int(org_id or alias.org_id), alias, fallback)
                                     attempts.append((_fallback_payload(payload, config), resolved_alias, fallback_alias))
                             if index + 1 >= len(attempts):
                                 fallback["status"] = "failed" if fallback["attempts"] else "unavailable"

@@ -4378,6 +4378,8 @@ def register_product_routes(app: FastAPI) -> None:
                                     kind=record.router_kind or "byte_matrix",
                                     action=_duel_action,
                                     reward_value=_duel_reward,
+                                    # A compare pair ran BOTH lanes, so this is the true dueling label.
+                                    observed="paired",
                                 )
                             await byte_session.commit()
                     yield f"data: {json.dumps({'panel': 'direct', 'done': True, 'metrics': direct_metrics})}\n\n".encode()

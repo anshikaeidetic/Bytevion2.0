@@ -145,12 +145,24 @@ async def _seed_model(
     return alias
 
 
-class _Decision:
-    """A minimal router-decision stand-in carrying only what request_billing_summary reads."""
+def _real_decision(profile_slug: str = "") -> Any:
+    """A REAL ByteDecision (the exact dataclass record_router_decision/request_billing_summary
+    receive in production). The old fixture fabricated an ``evidence.work_class_hash`` attribute
+    that the real shape never had — which is precisely how the dead getattr chain passed tests
+    while every production row stored "". The work class now travels as an explicit kwarg."""
+    from byte_router.engine import ByteDecision
 
-    def __init__(self, work_class_hash: str = "", profile_slug: str = "") -> None:
-        self.profile_slug = profile_slug
-        self.evidence = type("_Ev", (), {"work_class_hash": work_class_hash})()
+    return ByteDecision(
+        profile_slug=profile_slug,
+        router_kind="byte_matrix",
+        router_label="",
+        selected_alias="",
+        selected_lane="efficiency",
+        decision_score=0.5,
+        threshold=0.5,
+        prompt_tokens=0,
+        prompt_hash="",
+    )
 
 
 # ===========================================================================
@@ -350,7 +362,8 @@ def test_single_provider_org_routing_savings_zero_no_foreign_model() -> None:
                 session,
                 org_id=org_id,
                 alias=served,
-                decision=_Decision(work_class_hash="wc-single"),
+                decision=_real_decision(),
+                work_class_hash="wc-single",
                 original_tokens=1000,
                 billed_tokens_in=1000,
                 tokens_out=200,
@@ -384,7 +397,8 @@ def test_single_provider_same_model_cache_savings_honest() -> None:
                 session,
                 org_id=org_id,
                 alias=served,
-                decision=_Decision(work_class_hash="wc-cache"),
+                decision=_real_decision(),
+                work_class_hash="wc-cache",
                 original_tokens=1000,
                 billed_tokens_in=1000,
                 tokens_out=200,
@@ -417,7 +431,8 @@ def test_negative_savings_preserved_no_clamp() -> None:
                 session,
                 org_id=org_id,
                 alias=cheap,
-                decision=_Decision(work_class_hash="wc-neg"),
+                decision=_real_decision(),
+                work_class_hash="wc-neg",
                 original_tokens=1000,
                 billed_tokens_in=1000,
                 tokens_out=200,
@@ -448,7 +463,8 @@ def test_dual_verified_gate_unpriced_byte_side_is_unverified() -> None:
                 session,
                 org_id=org_id,
                 alias=served,
-                decision=_Decision(work_class_hash="wc-dv"),
+                decision=_real_decision(),
+                work_class_hash="wc-dv",
                 original_tokens=1000,
                 billed_tokens_in=1000,
                 tokens_out=200,
@@ -475,7 +491,8 @@ def test_decomposition_reconciles_to_the_cent_with_routing_and_cache() -> None:
                 session,
                 org_id=org_id,
                 alias=served,
-                decision=_Decision(work_class_hash="wc-recon"),
+                decision=_real_decision(),
+                work_class_hash="wc-recon",
                 original_tokens=2000,
                 billed_tokens_in=1500,  # compression applied
                 tokens_out=300,
@@ -504,7 +521,7 @@ def test_baseline_org_constraint_rejects_foreign_alias() -> None:
                     session,
                     org_id=org_a,
                     alias=served,
-                    decision=_Decision(),
+                    decision=_real_decision(),
                     original_tokens=100,
                     billed_tokens_in=100,
                     tokens_out=10,
@@ -531,6 +548,53 @@ def test_baseline_only_quotes_enabled_verified_org_candidates() -> None:
             assert names == {"px-en-a", "px-en-b"}
             assert "px-disabled" not in names and "px-pending" not in names
             assert priciest["alias"] == "px-en-b"  # priciest of the ELIGIBLE set
+
+    asyncio.run(go())
+
+
+def test_route_class_hash_is_alias_invariant_and_distinct_from_triad_hash() -> None:
+    """Fix 3 seed contract: build_work_identity returns an alias-invariant route_class_hash so the
+    same work routed to two different aliases accrues under ONE class, while the alias-bound triad
+    work_class_hash (ByteTriadLedger/ByteWorkClaim key) is unchanged."""
+    from byte_triad.engine import build_work_identity
+
+    messages = [{"role": "user", "content": "refactor the request parser and keep the behaviour identical"}]
+    id_a = build_work_identity(messages=messages, intent_class="code", output_contract="", alias_name="px-a", model_ref="model-a")
+    id_b = build_work_identity(messages=messages, intent_class="code", output_contract="", alias_name="px-b", model_ref="model-b")
+    assert id_a["route_class_hash"]
+    assert id_a["route_class_hash"] == id_b["route_class_hash"]  # alias-invariant
+    assert id_a["work_class_hash"] != id_b["work_class_hash"]    # triad hash stays alias-bound
+    assert id_a["route_class_hash"] != id_a["work_class_hash"]
+    # Different work yields a different route class.
+    id_c = build_work_identity(messages=[{"role": "user", "content": "summarize the meeting notes"}], intent_class="code", output_contract="", alias_name="px-a", model_ref="model-a")
+    assert id_c["route_class_hash"] != id_a["route_class_hash"]
+
+
+def test_record_router_decision_threads_explicit_work_class_hash() -> None:
+    """E1 regression: a REAL ByteDecision (no evidence object) recorded with the explicit kwarg
+    stores the hash, and the incumbent mixture accrues from rows written through the recorder. The
+    old getattr chain silently stored "" for every real decision, so the mixture never formed."""
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            org_id = await _seed_org(session)
+            wc = f"wc-thread-{uuid4().hex[:8]}"
+            decision = _real_decision(profile_slug="auto")
+            from dataclasses import replace as dc_replace
+            for _ in range(3):
+                recorded = await svc.record_router_decision(
+                    session,
+                    dc_replace(decision, selected_alias="px-strong-t", selected_lane="precision"),
+                    "byte",
+                    org_id=org_id,
+                    work_class_hash=wc,
+                )
+                assert recorded.work_class_hash == wc
+            # Without the kwarg the row is honestly empty (decision-time callers backfill later).
+            bare = await svc.record_router_decision(session, decision, "byte", org_id=org_id)
+            assert bare.work_class_hash == ""
+            counts = await svc._incumbent_route_counts(session, org_id, wc)
+            assert counts == {"px-strong-t": 3}
 
     asyncio.run(go())
 
@@ -640,12 +704,12 @@ def test_confidence_is_log_only_route_unchanged() -> None:
             await _seed_model(session, org_id, alias_name="px-l2", input_price=4.0, output_price=8.0)
             wc = "wc-logonly"
             # Baseline with NO ledger actuals (confidence will be 'estimated').
-            base_before = await svc._baseline_alias_for_request(session, org_id, _Decision(work_class_hash=wc), served)
+            base_before = await svc._baseline_alias_for_request(session, org_id, _real_decision(), served, work_class_hash=wc)
             # Add a pile of ledger actuals so confidence would flip to calibrated.
             for _ in range(12):
                 session.add(ByteTriadLedger(org_id=org_id, work_class_hash=wc, actual_cost_delta_usd=-0.1))
             await session.commit()
-            base_after = await svc._baseline_alias_for_request(session, org_id, _Decision(work_class_hash=wc), served)
+            base_after = await svc._baseline_alias_for_request(session, org_id, _real_decision(), served, work_class_hash=wc)
             # The chosen baseline alias is identical: confidence never moved the route.
             assert base_before.alias == base_after.alias
 
