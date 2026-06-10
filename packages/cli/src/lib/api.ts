@@ -321,10 +321,6 @@ export class ByteApi {
     return this.request('DELETE', `/api/v1/cli/sessions/${encodeURIComponent(id)}`)
   }
 
-  createCiToken(name: string) {
-    return this.request('POST', '/api/v1/cli/tokens', { body: { name, scope: 'ci' } })
-  }
-
   // --- Byte keys ---
   keysList() {
     return this.request('GET', '/api/v1/keys')
@@ -600,10 +596,6 @@ export class ByteApi {
 
   cacheStats() {
     return this.request('GET', '/api/v1/cache/stats')
-  }
-
-  costs() {
-    return this.request('GET', '/api/v1/costs/breakdown')
   }
 
   // --- billing (Wave 4: BCUs + the accrued bill + the savings certificate) ---

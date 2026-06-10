@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
-import { fmtUsd } from './output'
+import { fmtUsd, num } from './output'
 import { byteDir } from './paths'
 
 // A `bytevion compare --suite <file>` run: load a prompt set, run direct-vs-Byte on each, and
@@ -12,8 +12,6 @@ import { byteDir } from './paths'
 //
 // Everything here is pure I/O + comparison logic with the network injected as `runner`, so
 // the diff math is unit-testable without a server.
-
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 
 // How far accuracy lift may fall below baseline before it counts as a regression. Small
 // noise around the same value should not flag; a real drop should.

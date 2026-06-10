@@ -1,25 +1,19 @@
 import pc from 'picocolors'
 
 import { ByteApi } from './api'
-import { fmtNum, fmtUsd, maskKey, pct, sparkline } from './output'
+import { fmtNum, fmtUsd, maskKey, num, pct, sparkline } from './output'
+import type { HomeData } from './tui'
+import { banner } from './ui'
+
+// The boundary DTO this module produces/renders is the ONE declared in ./tui (both files are
+// CJS, so a direct type import is fine); re-exported so existing importers keep working. The
+// intentional lib/tui.ts ↔ tui/contract.ts mirror (the CJS/ESM build boundary) is unchanged.
+export type { HomeData }
 
 const ANSI = /\x1b\[[0-9;]*m/g
 const visLen = (s: string): number => s.replace(ANSI, '').length
 
 const plainMode = (): boolean => Boolean(process.env.NO_COLOR) || process.env.BYTE_PLAIN === '1'
-
-// Cyan→blue gradient wordmark. picocolors has no true gradient, so we step the letters
-// across a cyan→blue ramp — a recognizable Byte signature that degrades to plain text.
-export function wordmark(): string {
-  const mark = `${pc.dim('›')}${pc.bold(pc.cyanBright('b'))}${pc.dim('_')}`
-  if (plainMode()) return `${mark} BYTE`
-  const ramp = [pc.cyanBright, pc.cyan, pc.blue, pc.blueBright]
-  const name = 'BYTE'
-    .split('')
-    .map((ch, i) => pc.bold(ramp[i % ramp.length](ch)))
-    .join('')
-  return `${mark}  ${name}`
-}
 
 function box(lines: string[], pad = 2): string {
   const inner = Math.max(...lines.map(visLen))
@@ -45,19 +39,6 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
   })
 }
 
-export interface HomeData {
-  email?: string
-  org?: string
-  providers?: number
-  models?: number
-  byteKey?: string
-  gateway?: 'healthy' | 'down' | 'unknown'
-  savingsSeries: number[]
-  savedTotal: number
-  tokensTotal: number
-  hitRate?: number
-}
-
 // Fetches everything bare `byte` shows, in parallel, each guarded by a short timeout so a
 // slow or unreachable service never blocks the home screen — missing cells just render dim.
 export async function loadHomeData(api: ByteApi, byteKey: string | undefined, fallbackId: string): Promise<HomeData> {
@@ -71,10 +52,6 @@ export async function loadHomeData(api: ByteApi, byteKey: string | undefined, fa
   const conns: any[] = provs?.connections ?? (Array.isArray(provs) ? provs : [])
   const models = conns.reduce((a, c) => a + (Number(c.models ?? c.model_count ?? 0) || 0), 0)
   const series: any[] = usage?.series ?? []
-  const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : Number(v)
-    return Number.isFinite(n) ? n : 0
-  }
   const requests = series.reduce((a, p) => a + num(p.requests), 0)
   const cached = series.reduce((a, p) => a + num(p.cached), 0)
 
@@ -83,7 +60,9 @@ export async function loadHomeData(api: ByteApi, byteKey: string | undefined, fa
     org: me?.org?.name ?? me?.user?.org_name,
     providers: conns.length || undefined,
     models: models || undefined,
-    byteKey,
+    // The DTO carries only the MASKED key (the contract field both renderers read); the full
+    // secret never rides the boundary object.
+    byteKeyMasked: maskKey(byteKey),
     // The control plane reports a ready gateway as status:"ready" (and mirrors it in
     // health.gateway). Accept "ready"/"ok"/ok so a healthy gateway is never shown as down.
     gateway: health
@@ -107,11 +86,11 @@ export function renderHome(data: HomeData, signedIn: boolean): string {
     data.gateway === 'healthy' ? `${pc.green('●')} healthy` : data.gateway === 'down' ? `${pc.red('●')} unreachable` : dim('● unknown')
 
   const lines: string[] = [
-    `${wordmark()}${' '.repeat(6)}${dim('optimization gateway')}`,
+    `${banner()}${' '.repeat(6)}${dim('optimization gateway')}`,
     '',
     `${label('Account')}${signedIn ? `${data.email ?? 'you'}${data.org ? `  ${dim('·')}  ${data.org}` : ''}` : pc.yellow('not signed in')}`,
     `${label('Providers')}${data.providers ? `${data.providers} connected${data.models ? `  ${dim('·')}  ${data.models} models` : ''}` : dash}`,
-    `${label('Byte key')}${data.byteKey ? pc.cyan(maskKey(data.byteKey)) : dash}`,
+    `${label('Byte key')}${data.byteKeyMasked ? pc.cyan(data.byteKeyMasked) : dash}`,
     `${label('Gateway')}${gatewayDot}`,
   ]
 

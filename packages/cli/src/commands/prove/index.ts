@@ -5,7 +5,7 @@ import { Flags } from '@oclif/core'
 import { BaseCommand } from '../../base'
 import { type AttestationEnvelope } from '../../lib/attest'
 import { ByteError } from '../../lib/errors'
-import { fmtUsd, pctFromRatio, renderTable } from '../../lib/output'
+import { fmtUsd, num, pctFromRatio, renderTable } from '../../lib/output'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -99,8 +99,6 @@ export interface ProofPayload {
 }
 
 // --- coercion / formatting helpers (defensive: a sparse payload must render cleanly, never NaN) ---
-
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 
 // A reduction percent with an explicit sign so a NEGATIVE reduction (Byte was more expensive /
 // slower on this slice) reads as a loss, not a silent win. Neutral "0%" for zero. We never

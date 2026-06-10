@@ -1,7 +1,7 @@
 import { Args } from '@oclif/core'
 
 import { BaseCommand } from '../base'
-import { fmtUsd } from '../lib/output'
+import { fmtUsd, num } from '../lib/output'
 import {
   confidenceLabel,
   effectivePricePerMtok,
@@ -12,7 +12,6 @@ import {
   savingsStatusLabel,
 } from './bill'
 
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 const pad = (s: string): string => s.padEnd(12)
 
 // BV-020: the cache line used to print `tier=<cache.layer>` unconditionally, so it read

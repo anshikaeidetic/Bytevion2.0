@@ -1,7 +1,7 @@
 import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
-import { fmtUsd, renderTable } from '../../lib/output'
+import { fmtUsd, num, renderTable } from '../../lib/output'
 import * as ui from '../../lib/ui'
 
 // `bytevion runs` - list the recorded run bundles for the org. A run bundle is the turn-level
@@ -68,8 +68,6 @@ export interface RunBundle {
 }
 
 // --- coercion / formatting helpers (defensive: a sparse bundle must render cleanly, never NaN) ---
-
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 
 // A short, stable id head for a table cell so a long bundle/session id never blows out the column;
 // the full id is always available via --json and is what `runs show <id>` / `run-diff <id>` take.

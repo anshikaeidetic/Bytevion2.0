@@ -216,6 +216,103 @@ test('BV-052: a negative --timeout-ms is a usage error (exit 2), never reported 
   }
 })
 
+// ======================================================================================
+// runList: the shared tail of every list command (providers/keys/batch/mcp/sessions).
+// Contract (behavior-identical to the old inline tails): --json returns the raw rows and
+// prints nothing; an empty list logs the guidance line; otherwise one renderTable call over
+// the mapped rows, then the optional `after` footer — which never runs on the json/empty
+// paths.
+// ======================================================================================
+
+// Captures log() output and lets a test flip jsonEnabled() without oclif's argv machinery.
+class ListProbe extends BaseCommand {
+  jsonMode = false
+  logged: string[] = []
+  jsonEnabled(): boolean {
+    return this.jsonMode
+  }
+  log(message?: string): void {
+    this.logged.push(message ?? '')
+  }
+  async run(): Promise<unknown> {
+    return null
+  }
+}
+function listProbe(json = false): any {
+  const p: any = new (ListProbe as any)([], { bin: 'bytevion' })
+  p.jsonMode = json
+  return p
+}
+
+test('runList: --json returns the raw rows untouched, logs nothing, and skips after', async () => {
+  const cmd = listProbe(true)
+  const rows = [{ id: 1, name: 'alpha' }]
+  let afterRan = false
+  const out = await cmd.runList(rows, {
+    empty: 'No rows.',
+    head: ['ID', 'Name'],
+    row: (r: any) => [r.id, r.name],
+    after: async () => {
+      afterRan = true
+    },
+  })
+  assert.equal(out, rows, 'json mode returns the same rows reference')
+  assert.deepEqual(cmd.logged, [], 'json mode never logs')
+  assert.equal(afterRan, false, 'footer never runs under --json')
+})
+
+test('runList: an empty list logs the guidance line only and skips after', async () => {
+  const cmd = listProbe()
+  let afterRan = false
+  const out = await cmd.runList([], {
+    empty: 'No rows yet. Add one with `bytevion rows add`.',
+    head: ['ID'],
+    row: (r: any) => [r.id],
+    after: async () => {
+      afterRan = true
+    },
+  })
+  assert.deepEqual(out, [])
+  assert.deepEqual(cmd.logged, ['No rows yet. Add one with `bytevion rows add`.'])
+  assert.equal(afterRan, false, 'footer never runs on the empty path')
+})
+
+test('runList: rows render through renderTable (one log) and return unchanged', async () => {
+  setEnv('BYTE_PLAIN', '1') // force the deterministic TSV rendering regardless of test TTY
+  const cmd = listProbe()
+  const rows = [
+    { id: 1, name: 'alpha' },
+    { id: 2, name: null },
+  ]
+  const out = await cmd.runList(rows, {
+    empty: 'No rows.',
+    head: ['ID', 'Name'],
+    row: (r: any) => [r.id, r.name],
+  })
+  assert.equal(out, rows)
+  assert.equal(cmd.logged.length, 1, 'exactly one table log, no footer')
+  const lines = cmd.logged[0].split('\n')
+  assert.equal(lines[0], 'ID\tName')
+  assert.equal(lines[1], '1\talpha')
+  assert.equal(lines[2], '2\t', 'null cell collapses to an empty field')
+})
+
+test('runList: the after footer runs once, AFTER the table log', async () => {
+  setEnv('BYTE_PLAIN', '1')
+  const cmd = listProbe()
+  await cmd.runList([{ id: 7 }], {
+    empty: 'No rows.',
+    head: ['ID'],
+    row: (r: any) => [r.id],
+    after: async () => {
+      cmd.log('footer note')
+    },
+  })
+  assert.equal(cmd.logged.length, 2)
+  assert.equal(cmd.logged[0], 'ID\n7', 'first log is the table')
+  assert.equal(cmd.logged[1], 'footer note')
+})
+
 afterEach(() => {
   for (const [k, v] of Object.entries(savedEnv)) {
     if (v === undefined) delete process.env[k]

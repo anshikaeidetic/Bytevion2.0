@@ -6,7 +6,14 @@ import { getByteKey, getToken, setByteKey } from '../lib/credentials'
 import { ByteError } from '../lib/errors'
 import { maskKey } from '../lib/output'
 import { PRESET_CARDS } from '../lib/presets'
-import { PROVIDER_PRESETS, findPreset, isChatModel, modelPickOptions } from '../lib/providers'
+import {
+  PROVIDER_PRESETS,
+  connectProviderRequest,
+  findPreset,
+  interpretProviderAddResponse,
+  isChatModel,
+  modelPickOptions,
+} from '../lib/providers'
 import { interactive } from '../lib/tty'
 import type { WizardPorts } from '../lib/tui'
 import * as ui from '../lib/ui'
@@ -195,24 +202,18 @@ export default class Setup extends BaseCommand {
         return existing.connections ?? (Array.isArray(existing) ? existing : [])
       },
       connectProvider: async (a) => {
-        const res: any = await api.providersAdd({
-          api_key: a.apiKey,
-          gateway_mode: flags.mode || a.mode,
-          base_url: a.baseUrl,
-          auto_fetch: true,
-          // Re-running setup updates the matching connection in place, never a duplicate.
-          upsert: true,
+        const res: any = await connectProviderRequest(api, {
+          apiKey: a.apiKey,
+          gatewayMode: flags.mode || a.mode,
+          baseUrl: a.baseUrl,
         })
-        const fetchResult = res.fetch_result ?? {}
-        const models: any[] = res.models ?? fetchResult.models ?? []
-        const connId = res.id ?? res.connection?.id
-        const failed = fetchResult.status === 'error' || Boolean(res.fetch_error) || Boolean(fetchResult.last_error)
-        const status: 'connected' | 'saved' | 'failed' = failed && !models.length ? 'saved' : 'connected'
+        const out = interpretProviderAddResponse(res)
+        const status: 'connected' | 'saved' | 'failed' = out.failed && !out.models.length ? 'saved' : 'connected'
         return {
           status,
-          models,
-          connId,
-          error: failed ? String(fetchResult.last_error || res.fetch_error || 'Provider models could not be loaded.') : undefined,
+          models: out.models,
+          connId: out.connId,
+          error: out.failed ? out.errorMessage ?? 'Provider models could not be loaded.' : undefined,
         }
       },
       rotateAndTest: async (connId, apiKey) => {
@@ -262,27 +263,26 @@ export default class Setup extends BaseCommand {
 
     const spin = await ui.spinner()
     spin.start(`Connecting ${preset.label}…`)
-    let res: any
+    let out: ReturnType<typeof interpretProviderAddResponse>
     try {
-      res = await api.providersAdd({ api_key: key, gateway_mode: flags.mode || preset.gateway_mode, base_url: baseUrl, auto_fetch: true, upsert: true })
+      const res: any = await connectProviderRequest(api, { apiKey: key, gatewayMode: flags.mode || preset.gateway_mode, baseUrl })
+      out = interpretProviderAddResponse(res)
     } catch (err: any) {
       spin.stop('Could not save the provider connection.')
       await ui.log.error(err?.message ?? String(err))
       return { status: 'failed' }
     }
-    const connId = res.id ?? res.connection?.id
-    let fetchResult: any = res.fetch_result ?? {}
-    let models: any[] = res.models ?? fetchResult.models ?? []
+    const connId = out.connId
+    let models: any[] = out.models
 
     // Retry / keep / skip loop — a failed model import never silently passes as success.
     for (;;) {
-      const failed = fetchResult.status === 'error' || Boolean(res.fetch_error) || Boolean(fetchResult.last_error)
-      if (!failed || models.length) {
+      if (!out.failed || models.length) {
         spin.stop(`Connected ${preset.label} — ${models.length} model(s) imported.`)
         break
       }
       spin.stop(`Saved ${preset.label}, but its models could not be loaded.`)
-      await ui.log.warn(String(fetchResult.last_error || res.fetch_error || 'The provider URL or key looks unreachable right now.'))
+      await ui.log.warn(out.errorMessage ?? 'The provider URL or key looks unreachable right now.')
       const choice = await ui.select<string>({
         message: 'What would you like to do?',
         options: [
@@ -298,12 +298,12 @@ export default class Setup extends BaseCommand {
         await api.providersRotate(connId, retryKey)
         const test: any = await api.providersTest(connId)
         models = test.models ?? []
-        fetchResult = { status: models.length ? 'ok' : 'error', last_error: models.length ? null : 'No models returned.' }
-        res = { ...res, fetch_error: undefined }
+        out = { ...out, failed: !models.length, errorMessage: models.length ? undefined : 'No models returned.' }
       } catch (err: any) {
         models = []
-        fetchResult = { status: 'error', last_error: err?.message ?? String(err) }
-        res = { ...res, fetch_error: undefined }
+        // Empty-message errors fall through to the generic warn line above, matching the
+        // old `last_error || fetch_error || fallback` chaining.
+        out = { ...out, failed: true, errorMessage: (err?.message ?? String(err)) || undefined }
       }
     }
 
@@ -352,19 +352,18 @@ export default class Setup extends BaseCommand {
       if (!baseUrl) {
         return this.error('Provide --provider <preset> or --provider-base-url for the upstream provider.', { exit: 2 })
       }
-      const res: any = await api.providersAdd({ api_key: key, gateway_mode: mode, base_url: baseUrl, auto_fetch: true, upsert: true })
-      const fetchResult = res.fetch_result ?? {}
-      imported = fetchResult.imported ?? res.imported ?? 0
+      const res: any = await connectProviderRequest(api, { apiKey: key, gatewayMode: mode, baseUrl })
+      const out = interpretProviderAddResponse(res)
+      imported = out.imported
       // Prefer the first CHAT model as the auto-wired default so a non-interactive setup never
       // silently lands on an image/embedding/realtime endpoint; fall back to the first model.
-      const imatched: any[] = res.models ?? []
-      const firstModel = imatched.find((m: any) => isChatModel(m)) ?? imatched[0]
+      const firstModel = out.models.find((m: any) => isChatModel(m)) ?? out.models[0]
       chosenAlias = firstModel?.byte_alias
       // Enable the first model so the gateway works immediately (imported models start disabled).
       if (firstModel?.id) await this.warnStep('Could not enable the imported model', () => api.modelEnable(firstModel.id))
-      if (fetchResult.status === 'error' || res.fetch_error) {
+      if (out.failed) {
         providerStatus = 'saved'
-        providerError = String(fetchResult.last_error || res.fetch_error)
+        providerError = out.errorMessage
       } else {
         providerStatus = 'connected'
       }

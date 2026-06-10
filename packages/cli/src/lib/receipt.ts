@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 
 import { canonicalJson, type AttestationEnvelope, JsonFloat, verifyEnvelope } from './attest'
+import { num as sharedNum } from './output'
 
 // Byte Receipts (F-receipts). An append-only, per-org hash chain over the real economic
 // record (raw / byte / savings split + dominance status + the price-snapshot id), sealed
@@ -159,14 +160,14 @@ export interface ReceiptVerifyResult {
 }
 
 // Coerce a JSON-ish numeric to a finite number, else 0. The economic fields arrive as JSON
-// numbers; a float-preserving parse wraps float lexemes in JsonFloat, so unwrap that first. A
-// missing/garbage value folds to 0 so a malformed entry still hashes and sums deterministically
-// rather than poisoning the totals with NaN. NOTE: this is only for the human-readable TOTALS;
-// the chain hash itself uses the ORIGINAL parsed value (number or JsonFloat) so it stays
-// byte-identical to the backend (see computeEntryHash).
+// numbers; a float-preserving parse wraps float lexemes in JsonFloat, so unwrap that first and
+// hand the rest to the shared lib/output coercer. A missing/garbage value folds to 0 so a
+// malformed entry still hashes and sums deterministically rather than poisoning the totals with
+// NaN. NOTE: this is only for the human-readable TOTALS; the chain hash itself uses the ORIGINAL
+// parsed value (number or JsonFloat) so it stays byte-identical to the backend (see
+// computeEntryHash).
 function num(v: unknown): number {
-  const raw = v instanceof JsonFloat ? v.value : v
-  return typeof raw === 'number' && Number.isFinite(raw) ? raw : Number(raw) || 0
+  return sharedNum(v instanceof JsonFloat ? v.value : v)
 }
 
 // A dominance status counts as a regression when it is exactly 'regressed' (the never-worse

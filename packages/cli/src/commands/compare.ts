@@ -7,11 +7,10 @@ import {
   formatSuiteText,
   type SuiteRunner,
 } from '../lib/compare-suite'
-import { fmtUsd } from '../lib/output'
+import { fmtUsd, num } from '../lib/output'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
 
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 // BV-059: money renders through the ONE shared formatter (lib/output.fmtUsd) so a cost in
 // `compare` is byte-identical to the same cost in requests/metrics/usage/dash. The old local
 // `toFixed(6)` formatter is gone; it printed a different number of decimals than every other

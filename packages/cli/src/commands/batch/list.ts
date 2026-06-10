@@ -32,17 +32,10 @@ export default class BatchList extends BaseCommand {
     await this.requireToken(flags)
     const res: any = await this.api(flags).batchList()
     const jobs: any[] = res.jobs ?? res ?? []
-    if (this.jsonEnabled()) return jobs
-    if (!jobs.length) {
-      this.log('No batch jobs yet. Submit one with `bytevion batch submit <file>`.')
-      return jobs
-    }
-    this.log(
-      renderTable(
-        ['Job ID', 'Status', 'Model', 'Created'],
-        jobs.map((j) => [j.id, j.status, j.model, j.created_at ?? '-']),
-      ),
-    )
-    return jobs
+    return this.runList(jobs, {
+      empty: 'No batch jobs yet. Submit one with `bytevion batch submit <file>`.',
+      head: ['Job ID', 'Status', 'Model', 'Created'],
+      row: (j) => [j.id, j.status, j.model, j.created_at ?? '-'],
+    })
   }
 }

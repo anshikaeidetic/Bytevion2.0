@@ -1,7 +1,7 @@
 import { Args, Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
-import { fmtUsd, renderTable } from '../../lib/output'
+import { fmtUsd, num, renderTable } from '../../lib/output'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -75,8 +75,6 @@ export interface PlanIr {
 }
 
 // --- coercion / formatting helpers (defensive: a sparse IR must render cleanly, never NaN) ---
-
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 
 // Signed dollar delta with an explicit +/- so a node that ADDED cost reads differently from
 // one that saved it; neutral "0" for zero. Mirrors explain's signed formatting vocabulary.

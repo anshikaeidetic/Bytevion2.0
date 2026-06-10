@@ -1,7 +1,7 @@
 import { Args, Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
-import { fmtUsd, renderTable } from '../../lib/output'
+import { fmtUsd, num, renderTable } from '../../lib/output'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
 
@@ -88,8 +88,6 @@ export interface RunDiffResponse {
 }
 
 // --- coercion / formatting helpers (defensive: a sparse response must render cleanly, never NaN) ---
-
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
 
 // A delta percent with an explicit sign, where NEGATIVE = the counterfactual model was CHEAPER /
 // FASTER (cost/latency went DOWN) and POSITIVE = it was more expensive / slower. Zero is a neutral

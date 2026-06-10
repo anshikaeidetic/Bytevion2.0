@@ -6,6 +6,7 @@ import { DEFAULT_BASE_URL, getProfile, profileName } from './lib/config'
 import { getByteKey, getToken, getTokenExpiry } from './lib/credentials'
 import { ByteError } from './lib/errors'
 import { friendlyError, renderErrorPanel } from './lib/friendly'
+import { renderTable } from './lib/output'
 import { interactive } from './lib/tty'
 import * as ui from './lib/ui'
 
@@ -244,6 +245,30 @@ export abstract class BaseCommand extends Command {
 
   protected optionalByteKey(flags: Record<string, any>): string | undefined {
     return getByteKey(this.profileFrom(flags))
+  }
+
+  // The shared tail of every list command (providers/keys/batch/mcp/sessions): --json returns
+  // the raw rows untouched; an empty list logs the supplied guidance line; otherwise the rows
+  // map through `row` into one renderTable call, and an optional `after` hook prints the
+  // footer (counts/notes) ONLY on the table path — exactly the behavior each command had
+  // inline. Always resolves to the rows so `run()` can `return this.runList(...)` directly.
+  protected async runList<T>(
+    rows: T[],
+    opts: {
+      empty: string
+      head: string[]
+      row: (item: T) => Array<string | number | null | undefined>
+      after?: () => Promise<void>
+    },
+  ): Promise<T[]> {
+    if (this.jsonEnabled()) return rows
+    if (!rows.length) {
+      this.log(opts.empty)
+      return rows
+    }
+    this.log(renderTable(opts.head, rows.map((item) => opts.row(item))))
+    await opts.after?.()
+    return rows
   }
 
   // Confirm a destructive action before it runs. Returns true to proceed, false to abort.
