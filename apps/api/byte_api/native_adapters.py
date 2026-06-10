@@ -771,16 +771,103 @@ def _gemini_tool_mode(choice: Any) -> str:
     return "AUTO"
 
 
+def _tool_call_specs(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse an assistant turn's OpenAI-shape ``tool_calls`` into ``{id, name, input}`` specs.
+
+    Arguments arrive as a JSON string in the OpenAI dialect; they are decoded to a dict so the
+    native dialects (tool_use blocks / functionCall parts) can carry structured input. A malformed
+    arguments string is preserved under ``raw_arguments`` rather than dropped, so the provider still
+    sees the call the assistant declared."""
+    raw_calls = message.get("tool_calls")
+    specs: list[dict[str, Any]] = []
+    for index, call in enumerate(raw_calls if isinstance(raw_calls, list) else []):
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+        name = str(fn.get("name") or call.get("name") or "")
+        raw_args = fn.get("arguments")
+        args: dict[str, Any]
+        if isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                decoded = json.loads(raw_args)
+                args = decoded if isinstance(decoded, dict) else {"value": decoded}
+            except (json.JSONDecodeError, ValueError):
+                args = {"raw_arguments": raw_args}
+        else:
+            args = {}
+        specs.append({"id": str(call.get("id") or f"call_{index}"), "name": name, "input": args})
+    return specs
+
+
+def _as_content_blocks(content: Any) -> list[dict[str, Any]]:
+    """Coerce a messages-dialect turn's content (string or block list) into a block list. An empty
+    string yields no blocks so merging never fabricates empty text blocks."""
+    if isinstance(content, list):
+        return [block for block in content if isinstance(block, dict)]
+    text = str(content or "")
+    return [{"type": "text", "text": text}] if text else []
+
+
+def _merge_messages_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge consecutive same-role messages-dialect turns into one turn of content blocks.
+
+    The dialect requires every tool_result answering an assistant tool-call turn to arrive in the
+    SINGLE next user turn, so tool_result blocks are hoisted to the FRONT of a merged user turn
+    (results first, then any trailing user text). Turns with distinct neighbours pass through
+    untouched, so an alternating transcript is byte-identical."""
+    merged: list[dict[str, Any]] = []
+    for turn in turns:
+        if not merged or merged[-1].get("role") != turn.get("role"):
+            merged.append(turn)
+            continue
+        blocks = _as_content_blocks(merged[-1].get("content")) + _as_content_blocks(turn.get("content"))
+        if turn.get("role") == "user":
+            blocks = [b for b in blocks if b.get("type") == "tool_result"] + [b for b in blocks if b.get("type") != "tool_result"]
+        merged[-1] = {"role": str(turn.get("role") or "user"), "content": blocks}
+    return merged
+
+
 def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any], model_ref: str, *, stream: bool = False) -> dict[str, Any]:
     system_parts: list[str] = []
     body_messages: list[dict[str, Any]] = []
-    for item in messages:
+    # Outbound tool-turn fidelity: pair/trim tool transcripts first (same backstop as the OpenAI
+    # dialect), then convert to the native shapes — assistant tool_calls become tool_use content
+    # blocks and tool answers become user tool_result blocks. Flattening them to plain text (the
+    # old behaviour) broke the provider's tool round-trip: empty assistant turns were rejected and
+    # results lost their call binding.
+    for item in normalize_tool_message_pairing(messages):
+        if not isinstance(item, dict):
+            continue
         role = str(item.get("role") or "user")
         text = _message_text(item.get("content"))
         if role == "system":
             system_parts.append(text)
             continue
-        body_messages.append({"role": "assistant" if role == "assistant" else "user", "content": text})
+        if role == "tool":
+            body_messages.append({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": str(item.get("tool_call_id") or ""), "content": text}],
+            })
+            continue
+        if role == "assistant":
+            specs = _tool_call_specs(item)
+            if specs:
+                blocks: list[dict[str, Any]] = []
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                blocks.extend({"type": "tool_use", "id": spec["id"], "name": spec["name"], "input": spec["input"]} for spec in specs)
+                body_messages.append({"role": "assistant", "content": blocks})
+                continue
+            if not text.strip():
+                # The dialect rejects empty assistant turns; with no tool calls and no text there
+                # is nothing to carry.
+                continue
+            body_messages.append({"role": "assistant", "content": text})
+            continue
+        body_messages.append({"role": "user", "content": text})
+    body_messages = _merge_messages_turns(body_messages)
     body: dict[str, Any] = {
         "model": model_ref,
         "messages": body_messages or [{"role": "user", "content": ""}],
@@ -852,16 +939,78 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
     return body
 
 
+def _function_response_payload(text: str) -> dict[str, Any]:
+    """The generative dialect requires ``functionResponse.response`` to be a JSON object. A tool
+    answer that already is one passes through verbatim; anything else is wrapped under ``result``."""
+    raw = (text or "").strip()
+    if raw.startswith("{"):
+        try:
+            decoded = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            decoded = None
+        if isinstance(decoded, dict):
+            return decoded
+    return {"result": text}
+
+
+def _merge_generative_turns(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge consecutive same-role generative-dialect turns by concatenating their parts, so a
+    multi-result tool block lands as ONE user turn (the dialect expects alternating roles)."""
+    merged: list[dict[str, Any]] = []
+    for item in contents:
+        if merged and merged[-1].get("role") == item.get("role"):
+            prev_parts = merged[-1].get("parts") if isinstance(merged[-1].get("parts"), list) else []
+            next_parts = item.get("parts") if isinstance(item.get("parts"), list) else []
+            merged[-1]["parts"] = prev_parts + next_parts
+            continue
+        merged.append(dict(item))
+    return merged
+
+
 def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]) -> dict[str, Any]:
     system_parts: list[str] = []
     contents: list[dict[str, Any]] = []
-    for item in messages:
+    # The streamed/parsed tool-call ids on this dialect are synthetic (``call_{index}``), so tool
+    # answers are re-keyed by FUNCTION NAME via this map — the synthetic ids never reach the
+    # provider. Later declarations of the same synthetic id overwrite earlier ones, which matches
+    # the pairing rule (a tool turn answers the immediately preceding declaring turn).
+    tool_name_by_id: dict[str, str] = {}
+    # Same outbound tool-turn fidelity pass as the messages dialect: pair/trim first, then convert
+    # assistant tool_calls to functionCall parts and tool answers to functionResponse parts.
+    for item in normalize_tool_message_pairing(messages):
+        if not isinstance(item, dict):
+            continue
         role = str(item.get("role") or "user")
         text = _message_text(item.get("content"))
         if role == "system":
             system_parts.append(text)
             continue
-        contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": text}]})
+        if role == "tool":
+            call_id = str(item.get("tool_call_id") or "")
+            fn_name = tool_name_by_id.get(call_id) or str(item.get("name") or "") or call_id
+            contents.append({
+                "role": "user",
+                "parts": [{"functionResponse": {"name": fn_name, "response": _function_response_payload(text)}}],
+            })
+            continue
+        if role == "assistant":
+            specs = _tool_call_specs(item)
+            if specs:
+                parts: list[dict[str, Any]] = []
+                if text:
+                    parts.append({"text": text})
+                for spec in specs:
+                    tool_name_by_id[spec["id"]] = spec["name"]
+                    parts.append({"functionCall": {"name": spec["name"], "args": spec["input"]}})
+                contents.append({"role": "model", "parts": parts})
+                continue
+            if not text.strip():
+                # An empty model turn carries nothing and the dialect rejects empty parts.
+                continue
+            contents.append({"role": "model", "parts": [{"text": text}]})
+            continue
+        contents.append({"role": "user", "parts": [{"text": text}]})
+    contents = _merge_generative_turns(contents)
     body: dict[str, Any] = {"contents": contents or [{"role": "user", "parts": [{"text": ""}]}]}
     if system_parts:
         body["systemInstruction"] = {"parts": [{"text": "\n\n".join(part for part in system_parts if part)}]}
@@ -1095,13 +1244,28 @@ def _attach_voice_audio(body: dict[str, Any], profile: str, audio: dict[str, Any
 def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], model_ref: str, *, stream: bool = False) -> dict[str, Any]:
     """Cohere v2 /chat body. The v2 surface speaks {model, messages:[{role, content}], ...} with the
     same role vocabulary as OpenAI (system/user/assistant), so we pass messages through with the text
-    flattened and map the standard sampling knobs."""
+    flattened and map the standard sampling knobs.
+
+    Tool-turn safety pass (this builder still flattens tool transcripts to text; full native tool
+    conversion is a flagged follow-up): the transcript is paired/trimmed first, an assistant turn
+    left empty by the flattening (tool_calls-only) is dropped instead of sent as a rejected empty
+    turn, and consecutive same-role turns are merged so the flattened tool answers cannot produce
+    an invalid role run."""
     body_messages: list[dict[str, Any]] = []
-    for item in messages:
+    for item in normalize_tool_message_pairing(messages):
+        if not isinstance(item, dict):
+            continue
         role = str(item.get("role") or "user")
         if role not in {"system", "user", "assistant"}:
             role = "user"
-        body_messages.append({"role": role, "content": _message_text(item.get("content"))})
+        text = _message_text(item.get("content"))
+        if role == "assistant" and not text.strip():
+            continue
+        if body_messages and role != "system" and body_messages[-1]["role"] == role:
+            joined = f"{body_messages[-1]['content']}\n\n{text}".strip("\n")
+            body_messages[-1] = {"role": role, "content": joined}
+            continue
+        body_messages.append({"role": role, "content": text})
     body: dict[str, Any] = {
         "model": model_ref,
         "messages": body_messages or [{"role": "user", "content": ""}],
@@ -1122,16 +1286,30 @@ def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], 
 def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any]) -> dict[str, Any]:
     """AWS Bedrock Converse body translated from OpenAI messages. System turns are hoisted into the
     top-level ``system`` array; user/assistant turns become content blocks of ``{"text": ...}``;
-    sampling knobs land in ``inferenceConfig``."""
+    sampling knobs land in ``inferenceConfig``.
+
+    Tool-turn safety pass (this builder still flattens tool transcripts to text; full native tool
+    conversion is a flagged follow-up): pair/trim first, drop assistant turns left empty by the
+    flattening, and merge consecutive same-role turns — the Converse surface requires strictly
+    alternating roles, which flattened tool answers would otherwise violate."""
     system_parts: list[str] = []
     body_messages: list[dict[str, Any]] = []
-    for item in messages:
+    for item in normalize_tool_message_pairing(messages):
+        if not isinstance(item, dict):
+            continue
         role = str(item.get("role") or "user")
         text = _message_text(item.get("content"))
         if role == "system":
             system_parts.append(text)
             continue
-        body_messages.append({"role": "assistant" if role == "assistant" else "user", "content": [{"text": text}]})
+        mapped = "assistant" if role == "assistant" else "user"
+        if mapped == "assistant" and not text.strip():
+            continue
+        if body_messages and body_messages[-1]["role"] == mapped:
+            if text:
+                body_messages[-1]["content"] = [*body_messages[-1]["content"], {"text": text}]
+            continue
+        body_messages.append({"role": mapped, "content": [{"text": text}]})
     body: dict[str, Any] = {"messages": body_messages or [{"role": "user", "content": [{"text": ""}]}]}
     if system_parts:
         body["system"] = [{"text": part} for part in system_parts if part]

@@ -225,23 +225,28 @@ def rerank_chunks(
             "position_norm": round(1.0 - idx / n_chunks, 6),
         })
 
-    # Lexical signals always; dense joins when available; a per-org learned relevance model (R3)
-    # joins as one more RRF input when mode=="learned" and a model was supplied. RRF means no single
-    # signal dominates, so each added signal can only refine the order — on-by-default stays safe.
+    # Lexical signals always; dense joins when available; the per-org learned relevance model (R3)
+    # and the local cross-encoder (R4) join as INDEPENDENT RRF inputs — in cross_encoder mode a
+    # supplied learned model is fused alongside the cross-encoder rather than replaced by it (RRF
+    # is rank-based, so each added signal can only refine the order — on-by-default stays safe).
+    # Backends: rrf_learned (model only), rrf_cross_encoder (CE only),
+    # rrf_cross_encoder_learned (both fused).
     score_lists = [bm25, semantic]
     backend = "rrf_lexical"
     if dense is not None:
         score_lists.append(dense)
         backend = "rrf_hybrid"
-    if mode == "learned" and model is not None:
+    learned_joined = False
+    if mode in {"learned", "cross_encoder"} and model is not None:
         from .learned import relevance_probability
         score_lists.append([relevance_probability(model, features_by_idx[i]) for i in range(n_chunks)])
+        learned_joined = True
         backend = "rrf_learned"
     if mode == "cross_encoder":
         ce = _cross_encoder_ranks(query, chunks)
         if ce is not None:
             score_lists.append(ce)
-            backend = "rrf_cross_encoder"
+            backend = "rrf_cross_encoder_learned" if learned_joined else "rrf_cross_encoder"
     fused = _rrf_fuse(score_lists)
 
     order, mmr_dropped = _mmr_order(fused, chunk_terms)

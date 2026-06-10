@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .byte_utils import approx_tokens, normalize_quality_gate_state
 from .cache_reuse import lookup_route_response_cache
-from .models import ByteChatMessage
+from .models import ByteChatMessage, ByteChatSession
 
 QUALITY_CACHE_STATES = {"quality_held", "quality_improved", "passed_basic", "passed_verification"}
 
@@ -53,12 +53,17 @@ def _replay_content(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
-async def _assistant_for_content(session: AsyncSession, session_id: str, content: str) -> ByteChatMessage | None:
+async def _assistant_for_content(session: AsyncSession, org_id: int, session_id: str, content: str) -> ByteChatMessage | None:
     # Content is encrypted at rest with a non-deterministic cipher, so a SQL `content == ?`
     # match never fires. Scan the session's recent assistant turns and compare the decrypted
     # value in Python (a single session holds few turns, so this stays cheap).
+    # Org ownership is enforced via the session-row join: the caller-supplied session_id is
+    # client-controlled metadata, so without the join a foreign org's session could steer this
+    # org's replay/skip decisions.
     result = await session.execute(
         select(ByteChatMessage)
+        .join(ByteChatSession, ByteChatSession.id == ByteChatMessage.session_id)
+        .where(ByteChatSession.org_id == int(org_id))
         .where(ByteChatMessage.session_id == session_id)
         .where(ByteChatMessage.role == "assistant")
         .order_by(ByteChatMessage.created_at.desc(), ByteChatMessage.id.desc())
@@ -84,6 +89,7 @@ def _metrics_reusable(metrics: dict[str, Any], assistant: ByteChatMessage, alias
 async def _lookup_session_turn_replay(
     session: AsyncSession,
     *,
+    org_id: int,
     alias_name: str,
     request: Any,
     messages: list[dict[str, Any]],
@@ -94,7 +100,7 @@ async def _lookup_session_turn_replay(
     content = _replay_content(messages)
     if not session_id or len(current_key) < 24 or not content:
         return None
-    assistant = await _assistant_for_content(session, session_id, content)
+    assistant = await _assistant_for_content(session, org_id, session_id, content)
     if assistant is None:
         return None
     metrics = _assistant_metrics(assistant)
@@ -127,5 +133,5 @@ async def lookup_response_shortcut(
     route_hit = await lookup_route_response_cache(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=current_alias, requested_model=requested_model, routing_status=routing_status, multi_model=multi_model, default={})
     if route_hit.get("status") == "hit":
         return {**route_hit, "semantic_risk_state": "safe_route_exact"}
-    replay = await _lookup_session_turn_replay(session, alias_name=current_alias, request=request, messages=messages, prompt_tokens=prompt_tokens)
+    replay = await _lookup_session_turn_replay(session, org_id=org_id, alias_name=current_alias, request=request, messages=messages, prompt_tokens=prompt_tokens)
     return {**replay, "status": "hit"} if replay is not None else None

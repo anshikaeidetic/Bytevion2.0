@@ -332,3 +332,40 @@ def test_rank_models_difficulty_blend_lifts_pricey() -> None:
     # The difficulty lift raises the priciest alias's adjusted quality as the prompt gets harder.
     assert pricey_hard > pricey_easy
     assert hard[0].alias == "pricey"
+
+
+# --- E6: lowest_latency never mixes per-dollar and per-millisecond denominators ---
+
+
+def test_lowest_latency_unmeasured_candidate_cannot_capture_traffic() -> None:
+    """E6 regression: an alias with NO latency evidence used to score quality/cost_usd (~1e3+)
+    against measured candidates' quality/latency_ms (~1e-3), so any new alias instantly won every
+    lowest_latency argmax. The pessimistic prior keeps it BEHIND comparable measured candidates."""
+    cands = [
+        _cand("measured-fast", 0.5, 0.5, verifier_pass_rate=0.90, request_count=200, avg_latency_ms=120.0),
+        _cand("measured-slow", 0.6, 0.6, verifier_pass_rate=0.90, request_count=200, avg_latency_ms=2500.0),
+        # Brand-new alias: zero observations, zero latency evidence.
+        _cand("newcomer", 0.4, 0.4, verifier_pass_rate=0.0, request_count=0, avg_latency_ms=0.0),
+    ]
+    ranked = rank_models(cands, {}, 0.0, "lowest_latency", min_alias_requests=30)
+    assert ranked[0].alias == "measured-fast"
+    newcomer = next(r for r in ranked if r.alias == "newcomer")
+    fast = next(r for r in ranked if r.alias == "measured-fast")
+    slow = next(r for r in ranked if r.alias == "measured-slow")
+    # The unmeasured candidate's objective sits in the measured candidates' unit (per-ms), strictly
+    # below the slowest measured one (prior = 1.5x worst measured latency), not 1e6x above it.
+    assert newcomer.objective < fast.objective
+    assert newcomer.objective < slow.objective
+
+
+def test_lowest_latency_all_unmeasured_falls_back_to_quality() -> None:
+    # With no latency evidence anywhere, every candidate shares the same pessimistic prior, so the
+    # ranking is decided by predicted quality (here the cost-proxy prior -> priciest first).
+    cands = [
+        _cand("cheap", 0.5, 0.5, verifier_pass_rate=0.0, request_count=0, avg_latency_ms=0.0),
+        _cand("pricey", 5.0, 5.0, verifier_pass_rate=0.0, request_count=0, avg_latency_ms=0.0),
+    ]
+    ranked = rank_models(cands, {}, 0.0, "lowest_latency", min_alias_requests=30)
+    assert ranked[0].alias == "pricey"
+    # Same denominator => the objective ordering equals the quality ordering.
+    assert ranked[0].predicted_quality_adj >= ranked[1].predicted_quality_adj

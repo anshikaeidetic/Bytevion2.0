@@ -28,12 +28,29 @@ from typing import Any
 _STATIC_PREDICTION_ACCEPTANCE = 0.9375  # 1 - 0.0625 output cost ratio
 _STATIC_PREFILL_ACCEPTANCE = 0.8        # 1 - 0.2 input cost ratio (recovered framing)
 _STATIC_STRUCTURED_ACCEPTANCE = 0.8     # schema-constrained decoding trims roughly the framing
-# A predicted token the provider ACCEPTS is billed at this fraction of full output price; a REJECTED
-# predicted token is billed at full output price (1.0). These are the OpenAI Predicted-Outputs terms.
+# The PLANNING-side modifier for a predicted token the provider accepts (the expected-net argmax in
+# ``plan_spend`` uses it to weigh prediction against the other strategies). The REALIZED accounting
+# in ``realized_token_economics`` deliberately does NOT credit accepted tokens with dollars:
+# providers bill accepted predicted tokens at the normal completion price (prediction is a latency
+# feature), so the only realized dollar effect is the rejected-token penalty.
 _PREDICTION_ACCEPTED_OUTPUT_RATIO = 0.0625
-# Cache economics (plan B): a cache READ is ~0.1x input price, a cache CREATION (write) is ~1.25x.
-_CACHE_READ_PRICE_RATIO = 0.1
+# Cache economics: a cache CREATION (write) is ~1.25x input price. The cache READ ratio is sourced
+# from the gateway settings (``provider_cached_input_price_ratio``, env default 0.5) so realized
+# savings use the SAME ratio the billing path applies; this constant is only the guarded fallback
+# for standalone use when the settings import is unavailable.
+_DEFAULT_CACHE_READ_PRICE_RATIO = 0.5
 _CACHE_WRITE_PRICE_RATIO = 1.25
+
+
+def _cache_read_price_ratio() -> float:
+    """The provider cached-read price ratio (a cache read bills this fraction of the base input
+    price). Reads the authoritative gateway setting lazily so the engine stays import-light and
+    usable standalone; any failure falls back to the same default the setting carries."""
+    try:
+        from byte_api.config import get_settings
+        return max(0.0, min(1.0, float(get_settings().provider_cached_input_price_ratio)))
+    except Exception:
+        return _DEFAULT_CACHE_READ_PRICE_RATIO
 # Below this token-set Jaccard overlap vs the latest user instruction, a prediction is unlikely to
 # be accepted and would be a net loss, so the prediction source is dropped entirely.
 _PREDICTION_OVERLAP_FLOOR = 0.12
@@ -268,21 +285,23 @@ def realized_token_economics(
     input_price_per_million: float,
     output_price_per_million: float,
 ) -> dict[str, Any]:
-    """Compute REALIZED dollars saved from a provider usage block. Pure.
+    """Compute REALIZED dollars saved from a provider usage block. Pure (the cached-read price
+    ratio is read from settings via a guarded lazy import; everything else is arithmetic).
 
-    Prediction (OpenAI Predicted Outputs): the provider reports accepted vs rejected predicted
-    tokens. Accepted tokens are billed at ``_PREDICTION_ACCEPTED_OUTPUT_RATIO`` of output price, so
-    each accepted token SAVES ``(1 - ratio) * out_price``. Rejected predicted tokens are billed at
-    FULL output price on top of the regenerated output, so each one COSTS ``out_price``. The net
-    prediction saving is therefore::
+    Prediction (provider predicted-outputs): a LATENCY feature, not a dollar discount — the
+    provider bills accepted predicted tokens at the normal completion price, so accepted tokens
+    are credited ZERO realized dollars (the win is time-to-first-token, surfaced separately via
+    ``prediction_acceptance_rate`` / ``output_token_reduction``). Rejected predicted tokens are
+    billed as completion output ON TOP of the final answer, so each one COSTS ``out_price``::
 
-        accepted * out_price * (1 - ratio)  -  rejected * out_price
+        prediction_savings_usd = -(rejected * out_price)
 
-    A low-acceptance prediction (lots of rejected, few accepted) yields a NEGATIVE realized saving;
-    we surface it in ``realized_savings_usd`` and flag ``net_negative`` rather than clamping to 0.
+    A prediction therefore never books positive realized dollars; a rejection-heavy one is a real
+    loss we surface in ``realized_savings_usd`` and flag ``net_negative`` rather than clamping to 0.
 
-    Cache: a cache READ of ``cached_input_tokens`` saves ``(1 - _CACHE_READ_PRICE_RATIO) *
-    in_price`` per token; a cache CREATION of ``cache_creation_tokens`` costs the
+    Cache: a cache READ of ``cached_input_tokens`` saves ``(1 - ratio) * in_price`` per token,
+    where ``ratio`` is the authoritative ``provider_cached_input_price_ratio`` setting (the same
+    one the billing path uses); a cache CREATION of ``cache_creation_tokens`` costs the
     ``(_CACHE_WRITE_PRICE_RATIO - 1) * in_price`` write premium per token (booked as a negative
     saving, so a write that earned no read this request correctly shows a loss).
     """
@@ -291,10 +310,12 @@ def realized_token_economics(
 
     accepted = _usage_int(usage, "prediction_accepted_tokens", "accepted_prediction_tokens")
     rejected = _usage_int(usage, "prediction_rejected_tokens", "rejected_prediction_tokens")
-    prediction_savings = accepted * out_price * (1.0 - _PREDICTION_ACCEPTED_OUTPUT_RATIO) - rejected * out_price
+    # Latency-only minus the rejection penalty: accepted predicted tokens bill at full completion
+    # price (no dollar credit); rejected ones bill on top of the regenerated output.
+    prediction_savings = -(rejected * out_price)
 
     cached_read = _usage_int(usage, "cached_input_tokens", "cache_read_input_tokens", "cached_tokens")
-    cache_read_savings = cached_read * in_price * (1.0 - _CACHE_READ_PRICE_RATIO)
+    cache_read_savings = cached_read * in_price * (1.0 - _cache_read_price_ratio())
 
     cache_write = _usage_int(usage, "cache_creation_tokens", "cache_creation_input_tokens", "cache_write_tokens")
     cache_write_premium = cache_write * in_price * (_CACHE_WRITE_PRICE_RATIO - 1.0)

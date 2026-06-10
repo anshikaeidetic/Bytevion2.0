@@ -84,17 +84,40 @@ def _resolve_model_path() -> str | None:
     return path or None
 
 
-def _model_key(model_ref: str, path: str) -> str:
-    """Cache/model key for a (model_ref, path) pair.
+def _file_version(path: str) -> str:
+    """A cheap version fingerprint for the on-disk model file: size + mtime (ns).
 
-    The explicit ``model_ref`` wins when supplied (callers can pin a logical name);
-    otherwise the model is identified by a short hash of its path so two different
-    local files never share a cache bucket.
+    Swapping a different model in at the SAME path must change the cache key — vectors from the
+    old model are geometrically meaningless to the new one, so serving them as cache hits would
+    silently corrupt every dense score. Empty when the file cannot be stat'ed (the key then
+    degrades to the path-only form, matching the unavailable-embedder shape).
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return ""
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _model_key(model_ref: str, path: str) -> str:
+    """Cache/model key for a (model_ref, path) pair, versioned by the file's size+mtime.
+
+    The explicit ``model_ref`` wins as the logical name when supplied (callers can pin one), but
+    it is still suffixed with the file version so a same-path model swap invalidates the cached
+    vectors recorded under that name. With no ref the model is identified by a short hash of its
+    path + version, so two different local files (or two generations at one path) never share a
+    cache bucket. The version stamp rides into ``byte_embedding_cache`` rows via the ``model``
+    column, so stale-generation rows simply stop matching — no purge pass needed.
     """
     ref = (model_ref or "").strip()
+    version = _file_version(path)
     if ref:
-        return ref
-    digest = hashlib.sha1(path.encode("utf-8")).hexdigest()[:16]
+        if not version:
+            return ref
+        suffix = hashlib.sha1(version.encode()).hexdigest()[:12]
+        return f"{ref}@{suffix}"
+    seed = f"{path}|{version}" if version else path
+    digest = hashlib.sha1(seed.encode()).hexdigest()[:16]
     return f"byte-rag-embedder:{digest}"
 
 

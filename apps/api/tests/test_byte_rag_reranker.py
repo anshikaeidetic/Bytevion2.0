@@ -136,3 +136,77 @@ def test_learned_mode_without_model_degrades_to_lexical() -> None:
     chunks = [_chunk("c0", "gradient descent loss"), _chunk("c1", "banana bread recipe")]
     _, metrics = rerank_chunks("gradient descent", chunks, mode="learned")
     assert metrics["backend"] in {"rrf_lexical", "rrf_hybrid"}  # no model supplied => no learned signal
+
+
+# ---------------------------------------------------------------------------
+# R4 fusion (Fix 5): learned + cross-encoder are INDEPENDENT RRF inputs.
+# ---------------------------------------------------------------------------
+
+def _train_bm25_model():
+    from byte_rag.learned import train_relevance_model
+    examples = []
+    for _ in range(8):
+        examples.append({"features": {"bm25_score": 5.0, "bm25_rank_norm": 1.0}, "label": 1, "weight": 1.0})
+        examples.append({"features": {"bm25_score": 0.0, "bm25_rank_norm": 0.0}, "label": 0, "weight": 1.0})
+    return train_relevance_model(examples, org_id=1, version=1)
+
+
+def _stub_cross_encoder(monkeypatch, scores_by_marker: dict[str, float]):
+    import byte_rag.cross_encoder as ce
+
+    monkeypatch.setattr(ce, "available", lambda: True)
+
+    def _score_pairs(query: str, texts: list[str]):
+        return [next((score for marker, score in scores_by_marker.items() if marker in text), 0.0) for text in texts]
+
+    monkeypatch.setattr(ce, "score_pairs", _score_pairs)
+
+
+def test_cross_encoder_mode_with_model_fuses_both_signals(monkeypatch) -> None:
+    # The regression: a promoted learned model used to REPLACE the cross-encoder (mode was rewritten
+    # to "learned"). Both must join the fusion as independent RRF lists, reported as the combined
+    # backend.
+    _stub_cross_encoder(monkeypatch, {"gradient": 0.9, "banana": 0.1})
+    model = _train_bm25_model()
+    chunks = [_chunk("c0", "banana bread recipe with walnuts"), _chunk("c1", "gradient descent loss function optimizer steps")]
+    ranked, metrics = rerank_chunks("gradient descent loss", chunks, mode="cross_encoder", model=model)
+    assert metrics["backend"] == "rrf_cross_encoder_learned"
+    assert ranked[0].chunk["id"] == "c1"
+
+
+def test_cross_encoder_mode_without_model_reports_ce_backend(monkeypatch) -> None:
+    _stub_cross_encoder(monkeypatch, {"gradient": 0.9, "banana": 0.1})
+    chunks = [_chunk("c0", "banana bread recipe with walnuts"), _chunk("c1", "gradient descent loss function optimizer steps")]
+    _, metrics = rerank_chunks("gradient descent loss", chunks, mode="cross_encoder")
+    assert metrics["backend"] == "rrf_cross_encoder"
+
+
+def test_cross_encoder_unavailable_with_model_keeps_learned_backend(monkeypatch) -> None:
+    import byte_rag.cross_encoder as ce
+
+    monkeypatch.setattr(ce, "available", lambda: False)
+    model = _train_bm25_model()
+    chunks = [_chunk("c0", "banana bread recipe with walnuts"), _chunk("c1", "gradient descent loss function optimizer steps")]
+    _, metrics = rerank_chunks("gradient descent loss", chunks, mode="cross_encoder", model=model)
+    # No local cross-encoder on the box: the learned signal still joins (previously this combination
+    # was impossible — the model forced mode "learned" upstream).
+    assert metrics["backend"] == "rrf_learned"
+
+
+def test_cross_encoder_signal_genuinely_joins_the_fusion(monkeypatch) -> None:
+    # Participation proof: with the CE list fused, the CE-preferred chunk gains fused (RRF) mass
+    # relative to the CE-disfavored one versus the pure-lexical run of the SAME chunks. RRF is
+    # rank-based, so this delta exists only if the CE scores actually entered the fusion.
+    _stub_cross_encoder(monkeypatch, {"alpha": 0.95, "beta": 0.05})
+    chunks = [
+        _chunk("c0", "tcp handshake connection setup beta"),
+        _chunk("c1", "tcp handshake connection setup alpha"),
+    ]
+    lexical, _ = rerank_chunks("tcp handshake connection setup", chunks, mode="lexical")
+    fused_without = {r.chunk["id"]: r.signals["rrf"] for r in lexical}
+    with_ce, metrics = rerank_chunks("tcp handshake connection setup", chunks, mode="cross_encoder")
+    fused_with = {r.chunk["id"]: r.signals["rrf"] for r in with_ce}
+    assert metrics["backend"] == "rrf_cross_encoder"
+    gain_preferred = fused_with["c1"] - fused_without["c1"]
+    gain_disfavored = fused_with["c0"] - fused_without["c0"]
+    assert gain_preferred > gain_disfavored
