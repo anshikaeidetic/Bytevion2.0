@@ -14,6 +14,10 @@ from dataclasses import dataclass
 import av
 import numpy as np
 
+# PCM mixdown/resample helpers are shared with the audio pipeline (byte-identical
+# bodies lived here before; byte_audio never imports byte_video, so no cycle).
+from byte_audio.preflight import _resample, _to_mono
+
 _TARGET_SAMPLE_RATE = 16_000
 
 
@@ -22,24 +26,6 @@ class DemuxedAudio:
     wav_bytes: bytes
     sample_rate: int
     duration_ms: int
-
-
-def _to_mono(samples: np.ndarray) -> np.ndarray:
-    if samples.ndim == 1:
-        return samples
-    return samples.mean(axis=0).astype(samples.dtype, copy=False)
-
-
-def _resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    if src_rate == dst_rate or len(samples) == 0:
-        return samples
-    duration_seconds = len(samples) / src_rate
-    target_len = max(1, int(round(duration_seconds * dst_rate)))
-    src_index = np.linspace(0.0, len(samples) - 1, num=target_len)
-    floor_idx = np.floor(src_index).astype(np.int64)
-    ceil_idx = np.clip(floor_idx + 1, 0, len(samples) - 1)
-    frac = (src_index - floor_idx).astype(np.float32)
-    return ((1.0 - frac) * samples[floor_idx] + frac * samples[ceil_idx]).astype(samples.dtype, copy=False)
 
 
 def demux_audio(data: bytes) -> DemuxedAudio | None:

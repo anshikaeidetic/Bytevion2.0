@@ -1238,9 +1238,10 @@ def _decode_keyframe_frames(kf_rows: list, adapter_profile: str) -> list[dict]:
             uri = row.bytes_uri
             if uri.startswith("data:"):
                 # Keyframes are stored verbatim as inline data URIs at intake
-                # (byte_video.intake._inline_thumb_uri), NOT encrypted. Decode the
-                # base64 payload directly — running decrypt_text on plaintext raised
-                # and silently dropped every frame, so vision Q&A saw no image.
+                # (byte_image.preflight.inline_jpeg_data_uri via byte_video.intake),
+                # NOT encrypted. Decode the base64 payload directly — running
+                # decrypt_text on plaintext raised and silently dropped every frame,
+                # so vision Q&A saw no image.
                 _, _, b64payload = uri.partition(",")
                 raw = _b64.b64decode(b64payload) if b64payload else None
             else:

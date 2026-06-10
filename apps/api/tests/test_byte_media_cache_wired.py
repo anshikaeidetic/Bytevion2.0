@@ -206,3 +206,31 @@ def test_db_persistence_survives_inmemory_wipe() -> None:
         assert hit.payload == payload
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Key-derivation helpers (relocated from the deleted AV-spine sweep)
+# ---------------------------------------------------------------------------
+
+def test_normalize_question_collapses_whitespace_and_lowercases() -> None:
+    from byte_api.byte_media_cache import normalize_question
+
+    assert normalize_question("  Hello   World  ") == "hello world"
+    assert normalize_question("") == ""
+    assert normalize_question("   ") == ""
+
+
+def test_question_hash_is_deterministic_across_whitespace() -> None:
+    a = question_hash("What did the speaker say?")
+    b = question_hash("  what   did   the   speaker   say?  ")
+    assert a == b
+
+
+def test_composite_fingerprint_orders_inputs_and_skips_empty() -> None:
+    from byte_api.byte_media_cache import composite_fingerprint
+
+    a = composite_fingerprint("attachment-1", "question-2")
+    b = composite_fingerprint("attachment-1", "", "question-2")
+    c = composite_fingerprint("attachment-1", "question-3")
+    assert a == b
+    assert a != c

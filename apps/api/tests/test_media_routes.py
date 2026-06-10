@@ -94,3 +94,27 @@ def test_media_routes_require_auth() -> None:
     with TestClient(create_app()) as client:
         response = client.get("/api/v1/media/optimizations")
         assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Preset catalog (relocated from the deleted AV-spine sweep) — the same
+# catalog the settings payload surfaces under "presets".
+# ---------------------------------------------------------------------------
+
+def test_preset_catalog_has_all_required_entries() -> None:
+    from byte_api import byte_av_preset
+
+    listed = byte_av_preset.list_presets()
+    slugs = {entry["slug"] for entry in listed}
+    for required in {"byte_fast_transcribe", "byte_long_lecture", "byte_meeting_recap", "byte_visual_search", "byte_full_forensic"}:
+        assert required in slugs
+
+
+def test_preset_lookup_by_slug() -> None:
+    from byte_api import byte_av_preset
+
+    preset = byte_av_preset.preset_by_slug("byte_fast_transcribe")
+    assert preset is not None
+    assert preset.label == "Fast Transcribe"
+    assert any(flag for flag, _ in preset.flags if flag == "voice_silence_gate_enabled")
+    assert byte_av_preset.preset_by_slug("does_not_exist") is None
