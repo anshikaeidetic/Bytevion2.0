@@ -20,6 +20,9 @@ from byte_api.media_routes import _video_question_impl
 from byte_api.models import (
     Base,
     ByteAttachment,
+    ByteOptimizationSettings,
+    ByteVideoChapter,
+    ByteVideoKeyframe,
     ByteVideoScene,
     ByteVoiceTranscript,
     Organization,
@@ -267,6 +270,112 @@ def test_video_question_impl_tier1_no_frames_uploaded(monkeypatch) -> None:
     assert len(received_payloads) == 1
     assert "byte_vision_images" not in received_payloads[0], "Tier 1 must send text-only, no images"
     assert "Transcript:" in received_payloads[0]["messages"][0]["content"]
+
+
+def _seed_video_index(org_id: int, attachment_id: str, *, chapter_title: str = "intro to byte routing", ocr_text: str = "byte console output") -> None:
+    """Seed a chapter + an OCR-bearing keyframe so the token compactor has signal."""
+    from byte_api.crypto import encrypt_text as _encrypt
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            scene = ByteVideoScene(attachment_id=attachment_id, ordinal=7, start_ms=30_000, end_ms=40_000, mean_motion=0.05, peak_motion=0.1, keyframe_count=1)
+            session.add(scene)
+            await session.flush()
+            session.add(ByteVideoChapter(
+                attachment_id=attachment_id, ordinal=0, start_ms=0, end_ms=40_000,
+                title=chapter_title, summary_cipher="", prefix_hash="",
+            ))
+            session.add(ByteVideoKeyframe(
+                attachment_id=attachment_id, scene_id=int(scene.id), frame_index=0, timestamp_ms=31_000,
+                bytes_uri="", phash_8x8="00", dhash_8x8="00",
+                ocr_text_cipher=_encrypt(ocr_text), caption_cipher="",
+            ))
+            await session.commit()
+
+    asyncio.run(go())
+
+
+def _set_token_compactor_flag(org_id: int, enabled: bool) -> None:
+    async def go() -> None:
+        async with SessionLocal() as session:
+            session.add(ByteOptimizationSettings(org_id=org_id, video_token_compactor_enabled=enabled))
+            await session.commit()
+
+    asyncio.run(go())
+
+
+def test_video_question_impl_appends_video_index_when_compactor_on(monkeypatch) -> None:
+    """Default flag (on): the tier-1 prompt carries the compacted `Video index:` block."""
+    org_id = _bootstrap_org()
+    attachment_id = _seed_video_attachment(org_id)
+    transcript_text = "The speaker discusses byte engineering."
+    _seed_transcript(org_id, attachment_id, confidence=0.92, text=transcript_text)
+    _seed_low_motion_scene(org_id, attachment_id)
+    _seed_video_index(org_id, attachment_id)
+
+    fake_choice = _FakeProviderChoice()
+    received_payloads: list[dict] = []
+
+    async def fake_choose(session, *, org_id, tier=2):
+        return fake_choice
+
+    async def fake_complete(payload, timeout_seconds=60.0):
+        received_payloads.append(dict(payload))
+        return _FakeNativeResult()
+
+    monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+    monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
+
+    async def go() -> dict:
+        question = f"what does the speaker say about byte engineering {uuid4().hex}"
+        async with SessionLocal() as session:
+            return await _video_question_impl(session, org_id=org_id, attachment_id=attachment_id, payload={"question": question})
+
+    result = asyncio.run(go())
+    assert result["tier"] == 1
+    assert len(received_payloads) == 1
+    content = received_payloads[0]["messages"][0]["content"]
+    assert "Video index:" in content
+    assert "intro to byte routing" in content  # chapter title made it into the prompt
+    assert "byte console output" in content  # keyframe OCR made it into the prompt
+    # Block sits between the transcript and the question.
+    assert content.index("Transcript:") < content.index("Video index:") < content.index("Question:")
+
+
+def test_video_question_impl_flag_off_prompt_is_byte_identical(monkeypatch) -> None:
+    org_id = _bootstrap_org()
+    attachment_id = _seed_video_attachment(org_id)
+    transcript_text = "The speaker discusses byte engineering."
+    _seed_transcript(org_id, attachment_id, confidence=0.92, text=transcript_text)
+    _seed_low_motion_scene(org_id, attachment_id)
+    _seed_video_index(org_id, attachment_id)
+    _set_token_compactor_flag(org_id, False)
+
+    fake_choice = _FakeProviderChoice()
+    received_payloads: list[dict] = []
+
+    async def fake_choose(session, *, org_id, tier=2):
+        return fake_choice
+
+    async def fake_complete(payload, timeout_seconds=60.0):
+        received_payloads.append(dict(payload))
+        return _FakeNativeResult()
+
+    monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+    monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
+
+    question = f"what does the speaker say about byte engineering {uuid4().hex}"
+
+    async def go() -> dict:
+        async with SessionLocal() as session:
+            return await _video_question_impl(session, org_id=org_id, attachment_id=attachment_id, payload={"question": question})
+
+    result = asyncio.run(go())
+    assert result["tier"] == 1
+    content = received_payloads[0]["messages"][0]["content"]
+    assert "Video index:" not in content
+    # Byte-identical to the pre-compactor prompt shape.
+    assert content == f"Transcript:\n{transcript_text}\n\nQuestion: {question}"
 
 
 def test_video_question_impl_tier2_409_when_no_provider(monkeypatch) -> None:

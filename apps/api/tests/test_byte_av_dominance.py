@@ -221,6 +221,43 @@ def test_shadow_transcribe_returns_none_on_error(monkeypatch: pytest.MonkeyPatch
     assert asyncio.run(byte_av_dominance._shadow_transcribe(_Sel("whisper-1", 0.006), b"audio", "a.wav")) is None
 
 
+def test_probe_from_video_route_builds_cost_estimate_probe() -> None:
+    import types
+
+    row = types.SimpleNamespace(
+        direct_cost_estimate_usd=0.004,
+        byte_cost_usd=0.001,
+        chosen_provider="byte-org-vlm",
+        question_class="visual",
+    )
+    probe = byte_av_dominance.probe_from_video_route(row)
+    assert probe.modality == "video"
+    assert probe.qclass == "visual"
+    assert probe.provider_chosen == "byte-org-vlm"
+    assert probe.byte_cost_usd == pytest.approx(0.001)
+    assert probe.single_model.cost_usd == pytest.approx(0.004)
+    assert probe.multi_model.cost_usd == pytest.approx(0.004)
+    assert probe.accuracy_method == "cost_estimate"
+    (single_cost, single_latency), (multi_cost, _multi_latency) = probe.signed_deltas()
+    assert single_cost == pytest.approx(0.003)
+    assert multi_cost == pytest.approx(0.003)
+    assert single_latency is None  # route decisions carry no comparable latency
+    # Both (identical-estimate) baselines lose on cost -> headline win.
+    get_settings.cache_clear()
+    assert probe.dominance_status() == WIN
+
+
+def test_probe_from_video_route_defaults_for_sparse_rows() -> None:
+    import types
+
+    row = types.SimpleNamespace(direct_cost_estimate_usd=None, byte_cost_usd=None, chosen_provider=None, question_class="")
+    probe = byte_av_dominance.probe_from_video_route(row)
+    assert probe.qclass == "video_question"
+    assert probe.provider_chosen == ""
+    assert probe.byte_cost_usd == 0.0
+    assert probe.single_model.cost_usd == 0.0
+
+
 def test_record_probe_persists_and_summary_rolls_up() -> None:
     org_id = _bootstrap_org_id()
 

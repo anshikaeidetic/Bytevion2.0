@@ -189,6 +189,42 @@ def probe_from_voice_intake(
     )
 
 
+def probe_from_video_route(row: Any) -> ProbeResult:
+    """Build a ProbeResult from a persisted ByteVideoRouteDecision (cost-estimate baseline).
+
+    Raw frames are not retained post-answer, so the on-demand probe replays the
+    route's recorded economics: the single-model baseline is what the same
+    provider would have charged without keyframe gating / transcript routing
+    (`direct_cost_estimate_usd`); the multi-model baseline uses the same
+    estimate (one vision provider in scope per answered question).
+    """
+    direct_cost = float(getattr(row, "direct_cost_estimate_usd", 0.0) or 0.0)
+    provider = str(getattr(row, "chosen_provider", "") or "")
+
+    def _baseline() -> BaselineResult:
+        return BaselineResult(
+            provider=provider,
+            alias=provider,
+            cost_usd=direct_cost,
+            latency_ms=None,
+            output_hash="",
+            accuracy_score=1.0,
+        )
+
+    return ProbeResult(
+        modality="video",
+        qclass=str(getattr(row, "question_class", "") or "") or "video_question",
+        provider_chosen=provider,
+        byte_cost_usd=float(getattr(row, "byte_cost_usd", 0.0) or 0.0),
+        byte_latency_ms=0,
+        byte_output_hash="",
+        single_model=_baseline(),
+        multi_model=_baseline(),
+        accuracy_method="cost_estimate",
+        judge_model="",
+    )
+
+
 def should_probe() -> bool:
     return random.random() < get_settings().av_probe_rate
 
@@ -411,16 +447,8 @@ async def workspace_summary(session: AsyncSession, *, org_id: int, limit: int = 
     }
 
 
-async def get_probe(session: AsyncSession, *, org_id: int, request_id: int) -> dict[str, Any] | None:
-    result = await session.execute(
-        select(ByteMediaProbe)
-        .where(ByteMediaProbe.org_id == org_id, ByteMediaProbe.request_id == request_id)
-        .order_by(desc(ByteMediaProbe.created_at))
-        .limit(1)
-    )
-    item = result.scalar_one_or_none()
-    if item is None:
-        return None
+def probe_payload(item: ByteMediaProbe) -> dict[str, Any]:
+    """Serialize one ByteMediaProbe row — shared by `get_probe` and the on-demand probe endpoint."""
     return {
         "id": item.id,
         "request_id": item.request_id,
@@ -452,3 +480,16 @@ async def get_probe(session: AsyncSession, *, org_id: int, request_id: int) -> d
         "judge_model": item.judge_model,
         "created_at": item.created_at.isoformat() if item.created_at else None,
     }
+
+
+async def get_probe(session: AsyncSession, *, org_id: int, request_id: int) -> dict[str, Any] | None:
+    result = await session.execute(
+        select(ByteMediaProbe)
+        .where(ByteMediaProbe.org_id == org_id, ByteMediaProbe.request_id == request_id)
+        .order_by(desc(ByteMediaProbe.created_at))
+        .limit(1)
+    )
+    item = result.scalar_one_or_none()
+    if item is None:
+        return None
+    return probe_payload(item)

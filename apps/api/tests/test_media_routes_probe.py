@@ -1,4 +1,9 @@
-"""Additional media_routes coverage: probe stub + admin gate."""
+"""On-demand dominance probe endpoint + media optimizations admin gate.
+
+POST /api/v1/media/dominance/probe derives a cost-estimate ByteMediaProbe from
+persisted route evidence (voice/video route decisions) — raw media bytes are
+not retained post-ingest, so no provider call is made.
+"""
 
 from __future__ import annotations
 
@@ -6,14 +11,23 @@ import asyncio
 from uuid import uuid4
 
 from byte_api.app import create_app
+from byte_api.crypto import encrypt_text
 from byte_api.db import SessionLocal
 from byte_api.media_routes import _load_settings
-from byte_api.models import ByteMediaProbe, ByteOptimizationSettings, ByteUser
+from byte_api.models import (
+    ByteAttachment,
+    ByteMediaProbe,
+    ByteOptimizationSettings,
+    ByteUser,
+    ByteVideoRouteDecision,
+    ByteVoiceRouteDecision,
+    ByteVoiceTranscript,
+)
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 
-def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, str]]:
+def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, str], int]:
     suffix = uuid4().hex[:10]
     email = f"owner-{suffix}@byte.local"
     response = client.post(
@@ -22,23 +36,207 @@ def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, str]]:
     )
     assert response.status_code == 200
     body = response.json()
-    return {"Authorization": f"Bearer {body['access_token']}"}, {"email": email, "user_id": body["user"]["id"]}
+
+    async def lookup() -> int:
+        async with SessionLocal() as session:
+            user = (await session.execute(select(ByteUser).where(ByteUser.email == email))).scalar_one()
+            return int(user.org_id)
+
+    org_id = asyncio.run(lookup())
+    return {"Authorization": f"Bearer {body['access_token']}"}, {"email": email, "user_id": body["user"]["id"]}, org_id
 
 
-def test_probe_endpoint_returns_pending_phase_marker() -> None:
+def _seed_attachment(org_id: int, *, file_kind: str) -> str:
+    attachment_id = uuid4().hex
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            session.add(
+                ByteAttachment(
+                    id=attachment_id,
+                    org_id=org_id,
+                    user_id="",
+                    filename=f"byte-test.{file_kind}",
+                    mime_type=f"{file_kind}/test",
+                    file_kind=file_kind,
+                    size_bytes=2048,
+                    content_sha256=uuid4().hex,
+                    status="ready",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(go())
+    return attachment_id
+
+
+def _seed_voice_evidence(org_id: int, attachment_id: str) -> None:
+    async def go() -> None:
+        async with SessionLocal() as session:
+            session.add(
+                ByteVoiceTranscript(
+                    id=uuid4().hex,
+                    attachment_id=attachment_id,
+                    org_id=org_id,
+                    transcript_version=1,
+                    language="en",
+                    duration_ms=60_000,
+                    spoken_ms=48_000,
+                    model_tier="provider_cheap",
+                    model_ref="byte-voice-model",
+                    confidence_mean=0.9,
+                    confidence_min=0.7,
+                    segment_count=1,
+                    transcript_text_cipher=encrypt_text("hello byte transcription"),
+                    token_estimate=6,
+                )
+            )
+            session.add(
+                ByteVoiceRouteDecision(
+                    request_id=None,
+                    attachment_id=attachment_id,
+                    tier_chosen=1,
+                    provider_chosen="byte-voice-alias",
+                    provider_latency_ms=800,
+                    byte_overhead_ms=40,
+                    direct_cost_estimate_usd=0.0030,
+                    byte_cost_usd=0.0024,
+                    cost_delta_usd=0.0006,
+                    dominance_status="win",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(go())
+
+
+def _seed_video_evidence(attachment_id: str) -> None:
+    async def go() -> None:
+        async with SessionLocal() as session:
+            session.add(
+                ByteVideoRouteDecision(
+                    request_id=None,
+                    attachment_id=attachment_id,
+                    chosen_tier=1,
+                    chosen_provider="byte-vlm-alias",
+                    question_class="transcript",
+                    transcript_confidence=0.9,
+                    frames_uploaded=0,
+                    tokens_avoided=340,
+                    decision_reason="transcript_only",
+                    byte_cost_usd=0.0010,
+                    direct_cost_estimate_usd=0.0042,
+                    cost_delta_usd=0.0032,
+                    dominance_status="win",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(go())
+
+
+def test_probe_records_audio_probe_from_route_evidence() -> None:
     with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
-        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"request_id": 1})
+        headers, _, org_id = _signup(client)
+        attachment_id = _seed_attachment(org_id, file_kind="audio")
+        _seed_voice_evidence(org_id, attachment_id)
+
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": attachment_id})
         assert response.status_code == 200
         body = response.json()
-        assert body["status"] == "pending"
-        assert body["note"] == "BYTE_MEDIA_PROBE_PENDING_PHASE_2"
-        assert "org_id" in body
+        assert body["status"] == "recorded"
+        probe = body["probe"]
+        assert probe["modality"] == "audio"
+        assert probe["accuracy_method"] == "cost_estimate"
+        assert probe["byte_cost_usd"] == 0.0024
+        assert probe["single_model"]["cost_usd"] == 0.0030
+        assert round(probe["single_model"]["signed_cost_delta"], 6) == 0.0006
+        assert probe["dominance_status"] == "win"
+
+        # The recorded probe rolls up into the workspace summary.
+        summary = client.get("/api/v1/media/dominance/summary", headers=headers).json()
+        assert summary["total_probes"] == 1
+
+
+def test_probe_records_video_probe_from_route_evidence() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id = _seed_attachment(org_id, file_kind="video")
+        _seed_video_evidence(attachment_id)
+
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": attachment_id})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "recorded"
+        probe = body["probe"]
+        assert probe["modality"] == "video"
+        assert probe["qclass"] == "transcript"
+        assert probe["provider_chosen"] == "byte-vlm-alias"
+        assert round(probe["single_model"]["signed_cost_delta"], 6) == 0.0032
+        assert probe["dominance_status"] == "win"
+
+        summary = client.get("/api/v1/media/dominance/summary", headers=headers).json()
+        assert summary["total_probes"] == 1
+
+
+def test_probe_400_when_attachment_id_missing() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, _ = _signup(client)
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "BYTE_MEDIA_PROBE_ATTACHMENT_REQUIRED"
+
+
+def test_probe_404_when_attachment_unknown() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, _ = _signup(client)
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": uuid4().hex})
+        assert response.status_code == 404
+        assert response.json()["detail"] == "BYTE_ATTACHMENT_NOT_FOUND"
+
+
+def test_probe_409_when_org_flag_disabled() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        attachment_id = _seed_attachment(org_id, file_kind="audio")
+        _seed_voice_evidence(org_id, attachment_id)
+        patched = client.patch("/api/v1/media/optimizations", headers=headers, json={"av_dominance_probe_enabled": False})
+        assert patched.status_code == 200
+
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": attachment_id})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_MEDIA_PROBE_DISABLED"
+
+
+def test_probe_409_when_no_route_evidence() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        # Audio attachment with neither a transcript nor a route decision.
+        attachment_id = _seed_attachment(org_id, file_kind="audio")
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": attachment_id})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_MEDIA_PROBE_NO_EVIDENCE"
+
+        # Video attachment without route decisions behaves the same.
+        video_id = _seed_attachment(org_id, file_kind="video")
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": video_id})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_MEDIA_PROBE_NO_EVIDENCE"
+
+
+def test_probe_409_for_image_modality() -> None:
+    with TestClient(create_app()) as client:
+        headers, _, org_id = _signup(client)
+        # Images keep their per-question ByteImageQualityProbe path; the on-demand probe rejects them.
+        attachment_id = _seed_attachment(org_id, file_kind="image")
+        response = client.post("/api/v1/media/dominance/probe", headers=headers, json={"attachment_id": attachment_id})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "BYTE_MEDIA_PROBE_UNSUPPORTED_MODALITY"
 
 
 def test_patch_optimizations_rejects_invalid_override_value() -> None:
     with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
+        headers, _, _ = _signup(client)
         response = client.patch(
             "/api/v1/media/optimizations",
             headers=headers,
@@ -49,7 +247,7 @@ def test_patch_optimizations_rejects_invalid_override_value() -> None:
 
 def test_patch_optimizations_accepts_each_override_value() -> None:
     with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
+        headers, _, _ = _signup(client)
         for value in ("unset", "on", "off"):
             response = client.patch(
                 "/api/v1/media/optimizations",
@@ -62,7 +260,7 @@ def test_patch_optimizations_accepts_each_override_value() -> None:
 
 def test_patch_optimizations_requires_admin() -> None:
     with TestClient(create_app()) as client:
-        headers, profile = _signup(client)
+        headers, profile, _ = _signup(client)
 
         async def demote() -> None:
             async with SessionLocal() as session:
@@ -84,7 +282,7 @@ def test_patch_optimizations_requires_admin() -> None:
 
 def test_load_settings_creates_row_when_absent() -> None:
     with TestClient(create_app()) as client:
-        headers, profile = _signup(client)
+        headers, profile, _ = _signup(client)
 
         async def wipe_then_load_then_check() -> bool:
             async with SessionLocal() as session:
@@ -106,7 +304,7 @@ def test_load_settings_creates_row_when_absent() -> None:
 
 def test_dominance_for_request_returns_probe_when_present() -> None:
     with TestClient(create_app()) as client:
-        headers, profile = _signup(client)
+        headers, profile, _ = _signup(client)
         request_id = 12345
         probe_id = uuid4().hex
 

@@ -1,9 +1,11 @@
 """Coverage sweep across byte_audio stubs + thin wrappers.
 
-These modules are intentionally lean in Phase 2 — embed_rag, rescorer,
-streamer, dominance, segment_reuse — but the coverage gate expects ≥70%
-per new file, so this file exercises every public surface enough to lock
-the contracts that the orchestrator + provider arbiter will fill in.
+These modules are intentionally lean in Phase 2 — embed_rag, streamer,
+dominance, segment_reuse — but the coverage gate expects ≥70% per new
+file, so this file exercises every public surface enough to lock the
+contracts that the orchestrator + provider arbiter will fill in.
+(The rescorer grew real prompt/corrections logic — see
+test_byte_audio_rescorer.py.)
 """
 
 from __future__ import annotations
@@ -28,15 +30,11 @@ from byte_audio import (
     embed_rag as voice_embed_rag,
 )
 from byte_audio import (
-    rescorer as voice_rescorer,
-)
-from byte_audio import (
     segment_reuse as voice_segment_reuse,
 )
 from byte_audio import (
     streamer as voice_streamer,
 )
-from byte_audio.clean import SegmentLike
 from byte_audio.preflight import preflight as voice_preflight
 
 
@@ -138,25 +136,6 @@ def test_embed_rag_stubs_are_noops() -> None:
         await voice_embed_rag.upsert_segment_embedding(org_id=1, segment_id=1, text="hi")
         matches = await voice_embed_rag.search(org_id=1, attachment_id="x", question="hello")
         assert matches == []
-
-    asyncio.run(go())
-
-
-def test_rescorer_returns_no_flags_marker_when_nothing_flagged() -> None:
-    async def go() -> None:
-        verdict = await voice_rescorer.rescore(
-            org_id=1,
-            segments=[SegmentLike(seq=0, start_ms=0, end_ms=1000, text="hi", confidence=0.9)],
-            flagged_seqs=[],
-        )
-        assert verdict.reason == "no_flags"
-        assert verdict.cost_usd == 0.0
-        flagged_verdict = await voice_rescorer.rescore(
-            org_id=1,
-            segments=[SegmentLike(seq=0, start_ms=0, end_ms=1000, text="hi", confidence=0.5)],
-            flagged_seqs=[0],
-        )
-        assert flagged_verdict.reason.startswith("rescore_pending")
 
     asyncio.run(go())
 
