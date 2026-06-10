@@ -23,7 +23,7 @@ import {
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import type { HealthResponse, LiveStats, User, Organization } from "@/lib/types";
 import { Button, IconButton, StatusPill } from "@/components/ui/primitives";
-import { asText, ms, percent } from "@/lib/format";
+import { asText, ms, percent, runtimeStatus } from "@/lib/format";
 
 const navItems = [
   { href: "/dashboard", label: "Dashboard", icon: SquaresFour },
@@ -39,15 +39,6 @@ const navItems = [
   { href: "/mcp", label: "MCP", icon: PlugsConnected },
   { href: "/settings", label: "Settings", icon: GearSix },
 ];
-
-function statusValue(value: unknown, fallback = "checking"): string {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const status = (value as Record<string, unknown>).status;
-    return typeof status === "string" ? status : fallback;
-  }
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
-  return fallback;
-}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -256,8 +247,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
           <div className="hidden grid-cols-4 gap-2 sm:grid">
-            <RuntimeCell label="Database" value={statusValue(health?.database)} />
-            <RuntimeCell label="Gateway" value={statusValue(health?.gateway)} />
+            <RuntimeCell label="Database" value={runtimeStatus(health?.database)} />
+            <RuntimeCell label="Gateway" value={runtimeStatus(health?.gateway)} />
             <RuntimeCell label="Latency" value={ms(liveStats?.avg_latency_ms)} />
             <RuntimeCell label="Cache hit" value={percent(liveStats?.cache_hit_rate)} />
           </div>

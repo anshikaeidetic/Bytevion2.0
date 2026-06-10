@@ -72,7 +72,7 @@ import {
   type TraceColumn,
   WorkbenchShell,
 } from "@/components/ui/primitives";
-import { asText, compactNumber, currency, dateTime, ms, pricePerMtok, stringify, usd } from "@/lib/format";
+import { asText, compactNumber, currency, dateTime, friendlyByteCode, ms, pricePerMtok, runtimeStatus, stringify, usd } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, RequestMetricsSection, proofStatusLabel } from "./runtime-evidence-panel";
 import { displayState, isRecord, readNumber, readRecord, readString } from "./runtime-records";
 
@@ -285,19 +285,6 @@ function nativeModelName(model: ProviderModel): string {
   return label;
 }
 
-function friendlyByteError(code: string): string {
-  const normalized = code.trim();
-  const messages: Record<string, string> = {
-    BYTE_NATIVE_UNAVAILABLE: "The selected provider path did not return content. Check model access or choose another enabled model.",
-    BYTE_ALIAS_NOT_CONFIGURED: "No enabled model route is ready for this workspace. Enable a priced model in Models.",
-    BYTE_AUTO_PAIR_INCOMPLETE: "Compare needs one enabled priced model for same-model evidence or two for routed evidence.",
-    BYTE_MODEL_PRICE_PENDING: "Pricing is not verified for the selected model. Refresh pricing or choose another enabled model.",
-    BYTE_AUTH_REQUIRED: "Sign in again before running this request.",
-    BYTE_SANDBOX_UNCONFIGURED: "Execution needs a runtime profile in Operations before code can run.",
-  };
-  return messages[normalized] ?? normalized;
-}
-
 function parseDelta(data: unknown): { panel: string; delta: string; metrics?: JsonRecord; error?: string; started?: boolean; done?: boolean } {
   if (!isRecord(data)) return { panel: "byte", delta: String(data ?? "") };
   const panel = readString(data, "panel", readString(data, "side", readString(data, "role", "byte"))).toLowerCase();
@@ -317,7 +304,7 @@ function parseDelta(data: unknown): { panel: string; delta: string; metrics?: Js
     panel,
     delta: typeof raw === "string" ? raw : stringify(raw),
     metrics,
-    error: error ? friendlyByteError(error) : undefined,
+    error: error ? friendlyByteCode(error) : undefined,
     started,
     done,
   };
@@ -1082,7 +1069,7 @@ export function SetupView() {
         if (firstEndpoint) setEndpointId((current) => current || String(firstEndpoint.id ?? ""));
         if (!cancelled) setError(null);
       } catch (err) {
-        if (!cancelled) setError(friendlyByteError(asText(err)));
+        if (!cancelled) setError(asText(err));
       }
     };
     void load();
@@ -1109,7 +1096,7 @@ export function SetupView() {
       await reload();
       setSuccess("Model connection saved and fetch requested.");
     } catch (err) {
-      setError(friendlyByteError(asText(err)));
+      setError(asText(err));
     } finally {
       setBusy(null);
     }
@@ -1122,7 +1109,7 @@ export function SetupView() {
       await reload();
       setSuccess("Models refreshed for this connection.");
     } catch (err) {
-      setError(friendlyByteError(asText(err)));
+      setError(asText(err));
     } finally {
       setBusy(null);
     }
@@ -1138,7 +1125,7 @@ export function SetupView() {
       await reload();
       setSuccess("Connection deleted. Imported models for this provider were removed.");
     } catch (err) {
-      setError(friendlyByteError(asText(err)));
+      setError(asText(err));
     } finally {
       setBusy(null);
     }
@@ -1806,14 +1793,6 @@ export function ChatView() {
   );
 }
 
-function runtimeStatus(value: unknown, fallback = "checking"): string {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const s = (value as Record<string, unknown>).status;
-    return typeof s === "string" ? s : fallback;
-  }
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : fallback;
-}
-
 export function CompareView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [model, setModel] = useState("byte-default");
@@ -2051,7 +2030,7 @@ export function CodeView() {
         setAssistant((value) => value + parsed.delta);
       }
     } catch (err) {
-      setError(friendlyByteError(asText(err)));
+      setError(asText(err));
     } finally {
       setRunning(null);
     }
@@ -2064,7 +2043,7 @@ export function CodeView() {
       const result = await ByteAPI.code.execute({ language, files: sandboxFiles });
       setExecuteResult(result);
     } catch (err) {
-      setError(friendlyByteError(asText(err)));
+      setError(asText(err));
     } finally {
       setRunning(null);
     }
@@ -2077,7 +2056,7 @@ export function CodeView() {
       const items = await ByteAPI.code.projects();
       setProjects(items);
     } catch (err) {
-      setError(friendlyByteError(asText(err)));
+      setError(asText(err));
     } finally {
       setRunning(null);
     }
@@ -2320,6 +2299,37 @@ export function SandboxView() {
   );
 }
 
+// Shared optimization actions for the views that expose preset/layer controls
+// (OptimizationsView and SettingsView). Each action marks the control busy,
+// patches the optimization settings, reloads the view, and surfaces errors.
+function makeOptimizationActions({
+  update,
+  reload,
+  setBusy,
+  setError,
+}: {
+  update: (body: JsonRecord) => Promise<unknown>;
+  reload: () => Promise<void>;
+  setBusy: (value: string | null) => void;
+  setError: (value: string | null) => void;
+}) {
+  const run = async (busyKey: string, payload: JsonRecord) => {
+    setBusy(busyKey);
+    try {
+      await update(payload);
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return {
+    applyPreset: (preset: (typeof OPTIMIZATION_PRESETS)[number]) => run(preset.key, preset.payload),
+    updateLayer: (key: string, enabled: boolean) => run(key, { [key]: enabled }),
+  };
+}
+
 export function OptimizationsView() {
   const [overview, setOverview] = useState<OptimizationsResponse | null>(null);
   const [benchmarks, setBenchmarks] = useState<JsonRecord[]>([]);
@@ -2365,29 +2375,12 @@ export function OptimizationsView() {
     };
   }, []);
 
-  const updateLayer = async (key: string, enabled: boolean) => {
-    setBusy(key);
-    try {
-      await ByteAPI.optimizations.update({ [key]: enabled });
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const applyPreset = async (preset: (typeof OPTIMIZATION_PRESETS)[number]) => {
-    setBusy(preset.key);
-    try {
-      await ByteAPI.optimizations.update(preset.payload);
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
+  const { applyPreset, updateLayer } = makeOptimizationActions({
+    update: ByteAPI.optimizations.update,
+    reload,
+    setBusy,
+    setError,
+  });
 
   const benchmark = async () => {
     setBusy("benchmark");
@@ -2603,29 +2596,12 @@ export function SettingsView() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  const applyPreset = async (preset: (typeof OPTIMIZATION_PRESETS)[number]) => {
-    setBusy(preset.key);
-    try {
-      await ByteAPI.optimizations.update(preset.payload);
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const updateLayer = async (key: string, enabled: boolean) => {
-    setBusy(key);
-    try {
-      await ByteAPI.optimizations.update({ [key]: enabled });
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
+  const { applyPreset, updateLayer } = makeOptimizationActions({
+    update: ByteAPI.optimizations.update,
+    reload,
+    setBusy,
+    setError,
+  });
 
   const clearChatHistory = async () => {
     if (!window.confirm("Clear every chat session and stored chat evidence for this account?")) return;

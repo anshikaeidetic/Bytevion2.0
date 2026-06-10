@@ -332,10 +332,6 @@ export function EmptyState({
   );
 }
 
-export function SkeletonBlock({ className }: { className?: string }) {
-  return <div className={clsx("shimmer rounded-md", className)} />;
-}
-
 export function DataTable<T>({
   rows,
   columns,
