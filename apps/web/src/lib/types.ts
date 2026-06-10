@@ -285,6 +285,9 @@ export interface OptimizationLayer {
   last_used_at?: string | null;
   measured?: JsonRecord;
   setup?: JsonRecord;
+  // "platform" marks an env-managed instrument: the gateway controls it, PATCH rejects its
+  // key, so the UI shows a badge instead of an org toggle.
+  managed_by?: string;
 }
 
 export interface OptimizationsResponse {

@@ -2478,7 +2478,11 @@ export function OptimizationsView() {
                             {setupAction.label}
                           </Button>
                         ) : null}
-                        <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
+                        {layer.managed_by === "platform" ? (
+                          <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-[11px] font-medium text-muted">Platform managed</span>
+                        ) : (
+                          <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
+                        )}
                       </div>
                     </div>
                   );
@@ -2972,7 +2976,11 @@ export function SettingsView() {
                           {setupAction.label}
                         </Button>
                       ) : null}
-                      <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
+                      {layer.managed_by === "platform" ? (
+                        <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-[11px] font-medium text-muted">Platform managed</span>
+                      ) : (
+                        <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
+                      )}
                     </div>
                   </div>
                 );

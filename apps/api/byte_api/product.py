@@ -16,6 +16,7 @@ from byte_sandbox import (
     ByteSandboxUnavailable,
 )
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     Header,
@@ -288,56 +289,6 @@ class CodeAssistRequest(BaseModel):
     model: str = Field(default=AUTO_ROUTER_SELECTOR, min_length=1, max_length=120)
     session_id: str | None = None
     optimization_overrides: OptimizationOverrides | None = None
-
-class OptimizationSettingsPatch(BaseModel):
-    default_mode: str | None = Field(default=None, max_length=40)
-    cache_mode: str | None = Field(default=None, max_length=40)
-    routing: bool | None = None
-    compression: bool | None = None
-    context_reuse: bool | None = None
-    provider_cache_signals: bool | None = None
-    native_outcomes: bool | None = None
-    provider_fallback: bool | None = None
-    managed_sandbox: bool | None = None
-    code_context_optimizer: bool | None = None
-    quality_guard: bool | None = None
-    prefix_cache: bool | None = None
-    response_cache: bool | None = None
-    semantic_reuse: bool | None = None
-    verified_reuse: bool | None = None
-    step_reuse: bool | None = None
-    dictionary_compression: bool | None = None
-    deep_context: bool | None = None
-    work_graph: bool | None = None
-    answer_change_detector: bool | None = None
-    claim_level_cascade: bool | None = None
-    deterministic_verifier: bool | None = None
-    reasoning_governor: bool | None = None
-    typed_context: bool | None = None
-    code_delta: bool | None = None
-    tool_contract: bool | None = None
-    output_contract: bool | None = None
-    section_reuse: bool | None = None
-    context_distill: bool | None = None
-    rag_budget_controller: bool | None = None
-    tool_contract_gate: bool | None = None
-    output_bound: bool | None = None
-    repair_not_retry: bool | None = None
-    savings_ledger: bool | None = None
-    gateway_slo_scheduler: bool | None = None
-    batch_offline: bool | None = None
-    runtime_evidence: bool | None = None
-    multi_model_routing: bool | None = None
-    reasoning_budget_gate: bool | None = None
-    prediction_prepared_tokens: bool | None = None
-    provider_payload_compiler: bool | None = None
-    session_memory: bool | None = None
-    verifier_receipts_v2: bool | None = None
-    streaming_coalescing: bool | None = None
-    tool_result_cache: bool | None = None
-    adaptive_calibration: bool | None = None
-    capability_route_planner: bool | None = None
-    output_contract_compiler: bool | None = None
 
 class OptimizationBenchmarkCreate(BaseModel):
     suite: str = Field(default="client_smoke", min_length=1, max_length=80)
@@ -649,6 +600,7 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "original_tokens": row.original_tokens or row.tokens_in,
         "compressed_tokens": row.compressed_tokens or row.tokens_in,
         "compression_ratio": row.compression_ratio,
+        "compression_status": str(getattr(row, "compression_status", "") or ""),
         "output_tokens": row.tokens_out,
         "raw_cost_usd": raw_cost,
         "byte_cost_usd": byte_cost,
@@ -1130,7 +1082,11 @@ def _billing_instrument_cards(app_settings: Any, rows: list, si_seen: Any, pfx_s
     cards = []
     for key, title, label, help_text, enabled, predicate, measured_reason, ready_reason, condition in specs:
         seen = any(predicate(row) for row in rows)
-        cards.append(proof_card(key=key, title=title, plain_label=label, help_text=help_text, enabled=bool(enabled), status="measured" if seen else "ready", reason=measured_reason if seen else ready_reason, predicate=predicate, activation_condition=condition))
+        card = proof_card(key=key, title=title, plain_label=label, help_text=help_text, enabled=bool(enabled), status="measured" if seen else "ready", reason=measured_reason if seen else ready_reason, predicate=predicate, activation_condition=condition)
+        # These instruments are platform-level env switches, not org settings; PATCHing their key
+        # is rejected, so the admin UI must show a badge instead of an org toggle.
+        card["managed_by"] = "platform"
+        cards.append(card)
     return cards
 
 _stream_interceptor_seen = lambda row: bool(getattr(row, "stream_interceptor_status", "") or "")
@@ -1248,6 +1204,7 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     runtime_evidence_seen = lambda row: int(getattr(row, "cached_input_tokens", 0) or getattr(row, "provider_cached_tokens", 0) or 0) > 0 or str(getattr(row, "native_outcome_status", "") or "") in {"planned", "measured"}
     routing_seen = lambda row: bool(getattr(row, "router_profile", "") or "") or float(getattr(row, "cascade_savings_usd", 0.0) or 0.0) > 0
     quality_fallback_used = lambda row: isinstance(_json_dict(getattr(row, "decision_trace_json", "{}")).get("quality_fallback"), dict) and _json_dict(getattr(row, "decision_trace_json", "{}")).get("quality_fallback", {}).get("state") == "used"
+    arbitrage_seen = lambda row: bool((_json_dict(getattr(row, "decision_trace_json", "{}")).get("provider_arbitrage") or {}).get("status"))
     rag_budget_used = lambda row: str(getattr(row, "rag_budget_status", "") or "") in {"optimized", "guarded"} and int(getattr(row, "retrieval_tokens_saved", 0) or 0) > 0
     tool_gate_used = lambda row: str(getattr(row, "tool_contract_status", "") or "") == "optimized" and int(getattr(row, "schema_tokens_avoided", 0) or 0) > 0
     repair_used = lambda row: int(getattr(row, "repair_attempts", 0) or 0) > 0
@@ -1568,23 +1525,26 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             predicate=prediction_seen,
             activation_condition="Requires code requests and provider prediction usage evidence.",
         ),
-        proof_card(
-            key="provider_arbitrage",
-            title="Provider Arbitrage",
-            plain_label="Route to the cheapest provider channel for the same model weights.",
-            help_text="Byte detects when the same model is available through multiple providers and routes to the cheapest channel without changing model weights or accuracy.",
-            enabled=bool(app_settings.provider_arbitrage_enabled),
-            status="measured" if any(reasoning_seen(row) for row in rows) else "ready",
-            reason="arbitrage candidates evaluated" if any(reasoning_seen(row) for row in rows) else "ready for multi-provider aliases",
-            predicate=lambda row: bool(getattr(row, "provider_arbitrage_status", "") or ""),
-            activation_condition="Requires the same canonical model configured through multiple provider endpoints.",
-        ),
+        {
+            **proof_card(
+                key="provider_arbitrage",
+                title="Provider Arbitrage",
+                plain_label="Route to the cheapest provider channel for the same model weights.",
+                help_text="Byte detects when the same model is available through multiple providers and routes to the cheapest channel without changing model weights or accuracy. The org-level viability gate is the provider_arbitrage_viability setting.",
+                enabled=bool(app_settings.provider_arbitrage_enabled),
+                status="measured" if any(arbitrage_seen(row) for row in rows) else "ready",
+                reason="arbitrage candidates evaluated" if any(arbitrage_seen(row) for row in rows) else "ready for multi-provider aliases",
+                predicate=arbitrage_seen,
+                activation_condition="Requires the same canonical model configured through multiple provider endpoints.",
+            ),
+            "managed_by": "platform",
+        },
         proof_card(
             key="reasoning_intelligence",
             title="Reasoning Token Intelligence",
             plain_label="Classify prompt difficulty and allocate precise thinking budgets.",
             help_text="Byte uses a 10-level difficulty classifier to allocate reasoning tokens proportionally, eliminating waste on simple prompts while preserving full budgets for hard problems.",
-            enabled=bool(app_settings.reasoning_governor_enabled),
+            enabled=bool(app_settings.reasoning_governor_enabled and settings_body["reasoning_governor"]),
             status="measured" if any(reasoning_seen(row) for row in rows) else "ready",
             reason="difficulty-based budget applied" if any(reasoning_seen(row) for row in rows) else "ready for reasoning-capable models",
             predicate=reasoning_seen,
@@ -1596,7 +1556,7 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             title="Audio Silence Gate",
             plain_label="Trim silence before sending audio to the provider — pay only for speech.",
             help_text="Byte strips silent spans from audio before the provider call. Providers bill per second; silence trimming cuts that bill by the fraction of the file that is silence (typically 20-40%).",
-            enabled=bool(app_settings.media_pipeline_enabled),
+            enabled=bool(app_settings.media_pipeline_enabled and settings_body["voice_silence_gate"]),
             status="measured" if any(int(getattr(row, "voice_spoken_ms", 0) or 0) > 0 for row in rows) else "ready",
             reason="silence trimming active" if any(int(getattr(row, "voice_spoken_ms", 0) or 0) > 0 for row in rows) else "upload audio to activate",
             predicate=lambda row: int(getattr(row, "voice_spoken_ms", 0) or 0) > 0 and int(getattr(row, "voice_duration_ms", 0) or 0) > int(getattr(row, "voice_spoken_ms", 0) or 0),
@@ -1607,29 +1567,32 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             title="Video Transcript Router",
             plain_label="Answer transcript-answerable video questions without uploading frames.",
             help_text="When a question about a video can be answered from the transcript alone (summary, quotes, topics), Byte routes to a text model and skips frame upload entirely — eliminating vision-token costs for those queries.",
-            enabled=bool(app_settings.media_pipeline_enabled),
+            enabled=bool(app_settings.media_pipeline_enabled and settings_body["video_transcript_router"]),
             status="measured" if any(int(getattr(row, "video_route_tier", -1) or -1) == 1 for row in rows) else "ready",
             reason="transcript-only routing active" if any(int(getattr(row, "video_route_tier", -1) or -1) == 1 for row in rows) else "upload video and ask a question to activate",
             predicate=lambda row: int(getattr(row, "video_route_tier", -1) or -1) == 1,
             activation_condition="Requires video uploads with transcript-answerable questions and the media pipeline enabled.",
         ),
-        proof_card(
-            key="media_cache",
-            title="Media Semantic Cache",
-            plain_label="Serve repeated media questions from cache — zero provider cost on hits.",
-            help_text="Byte caches media Q&A answers keyed by attachment fingerprint + question hash. Semantically similar follow-up questions on the same file hit the cache instead of triggering a new provider call.",
-            enabled=bool(app_settings.media_pipeline_enabled),
-            status="measured" if any(bool(getattr(row, "media_fingerprint", "") or "") for row in rows) else "ready",
-            reason="media cache lookups running" if any(bool(getattr(row, "media_fingerprint", "") or "") for row in rows) else "upload media files to activate",
-            predicate=lambda row: bool(getattr(row, "media_fingerprint", "") or ""),
-            activation_condition="Requires audio or video uploads with the media pipeline enabled.",
-        ),
+        {
+            **proof_card(
+                key="media_cache",
+                title="Media Semantic Cache",
+                plain_label="Serve repeated media questions from cache — zero provider cost on hits.",
+                help_text="Byte caches media Q&A answers keyed by attachment fingerprint + question hash. Semantically similar follow-up questions on the same file hit the cache instead of triggering a new provider call.",
+                enabled=bool(app_settings.media_pipeline_enabled),
+                status="measured" if any(bool(getattr(row, "media_fingerprint", "") or "") for row in rows) else "ready",
+                reason="media cache lookups running" if any(bool(getattr(row, "media_fingerprint", "") or "") for row in rows) else "upload media files to activate",
+                predicate=lambda row: bool(getattr(row, "media_fingerprint", "") or ""),
+                activation_condition="Requires audio or video uploads with the media pipeline enabled.",
+            ),
+            "managed_by": "platform",
+        },
         proof_card(
             key="av_provider_arbitrage",
             title="AV Provider Arbitrage",
             plain_label="Route audio and video to the cheapest provider that meets quality.",
             help_text="Byte evaluates all of your wired providers per media request and routes to the one with the lowest cost that meets the quality tier. Transcript-answerable video questions go to cheap text models; vision-only frames go to the cheapest vision alias.",
-            enabled=bool(app_settings.media_pipeline_enabled and app_settings.av_provider_arbitrage_enabled),
+            enabled=bool(app_settings.media_pipeline_enabled and app_settings.av_provider_arbitrage_enabled and settings_body["av_provider_arbitrage"]),
             status="measured" if any(bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or "") for row in rows) else "ready",
             reason="AV provider selection active" if any(bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or "") for row in rows) else "upload media to activate arbitrage",
             predicate=lambda row: bool(getattr(row, "voice_provider", "") or getattr(row, "video_provider", "") or ""),
@@ -3953,9 +3916,13 @@ def register_product_routes(app: FastAPI) -> None:
         return await _optimization_overview(session, current.org_id)
 
     @app.patch("/api/v1/optimizations")
-    async def patch_optimizations(payload: OptimizationSettingsPatch, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    async def patch_optimizations(payload: dict[str, Any] = Body(default_factory=dict), current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        # The raw body goes straight to update_optimization_settings, which validates every key
+        # and value against the canonical byte_utils maps (unknown key / wrong type -> 400). A
+        # Pydantic field whitelist here would silently drop newer settings keys and turn their
+        # admin/CLI toggles into no-ops, which is exactly the drift this replaces.
         try:
-            await update_optimization_settings(session, current.org_id, payload.model_dump(exclude_unset=True))
+            await update_optimization_settings(session, current.org_id, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return await _optimization_overview(session, current.org_id)

@@ -193,5 +193,6 @@ def test_optimization_legacy_map_covers_all_legacy() -> None:
         "output_contract",
         "reasoning_governor",
         "quality_gate",
+        "reasoning_intelligence",
     }
     assert set(OPTIMIZATION_LEGACY_MAP.keys()) == expected_legacy

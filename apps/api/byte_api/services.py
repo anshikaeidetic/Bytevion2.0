@@ -862,6 +862,29 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
         "compressor_pruner": bool(getattr(settings, "compressor_pruner_enabled", True)),
         "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
+        # Learned gate-phase per-org opt-outs (default on; the env mode is the operator ceiling).
+        # Exposed here so the admin UI and the CLI can actually show + toggle them per org.
+        "reasoning_learned": bool(getattr(settings, "reasoning_learned_enabled", True)),
+        "verifier_confidence_learned": bool(getattr(settings, "verifier_confidence_learned_enabled", True)),
+        "answer_change_learned": bool(getattr(settings, "answer_change_learned_enabled", True)),
+        "triad_learned": bool(getattr(settings, "triad_learned_enabled", True)),
+        "adaptive_temperature": bool(getattr(settings, "adaptive_temperature_enabled", True)),
+        "self_consistency": bool(getattr(settings, "self_consistency_enabled", True)),
+        # Media/AV layer org toggles (the media page PATCHes the same columns) + the arbitrage
+        # viability gate, surfaced so every org setting is visible and controllable everywhere.
+        "voice_silence_gate": bool(getattr(settings, "voice_silence_gate_enabled", True)),
+        "voice_segment_reuse": bool(getattr(settings, "voice_segment_reuse_enabled", True)),
+        "voice_embed_rag": bool(getattr(settings, "voice_embed_rag_enabled", True)),
+        "voice_rescore": bool(getattr(settings, "voice_rescore_enabled", True)),
+        "voice_confidence_gate": bool(getattr(settings, "voice_confidence_gate_enabled", True)),
+        "video_scene_segmenter": bool(getattr(settings, "video_scene_segmenter_enabled", True)),
+        "video_chapter_index": bool(getattr(settings, "video_chapter_index_enabled", True)),
+        "video_keyframe_gate": bool(getattr(settings, "video_keyframe_gate_enabled", True)),
+        "video_transcript_router": bool(getattr(settings, "video_transcript_router_enabled", True)),
+        "video_token_compactor": bool(getattr(settings, "video_token_compactor_enabled", True)),
+        "av_provider_arbitrage": bool(getattr(settings, "av_provider_arbitrage_enabled", True)),
+        "av_dominance_probe": bool(getattr(settings, "av_dominance_probe_enabled", True)),
+        "provider_arbitrage_viability": bool(getattr(settings, "provider_arbitrage_viability_enabled", True)),
         "context_reuse": bool(settings.context_reuse_enabled),
         "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
         "native_outcomes": bool(settings.native_outcomes_enabled),
@@ -911,9 +934,31 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "output_contract_compiler": bool(getattr(settings, "output_contract_compiler_enabled", True)),
     }
 
+def _known_optimization_patch_keys() -> set[str]:
+    """Every key PATCH /api/v1/optimizations accepts: the org settings map, the virtual proof
+    layers, the virtual aliases, and the two string modes. Single source of truth so the API,
+    the admin UI, and the CLI can never drift from the backing fields again."""
+    return (
+        {"default_mode", "cache_mode", "verified_reuse", "confidence_cascade"}
+        | set(OPTIMIZATION_FIELDS)
+        | set(PROOF_OPTIMIZATION_FIELDS)
+    )
+
+
 async def update_optimization_settings(session: AsyncSession, org_id: int, values: dict[str, Any]) -> ByteOptimizationSettings:
     settings = await ensure_optimization_settings(session, org_id)
     values = translate_legacy_flags(values)
+    known = _known_optimization_patch_keys()
+    for key, value in values.items():
+        if key not in known:
+            raise ValueError(f"BYTE_OPTIMIZATION_KEY_UNKNOWN:{key}")
+        if value is None:
+            continue
+        if key in {"default_mode", "cache_mode"}:
+            if not isinstance(value, str):
+                raise ValueError(f"BYTE_OPTIMIZATION_VALUE_INVALID:{key}")
+        elif not isinstance(value, bool):
+            raise ValueError(f"BYTE_OPTIMIZATION_VALUE_INVALID:{key}")
     mode = values.get("default_mode")
     if mode is not None:
         if str(mode) not in OPTIMIZATION_MODES:
@@ -930,17 +975,29 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
             _apply_virtual_proof_setting(settings, key, bool(values[key]))
     if "verified_reuse" in values and values["verified_reuse"] is not None:
         _apply_virtual_proof_setting(settings, "verified_reuse", bool(values["verified_reuse"]))
+    if "confidence_cascade" in values and values["confidence_cascade"] is not None:
+        # confidence_cascade is surfaced as its own read in the public payload but is backed by
+        # the multi_model_routing proof layer; PATCHing it must mutate the same backing fields.
+        _apply_virtual_proof_setting(settings, "multi_model_routing", bool(values["confidence_cascade"]))
     for key, field in OPTIMIZATION_FIELDS.items():
         if key in values and values[key] is not None:
             if key in RETIRED_OPTIMIZATION_KEYS:
                 setattr(settings, field, False)
                 continue
             setattr(settings, field, bool(values[key]))
+            # Downward cascades: turning a prerequisite OFF must also turn off every dependent
+            # layer that ensure_optimization_settings() heals upward, or the heal silently
+            # reverts the toggle on the next read and the org's setting never sticks.
             if key in {"work_graph", "answer_change_detector", "deterministic_verifier", "quality_guard"} and not bool(values[key]):
                 settings.section_reuse_enabled = False
             if key in {"deterministic_verifier", "quality_guard"} and not bool(values[key]):
                 settings.context_distill_enabled = False
                 settings.output_bound_enabled = False
+            if key == "quality_guard" and not bool(values[key]):
+                settings.rag_budget_controller_enabled = False
+                settings.tool_contract_gate_enabled = False
+            if key == "provider_fallback" and not bool(values[key]):
+                settings.gateway_slo_scheduler_enabled = False
             if key in {"context_reuse", "provider_cache_signals", "native_outcomes", "prefix_cache"} and not bool(values[key]):
                 settings.runtime_evidence_enabled = False
             if key in {"routing", "claim_level_cascade"} and not bool(values[key]):
@@ -3608,6 +3665,7 @@ async def request_billing_summary(
     tokens_out: int,
     actual_cost_usd: float,
     cache_savings_usd: float = 0.0, baseline_alias_name: str = "",
+    compression_engaged: bool | None = None,
 ) -> dict[str, Any]:
     """The SAVINGS/PROOF ledger for one request (Wave 1, leak-proof).
 
@@ -3689,6 +3747,13 @@ async def request_billing_summary(
 
     # SIGNED savings + the SINGLE canonical channel decomposition (Invariants #4, #5). No clamp anywhere.
     compression_savings = raw_cost - compressed_cost
+    if compression_engaged is False and compression_savings != 0.0:
+        # The original-vs-billed token delta did not come from the compressor (it never engaged for
+        # this request), so booking it to the compression channel would show phantom wins or losses
+        # on the compression card. Re-attribute it; the unattributed residual below keeps the
+        # decomposition reconciling to the cent. This is attribution, not a clamp: an engaged
+        # compressor still books its true signed outcome, negative included.
+        compression_savings = 0.0
     routing_savings = compressed_cost - byte_cost - cache_savings
     routing_savings = 0.0 if abs(routing_savings) < 1e-18 else routing_savings
     runtime_savings = 0.0
@@ -8073,8 +8138,12 @@ _DISTILL_IMPORTANT_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+# Bounded, possessive path segments ({1,256}+) so a long separator-less word-char run fails
+# in O(256) per start instead of grabbing O(n) and catastrophically backtracking (the prior
+# unbounded greedy form was an O(n^2) ReDoS that blocked the worker on large prompts). Real
+# path segments are well under 256 chars, so genuine paths still match.
 _DISTILL_FACT_RE = re.compile(
-    r"https?://\S+|(?:[A-Za-z]:\\|/)?(?:[\w.-]+[\\/])+[\w.-]+|"
+    r"https?://\S+|(?:[A-Za-z]:\\|/)?(?:[\w.-]{1,256}+[\\/])++[\w.-]{1,256}+|"
     r"\b\d{4}-\d{2}-\d{2}\b|\b\d+(?:\.\d+)?%?\b|[`\"'][^`\"']{2,80}[`\"']"
 )
 
@@ -13169,6 +13238,10 @@ async def _record_chat_metrics(
         tokens_out=output_tokens_avoided if provider_call_skipped else tokens_out,
         actual_cost_usd=cost,
         cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
+        # Engagement is the token outcome itself (status-agnostic): any compression-family pass
+        # (compressor, byte_fallback, context_distill) that actually shrank the prompt owns the
+        # original-vs-billed delta; otherwise the delta is not a compression outcome.
+        compression_engaged=(0 < int(compression.get("compressed_tokens") or 0) < max(0, int(original_tokens or 0))),
     )
     # The provider-cache NET benefit (read savings minus the 1.25x write premium) is ALREADY fully booked
     # in cache_savings_usd: cache_savings_usd was reduced by the write premium above, so it equals the net,
@@ -13436,23 +13509,27 @@ async def _record_chat_metrics(
             latency_delta_ms=latency_delta_ms,
             quality_guard_state=quality_guard_state,
         )
-    try:
-        model_ref_for_observation = decrypt_text(alias.model_cipher)
-    except Exception:
-        model_ref_for_observation = alias.alias
-    capability_route_reason, capability_score = await _update_capability_observation(
-        session,
-        org_id=selected_org_id,
-        alias=alias,
-        model_ref=model_ref_for_observation,
-        adapter_profile=BYTE_COMPATIBLE,
-        latency_ms=latency_ms,
-        ttft_ms=ttft_ms,
-        cost_usd=cost,
-        status=status,
-        quality_guard_state=quality_guard_state,
-        reason=triad_reason or str(optimizations.get("decision_reason") or ""),
-    )
+    capability_route_reason, capability_score = "", 0.0
+    if bool(optimizations.get("capability_route_planner", True)):
+        # Governed by the org toggle like the decision-time gate above: with the planner off the
+        # request must not stamp capability evidence either, or the toggle looks decorative.
+        try:
+            model_ref_for_observation = decrypt_text(alias.model_cipher)
+        except Exception:
+            model_ref_for_observation = alias.alias
+        capability_route_reason, capability_score = await _update_capability_observation(
+            session,
+            org_id=selected_org_id,
+            alias=alias,
+            model_ref=model_ref_for_observation,
+            adapter_profile=BYTE_COMPATIBLE,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            cost_usd=cost,
+            status=status,
+            quality_guard_state=quality_guard_state,
+            reason=triad_reason or str(optimizations.get("decision_reason") or ""),
+        )
     # Phase 3 online router policy: fold the realized outcome into the per-scope posterior. Only
     # on the byte path (never direct) and only when a routing decision was actually made, scoped
     # to the same (intent_class, risk_state, preset) keys the decision-time draw used. Gated off
@@ -13588,6 +13665,9 @@ async def _record_chat_metrics(
             "reason": str(optimizations.get("quality_fallback_reason") or ""),
             "latency_ms": int(optimizations.get("quality_fallback_ms") or 0),
         },
+        # Same-model provider arbitrage outcome (status arbitraged/held_*). The proof card and
+        # explain read this; without it the layer runs but can never show evidence of working.
+        "provider_arbitrage": dict(optimizations.get("provider_arbitrage_metrics") or {}),
         "slo": slo_metrics,
         "ledger": {
             "state": savings_ledger_state,

@@ -67,6 +67,24 @@ OPTIMIZATION_FIELDS = {
     "triad_learned": "triad_learned_enabled",
     "adaptive_temperature": "adaptive_temperature_enabled",
     "self_consistency": "self_consistency_enabled",
+    # Media/AV optimization layers — org columns on the same settings row (the media page PATCHes
+    # the *_enabled fields directly); first-class here so the optimization page card toggles and
+    # the CLI control the same columns instead of silently no-oping.
+    "voice_silence_gate": "voice_silence_gate_enabled",
+    "voice_segment_reuse": "voice_segment_reuse_enabled",
+    "voice_embed_rag": "voice_embed_rag_enabled",
+    "voice_rescore": "voice_rescore_enabled",
+    "voice_confidence_gate": "voice_confidence_gate_enabled",
+    "video_scene_segmenter": "video_scene_segmenter_enabled",
+    "video_chapter_index": "video_chapter_index_enabled",
+    "video_keyframe_gate": "video_keyframe_gate_enabled",
+    "video_transcript_router": "video_transcript_router_enabled",
+    "video_token_compactor": "video_token_compactor_enabled",
+    "av_provider_arbitrage": "av_provider_arbitrage_enabled",
+    "av_dominance_probe": "av_dominance_probe_enabled",
+    # Same-model provider arbitrage: the master switch is a platform env; the org-level viability
+    # gate (health/floor checks before any switch) is this column.
+    "provider_arbitrage_viability": "provider_arbitrage_viability_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {
@@ -137,6 +155,9 @@ OPTIMIZATION_LEGACY_MAP = {
     "output_contract": "output_bound",
     "reasoning_governor": "reasoning_budget_gate",
     "quality_gate": "quality_guard",
+    # The proof-card key for the difficulty-classifier budget layer; it is the reasoning
+    # governor org setting, so the card toggle controls that field.
+    "reasoning_intelligence": "reasoning_governor",
 }
 
 VOLATILE_CACHE_TERMS = {
@@ -278,6 +299,12 @@ def byte_dominance_status(cost_delta_usd: float, latency_delta_ms: int, quality_
 def translate_legacy_flags(flags: dict[str, Any]) -> dict[str, Any]:
     translated = dict(flags)
     for legacy_key, canonical_key in OPTIMIZATION_LEGACY_MAP.items():
+        # Only rewrite TRUE legacy names. A key that is itself a first-class org setting
+        # (tool_contract, output_contract, reasoning_governor, code_delta) controls its own
+        # layer; redirecting it would mutate a different layer while the public payload still
+        # reads the original field, so the org's toggle would never stick.
+        if legacy_key in OPTIMIZATION_FIELDS:
+            continue
         if legacy_key in translated:
             if canonical_key not in translated or translated[legacy_key] is not None:
                 translated[canonical_key] = translated[legacy_key]
