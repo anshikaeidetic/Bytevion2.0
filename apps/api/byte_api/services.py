@@ -17124,7 +17124,7 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         return None
     manager = McpManager(_shared_mcp_client(), servers, org_id=org_id)
     try:
-        mcp_tools = await manager.aggregate_tools()
+        mcp_tools, mcp_tool_errors = await manager.aggregate_tools_detailed()
     except Exception:
         return None
     if not mcp_tools:
@@ -17277,6 +17277,12 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
     metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    if mcp_tool_errors:
+        # Per-server tools/list failures are no longer swallowed: a run that proceeded on a
+        # PARTIAL tool fleet says so on its optimizations payload, per server, with the code.
+        optimizations = dict(metrics.get("optimizations") or {})
+        optimizations["mcp_tool_errors"] = mcp_tool_errors
+        metrics["optimizations"] = optimizations
     metrics["run_bundle_id"] = recorder.bundle_id if recorder is not None else ""
     return result.content, metrics
 

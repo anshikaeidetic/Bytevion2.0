@@ -30,6 +30,20 @@ test('byteErrorFromResponse falls back to the legacy top-level detail string', (
   assert.equal(err.exit, 6)
 })
 
+test('byteErrorFromResponse lifts a structured {code, detail} object detail (MCP test endpoint)', () => {
+  const err = byteErrorFromResponse(
+    { detail: { code: 'BYTE_MCP_UNREACHABLE', detail: 'connection refused' } },
+    502,
+    'Bad Gateway',
+  )
+  assert.equal(err.code, 'BYTE_MCP_UNREACHABLE')
+  assert.equal(err.message, 'connection refused')
+  assert.equal(err.exit, 6)
+  // An object detail WITHOUT a string code stays on the statusText fallback (defensive).
+  const unknown = byteErrorFromResponse({ detail: { reason: 'x' } }, 400, 'Bad Request')
+  assert.equal(unknown.code, 'BYTE_HTTP_ERROR')
+})
+
 test('byteErrorFromResponse tolerates a string error field and a raw string body', () => {
   const fromStringError = byteErrorFromResponse({ error: 'BYTE_RATE' }, 429, 'Too Many Requests')
   assert.equal(fromStringError.code, 'BYTE_RATE')

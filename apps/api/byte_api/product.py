@@ -66,7 +66,7 @@ from .auth import (
     verify_google_state,
 )
 from .byte_batch import poll_provider_batch, submit_provider_batch
-from .byte_mcp import McpClient, McpServer
+from .byte_mcp import McpClient, McpError, McpServer
 from .byte_method_trace import byte_method_summary
 from .config import get_settings
 from .crypto import (
@@ -3744,8 +3744,14 @@ def register_product_routes(app: FastAPI) -> None:
                 headers = {}
         try:
             tools = await McpClient().list_tools_openai(McpServer(name=row.name, url=row.url, headers=headers), use_cache=False)
+        except McpError as exc:
+            # Loud, structured failure: 502 for a server we could not reach at all, 400 for a
+            # reachable server that failed the protocol — carrying the machine code AND the
+            # transport/server reason instead of flattening everything to one bare 400 code.
+            status = 502 if exc.code == "BYTE_MCP_UNREACHABLE" else 400
+            raise HTTPException(status_code=status, detail={"code": exc.code, "detail": str(exc.detail)[:300]})
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=getattr(exc, "code", "BYTE_MCP_TEST_FAILED"))
+            raise HTTPException(status_code=400, detail={"code": "BYTE_MCP_TEST_FAILED", "detail": str(exc)[:300]})
         return {"status": "ok", "tools": len(tools), "tool_names": [t["function"]["name"] for t in tools][:50]}
 
     @app.get("/api/v1/model-gateway/models")
