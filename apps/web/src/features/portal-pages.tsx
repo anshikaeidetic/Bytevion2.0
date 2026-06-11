@@ -30,6 +30,8 @@ import type {
   ChatMessage,
   ChatSession,
   CodeFile,
+  CompareStreamRequest,
+  CompareTurnMessage,
   DashboardSummary,
   HealthResponse,
   JsonRecord,
@@ -316,6 +318,11 @@ function comparePanelKey(panel: string): keyof CompareMetricState {
   return "latest";
 }
 
+function measuredNumber(record: JsonRecord, key: string): number | null {
+  const value = record[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 function compareProofMetrics(state: CompareMetricState): JsonRecord | null {
   const summary = readRecord(state.byte, "compare_summary") ?? readRecord(state.direct, "compare_summary") ?? readRecord(state.latest, "compare_summary");
   if (summary) {
@@ -333,11 +340,13 @@ function compareProofMetrics(state: CompareMetricState): JsonRecord | null {
   const byte = state.byte ?? state.latest ?? {};
   const directTokens = readNumber(direct, "tokens_in") + readNumber(direct, "tokens_out");
   const byteTokens = readNumber(byte, "tokens_in") + readNumber(byte, "tokens_out");
-  const directCost = readNumber(direct, "cost_usd", readNumber(byte, "raw_cost_usd"));
+  // No third basis: when the direct lane reported no cost, the cost fields derived from it
+  // render "not measured" instead of substituting the byte lane's raw_cost_usd as a baseline.
+  const directCost = measuredNumber(direct, "cost_usd");
   const byteCost = readNumber(byte, "cost_usd", readNumber(byte, "byte_cost_usd"));
   const directLatency = readNumber(direct, "latency_ms", readNumber(byte, "latency_ms") + readNumber(byte, "latency_saved_ms"));
   const byteLatency = readNumber(byte, "latency_ms");
-  const costMovement = readNumber(byte, "signed_cost_delta_usd", byteCost - directCost);
+  const costMovement = measuredNumber(byte, "signed_cost_delta_usd") ?? (directCost === null ? null : byteCost - directCost);
   const latencySaved = readNumber(byte, "latency_saved_ms", directLatency - byteLatency);
 
   return {
@@ -349,11 +358,11 @@ function compareProofMetrics(state: CompareMetricState): JsonRecord | null {
     byte_latency_ms: byteLatency,
     latency_saved_ms: latencySaved,
     latency_movement_ms: readNumber(byte, "signed_latency_delta_ms", byteLatency - directLatency),
-    direct_cost_usd: directCost,
+    direct_cost_usd: directCost ?? "not measured",
     byte_cost_usd: byteCost,
-    savings_usd: readNumber(byte, "savings_usd", directCost - byteCost),
-    cost_movement_usd: costMovement,
-    signed_cost_delta_usd: costMovement,
+    savings_usd: measuredNumber(byte, "savings_usd") ?? (directCost === null ? "not measured" : directCost - byteCost),
+    cost_movement_usd: costMovement ?? "not measured",
+    signed_cost_delta_usd: costMovement ?? "not measured",
     direct_tokens_total: directTokens,
     byte_tokens_total: byteTokens,
     budget_reduced_tokens: readNumber(byte, "budget_reduced_tokens", directTokens - byteTokens),
@@ -1800,6 +1809,9 @@ export function CompareView() {
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
   const [attachmentsPending, setAttachmentsPending] = useState(false);
+  // Ready attachment ids accumulated across compare turns (newest first) so every send
+  // grounds BOTH lanes on all documents uploaded this conversation, not just the latest.
+  const [sessionAttachments, setSessionAttachments] = useState<string[]>([]);
   const [turns, setTurns] = useState<{ id: string; userContent: string; directContent: string; byteContent: string; attachments?: AttachmentRecord[] }[]>([]);
   const [compareMetrics, setCompareMetrics] = useState<CompareMetricState>({});
   const [running, setRunning] = useState(false);
@@ -1835,15 +1847,28 @@ export function CompareView() {
     if (!prompt.trim()) return;
     const content = prompt;
     const readyAttachments = attachments.filter((item) => item.status === "ready");
-    const attachmentIds = readyAttachments.map((item) => item.id);
+    // Session-scoped attachments: send the union of every ready id seen this conversation
+    // (newest first, deduplicated), so a turn-2 question still carries the turn-1 document.
+    const attachmentIds = [...readyAttachments.map((item) => item.id), ...sessionAttachments].filter((id, index, ids) => ids.indexOf(id) === index);
+    setSessionAttachments(attachmentIds);
     setPrompt(""); setAttachments([]); setCompareMetrics({}); setLaneErrors({});
     setLaneRunning({ direct: true, byte: true }); setRunning(true); setError(null);
     const prevTurns = [...turns];
     setTurns((prev) => [...prev, { id: crypto.randomUUID(), userContent: content, directContent: "", byteContent: "", attachments: readyAttachments }]);
-    const messages = [{ role: "system", content: systemPrompt }, ...prevTurns.flatMap((t) => [{ role: "user", content: t.userContent }, { role: "assistant", content: t.byteContent || t.directContent }]), { role: "user", content }];
+    // Per-lane transcripts: each lane replays its OWN prior answers (the other lane fills in
+    // only when a lane produced nothing, e.g. it errored). `messages` stays the byte-flavored
+    // transcript for servers without per-lane support.
+    const laneHistory = (assistantText: (turn: (typeof prevTurns)[number]) => string): CompareTurnMessage[] => [
+      { role: "system", content: systemPrompt },
+      ...prevTurns.flatMap((t): CompareTurnMessage[] => [{ role: "user", content: t.userContent }, { role: "assistant", content: assistantText(t) }]),
+      { role: "user", content },
+    ];
+    const byteMessages = laneHistory((t) => t.byteContent || t.directContent);
+    const directMessages = laneHistory((t) => t.directContent || t.byteContent);
     const appendDelta = (field: "directContent" | "byteContent", delta: string) => setTurns((prev) => { const c = [...prev]; const l = c[c.length - 1]; c[c.length - 1] = { ...l, [field]: l[field] + delta }; return c; });
     try {
-      for await (const item of streamSSE(ByteAPI.compare.streamUrl(), { model, messages, attachment_ids: attachmentIds }, getToken())) {
+      const body = { model, messages: byteMessages, direct_messages: directMessages, byte_messages: byteMessages, attachment_ids: attachmentIds } satisfies CompareStreamRequest;
+      for await (const item of streamSSE(ByteAPI.compare.streamUrl(), body, getToken())) {
         const parsed = parseDelta(item.data);
         const panelKey = comparePanelKey(parsed.panel);
         if (panelKey === "direct" || panelKey === "byte") {
@@ -1914,7 +1939,7 @@ export function CompareView() {
                   {models.map((item) => <option key={item.id} value={modelRouteValue(item)}>{nativeModelName(item)}</option>)}
                 </SelectField>
                 <TextareaField label="System" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} />
-                <Button variant="outline" className="w-full" onClick={() => { setTurns([]); setCompareMetrics({}); setLaneErrors({}); setError(null); }} disabled={running || !turns.length}>
+                <Button variant="outline" className="w-full" onClick={() => { setTurns([]); setCompareMetrics({}); setLaneErrors({}); setError(null); setSessionAttachments([]); }} disabled={running || !turns.length}>
                   Clear conversation
                 </Button>
               </div>

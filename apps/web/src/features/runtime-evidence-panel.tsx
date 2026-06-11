@@ -3,7 +3,7 @@
 import type { JsonRecord } from "@/lib/types";
 import { EmptyState, StatusPill } from "@/components/ui/primitives";
 import { compactNumber, currency, ms, stringify } from "@/lib/format";
-import { displayState, readNumber, readRecord, readString } from "./runtime-records";
+import { displayState, isRecord, readNumber, readRecord, readString } from "./runtime-records";
 
 function usefulDetail(value: string): string | undefined {
   const normalized = value.trim().toLowerCase();
@@ -178,11 +178,32 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
   const earlyCloseStatusRaw = readString(proof, "early_close_status");
   const earlyCloseStatus = earlyCloseStatusRaw ? displayState(earlyCloseStatusRaw) : "";
   const cancelledOutputTokens = readNumber(proof, "cancelled_output_tokens");
+  // Compare-pair honesty fields. They arrive on compare_summary payloads only; when a
+  // server does not emit them they stay absent and nothing below renders.
+  const savingsPct = typeof proof.savings_pct === "number" && Number.isFinite(proof.savings_pct) ? proof.savings_pct : null;
+  const contentDivergenceRisk = proof.content_divergence_risk === true || proof.content_divergence_risk === "true";
+  const laneAttachmentsUsed = (key: string): string | null => {
+    const value = proof[key];
+    if (!Array.isArray(value)) return null;
+    const parts = value.filter(isRecord).map((item) => {
+      const name = readString(item, "filename", readString(item, "id", "attachment"));
+      const deliveredTokens = readNumber(item, "delivered_tokens", -1);
+      return deliveredTokens >= 0 ? `${name} (${compactNumber(deliveredTokens)} tokens)` : name;
+    });
+    return parts.length ? parts.join(", ") : "none";
+  };
+  const directAttachmentsUsed = laneAttachmentsUsed("direct_attachments_used");
+  const byteAttachmentsUsed = laneAttachmentsUsed("byte_attachments_used");
+  const attachmentRows = [
+    ...(directAttachmentsUsed === null ? [] : [{ label: "Direct lane", value: directAttachmentsUsed }]),
+    ...(byteAttachmentsUsed === null ? [] : [{ label: "Byte lane", value: byteAttachmentsUsed }]),
+  ];
   const workRows = [
     { label: "Byte method", value: methodFamily, detail: methodIds.length ? `${compactNumber(methodIds.length)} method ids` : undefined },
     { label: "Opportunity", value: opportunityState },
     { label: "Mode", value: mode },
     { label: "Ledger", value: ledgerState },
+    ...(savingsPct === null ? [] : [{ label: "Savings", value: `${savingsPct.toFixed(1)}%`, detail: "vs direct" }]),
     { label: "Reused", value: compactNumber(reusedWork) },
     { label: "Regenerated", value: compactNumber(regeneratedWork) },
   ];
@@ -223,6 +244,11 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
           <p className="mt-1 max-w-[72ch] break-words text-xs leading-5 text-muted">{reason ? displayState(reason) : status}</p>
         </div>
       </div>
+      {contentDivergenceRisk ? (
+        <p className="min-w-0 break-words border border-caution/35 bg-caution/5 px-3 py-2 text-xs font-medium leading-5 text-caution">
+          Lanes saw different content — savings withheld for this pair
+        </p>
+      ) : null}
       {activatedActions.length ? (
         <div className="flex min-w-0 flex-wrap gap-2">
           {activatedActions.slice(0, 8).map((action) => (
@@ -255,6 +281,7 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
           rows={controlRows.length ? controlRows : [{ label: "State", value: "No active control changes" }]}
         />
       </div>
+      <EvidenceGroup title="Attachments" description="Content delivered to each lane" rows={attachmentRows} />
       {diagnostics ? <Diagnostics value={diagnostics} label="Decision trace" /> : null}
     </div>
   );
