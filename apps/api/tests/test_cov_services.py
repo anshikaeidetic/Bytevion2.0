@@ -234,6 +234,18 @@ def test_normalize_model_payload_uses_catalog() -> None:
     assert rows[0]["context_window"] == catalog[known]["context_window"]
 
 
+def test_pricing_catalog_windows_follow_tokenizer_authority() -> None:
+    # Regression: the catalog hardcoded a 1,000,000-token window for every row while
+    # the byte_tokenizer authority table says 64,000 for this provider family.
+    from byte_api import byte_tokenizer as bt
+
+    catalog = svc._model_pricing_catalog()
+    assert catalog, "catalog must not be empty"
+    for model_id, row in catalog.items():
+        assert row["context_window"] == bt.model_window(model_id)
+        assert row["context_window"] == 64_000
+
+
 def test_public_pricing_entries_and_lookup_keys() -> None:
     entries = svc._public_pricing_entries(
         "http://x",

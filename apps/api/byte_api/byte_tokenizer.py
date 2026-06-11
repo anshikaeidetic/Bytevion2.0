@@ -113,18 +113,25 @@ def count_text_tokens(text: str, *, model_ref: str = "", adapter_profile: str = 
 
 # Conservative published context-window sizes for common models. Update as new
 # models ship. Used for pre-call overflow detection; trimming kicks in well
-# before the hard ceiling (see `effective_window`).
+# before the hard ceiling (see `effective_window`). This table is the single
+# source of truth for context windows: provider_capabilities overrides its
+# static `max_context_tokens` from here and the pricing catalog derives its
+# `context_window` from here, so the three surfaces can no longer drift apart.
 _MODEL_WINDOWS: dict[str, int] = {
     "gpt-3.5-turbo": 16_385,
     "gpt-4": 8_192,
     "gpt-4-turbo": 128_000,
+    "gpt-4-vision": 128_000,
     "gpt-4o": 128_000,
     "gpt-4o-mini": 128_000,
     "gpt-4.1": 1_000_000,
     "gpt-5": 400_000,
     "o1": 200_000,
+    "o1-mini": 128_000,
+    "o1-preview": 128_000,
     "o3": 200_000,
     "o4": 200_000,
+    "claude": 200_000,
     "claude-3-5-sonnet": 200_000,
     "claude-3-5-haiku": 200_000,
     "claude-3-opus": 200_000,
@@ -133,22 +140,53 @@ _MODEL_WINDOWS: dict[str, int] = {
     "claude-4": 200_000,
     "claude-4.5": 200_000,
     "claude-4.7": 200_000,
+    "gemini-1.0": 32_000,
+    "gemini-1.5": 1_000_000,
     "gemini-1.5-pro": 2_000_000,
     "gemini-1.5-flash": 1_000_000,
+    "gemini-2.0": 1_000_000,
     "gemini-2.5-pro": 2_000_000,
     "gemini-2.5-flash": 1_000_000,
+    "grok": 131_072,
+    "pixtral": 131_072,
+    "mistral": 32_000,
+    "mistral-small-3": 128_000,
+    "mistral-medium-3": 128_000,
+    "command": 4_096,
+    "command-r": 128_000,
+    "llama-3": 8_000,
+    "llama3": 8_000,
+    "llama-3.2": 128_000,
+    "llama3.2": 128_000,
+    "llama-4": 128_000,
+    "llama4": 128_000,
+    "kimi-vl": 128_000,
+    "moonshot": 200_000,
     "deepseek": 64_000,
 }
+
+
+def known_model_window(model_ref: str) -> int | None:
+    """The published input-context window when a known family fragment matches, else None.
+
+    The LONGEST matching fragment wins, so a specific variant always beats its family
+    prefix — insertion-order matching used to let the bare "gpt-4" entry shadow
+    "gpt-4o"/"gpt-4.1"/"gpt-4-turbo" down to 8,192 tokens."""
+    lowered = (model_ref or "").lower()
+    best_len = -1
+    best_window: int | None = None
+    for fragment, window in _MODEL_WINDOWS.items():
+        if fragment in lowered and len(fragment) > best_len:
+            best_len = len(fragment)
+            best_window = window
+    return best_window
 
 
 def model_window(model_ref: str) -> int:
     """Return the published input-context window in tokens. Returns 8192 as a
     conservative default when the model isn't recognized."""
-    lowered = (model_ref or "").lower()
-    for prefix, window in _MODEL_WINDOWS.items():
-        if prefix in lowered:
-            return window
-    return 8_192
+    window = known_model_window(model_ref)
+    return window if window is not None else 8_192
 
 
 def effective_window(model_ref: str, *, max_tokens_reserved: int = 1024) -> int:
@@ -208,6 +246,7 @@ def model_output_cap(model_ref: str) -> int | None:
 __all__ = [
     "count_tokens",
     "effective_window",
+    "known_model_window",
     "model_output_cap",
     "model_window",
 ]

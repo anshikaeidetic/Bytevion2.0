@@ -33,3 +33,15 @@ def test_all_non_chat_pool_falls_back_to_original() -> None:
     # so the upstream error surfaces instead of an empty selection.
     candidates = [{"model_ref": "whisper-1", "adapter_profile": "byte_compatible"}]
     assert filter_candidates_by_capability(candidates, _chat_request()) == candidates
+
+
+def test_capabilities_window_overridden_by_tokenizer_authority() -> None:
+    # byte_tokenizer._MODEL_WINDOWS is the single source of truth for context windows;
+    # the static table previously drifted (gpt-3.5 16,000 vs 16,385, gemini-1.5-pro 1M vs 2M).
+    from byte_api.provider_capabilities import capabilities_for
+
+    assert capabilities_for(None, "gpt-3.5-turbo").max_context_tokens == 16_385
+    assert capabilities_for("byte_generative", "gemini-1.5-pro-002").max_context_tokens == 2_000_000
+    assert capabilities_for(None, "deepseek-chat").max_context_tokens == 64_000
+    # Unknown families keep the permissive ceiling so they are never filtered out.
+    assert capabilities_for(None, "totally-unknown-model").max_context_tokens == 2_000_000

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from .byte_tokenizer import known_model_window
 from .byte_utils import approx_tokens
 from .schemas import ChatRequest
 
@@ -34,6 +35,11 @@ _PERMISSIVE = ProviderCapability(
 
 # Entries: (lowered_fragment_in_model_ref, adapter_profile_or_None, capability)
 # Matched in order; first hit wins.  None adapter_profile means any profile.
+# NOTE on max_context_tokens: the values here are fallback documentation only —
+# byte_tokenizer._MODEL_WINDOWS is the authoritative window table, and
+# capabilities_for() overrides this field from it whenever the model family is
+# known there, so the two tables cannot drift apart (they previously disagreed
+# on gpt-3.5 16,000 vs 16,385 and gemini-1.5-pro 1M vs 2M).
 _KNOWN: list[tuple[str, str | None, ProviderCapability]] = [
     # --- OpenAI / compatible -------------------------------------------------
     # o-series reasoning models: no vision (except o4-mini which has vision),
@@ -123,9 +129,21 @@ def capabilities_for(adapter_profile: str | None, model_ref: str) -> ProviderCap
             continue
         if profile_match is not None and norm_profile != profile_match:
             continue
-        return cap
+        return _with_authoritative_window(cap, model_ref)
     # Unknown model — return permissive so it is never incorrectly filtered.
-    return _PERMISSIVE
+    return _with_authoritative_window(_PERMISSIVE, model_ref)
+
+
+def _with_authoritative_window(cap: ProviderCapability, model_ref: str) -> ProviderCapability:
+    """Override the static max_context_tokens with the byte_tokenizer window.
+
+    byte_tokenizer._MODEL_WINDOWS is the single source of truth for context windows;
+    the static value in _KNOWN/_PERMISSIVE applies only when the family is unknown
+    there (so unknown models keep the permissive 2M and are never filtered out)."""
+    window = known_model_window(model_ref)
+    if window is None or window == cap.max_context_tokens:
+        return cap
+    return replace(cap, max_context_tokens=window)
 
 
 # ---------------------------------------------------------------------------

@@ -196,3 +196,14 @@ def test_optimization_legacy_map_covers_all_legacy() -> None:
         "reasoning_intelligence",
     }
     assert set(OPTIMIZATION_LEGACY_MAP.keys()) == expected_legacy
+
+
+def test_canonical_text_shared_key_semantics() -> None:
+    # Shared canonical key for the governor claim canonicalizer and session replay:
+    # byte-identical to the locals it replaced, so derived hashes are unchanged.
+    from byte_api.byte_utils import canonical_text
+
+    assert canonical_text("  Hello   WORLD \n\t twice  ") == "hello world twice"
+    assert canonical_text("") == ""
+    assert canonical_text(None) == ""  # type: ignore[arg-type]
+    assert canonical_text("already canonical") == "already canonical"

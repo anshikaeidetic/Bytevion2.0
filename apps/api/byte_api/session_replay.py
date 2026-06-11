@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .byte_utils import approx_tokens, normalize_quality_gate_state
+from .byte_utils import approx_tokens, canonical_text, normalize_quality_gate_state
 from .cache_reuse import lookup_route_response_cache
 from .models import ByteChatMessage, ByteChatSession
 
@@ -24,7 +23,8 @@ def _message_text(item: dict[str, Any]) -> str:
 
 
 def _canonical(value: str) -> str:
-    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+    # Shared canonical key (byte-identical to the old local body, hashes unchanged).
+    return canonical_text(value)
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:

@@ -27,6 +27,7 @@ from uuid import uuid4
 
 import numpy as np
 from byte_api import byte_av_dominance
+from byte_api.byte_utils import approx_tokens
 from byte_api.crypto import encrypt_text
 from byte_api.models import ByteAttachment, ByteOptimizationSettings, ByteVoiceFingerprint, ByteVoiceSegment, ByteVoiceTranscript
 from byte_api.native_adapters import ByteNativeError
@@ -390,11 +391,10 @@ def _tier_label(tier: int) -> str:
 
 
 def _token_estimate(text: str) -> int:
-    # Conservative ~4 chars per token. The real tokenizer lives in byte_tokenizer
-    # but importing it pulls in tiktoken; for a stat-only field this is fine.
-    if not text:
-        return 0
-    return max(1, len(text) // 4)
+    # Canonical gateway estimate (byte_utils.approx_tokens, ceiling-rounded with a
+    # 1-token floor); 0 for empty text since this is a stat-only field. The old local
+    # len//4 variant drifted from the canonical formula by up to one token.
+    return approx_tokens(text) if text else 0
 
 
 def _spans_to_wav(pcm: np.ndarray, spans: list[voice_silence_gate.SpokenSpan], sample_rate: int) -> bytes:

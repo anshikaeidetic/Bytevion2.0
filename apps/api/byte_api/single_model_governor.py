@@ -8,7 +8,7 @@ from typing import Any
 from byte_prefix_engine.engine import model_prefix_cache_floor, resolve_prefix_boundary
 from byte_reasoning.engine import byte_reasoning_difficulty
 
-from .byte_utils import approx_tokens, prompt_hash, semantic_terms
+from .byte_utils import approx_tokens, canonical_text, prompt_hash, semantic_terms
 from .native_adapters import (
     BYTE_COMPATIBLE,
     BYTE_GENERATIVE,
@@ -485,7 +485,8 @@ def _latest_user_text(messages: list[dict[str, Any]]) -> str:
 
 
 def _canonical_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
+    # Shared canonical key (byte-identical to the old local body, hashes unchanged).
+    return canonical_text(text)
 
 
 def _compact_instruction_text(text: str) -> str:

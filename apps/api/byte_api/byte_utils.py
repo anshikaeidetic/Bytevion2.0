@@ -283,6 +283,17 @@ def prompt_hash(text: str, *, length: int = 16) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
 
 
+def canonical_text(value: str) -> str:
+    """Lower-cased, whitespace-collapsed canonical text key.
+
+    Shared by the governor's claim canonicalizer and session replay, which carried
+    byte-identical private copies. The output is byte-identical to those locals for
+    every string input, so any hash or cache key derived from it is unchanged. Do NOT
+    fold richer normalizers (URL/hash placeholders etc.) into this one — they feed
+    different cache-key spaces and unifying them would invalidate stored entries."""
+    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
 def semantic_terms(value: str, *, limit: int = 64, min_length: int = 4) -> list[str]:
     text_value = unicodedata.normalize("NFKC", value or "").lower()
     text_value = re.sub(r"https?://\S+", "<url>", text_value)

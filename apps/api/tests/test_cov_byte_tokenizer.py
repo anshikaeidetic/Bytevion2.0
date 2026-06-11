@@ -255,14 +255,30 @@ def test_count_tokens_default_model_ref_for_empty_gpt_signal() -> None:
 # model_window
 # ---------------------------------------------------------------------------
 def test_model_window_known_prefixes() -> None:
-    # Substring match in dict-insertion order: "gpt-4" precedes "gpt-4o" so a
-    # "gpt-4o-mini" ref matches "gpt-4" first (8192). Use refs without an earlier
-    # colliding prefix to assert the intended windows.
+    # Longest matching fragment wins, so specific variants beat their family prefix.
     assert bt.model_window("gpt-3.5-turbo-16k") == 16_385
     assert bt.model_window("claude-3-5-sonnet-latest") == 200_000
     assert bt.model_window("gemini-1.5-pro-002") == 2_000_000
     assert bt.model_window("deepseek-chat") == 64_000
     assert bt.model_window("GPT-4") == 8_192  # case-insensitive exact
+
+
+def test_model_window_longest_fragment_beats_family_prefix() -> None:
+    # Regression: insertion-order matching let the bare "gpt-4" entry shadow its
+    # longer variants down to 8,192 tokens.
+    assert bt.model_window("gpt-4o") == 128_000
+    assert bt.model_window("gpt-4o-mini-2024") == 128_000
+    assert bt.model_window("gpt-4-turbo-preview") == 128_000
+    assert bt.model_window("gpt-4.1-mini") == 1_000_000
+    assert bt.model_window("o1-mini") == 128_000  # beats the bare "o1" 200k entry
+    assert bt.model_window("gemini-1.5-flash-8b") == 1_000_000
+    assert bt.model_window("gemini-1.5") == 1_000_000  # generic family entry
+
+
+def test_known_model_window_none_for_unknown() -> None:
+    assert bt.known_model_window("totally-unknown-model") is None
+    assert bt.known_model_window("") is None
+    assert bt.known_model_window("moonshot-v1-auto") == 200_000
 
 
 def test_model_window_unknown_default() -> None:
@@ -284,4 +300,4 @@ def test_effective_window_never_below_one() -> None:
 
 
 def test_public_api_exports() -> None:
-    assert set(bt.__all__) == {"count_tokens", "effective_window", "model_output_cap", "model_window"}
+    assert set(bt.__all__) == {"count_tokens", "effective_window", "known_model_window", "model_output_cap", "model_window"}

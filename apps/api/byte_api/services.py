@@ -2259,6 +2259,11 @@ def _public_compatible_bases() -> list[str]:
     return _unique_urls([*configured, *defaults])
 
 def _model_pricing_catalog() -> dict[str, dict[str, Any]]:
+    # Context windows come from the byte_tokenizer authority table — the catalog used to
+    # hardcode 1,000,000 for every row here while the tokenizer (correctly) said 64,000,
+    # so the arbitrage/overflow gates and the public catalog disagreed by ~16x.
+    from .byte_tokenizer import model_window as _catalog_window
+
     deepseek_v4_flash = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 118, 52, 45, 102, 108, 97, 115, 104])
     deepseek_v4_pro = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 118, 52, 45, 112, 114, 111])
     deepseek_chat = _from_codes([100, 101, 101, 112, 115, 101, 101, 107, 45, 99, 104, 97, 116])
@@ -2268,25 +2273,25 @@ def _model_pricing_catalog() -> dict[str, dict[str, Any]]:
             "display_label": deepseek_v4_flash,
             "input_price_per_million": 0.14,
             "output_price_per_million": 0.28,
-            "context_window": 1_000_000,
+            "context_window": _catalog_window(deepseek_v4_flash),
         },
         deepseek_v4_pro: {
             "display_label": deepseek_v4_pro,
             "input_price_per_million": 0.435,
             "output_price_per_million": 0.87,
-            "context_window": 1_000_000,
+            "context_window": _catalog_window(deepseek_v4_pro),
         },
         deepseek_chat: {
             "display_label": deepseek_chat,
             "input_price_per_million": 0.14,
             "output_price_per_million": 0.28,
-            "context_window": 1_000_000,
+            "context_window": _catalog_window(deepseek_chat),
         },
         deepseek_reasoner: {
             "display_label": deepseek_reasoner,
             "input_price_per_million": 0.14,
             "output_price_per_million": 0.28,
-            "context_window": 1_000_000,
+            "context_window": _catalog_window(deepseek_reasoner),
         },
     }
 
