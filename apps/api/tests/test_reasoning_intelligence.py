@@ -230,8 +230,9 @@ def test_security_patterns_high_difficulty() -> None:
     assert score > 0.7
 
 
-def test_reasoning_attribution_uses_proxy_when_no_measured_tokens() -> None:
-    # Back-compat: with no measured reasoning tokens, attribution falls back to the budget proxy.
+def test_reasoning_attribution_uses_emitted_governor_budget_when_no_measured_tokens() -> None:
+    # With no measured reasoning tokens, attribution falls back to the governor's EMITTED thinking
+    # budget — a parameter actually sent to the provider, unlike the advisory budget-gate figure.
     deltas = build_layer_deltas(
         {
             "optimizations": {"reasoning_budget_tokens": 2048},
@@ -268,8 +269,10 @@ def test_reasoning_attribution_measured_gemini_thoughts_token_count() -> None:
     assert deltas["reasoning_intelligence"] == 512
 
 
-def test_reasoning_attribution_zero_measured_falls_back_to_proxy() -> None:
-    # A zero/absent measured value must not zero out attribution — fall back to the proxy.
+def test_reasoning_attribution_never_reports_the_advisory_budget_as_spend() -> None:
+    # B16 regression: the computed reasoning_budget_tokens is ADVISORY — nothing enforces it on the
+    # payload — so with no measured tokens AND no emitted governor budget, attribution must report
+    # 0 rather than dress the advisory figure up as realized reasoning spend.
     deltas = build_layer_deltas(
         {
             "optimizations": {"reasoning_budget_tokens": 99},
@@ -277,4 +280,5 @@ def test_reasoning_attribution_zero_measured_falls_back_to_proxy() -> None:
             "usage": {"reasoning_tokens": 0},
         }
     )
-    assert deltas["reasoning_budget_gate"] == 99
+    assert deltas["reasoning_budget_gate"] == 0
+    assert deltas["reasoning_intelligence"] == 0

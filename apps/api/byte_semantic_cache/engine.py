@@ -96,6 +96,10 @@ class _CachedEntry:
     completion_tokens: int
     stored_at: float  # monotonic seconds — relative TTL fallback
     expires_at: float | None = None  # wall-clock epoch seconds — authoritative when set
+    # Times this entry has been SERVED as a hit. Lets the savings ledger amortize the avoided-cost
+    # credit to the first serve only (the in-memory lane used to carry no counter, so every repeat
+    # booked the full avoided cost again).
+    hits: int = 0
 
     def vector_for_persist(self) -> list[float] | None:
         """The dense vector to persist on the durable row for cross-restart rewarm.
@@ -119,6 +123,9 @@ class SemanticCacheHit:
     matched_prompt_preview: str
     vector_kind: str = "bow"
     vector: list[float] | None = None  # dense vector of the MATCHED entry, for persistence
+    # 1 on the entry's first serve, 2 on the second, ... — the per-answer reuse counter the
+    # savings ledger amortizes the avoided-cost credit on (full credit at 1, zero after).
+    hits: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +135,7 @@ class SemanticCacheHit:
             "completion_tokens": self.completion_tokens,
             "matched_prompt_preview": self.matched_prompt_preview[:120],
             "vector_kind": self.vector_kind,
+            "hits": self.hits,
         }
 
 
@@ -725,9 +733,11 @@ def lookup_semantic_response(
         best_entry = bucket.index.get(best_key)
         if best_entry is None or best_score < threshold:
             return None
-        # Touch the entry so LRU recency keeps it warm.
+        # Touch the entry so LRU recency keeps it warm, and count the serve so the savings
+        # ledger can amortize the reuse credit per answer (D3).
         bucket.recency.pop(best_key, None)
         bucket.recency[best_key] = None
+        best_entry.hits = int(best_entry.hits or 0) + 1
         return SemanticCacheHit(
             content=best_entry.content,
             similarity=best_score,
@@ -736,6 +746,7 @@ def lookup_semantic_response(
             matched_prompt_preview=best_entry.prompt,
             vector_kind=best_entry.vector_kind,
             vector=best_entry.vector_for_persist(),
+            hits=int(best_entry.hits),
         )
 
 

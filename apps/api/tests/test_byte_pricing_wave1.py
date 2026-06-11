@@ -645,6 +645,26 @@ def test_l11_full_response_reuse_credited_once() -> None:
     assert total == pytest.approx(skipped_cost)
 
 
+def test_response_reuse_first_credit_amortizes_and_zeroes_counterless_lanes() -> None:
+    """D3: the finalizer's amortization rule is now the pure helper _response_reuse_first_credit.
+
+    A counter of 0/1 (a first serve) takes the FULL avoided cost; >=2 takes 0. A lane that carries
+    NO counter (None — the session-replay lane) or a corrupt counter takes ZERO: its absent counter
+    used to coerce to 0 and re-book the FULL avoided cost on every repeat, minting unbounded
+    phantom savings into the value-share rider."""
+    skipped_cost = 1.2345
+    assert svc._response_reuse_first_credit(skipped_cost, 0) == pytest.approx(skipped_cost)
+    assert svc._response_reuse_first_credit(skipped_cost, 1) == pytest.approx(skipped_cost)
+    assert svc._response_reuse_first_credit(skipped_cost, 2) == 0.0
+    assert svc._response_reuse_first_credit(skipped_cost, 7) == 0.0
+    # Counterless / corrupt lanes cannot prove "first reuse" -> no credit at all.
+    assert svc._response_reuse_first_credit(skipped_cost, None) == 0.0
+    assert svc._response_reuse_first_credit(skipped_cost, "garbage") == 0.0
+    # A counted lane still telescopes to exactly ONE avoided cost; a counterless lane to ZERO.
+    assert sum(svc._response_reuse_first_credit(skipped_cost, rc) for rc in range(1, 25)) == pytest.approx(skipped_cost)
+    assert sum(svc._response_reuse_first_credit(skipped_cost, None) for _ in range(25)) == 0.0
+
+
 def test_l11_section_reuse_credited_once() -> None:
     """section_reuse now plumbs reuse_count (max over the reused claims) so repeated assembly of the same
     verified sections telescopes to exactly ONE avoided cost, matching exact/semantic reuse (was: full credit

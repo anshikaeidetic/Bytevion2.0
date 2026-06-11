@@ -482,6 +482,29 @@ def test_back_compat_legacy_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
         assert key in d
 
 
+def test_hit_carries_per_entry_serve_counter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D3: every served hit carries the entry's cumulative serve count (1 on the first serve, 2 on
+    the second, ...). The in-memory lane used to carry NO counter, so the savings ledger re-booked
+    the FULL avoided cost on every repeat of a hot entry; the counter lets it amortize the credit
+    to the first serve only."""
+    monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
+    record_semantic_response(
+        org_id=_ORG,
+        alias="d3",
+        prompt="how is a 401k taxed when you withdraw early",
+        content="early withdrawal is taxed as income plus a penalty",
+        prompt_tokens=10,
+        completion_tokens=12,
+    )
+    first = lookup_semantic_response(org_id=_ORG, alias="d3", prompt="how is a 401k taxed on an early withdrawal", threshold=0.6)
+    second = lookup_semantic_response(org_id=_ORG, alias="d3", prompt="how is a 401k taxed on an early withdrawal", threshold=0.6)
+    assert first is not None and second is not None
+    assert first.hits == 1
+    assert second.hits == 2
+    # The counter is additive surface area: as_dict exposes it next to the historical keys.
+    assert first.as_dict()["hits"] == 1
+
+
 def test_record_ignores_empty_prompt_or_content(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
     record_semantic_response(org_id=_ORG, alias="e", prompt="   ", content="x", prompt_tokens=0, completion_tokens=0)
