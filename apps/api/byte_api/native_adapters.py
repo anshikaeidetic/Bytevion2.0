@@ -881,7 +881,12 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
             # compatible) and, when the plan emitted a non-default TTL, request the matching window. The
             # tools-block breakpoint is applied to the tools array below. A missing plan keeps today's
             # single system breakpoint exactly.
-            boundary = min(int(generation.get("prompt_cache_boundary") or len(system_parts) - 1), len(system_parts) - 1)
+            # Explicit None handling (D1): boundary 0 is the textbook single-system-prompt shape, and
+            # ``int(value or default)`` read that falsy zero as "absent" -- collapsing it to the default
+            # (or, upstream, to the -1 sentinel) so the cache-control mark was never placed on the one
+            # block that mattered. Only a genuinely missing boundary falls back to the last system part.
+            _raw_boundary = generation.get("prompt_cache_boundary")
+            boundary = min(len(system_parts) - 1 if _raw_boundary is None else int(_raw_boundary), len(system_parts) - 1)
             ttl_class = str(generation.get("prompt_cache_ttl") or "")
             cache_control = {"type": "ephemeral"}
             if ttl_class == "1h":

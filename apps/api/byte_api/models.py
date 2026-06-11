@@ -2008,6 +2008,34 @@ class ByteKVCacheEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ByteWarmPrefix(Base):
+    """Durable snapshot of a recurring stable prefix EXACTLY as it left the gateway.
+
+    The off-peak cache warmer can only land on the provider cache entry a real request reads if
+    its probe is byte-identical to the live traffic: same leading message slice, same tools array,
+    same final ``prompt_cache_key``. Reconstructing that from chat-history rows is structurally
+    wrong (different message shapes, product-surface-only coverage, last-writer key drift), so the
+    execute path captures the outgoing prefix right before the provider call and the metrics
+    finalizer upserts it here keyed by the content-addressed ``prefix_hash`` the request row also
+    carries. ``snapshot_cipher`` is the encrypted JSON ``{"messages": [...], "tools": [...]}``
+    (same at-rest treatment as the other cipher columns); ``seen_count`` tracks recurrence."""
+
+    __tablename__ = "byte_warm_prefixes"
+    __table_args__ = (UniqueConstraint("org_id", "alias", "prefix_hash", name="uq_byte_warm_prefixes_org_alias_hash"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    alias: Mapped[str] = mapped_column(String(120), index=True)
+    prefix_hash: Mapped[str] = mapped_column(String(64), index=True)
+    adapter_profile: Mapped[str] = mapped_column(String(40), default="")
+    prompt_cache_key: Mapped[str] = mapped_column(String(160), default="")
+    snapshot_cipher: Mapped[str] = mapped_column(Text, default="")
+    prefix_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    seen_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 class ByteOptimizationBenchmarkRun(Base):
     __tablename__ = "byte_optimization_benchmark_runs"
 

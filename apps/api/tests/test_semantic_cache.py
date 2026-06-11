@@ -469,10 +469,13 @@ def test_record_with_supplied_vector_is_stored_dense(monkeypatch: pytest.MonkeyP
 
 
 def test_back_compat_legacy_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The exact keyword calls byte_media_cache makes (no new params) still work."""
+    """The exact keyword calls byte_media_cache makes (no new params) still work.
+
+    The media writer now supplies a positive completion estimate (its stored payload IS the
+    answer); the engine refuses zero-completion entries as unservable non-answers (D5)."""
     monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
     qhash = "a" * 64
-    record_semantic_response(org_id=_ORG, alias="fp::abc", prompt=qhash, content='{"answer":"x"}', prompt_tokens=0, completion_tokens=0)
+    record_semantic_response(org_id=_ORG, alias="fp::abc", prompt=qhash, content='{"answer":"x"}', prompt_tokens=0, completion_tokens=4)
     hit = lookup_semantic_response(org_id=_ORG, alias="fp::abc", prompt=qhash, threshold=0.99)
     assert isinstance(hit, SemanticCacheHit)
     assert hit.content == '{"answer":"x"}'
@@ -480,6 +483,51 @@ def test_back_compat_legacy_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
     d = hit.as_dict()
     for key in ("content", "similarity", "prompt_tokens", "completion_tokens", "matched_prompt_preview"):
         assert key in d
+
+
+def test_record_refuses_zero_completion_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D5 write guard: an entry with zero completion tokens is a primer / non-answer (the old
+    off-peak warmer pre-recorded the PREFIX TEXT itself this way) and must never enter the
+    answer cache. The old engine stored it, so a semantically-similar later request could be
+    served prompt text as a billed response."""
+    monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
+    record_semantic_response(
+        org_id=_ORG, alias="zc", prompt="stable system prefix text for warmup",
+        content="stable system prefix text for warmup", prompt_tokens=9, completion_tokens=0,
+    )
+    assert engine._bucket_key(_ORG, "zc") not in engine._BUCKETS
+    assert lookup_semantic_response(org_id=_ORG, alias="zc", prompt="stable system prefix text for warmup", threshold=0.5) is None
+
+
+def test_lookup_refuses_zero_completion_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D5 read guard (backstop for entries written by older processes): even when a
+    zero-completion entry sits in the bucket, the lookup reports a miss instead of serving the
+    non-answer. The entry is injected through the index directly because the write guard now
+    refuses it at the front door."""
+    import time as _time
+
+    monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
+    prompt = "how is the deployment pipeline rolled back safely"
+    vec, norm = engine._embed_bow(prompt)
+    stale = engine._CachedEntry(
+        prompt=prompt,
+        vector=vec,
+        norm=norm,
+        vector_kind="bow",
+        content=prompt,  # prompt == content: the poisoned shape
+        prompt_tokens=9,
+        completion_tokens=0,
+        stored_at=_time.monotonic(),
+        expires_at=None,
+    )
+    with engine._LOCK:
+        bucket = engine._BUCKETS.setdefault(engine._bucket_key(_ORG, "zl"), engine._Bucket())
+        key = engine._entry_key(prompt)
+        bucket.index.add(key, stale)
+        bucket.recency[key] = None
+    assert lookup_semantic_response(org_id=_ORG, alias="zl", prompt=prompt, threshold=0.5) is None
+    # The guard leaves the entry untouched (no serve counted on a refused entry).
+    assert int(stale.hits) == 0
 
 
 def test_hit_carries_per_entry_serve_counter(monkeypatch: pytest.MonkeyPatch) -> None:

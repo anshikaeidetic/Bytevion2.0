@@ -44,12 +44,16 @@ async def run_warmup() -> dict[str, Any]:
 
     from .config import get_settings
     from .db import SessionLocal, init_db
+
+    # NOTE: the org table's model class is ``Organization`` -- the old import of a nonexistent
+    # ``ByteOrganization`` made every scheduled run crash at import time (one more way the old
+    # warmer was non-functional end-to-end).
     from .models import (
-        ByteChatMessage,
         ByteKVCacheEvent,
         ByteOptimizationSettings,
-        ByteOrganization,
         ByteRequest,
+        ByteWarmPrefix,
+        Organization,
     )
 
     settings = get_settings()
@@ -72,7 +76,7 @@ async def run_warmup() -> dict[str, Any]:
 
     async with SessionLocal() as session:
         # Per-org opt-out: only orgs whose optimization settings keep the warmer on.
-        org_rows = (await session.execute(select(ByteOrganization.id))).all()
+        org_rows = (await session.execute(select(Organization.id))).all()
         for (org_id,) in org_rows:
             opt = (
                 await session.execute(
@@ -127,15 +131,22 @@ async def run_warmup() -> dict[str, Any]:
                 continue
             total_candidates += len(candidates)
 
-            # Reconstruct each candidate prefix's stable text AND resolve each candidate alias up front
-            # (async DB reads), so the runtime's synchronous callables stay pure in-memory lookups and no
-            # two warm tasks ever do concurrent session IO (an AsyncSession is not concurrency-safe). The
-            # stable prefix is the persisted system turn(s) of the freshest request for that prefix_hash.
-            prefix_text_by_hash = await _reconstruct_prefix_texts(
+            # Load each candidate's captured warm-prefix snapshot, the prior provider-cache ledger per
+            # alias, AND each candidate alias up front (async DB reads), so the runtime's synchronous
+            # callables stay pure in-memory lookups and no two warm tasks ever do concurrent session IO
+            # (an AsyncSession is not concurrency-safe). The snapshot is the EXACT outgoing prefix the
+            # execute path captured right before the provider call for that prefix_hash.
+            snapshot_by_hash = await _load_warm_snapshots(
                 session=session,
+                org_id=int(org_id),
                 candidates=candidates,
-                recent_requests=recent_requests,
-                ByteChatMessage=ByteChatMessage,
+                ByteWarmPrefix=ByteWarmPrefix,
+            )
+            ledger_by_alias = await _load_prior_ledgers(
+                session=session,
+                org_id=int(org_id),
+                candidates=candidates,
+                ByteKVCacheEvent=ByteKVCacheEvent,
             )
             alias_by_name = await _resolve_candidate_aliases(
                 session=session, org_id=int(org_id), candidates=candidates
@@ -145,7 +156,8 @@ async def run_warmup() -> dict[str, Any]:
                 session=session,
                 org_id=int(org_id),
                 settings=settings,
-                prefix_text_by_hash=prefix_text_by_hash,
+                snapshot_by_hash=snapshot_by_hash,
+                ledger_by_alias=ledger_by_alias,
                 alias_by_name=alias_by_name,
                 ByteKVCacheEvent=ByteKVCacheEvent,
                 warm_max_tokens=WARMUP_MAX_TOKENS,
@@ -175,42 +187,94 @@ async def run_warmup() -> dict[str, Any]:
     }
 
 
-async def _reconstruct_prefix_texts(
+async def _load_warm_snapshots(
     *,
     session: Any,
+    org_id: int,
     candidates: list[Any],
-    recent_requests: list[dict[str, Any]],
-    ByteChatMessage: Any,
-) -> dict[str, str]:
-    """Map each candidate ``prefix_hash`` -> its reconstructed stable prefix text (async DB reads).
+    ByteWarmPrefix: Any,
+) -> dict[str, dict[str, Any]]:
+    """Map each candidate ``prefix_hash`` -> its decrypted warm-prefix snapshot (async DB reads).
 
-    The stable prefix is the persisted system turn(s) (plus the first user turn) of the freshest request
-    that carried this prefix_hash. A prefix with no recoverable text is simply absent from the map, so the
-    runtime's ``recent_prefix_text`` returns None and every text-dependent warm step cleanly no-ops."""
+    The snapshot row was captured on the execute path right before the provider call, so its messages
+    slice + tools + ``prompt_cache_key`` are byte-identical to what live traffic sends. A prefix with no
+    snapshot row (or an undecodable one) is simply absent from the map, so the runtime's
+    ``recent_prefix_snapshot`` returns None and every snapshot-dependent warm step cleanly no-ops."""
+    import json
+
     from sqlalchemy import select
 
-    request_id_by_prefix: dict[str, int] = {}
-    for row in recent_requests:
-        ph = str(row.get("prefix_hash") or "")
-        if ph and ph not in request_id_by_prefix:
-            request_id_by_prefix[ph] = int(row.get("request_id") or 0)
+    from .crypto import decrypt_text
 
-    out: dict[str, str] = {}
-    wanted = {str(c.prefix_hash) for c in candidates}
-    for prefix_hash in wanted:
-        request_id = request_id_by_prefix.get(prefix_hash)
-        if not request_id:
+    out: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        prefix_hash = str(candidate.prefix_hash)
+        alias_name = str(candidate.alias_name)
+        if not prefix_hash or not alias_name or prefix_hash in out:
             continue
-        rows = (
+        row = (
             await session.execute(
-                select(ByteChatMessage.role, ByteChatMessage.content)
-                .where(ByteChatMessage.request_id == request_id)
-                .order_by(ByteChatMessage.created_at.asc())
+                select(ByteWarmPrefix)
+                .where(ByteWarmPrefix.org_id == org_id)
+                .where(ByteWarmPrefix.alias == alias_name)
+                .where(ByteWarmPrefix.prefix_hash == prefix_hash)
+                .order_by(ByteWarmPrefix.id.desc())
+                .limit(1)
             )
-        ).all()
-        text = _prefix_from_message_rows(rows)
-        if text:
-            out[prefix_hash] = text
+        ).scalar_one_or_none()
+        if row is None:
+            continue
+        try:
+            data = json.loads(decrypt_text(row.snapshot_cipher))
+        except Exception:
+            continue
+        messages = data.get("messages") if isinstance(data, dict) else None
+        if not isinstance(messages, list) or not messages:
+            continue
+        tools = data.get("tools") if isinstance(data, dict) else None
+        out[prefix_hash] = {
+            "prefix_hash": str(row.prefix_hash or ""),
+            "prompt_cache_key": str(row.prompt_cache_key or ""),
+            "messages": messages,
+            "tools": tools if isinstance(tools, list) else [],
+            "prefix_tokens": int(row.prefix_tokens or 0),
+        }
+    return out
+
+
+async def _load_prior_ledgers(
+    *,
+    session: Any,
+    org_id: int,
+    candidates: list[Any],
+    ByteKVCacheEvent: Any,
+) -> dict[str, dict[str, Any]]:
+    """Map each distinct candidate alias -> the latest cross-call provider-cache ledger snapshot.
+
+    Read across BOTH writers (the live plan's policy and the warmer's own events) so back-to-back warm
+    passes keep folding into one continuous ledger instead of forking it. Loaded up front (async) so the
+    runtime's synchronous ``record_kv_event`` binding stays a pure in-memory fold + ``session.add``."""
+    from sqlalchemy import select
+
+    from . import services
+
+    out: dict[str, dict[str, Any]] = {}
+    for alias_name in {str(c.alias_name) for c in candidates}:
+        if not alias_name:
+            continue
+        prior = (
+            await session.execute(
+                select(ByteKVCacheEvent)
+                .where(ByteKVCacheEvent.org_id == org_id)
+                .where(ByteKVCacheEvent.alias == alias_name)
+                .where(ByteKVCacheEvent.policy_slug.in_(("default", "byte_cache_warmer")))
+                .order_by(ByteKVCacheEvent.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        out[alias_name] = services._decode_ledger_snapshot(
+            getattr(prior, "provider_ledger_json", "") if prior is not None else ""
+        )
     return out
 
 
@@ -238,7 +302,8 @@ def _build_deps(
     session: Any,
     org_id: int,
     settings: Any,
-    prefix_text_by_hash: dict[str, str],
+    snapshot_by_hash: dict[str, dict[str, Any]],
+    ledger_by_alias: dict[str, dict[str, Any]],
     alias_by_name: dict[str, Any],
     ByteKVCacheEvent: Any,
     warm_max_tokens: int,
@@ -246,50 +311,47 @@ def _build_deps(
     """Bind a :class:`WarmupDeps` for one org. Each callable wraps a real subsystem; the runtime gates
     every write behind its own try/except, so these bindings only need to do the happy-path work and may
     raise freely on a miss."""
+    import json
+
     from byte_cache_warmer.runtime import WarmupDeps
+    from byte_kv_cache.provider_plan import empty_ledger_snapshot, update_ledger_snapshot
 
     from . import native_adapters, services
     from .crypto import decrypt_text
 
     def resolve_alias(o_id: int, alias_name: str) -> Any:
         # Pure in-memory lookup of the (alias, endpoint) pair resolved up front. None on miss -> provider
-        # warm no-ops while the semantic / embedding writes still run.
+        # warm no-ops while the embedding write still runs.
         return alias_by_name.get(alias_name)
 
     async def warm_completion(
-        o_id: int, alias: Any, endpoint: Any, prefix_text: str, prompt_cache_key: str
+        o_id: int, alias: Any, endpoint: Any, snapshot: dict[str, Any], prompt_cache_key: str
     ) -> dict[str, Any]:
-        # Minimal throwaway completion: one system turn carrying the stable prefix, max_tokens=1, and the
-        # byte_pfx_ cache key so the provider prefills + caches the exact entry the first real request reads.
+        # Minimal throwaway completion replaying the captured snapshot byte-for-byte: the EXACT leading
+        # message slice live traffic sends, the same tools array (when present), and the same final
+        # prompt_cache_key the real request carried -- so the provider prefills + caches the exact entry
+        # the first real request reads. max_tokens=1 keeps the probe's output cost at the floor.
         payload: dict[str, Any] = {
             "endpoint_url": decrypt_text(endpoint.endpoint_cipher),
             "secret_key": decrypt_text(endpoint.secret_cipher),
             "model_ref": decrypt_text(alias.model_cipher),
             "adapter_profile": services._normalize_native_adapter(endpoint.adapter_profile),
-            "messages": [{"role": "system", "content": prefix_text}],
+            "messages": list(snapshot.get("messages") or []),
             "max_tokens": warm_max_tokens,
-            "prompt_cache_key": prompt_cache_key,
             "stream": False,
         }
+        tools = snapshot.get("tools")
+        if isinstance(tools, list) and tools:
+            payload["tools"] = tools
+        if prompt_cache_key:
+            payload["prompt_cache_key"] = prompt_cache_key
         result = await native_adapters.complete(payload, settings.request_timeout_seconds)
         return {"finish_reason": getattr(result, "finish_reason", ""), "usage": getattr(result, "usage", {})}
 
-    def recent_prefix_text(o_id: int, alias_name: str, prefix_hash: str) -> str | None:
-        # Pure in-memory lookup of the prefix text reconstructed up front (see _reconstruct_prefix_texts).
-        # None when nothing was recoverable -> every text-dependent warm step cleanly no-ops.
-        return prefix_text_by_hash.get(prefix_hash)
-
-    def record_semantic(o_id: int, alias_name: str, prefix_text: str, entry: dict[str, Any]) -> None:
-        from byte_semantic_cache.engine import record_semantic_response
-
-        record_semantic_response(
-            org_id=o_id,
-            alias=alias_name,
-            prompt=prefix_text,
-            content=prefix_text,
-            prompt_tokens=max(1, len(prefix_text) // 4),
-            completion_tokens=0,
-        )
+    def recent_prefix_snapshot(o_id: int, alias_name: str, prefix_hash: str) -> dict[str, Any] | None:
+        # Pure in-memory lookup of the snapshot loaded up front (see _load_warm_snapshots). None when no
+        # snapshot was captured -> every snapshot-dependent warm step cleanly no-ops.
+        return snapshot_by_hash.get(prefix_hash)
 
     def embed_text(text: str) -> list[float] | None:
         from byte_rag.embedder import embed_texts
@@ -302,6 +364,12 @@ def _build_deps(
     def record_kv_event(
         o_id: int, alias_name: str, prefix_hash: str, write_tokens: int, ttl_class: str, state: str
     ) -> None:
+        # Fold the warm write into the prior cross-call ledger (loaded up front across BOTH the live
+        # plan's policy and the warmer's own prior events) so the NEXT live request's provider-cache
+        # planner reads a warm, age-reset snapshot instead of a cold fork.
+        prior = ledger_by_alias.get(alias_name) or empty_ledger_snapshot()
+        next_ledger = update_ledger_snapshot(prior, write_tokens=write_tokens, ttl_class=ttl_class)
+        ledger_by_alias[alias_name] = next_ledger
         session.add(
             ByteKVCacheEvent(
                 org_id=o_id,
@@ -313,12 +381,13 @@ def _build_deps(
                 provider_cache_state="warmed",
                 provider_write_tokens=write_tokens,
                 provider_ttl_class=ttl_class[:8],
+                provider_ledger_json=json.dumps(next_ledger, sort_keys=True),
             )
         )
 
     def amortized(candidate: dict[str, Any]) -> bool:
         # The collector is the amortization gate: only stable prefixes that recurred above the occurrence
-        # floor on an OpenAI-compatible profile reached this point, so the predicted reads-within-TTL
+        # floor on a long-retention adapter profile reached this point, so the predicted reads-within-TTL
         # already clear the write cost. A conservative occurrence-based gate -> always warm a collected
         # candidate. (Kept as an injected callable so a stricter provider-plan margin check can replace it
         # without touching the runtime.)
@@ -330,33 +399,12 @@ def _build_deps(
     return WarmupDeps(
         resolve_alias=resolve_alias,
         warm_completion=warm_completion,
-        recent_prefix_text=recent_prefix_text,
-        record_semantic=record_semantic,
+        recent_prefix_snapshot=recent_prefix_snapshot,
         embed_text=embed_text,
         record_kv_event=record_kv_event,
         amortized=amortized,
         settings=_S(),
     )
-
-
-def _prefix_from_message_rows(rows: Any) -> str | None:
-    """Build the stable prefix text from ordered (role, content) rows: all leading system turns plus the
-    first user turn. Returns None when there is no usable text."""
-    system_parts: list[str] = []
-    first_user = ""
-    for role, content in rows:
-        text = str(content or "")
-        if not text.strip():
-            continue
-        if role == "system":
-            system_parts.append(text)
-        elif role == "user" and not first_user:
-            first_user = text
-    pieces = [*system_parts]
-    if first_user:
-        pieces.append(first_user)
-    combined = "\n".join(pieces).strip()
-    return combined or None
 
 
 def _as_naive_dt(epoch: float):
