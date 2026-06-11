@@ -173,12 +173,15 @@ def _measured_reasoning_tokens(values: Mapping[str, Any]) -> int:
 
 
 def _reasoning_attribution(values: Mapping[str, Any], reasoning_governor: Mapping[str, Any], optimizations: Mapping[str, Any]) -> int:
-    # Attribute the MEASURED thinking/reasoning tokens when the provider reported them;
-    # fall back to the budget proxy only when no measured value exists (back-compat).
+    # Attribute the MEASURED thinking/reasoning tokens when the provider reported them. With no
+    # measured value, fall back ONLY to the governor's emitted thinking budget — that one was
+    # actually SENT to the provider as a native parameter. The computed reasoning_budget_tokens
+    # (the budget-gate figure) is ADVISORY: since the max_tokens clamp was removed it never caps
+    # the payload, so attributing it as reasoning spend reported enforcement that does not exist.
     measured = _measured_reasoning_tokens(values)
     if measured > 0:
         return measured
-    return int(reasoning_governor.get("budget_tokens") or optimizations.get("reasoning_budget_tokens") or 0)
+    return int(reasoning_governor.get("budget_tokens") or 0)
 
 
 def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:

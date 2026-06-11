@@ -8,6 +8,10 @@ BYTE-R2-P0B    the outbound normalizer guarantees a provider never sees an orpha
 BYTE-R2-P1-01  build_work_identity is bounded, so a multi-MB prompt cannot pin a worker
 BYTE-R2-ISO    a gateway router selector resolves only the caller org's profile
 BYTE-R2-ATTR   a router decision row is attributed to the caller org, not org 1
+BYTE-B9/B10    a stream that produced partial output then errored bills the PARTIAL tokens under
+               the cancelled SKU (a no-output errored stream still bills zero); every
+               full-response reuse lane (route_exact and friends) meters under the reuse SKU
+BYTE-D9        the payload compiler's synthetic tokens_avoided never enters token_delta
 
 The pure-helper tests lock the message-pairing and work-identity fixes without a provider; the
 HTTP tests drive the real execute path against an in-process mock that bills/validates like a
@@ -24,11 +28,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from uuid import uuid4
 
+import byte_api.services as services
 from byte_api.app import create_app
-from byte_api.byte_utils import normalize_tool_message_pairing, safe_tail_window
-from byte_api.db import SessionLocal
-from byte_api.models import ByteRequest, ByteRouterDecision
-from byte_api.native_adapters import _chat_payload
+from byte_api.byte_utils import approx_tokens, normalize_tool_message_pairing, safe_tail_window
+from byte_api.db import SessionLocal, engine, init_db
+from byte_api.models import ByteRequest, ByteRouterDecision, ByteUsageLedger, Organization
+from byte_api.native_adapters import ByteNativeDelta, _chat_payload
+from byte_api.schemas import ChatRequest
 from byte_triad.engine import build_work_identity
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -346,3 +352,207 @@ def test_provider_fallback_never_selects_embed_for_chat() -> None:
     out = asyncio.run(_run())
     # The fallback must land on a chat-capable model, never the cheaper embedding alias.
     assert out["auto_alias"] == out["chat_alias"], out
+
+
+# ---------------------------------------------------------------------------
+# B9/B10 — stream partial-output billing under the cancelled SKU
+# ---------------------------------------------------------------------------
+
+async def _latest_ledger(org_id: int) -> ByteUsageLedger | None:
+    async with SessionLocal() as session:
+        return (await session.execute(
+            select(ByteUsageLedger).where(ByteUsageLedger.org_id == org_id).order_by(ByteUsageLedger.id.desc()).limit(1)
+        )).scalars().first()
+
+
+def test_stream_partial_output_then_error_bills_partial_tokens(monkeypatch: Any) -> None:
+    """B9 regression: a provider stream that yielded real deltas and then DIED (no usage frame)
+    used to bill ZERO — tokens_out only counted on status=="ok" and nothing ever wrote
+    cancelled_output_tokens, so the request fell into the errored-no-tokens zero meter. The
+    provider generated and billed those partial tokens; they now bill under the cancelled SKU."""
+    parts = ["Byte partial answer chunk one ", "and chunk two before the cut"]
+
+    async def _partial_then_die(payload: dict[str, Any], timeout_seconds: float):
+        for piece in parts:
+            yield ByteNativeDelta(delta=piece)
+        raise RuntimeError("provider connection dropped mid-stream")
+
+    monkeypatch.setattr(services, "native_stream", _partial_then_die)
+    with _Mock() as base_url, TestClient(create_app()) as client:
+        headers, auth = _signup(client, "spb")
+        aliases = _enable(client, headers, base_url)
+        key = _key(client, headers)
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": aliases[CHAT_MODEL], "messages": [{"role": "user", "content": "stream the deploy summary"}], "stream": True},
+        )
+        assert resp.status_code == 200  # SSE transport; the error rides in a frame
+        latest = asyncio.run(_latest(auth["org"]["id"]))
+        assert latest.status == "error"
+        # The PARTIAL output actually generated is accounted (approx over the joined deltas).
+        assert int(latest.cancelled_output_tokens or 0) == approx_tokens("".join(parts))
+        assert int(latest.cancelled_output_tokens or 0) > 0
+        # ...and billed: the request meters as a cancelled stream, not an errored zero.
+        assert int(latest.bcu_total_micro or 0) > 0
+        assert int(latest.customer_bill_micro_usd or 0) > 0
+        breakdown = json.loads(latest.bcu_breakdown_json or "{}")
+        assert "optimization_output" in breakdown, breakdown
+        ledger = asyncio.run(_latest_ledger(auth["org"]["id"]))
+        assert ledger is not None
+        assert ledger.request_type == "cancelled"
+
+
+def test_stream_error_with_no_output_still_bills_zero(monkeypatch: Any) -> None:
+    # Regression guard for the other half of B9: an errored stream that produced NO output must
+    # keep billing zero (the partial-billing path must not invent tokens for an empty stream).
+    async def _die_immediately(payload: dict[str, Any], timeout_seconds: float):
+        raise RuntimeError("provider refused the stream")
+        yield  # pragma: no cover - generator marker
+
+    monkeypatch.setattr(services, "native_stream", _die_immediately)
+    with _Mock() as base_url, TestClient(create_app()) as client:
+        headers, auth = _signup(client, "sez")
+        aliases = _enable(client, headers, base_url)
+        key = _key(client, headers)
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": aliases[CHAT_MODEL], "messages": [{"role": "user", "content": "stream the empty failure"}], "stream": True},
+        )
+        assert resp.status_code == 200
+        latest = asyncio.run(_latest(auth["org"]["id"]))
+        assert latest.status == "error"
+        assert int(latest.cancelled_output_tokens or 0) == 0
+        assert int(latest.bcu_total_micro or 0) == 0
+        assert int(latest.customer_bill_micro_usd or 0) == 0
+
+
+# ---------------------------------------------------------------------------
+# B10 kind-widening + D9 — the metrics finalizer's metering surface (direct call)
+# ---------------------------------------------------------------------------
+
+async def _seed_finalizer_org(session: Any) -> tuple[int, Any]:
+    """A fresh org + legacy-priced alias so _record_chat_metrics can be driven directly."""
+    from byte_api.services import create_alias, create_endpoint
+
+    org = Organization(name=f"r2fin-org-{uuid4().hex[:8]}")
+    session.add(org)
+    await session.commit()
+    await session.refresh(org)
+    ep = await create_endpoint(session, f"r2fin-{uuid4().hex[:6]}", "https://r2fin-host.invalid/v1", "secret", "byte_compatible", org_id=org.id)
+    alias = await create_alias(session, ep.id, f"r2fin-{uuid4().hex[:6]}", "private-model", 1.0, 3.0, org_id=org.id)
+    return int(org.id), alias
+
+
+def test_route_exact_full_reuse_meters_under_the_reuse_sku() -> None:
+    """B10 regression: the _full_reuse kind set covered only the DB "exact"/"semantic" lanes, so a
+    route-cache serve (provider call equally skipped) metered as a plain "normal" request — paying
+    a route premium instead of the reuse BCU (gateway + cache-read on the reused tokens)."""
+
+    async def _run() -> tuple[ByteRequest, ByteUsageLedger | None]:
+        await engine.dispose()
+        await init_db()
+        async with SessionLocal() as session:
+            org_id, alias = await _seed_finalizer_org(session)
+            request = ChatRequest(model="auto", messages=[{"role": "user", "content": "What is the rollback window for the deploy pipeline?"}])
+            optimizations: dict[str, Any] = {
+                "provider_call_skipped": True,
+                "response_reuse": {
+                    "status": "hit",
+                    "kind": "route_exact",
+                    "reason": "route-scoped response reuse",
+                    "content": "The rollback window is thirty minutes.",
+                    "prompt_tokens": 400,
+                    "completion_tokens": 120,
+                    "similarity": 1.0,
+                    "reuse_count": 1,
+                },
+            }
+            await services._record_chat_metrics(
+                session,
+                request=request,
+                requested_model="auto",
+                alias=alias,
+                decision=None,
+                surface="byte",
+                latency_ms=12,
+                tokens_out=0,
+                status="ok",
+                error_code="",
+                compression={},
+                kv_cache={},
+                usage=None,
+                org_id=org_id,
+                optimizations=optimizations,
+                output_content="The rollback window is thirty minutes.",
+            )
+            row = (await session.execute(
+                select(ByteRequest).where(ByteRequest.org_id == org_id).order_by(ByteRequest.id.desc()).limit(1)
+            )).scalars().one()
+            ledger = (await session.execute(
+                select(ByteUsageLedger).where(ByteUsageLedger.org_id == org_id).order_by(ByteUsageLedger.id.desc()).limit(1)
+            )).scalars().first()
+            return row, ledger
+
+    row, ledger = asyncio.run(_run())
+    assert ledger is not None
+    # The reuse SKU: the served answer bills as a cache-READ on the reused tokens, never as a
+    # routed generation. The old kind set let this row meter request_type=="normal".
+    assert ledger.request_type == "reuse"
+    assert ledger.route_class == "none"
+    breakdown = json.loads(row.bcu_breakdown_json or "{}")
+    assert "cache_read" in breakdown, breakdown
+    assert "optimization_output" not in breakdown
+    assert not any(k.startswith("route_") for k in breakdown)
+
+
+def test_payload_compiler_synthetic_tokens_stay_out_of_token_delta() -> None:
+    """D9 regression: provider_payload_compiler's tokens_avoided is a SYNTHETIC figure (the
+    byte-size delta vs a generic body that is never actually sent, divided by 4). It used to be
+    folded into token_delta, which could flip the dominance verdict — and the savings derived from
+    it — on fictional tokens. It stays reported in its OWN field only."""
+
+    async def _run() -> ByteRequest:
+        await engine.dispose()
+        await init_db()
+        async with SessionLocal() as session:
+            org_id, alias = await _seed_finalizer_org(session)
+            request = ChatRequest(model=alias.alias, messages=[{"role": "user", "content": "Summarize the deploy checklist for the payments service."}])
+            optimizations: dict[str, Any] = {
+                "provider_payload_compiler_metrics": {
+                    "status": "compiled",
+                    "bytes_before": 4000,
+                    "bytes_after": 892,
+                    "bytes_avoided": 3108,
+                    "tokens_avoided": 777,
+                },
+            }
+            await services._record_chat_metrics(
+                session,
+                request=request,
+                requested_model=alias.alias,
+                alias=alias,
+                decision=None,
+                surface="byte",
+                latency_ms=25,
+                tokens_out=50,
+                status="ok",
+                error_code="",
+                compression={},
+                kv_cache={},
+                usage={"prompt_tokens": 100, "completion_tokens": 50},
+                org_id=org_id,
+                optimizations=optimizations,
+                output_content="The checklist has four verified steps.",
+            )
+            return (await session.execute(
+                select(ByteRequest).where(ByteRequest.org_id == org_id).order_by(ByteRequest.id.desc()).limit(1)
+            )).scalars().one()
+
+    row = asyncio.run(_run())
+    # Still reported as informational telemetry in its own column...
+    assert int(row.payload_tokens_avoided or 0) == 777
+    # ...but NEVER as a savings token: nothing else saved tokens on this request, so a token_delta
+    # of 777 here could only have come from the compiler's synthetic figure.
+    assert int(row.token_delta or 0) == 0

@@ -1526,6 +1526,32 @@ def test_kv_plan_and_compression_and_health() -> None:
     assert out["plan"] and out["events"] and out["compressed"] and out["run"]
 
 
+def test_compression_run_books_the_caller_org_not_the_seed_org() -> None:
+    """B8 regression: record_compression_run used to ensure_org() (the FIRST org) for every run, so
+    each execute-path compression booked under org #1 — polluting org #1's compression telemetry
+    and zeroing every other org's summary. compress_messages now threads the caller's org_id."""
+    from byte_api.models import ByteCompressionRun, Organization
+    from sqlalchemy import select
+
+    async def _run() -> tuple[int, int, int]:
+        async with SessionLocal() as session:
+            seed_org = await svc.ensure_org(session)  # the org the legacy fallback would book
+            caller_org = Organization(name=f"cov-comp-org-{uuid4().hex[:8]}")
+            session.add(caller_org)
+            await session.commit()
+            await session.refresh(caller_org)
+            messages = [{"role": "user", "content": "Compress this background context paragraph. " * 30}]
+            _compressed, _metrics = await svc.compress_messages(session, messages, "byte_chat", org_id=caller_org.id)
+            row = (await session.execute(
+                select(ByteCompressionRun).order_by(ByteCompressionRun.id.desc()).limit(1)
+            )).scalars().one()
+            return int(seed_org.id), int(caller_org.id), int(row.org_id)
+
+    seed_org_id, caller_org_id, run_org_id = asyncio.run(_run())
+    assert run_org_id == caller_org_id, "the compression run must book the CALLER org"
+    assert run_org_id != seed_org_id
+
+
 def test_router_decision_calibration_evaluation() -> None:
     async def _run() -> dict[str, Any]:
         async with SessionLocal() as session:

@@ -174,7 +174,7 @@ from byte_work_graph.engine import (
     extract_claims,
     rank_claims_by_salience,
 )
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -4985,10 +4985,13 @@ def compressor_config(profile: ByteCompressorProfile, *, model_ref: str = "") ->
         model_ref=model_ref or settings.compressor_model_ref,
     )
 
-async def record_compression_run(session: AsyncSession, metrics: dict[str, Any], surface: str) -> ByteCompressionRun:
-    org = await ensure_org(session)
+async def record_compression_run(session: AsyncSession, metrics: dict[str, Any], surface: str, org_id: int | None = None) -> ByteCompressionRun:
+    # Attribute the run to the CALLER's org. The ensure_org() fallback (first org) remains only
+    # for the legacy no-org preview path; booking every execute-path run under org #1 both
+    # polluted org #1's compression telemetry and zeroed every other org's summary.
+    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
     item = ByteCompressionRun(
-        org_id=org.id,
+        org_id=selected_org_id,
         profile_slug=str(metrics.get("profile_slug") or "default"),
         surface=surface,
         status=str(metrics.get("status") or ""),
@@ -5015,12 +5018,13 @@ async def compress_messages(
     model: Any | None = None,
     decisions: list[dict[str, Any]] | None = None,
     use_pruner: bool = True,
+    org_id: int | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     profile = await get_compressor_profile(session, profile_slug)
     compressed, metrics = compress_message_list(
         messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms, model=model, decisions=decisions, use_pruner=use_pruner
     )
-    await record_compression_run(session, metrics, surface)
+    await record_compression_run(session, metrics, surface, org_id=org_id)
     return compressed, metrics
 
 async def compressor_health(session: AsyncSession) -> dict[str, Any]:
@@ -9349,6 +9353,43 @@ async def _merge_salvage_extra_cost(session: AsyncSession, *, alias: ByteAlias, 
     except Exception:
         return
 
+
+def _response_reuse_first_credit(skipped_cost_usd: float, reuse_count: Any) -> float:
+    """The amortized full-response reuse credit (L11/D3). Pure.
+
+    The full avoided provider cost is credited ONCE per stored answer — on the first reuse of a
+    lane that carries a real per-answer counter (``reuse_count`` present and <= 1) — and 0 on every
+    later reuse, so the cumulative credit telescopes to exactly one avoided cost. A lane that
+    carries NO counter (``reuse_count`` is None: the session-replay lane) cannot prove "first
+    reuse", so it takes NO credit: its absent counter used to coerce to 0 and book the FULL
+    avoided cost on every repeat, minting unbounded phantom savings into the value-share rider."""
+    if reuse_count is None:
+        return 0.0
+    try:
+        count = int(reuse_count)
+    except (TypeError, ValueError):
+        return 0.0
+    return float(skipped_cost_usd) if count <= 1 else 0.0
+
+
+def _merge_cascade_probe_extra_cost(telemetry: dict[str, Any] | None, optimizations: dict[str, Any]) -> None:
+    """Fold a REJECTED cascade probe's spend into the strong call's telemetry (E11).
+
+    A cost-mode reject used to discard result.usage entirely: the cheap probe ran, the provider
+    billed it, and the ledger never saw it — savings overstated by one cheap call per reject. The
+    reject site stashes the probe tokens AND the probe-alias quote (priced at the PROBE alias's
+    rates, mirroring the escalation path), so this fold is pure arithmetic. Mirrors the
+    salvage_pending_extra pattern; pops the stash so it books exactly once."""
+    pending = optimizations.pop("cascade_pending_extra", None)
+    if not pending or not isinstance(telemetry, dict):
+        return
+    try:
+        telemetry["byte_extra_cost_usd"] = float(telemetry.get("byte_extra_cost_usd") or 0.0) + float(pending.get("cost_usd") or 0.0)
+        telemetry["byte_extra_tokens_in"] = int(telemetry.get("byte_extra_tokens_in") or 0) + int(pending.get("tokens_in") or 0)
+        telemetry["byte_extra_tokens_out"] = int(telemetry.get("byte_extra_tokens_out") or 0) + int(pending.get("tokens_out") or 0)
+    except Exception:
+        return
+
 _TRAJECTORY_INDEX: dict[str, TrajectoryState] = {}
 _TRAJECTORY_LINKS: dict[str, str] = {}
 
@@ -10456,6 +10497,9 @@ async def _lookup_response_reuse(
                     "completion_tokens": sem_hit.completion_tokens,
                     "similarity": round(sem_hit.similarity, 4),
                     "semantic_risk_state": "safe_semantic",
+                    # Per-answer serve counter (D3): lets the ledger credit the avoided cost on the
+                    # FIRST serve only instead of re-booking it on every repeat of this hot entry.
+                    "reuse_count": int(getattr(sem_hit, "hits", 0) or 0),
                 }
         if salvage_row is not None and _salvage_pol.engaged:
             # Gray-zone DB candidate: not similar enough to serve, similar enough to transmute.
@@ -12422,6 +12466,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             model=_compressor_model,
             decisions=compressor_decisions,
             use_pruner=bool(optimizations.get("compressor_pruner", True)),
+            # Attribute the run to the CALLER's org (the legacy default booked it under org #1).
+            org_id=selected_org_id,
         )
         # Re-prepend the byte-identical frozen prefix; it is NOT counted as compression saving (its
         # tokens were never a candidate for compression), so the savings math stays honest.
@@ -12593,10 +12639,14 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 model_max_tokens=int(payload.get("max_tokens") or 4096),
             )
             optimizations["reasoning_budget"] = budget
+            # B16 honesty: the computed budget is persisted as what compute produced, but it is
+            # ADVISORY — since the max_tokens clamp was removed nothing enforces it on the payload
+            # (the governor's emitted effort tier / thinking budget is the enforcement surface).
+            # The state says so instead of implying an enforcement pass ran.
             optimizations["reasoning_budget_tokens"] = budget.max_reasoning_tokens
-            optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "active")
+            optimizations["reasoning_budget_state"] = str(optimizations.get("reasoning_budget_state") or "advisory")
             optimizations["reasoning_intelligence_metrics"] = {
-                "status": "active",
+                "status": "advisory",
                 "difficulty_score": round(budget.difficulty_score, 4),
                 "difficulty_level": max(1, min(10, int(budget.difficulty_score * 10) + 1)),
                 "max_reasoning_tokens": budget.max_reasoning_tokens,
@@ -13175,6 +13225,9 @@ async def _complete_with_slo_scheduler(
             "reason": "gateway SLO coalesced duplicate request",
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+            # Each coalesced follower avoids its own would-have-been provider call exactly once —
+            # a per-event first serve, not a repeat of a stored answer (D3 counter contract).
+            "reuse_count": 1,
         }
         optimizations["input_tokens_removed"] = prompt_tokens
         optimizations["output_tokens_avoided"] = completion_tokens
@@ -14283,9 +14336,10 @@ async def _record_chat_metrics(
         # avoided provider cost ONCE per stored answer - on the FIRST reuse only (reuse_count <= 1) - and 0
         # on subsequent reuses, so the cumulative credit for a stored answer telescopes to exactly one
         # avoided cost (tied to the cache entry via its reuse_count). confidence=observed (a real hit).
+        # D3: a reuse lane that carries NO counter (session replay) takes no credit at all — its
+        # absent counter used to read as 0 and book the FULL avoided cost on every repeat.
         skipped_quote = await billing_quote_for_alias(session, original_tokens, output_tokens_avoided, alias)
-        _reuse_count = int(response_reuse.get("reuse_count") or 0)
-        cache_savings_usd = float(skipped_quote["cost_usd"]) if _reuse_count <= 1 else 0.0
+        cache_savings_usd = _response_reuse_first_credit(float(skipped_quote["cost_usd"]), response_reuse.get("reuse_count"))
         cache_savings_source = "response_cache"
     elif usage and usage.get("cache_savings_usd") is not None:
         try:
@@ -14343,6 +14397,21 @@ async def _record_chat_metrics(
                 read_tokens=cached_input_tokens, write_tokens=provider_cache_write_tokens,
                 ttl_class=str((kv_cache.get("provider_cache_plan") or {}).get("ttl_class") or ""),
             )
+    # Fix the routing-attribution chain end-to-end (work-class threading): the request's
+    # alias-invariant route class was computed by build_work_identity during preflight; the
+    # decision row was recorded BEFORE that hash existed, so backfill it by decision_id now.
+    # Best-effort (a telemetry write must never fail metrics); only fills an empty hash so a
+    # future caller that records the hash at decision time is never overwritten.
+    _route_class_hash = str(optimizations.get("route_class_hash") or "")
+    _decision_row_id = int(getattr(decision, "decision_id", 0) or 0) if decision is not None else 0
+    if _route_class_hash and _decision_row_id > 0:
+        with contextlib.suppress(Exception):
+            await session.execute(
+                update(ByteRouterDecision)
+                .where(ByteRouterDecision.id == _decision_row_id)
+                .where(ByteRouterDecision.work_class_hash == "")
+                .values(work_class_hash=_route_class_hash)
+            )
     billing_summary = await request_billing_summary(
         session,
         org_id=selected_org_id,
@@ -14357,6 +14426,8 @@ async def _record_chat_metrics(
         # (compressor, byte_fallback, context_distill) that actually shrank the prompt owns the
         # original-vs-billed delta; otherwise the delta is not a compression outcome.
         compression_engaged=(0 < int(compression.get("compressed_tokens") or 0) < max(0, int(original_tokens or 0))),
+        # The baseline mixture is keyed on the same alias-invariant class the decision row carries.
+        work_class_hash=_route_class_hash,
     )
     # The provider-cache NET benefit (read savings minus the 1.25x write premium) is ALREADY fully booked
     # in cache_savings_usd: cache_savings_usd was reduced by the write premium above, so it equals the net,
@@ -14526,6 +14597,11 @@ async def _record_chat_metrics(
     )
     cost_delta_usd = float(billing_summary["byte_cost_usd"]) - float(billing_summary["raw_cost_usd"])
     latency_delta_ms = int(optimizations.get("latency_delta_ms") or -(int(native_outcome.get("latency_saved_ms") or 0)))
+    # D9: the payload compiler's "tokens_avoided" is a SYNTHETIC figure (the byte-size delta vs a
+    # generic body that is never actually sent, divided by 4) — informational telemetry only. It is
+    # deliberately EXCLUDED from token_delta: folding it in could flip the dominance verdict (and
+    # the savings derived from it) on fictional tokens. It stays reported in the method trace and
+    # request metrics fields.
     token_delta = max(
         0,
         prompt_tokens_saved
@@ -14537,7 +14613,6 @@ async def _record_chat_metrics(
         + schema_tokens_avoided
         + output_tokens_avoided
         + (0 if provider_call_skipped else provider_cached_tokens)
-        + max(0, int(provider_payload_compiler.get("tokens_avoided") or 0))
         + max(0, int(session_memory.get("tokens_saved") or 0))
         + max(0, int(tool_result_cache.get("tokens_saved") or 0))
         + output_contract_tokens_saved
@@ -14683,6 +14758,9 @@ async def _record_chat_metrics(
             kind=str(getattr(decision, "router_kind", "") or "byte_matrix"),
             action=_bandit_action,
             reward_value=_bandit_reward,
+            # ONE lane ran on this request: a precision-lane pass must update the strong arm only
+            # (the unconditional dueling update used to book it as an efficiency win + strong loss).
+            observed="single",
         )
     # Feed the Exchange's bid calibration: each activated routed action's REALIZED token savings,
     # with the quality verdict as the regression signal, repriced per work class.
@@ -14909,7 +14987,14 @@ async def _record_chat_metrics(
     _org_plan = await _org_plan_slug(session, selected_org_id, org)
     _org_mode = await _org_provider_mode(session, selected_org_id, org)
     _rate_card = await _resolve_bcu_rate_card(session, selected_org_id, _org_plan)
-    _full_reuse = bool(provider_call_skipped and str(response_reuse.get("kind") or "") in {"exact", "semantic", "full"})
+    # B10: every full-response reuse lane bills under the reuse SKU — the old kind set covered only
+    # the DB exact/semantic lanes, so a route-cache, session-replay, in-memory semantic, section, or
+    # coalesced serve (provider call equally skipped) billed as a plain gateway request.
+    _full_reuse = bool(
+        provider_call_skipped
+        and str(response_reuse.get("kind") or "")
+        in {"exact", "semantic", "full", "route_exact", "session_exact", "semantic_inmem", "section", "coalesced", "stream_coalesced"}
+    )
     _is_cancelled = bool(int(optimizations.get("cancelled_output_tokens") or 0) > 0 and not provider_call_skipped)
     # A failed request that produced NO usable output bills nothing. Keyed off no successful output
     # (tokens_out<=0 and no partial/cancelled output), NOT off tokens_in<=0: the gateway always
@@ -15749,7 +15834,21 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
             # so the existing strong path runs (behavior-preserving).
             return None
         # Cost-mode reject (or accuracy mode that chose accept-but-failed-only-confidence
-        # while escalation disabled): defer to the existing strong path.
+        # while escalation disabled): defer to the existing strong path. The probe RAN and the
+        # provider billed it — stash its spend (priced at the PROBE alias's rates, exactly like
+        # the escalation path) so the strong call's finalize folds it into byte_extra instead of
+        # silently dropping one cheap call from accounting per reject (E11).
+        with contextlib.suppress(Exception):
+            _probe_in = int(usage_count(result.usage, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+            _probe_out = int(usage_count(result.usage, "completion_tokens", "output_tokens", "tokens_out") or 0)
+            if _probe_in or _probe_out:
+                _probe_quote = await billing_quote_for_alias(session, _probe_in, _probe_out, eff)
+                optimizations["cascade_pending_extra"] = {
+                    "tokens_in": _probe_in,
+                    "tokens_out": _probe_out,
+                    "cost_usd": float(_probe_quote.get("cost_usd") or 0.0),
+                    "probe_alias": eff.alias,
+                }
         optimizations["cascade_state"] = "rejected"
         return None
     except Exception:
@@ -16246,6 +16345,8 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             # Honest accounting for any sunk salvage attempt (T1 reject or T3 micro-patch): fold
             # the attempt's real token spend into this request's extra-cost channel.
             await _merge_salvage_extra_cost(session, alias=selected_alias or alias, telemetry=telemetry, optimizations=optimizations)
+            # Same honesty for a REJECTED cascade probe: its stashed spend rides the strong call.
+            _merge_cascade_probe_extra_cost(telemetry, optimizations)
             # Store same-alias answers AND verified cascade-accepted answers. A cascade accept is a
             # quality-gated answer from the efficiency alias — refusing to cache it made the
             # orchestrator fight the reuse layer (every repeat re-probed the cheap model). The
@@ -16610,6 +16711,10 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     error_code = ""
     error_detail = ""
     error_status = 0
+    # True only when the stream body ran to its natural end. A client disconnect (GeneratorExit /
+    # CancelledError) or an abrupt teardown skips straight to the finally with this still False, so
+    # the partial output can be billed under the cancelled SKU instead of as a complete answer.
+    _stream_completed = False
     try:
         prepare_started = time.perf_counter()
         decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
@@ -16744,6 +16849,8 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             "reason": "streaming SLO coalesced duplicate request",
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": approx_tokens("".join(content_parts)),
+                            # Per-event first serve (each follower avoids its own call once; D3).
+                            "reuse_count": 1,
                         }
                         optimizations["slo_metrics"] = {
                             "status": "stream_coalesced",
@@ -16832,6 +16939,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                                             # do not claim the savings.
                                             if get_settings().stream_interceptor_cancel:
                                                 _si_state.provider_stream_closed = True
+                                            # Gateway-side truncation (B10): the provider stream is
+                                            # torn down before its usage frame, so unless a count
+                                            # already arrived, bill the PARTIAL output actually
+                                            # generated under the cancelled SKU (the old path left
+                                            # cancelled_output_tokens unwritten everywhere, making
+                                            # the meter's cancelled branch unreachable).
+                                            if not usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out"):
+                                                optimizations["cancelled_output_tokens"] = approx_tokens("".join(content_parts))
                                             break
                                 # End-of-stream flush: when the upstream ends NATURALLY (no
                                 # should_terminate break), any tokens still held in the bounded lookahead
@@ -16951,6 +17066,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     "store_status": "skipped",
                     "store_reason": "fallback provider changed",
                 }
+        _stream_completed = True
     except LookupError as exc:
         status = "error"
         error_code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
@@ -17012,6 +17128,25 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             }
                 except Exception:
                     optimizations["output_contract_tokens_saved"] = 0
+            # Honest partial-output billing (B9/B10). The provider generated and billed every token
+            # in content_parts even when no final usage frame arrived; two truncation shapes:
+            #   * stream-then-ERROR: the old path billed 0 because tokens_out only counted on
+            #     status=="ok" — the partial output now bills as cancelled via approx over the
+            #     joined parts;
+            #   * client DISCONNECT / abrupt teardown (the try body never completed): the partials
+            #     bill under the cancelled SKU instead of masquerading as a complete answer.
+            # Only when the provider reported no completion count (a reported count wins), never on
+            # a skipped provider call, and never overwriting an upstream stamp.
+            _reported_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out")
+            _partial_truncated = (status != "ok") or not _stream_completed
+            if (
+                _partial_truncated
+                and content.strip()
+                and not _reported_out
+                and not bool(optimizations.get("provider_call_skipped"))
+                and int(optimizations.get("cancelled_output_tokens") or 0) <= 0
+            ):
+                optimizations["cancelled_output_tokens"] = approx_tokens(content)
             # On an error there is no billable output: do not count the placeholder failure text as
             # generated tokens (it would bill a failed stream). Real tokens come from telemetry.
             tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if status == "ok" else 0)

@@ -94,6 +94,44 @@ def test_cascade_probe_cost_mode_unchanged(monkeypatch: pytest.MonkeyPatch) -> N
     assert opt.get("cascade_state") == "rejected"
 
 
+def test_cascade_probe_cost_mode_reject_stashes_probe_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """E11 regression: a cost-mode REJECT used to discard result.usage entirely — the cheap probe
+    ran, the provider billed it, and accounting never saw it (savings overstated by one cheap call
+    per reject). The reject site now stashes the probe's tokens plus a quote priced at the PROBE
+    alias's rates so the strong call's finalize folds it into byte_extra."""
+    monkeypatch.setenv("BYTE_ROUTER_CASCADE_MODE", "cost")
+    get_settings.cache_clear()
+    _patch_common(monkeypatch, eff_content=BAD_CONTENT)
+    opt: dict[str, Any] = {"preset": "balanced", "routing_status": "active"}
+    result, opt = _run_probe(opt)
+    get_settings.cache_clear()
+    assert result is None
+    assert opt.get("cascade_state") == "rejected"
+    pending = opt.get("cascade_pending_extra")
+    assert isinstance(pending, dict), "the rejected probe's spend must be stashed for the strong finalize"
+    # The probe's REAL usage (the _patch_common canned counts) priced at the probe alias (cheap=0.01).
+    assert int(pending["tokens_in"]) == 100
+    assert int(pending["tokens_out"]) == 40
+    assert pending["probe_alias"] == "cheap"
+    assert float(pending["cost_usd"]) == pytest.approx(0.01)
+
+
+def test_merge_cascade_probe_extra_cost_folds_exactly_once() -> None:
+    # The fold mirrors _merge_salvage_extra_cost: byte_extra_* accumulate, the stash pops so a
+    # second call is a no-op (the probe spend books exactly once).
+    telemetry: dict[str, Any] = {"completion_tokens": 60, "byte_extra_cost_usd": 0.005, "byte_extra_tokens_in": 7}
+    opt: dict[str, Any] = {"cascade_pending_extra": {"tokens_in": 100, "tokens_out": 40, "cost_usd": 0.01, "probe_alias": "cheap"}}
+    services._merge_cascade_probe_extra_cost(telemetry, opt)
+    assert float(telemetry["byte_extra_cost_usd"]) == pytest.approx(0.015)
+    assert int(telemetry["byte_extra_tokens_in"]) == 107
+    assert int(telemetry["byte_extra_tokens_out"]) == 40
+    assert "cascade_pending_extra" not in opt, "the stash must pop so the fold books exactly once"
+    services._merge_cascade_probe_extra_cost(telemetry, opt)
+    assert float(telemetry["byte_extra_cost_usd"]) == pytest.approx(0.015)
+    assert int(telemetry["byte_extra_tokens_in"]) == 107
+    assert int(telemetry["byte_extra_tokens_out"]) == 40
+
+
 def test_cascade_probe_accuracy_escalates_on_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BYTE_ROUTER_CASCADE_MODE", "accuracy")
     monkeypatch.setenv("BYTE_ROUTER_CASCADE_MAX_ESCALATION_PCT", "1.0")
