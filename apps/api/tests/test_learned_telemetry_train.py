@@ -147,6 +147,11 @@ def test_loaders_cold_start_when_no_trained_model() -> None:
         await init_db()
         async with SessionLocal() as session:
             org = await _fresh_org(session, "learn-coldstart")
+            # Hermetic premise: "no trained model exists ANYWHERE". Another test file on the same
+            # worker (e.g. the scheduled-retrain coverage) may have trained a global-default model
+            # into the shared sqlite, which the loaders would legitimately inherit — retire it and
+            # clear the loader caches so this test asserts the true cold-start path.
+            await _retire_global_models(session)
             # active mode with no row yet -> cold-start model, so a new org is never worse and the
             # request path leaves ranking/compression unchanged (it only uses TRAINED models).
             c = deserialize_compressor(await _load_compressor_model(session, org.id))
