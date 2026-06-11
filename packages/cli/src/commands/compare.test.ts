@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { aggregate, foldSamples, jsonEnvelope, runCompareOnce, tCritical95, tInterval, tokensOf, toSample, verdictLine, type SampleMetrics } from './compare'
+import { aggregate, attachmentsLine, foldSamples, jsonEnvelope, resolveAttachmentIds, runCompareOnce, tCritical95, tInterval, tokensOf, toSample, verdictLine, withAttachmentIds, type SampleMetrics } from './compare'
 import { diffAgainstBaseline, metricsFromRun, parseSuite, runSuite, type BaselineMetrics, type SuiteRunner } from '../lib/compare-suite'
+import { ByteError } from '../lib/errors'
 
 // Strip ANSI color codes so verdict assertions read the words, not the theme escapes.
 const strip = (s: string): string => s.replace(/\u001B\[[0-9;]*m/g, '')
@@ -557,4 +558,81 @@ test('metricsFromRun prefers the unit-named accuracy_lift_fraction over the lega
   assert.equal(m.accuracy_lift, 0.07)
   // and the legacy summary key still reads when the fraction field is absent.
   assert.equal(metricsFromRun({ byte: {}, summary: { accuracy_lift: 0.05 } }).accuracy_lift, 0.05)
+})
+
+// ==========================================================================================
+// C14: compare --attach. Upload → await readiness → carry ids; render attachments_used.
+// The api surface is structural, so a plain mock object drives the whole flow.
+// ==========================================================================================
+
+test('resolveAttachmentIds uploads, awaits readiness, and returns ids in order (C14)', async () => {
+  const events: string[] = []
+  const api = {
+    async uploadAttachment(filePath: string) {
+      events.push(`upload:${filePath}`)
+      return { id: `att_${filePath}`, status: 'extracting' }
+    },
+    async waitAttachmentReady(id: string | number) {
+      events.push(`wait:${id}`)
+      return { id, status: 'ready' }
+    },
+  }
+  const ids = await resolveAttachmentIds(api, ['a.pdf', 'b.pdf'])
+  assert.deepEqual(ids, ['att_a.pdf', 'att_b.pdf'])
+  // Readiness is awaited per file BEFORE the next upload: strict upload→ready ordering, so a
+  // failure surfaces before more work (or any compare dispatch) happens.
+  assert.deepEqual(events, ['upload:a.pdf', 'wait:att_a.pdf', 'upload:b.pdf', 'wait:att_b.pdf'])
+})
+
+test('resolveAttachmentIds refuses an upload row with no id (C14)', async () => {
+  const api = {
+    async uploadAttachment() {
+      return { status: 'extracting' } // no id: the compare must NOT silently run doc-less
+    },
+    async waitAttachmentReady(): Promise<any> {
+      throw new Error('must not be reached')
+    },
+  }
+  await assert.rejects(resolveAttachmentIds(api, ['x.pdf']), (err: any) => {
+    assert.match(String(err?.message), /returned no id/)
+    assert.equal(err?.exit, 2)
+    return true
+  })
+})
+
+test('resolveAttachmentIds propagates the readiness failure (the exit-2 path) (C14)', async () => {
+  const api = {
+    async uploadAttachment() {
+      return { id: 'att_1' }
+    },
+    async waitAttachmentReady(): Promise<any> {
+      throw new ByteError('not ready', 'BYTE_ATTACHMENT_NOT_READY', 2)
+    },
+  }
+  await assert.rejects(resolveAttachmentIds(api, ['x.pdf']), (err: any) => {
+    assert.equal(err?.code, 'BYTE_ATTACHMENT_NOT_READY')
+    assert.equal(err?.exit, 2)
+    return true
+  })
+})
+
+test('withAttachmentIds carries ids onto the compare body; empty ids leave it untouched (C14)', () => {
+  const body = { messages: [{ role: 'user', content: 'q' }], model: 'auto' }
+  const withIds = withAttachmentIds(body, ['att_1', 'att_2'])
+  assert.deepEqual((withIds as any).attachment_ids, ['att_1', 'att_2'])
+  // the original body is never mutated, and the no-attach path returns it as-is.
+  assert.equal((body as any).attachment_ids, undefined)
+  assert.equal(withAttachmentIds(body, []), body)
+})
+
+test('attachmentsLine renders filename/sha/delivered_tokens and omits absent fields (C14)', () => {
+  const full = attachmentsLine([{ id: 'att_1', sha256: 'a1b2c3d4e5f6', filename: 'term_sheet.pdf', delivered_tokens: 4412 }])
+  assert.equal(full, 'term_sheet.pdf · sha a1b2c3d4 · 4412 tok delivered')
+  // absent fields are omitted — never an "undefined" in the render.
+  assert.equal(attachmentsLine([{ id: 'att_2' }]), 'att_2')
+  assert.ok(!attachmentsLine([{ id: 'att_2' }]).includes('undefined'))
+  // multiple rows join on a comma; a malformed row never throws.
+  assert.equal(attachmentsLine([{ filename: 'a.pdf' }, null]), 'a.pdf, attachment')
+  // a delivered_tokens of 0 still renders (a lane that saw NONE of the doc is the headline).
+  assert.equal(attachmentsLine([{ filename: 'a.pdf', delivered_tokens: 0 }]), 'a.pdf · 0 tok delivered')
 })

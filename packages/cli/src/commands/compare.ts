@@ -1,6 +1,9 @@
+import { basename } from 'node:path'
+
 import { Args, Flags } from '@oclif/core'
 
 import { BaseCommand } from '../base'
+import type { ByteApi } from '../lib/api'
 import {
   loadSuite,
   runSuite,
@@ -9,6 +12,7 @@ import {
   type LaneErrors,
   type SuiteRunner,
 } from '../lib/compare-suite'
+import { ByteError } from '../lib/errors'
 import { fmtUsd, num } from '../lib/output'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
@@ -351,6 +355,67 @@ export function foldSamples(
   return { samples, errors }
 }
 
+// --- attachments (C14: compare --attach) ----------------------------------------------
+
+// How long to await one attachment's extraction before refusing to compare. PDFs extract
+// synchronously at upload; async media kinds can take a while — generous, but bounded, so a
+// stuck extraction surfaces as a loud error instead of an eternal spinner.
+const ATTACH_READY_TIMEOUT_MS = 120_000
+
+// Upload each --attach file and await extraction readiness, in argument order, so the
+// returned ids line up with what the user passed. The api is structural (upload + wait), so
+// tests drive it with a mock. A row with no id is a hard usage-class error: silently
+// dropping it would re-create the doc-less-lane incident this flag exists to prevent.
+// Readiness failures propagate from the api layer as exit-2 ByteErrors carrying the row's
+// error_code (failed) or BYTE_ATTACHMENT_NOT_READY (timeout).
+export async function resolveAttachmentIds(
+  api: {
+    uploadAttachment(filePath: string): Promise<any>
+    waitAttachmentReady(id: string | number, timeoutMs?: number): Promise<any>
+  },
+  files: string[],
+  onProgress?: (label: string) => void,
+): Promise<string[]> {
+  const ids: string[] = []
+  for (const [i, file] of files.entries()) {
+    onProgress?.(`Uploading ${basename(file)} (${i + 1}/${files.length})…`)
+    const row = await api.uploadAttachment(file)
+    const id = row?.id ?? row?.attachment_id
+    if (id === undefined || id === null || String(id) === '') {
+      throw new ByteError(`Attachment upload for ${file} returned no id.`, 'BYTE_ATTACHMENT_UPLOAD', 2)
+    }
+    onProgress?.(`Extracting ${basename(file)} (${i + 1}/${files.length})…`)
+    await api.waitAttachmentReady(id, ATTACH_READY_TIMEOUT_MS)
+    ids.push(String(id))
+  }
+  return ids
+}
+
+// Carry the resolved attachment ids onto a compare body. Pure + exported for tests; an
+// empty id list returns the body untouched, so the no-attach path is byte-identical.
+export const withAttachmentIds = (body: Record<string, unknown>, ids: string[]): Record<string, unknown> =>
+  ids.length ? { ...body, attachment_ids: ids } : body
+
+// One human line for a lane's attachments_used rows ([{id, sha256, filename,
+// delivered_tokens}]). Defensive by contract: absent fields are omitted (never an
+// "undefined" in the render), a malformed row never throws, and the caller only prints a
+// lane's line when its array is non-empty.
+export const attachmentsLine = (rows: any[]): string =>
+  rows
+    .map((r) => {
+      const bits: string[] = [String(r?.filename || r?.id || 'attachment')]
+      if (r?.sha256) bits.push(`sha ${String(r.sha256).slice(0, 8)}`)
+      if (r?.delivered_tokens !== undefined && r?.delivered_tokens !== null) {
+        bits.push(`${num(r.delivered_tokens)} tok delivered`)
+      }
+      return bits.join(' · ')
+    })
+    .join(', ')
+
+// Defensive array read for the per-lane attachments_used fields: anything non-array (absent,
+// null, a stray object) renders as "no lines" rather than a crash.
+const asArray = (v: unknown): any[] => (Array.isArray(v) ? v : [])
+
 // BV-070: a degraded interval (a non-finite value was in the sample) renders an explicit marker
 // in the human view too, so a reader never sees a confident "0 ± 0" standing in for a number we
 // could not compute. A valid interval renders mean ± ci (n>1) or the bare mean (n<=1) as before.
@@ -364,6 +429,7 @@ export default class Compare extends BaseCommand {
     '<%= config.bin %> compare "Summarize the latest release notes"',
     '<%= config.bin %> compare "Refactor this function" --model byte-2-deepseek-chat',
     '<%= config.bin %> compare "Explain this trace" --samples 5',
+    '<%= config.bin %> compare "Summarize this document in pointers" --attach ./report.pdf',
     '<%= config.bin %> compare --suite ./prompts.txt --json',
   ]
 
@@ -376,13 +442,22 @@ export default class Compare extends BaseCommand {
     samples: Flags.integer({ description: 'Run the comparison N times and report mean ± 95% CI', default: 1, min: 1 }),
     suite: Flags.string({ description: 'Path to a prompt set; runs each, flags regressions vs saved baselines' }),
     'update-baseline': Flags.boolean({ description: 'With --suite: overwrite the saved baselines with this run', default: false }),
+    attach: Flags.string({
+      description: 'Attach a local file to the comparison (repeatable). Uploads it, waits until extraction is ready, and carries its attachment id on every compare body.',
+      multiple: true,
+    }),
   }
 
   async run(): Promise<unknown> {
     const { args, flags } = await this.parse(Compare)
     await this.requireToken(flags)
     const api = this.api(flags)
-    const runner: SuiteRunner = (body) => runCompareOnce(api, body)
+    // C14: --attach. Upload + await readiness BEFORE any lane runs, so a comparison can
+    // never dispatch while a document is still extracting (the wrong-document incident
+    // class); the ids ride every compare body this invocation sends (single/--samples/--suite
+    // all share the runner).
+    const attachmentIds = await this.prepareAttachments(api, flags)
+    const runner: SuiteRunner = (body) => runCompareOnce(api, withAttachmentIds(body, attachmentIds))
 
     if (flags.suite) return this.runSuite(flags, runner)
 
@@ -393,6 +468,24 @@ export default class Compare extends BaseCommand {
 
     if (flags.samples > 1) return this.runSamples(flags, runner, body)
     return this.runSingle(flags, runner, body)
+  }
+
+  // Upload every --attach file and await extraction readiness, with spinner feedback when
+  // interactive. A readiness failure throws the api layer's exit-2 ByteError (the row's
+  // error_code on failed; BYTE_ATTACHMENT_NOT_READY on timeout) before a token is spent.
+  private async prepareAttachments(api: ByteApi, flags: Record<string, any>): Promise<string[]> {
+    const files = (flags.attach as string[] | undefined) ?? []
+    if (files.length === 0) return []
+    const spin = !this.jsonEnabled() && interactive() ? await ui.spinner() : null
+    spin?.start(`Preparing ${files.length} attachment(s)…`)
+    let ready = false
+    try {
+      const ids = await resolveAttachmentIds(api, files, (label) => spin?.message(label))
+      ready = true
+      return ids
+    } finally {
+      spin?.stop(ready ? 'Attachments ready' : 'Attachment preparation failed')
+    }
   }
 
   // Single-sample path. A healthy run's output is byte-for-byte the same as before the
@@ -464,6 +557,14 @@ export default class Compare extends BaseCommand {
     this.log(`  Accuracy   ${this.accuracyLabel(accuracyLift)}`)
     this.log(`  Quality    ${qualityLabel(quality)}`)
     this.log(`  Verdict    ${verdictLine(dominance, quality, savings, savingsPct, latencySaved, divergence)}`)
+    // C14: per-lane attachments_used under the verdict — the proof of WHAT each lane saw
+    // (filename/sha/delivered tokens, so a lane-coverage gap is visible at a glance).
+    // Summary-first with a per-panel fallback; rendered ONLY when the server emits the
+    // fields, so an older gateway's output is byte-identical to before.
+    const directAtt = asArray(summary.direct_attachments_used ?? direct.attachments_used)
+    const byteAtt = asArray(summary.byte_attachments_used ?? byte.attachments_used)
+    if (directAtt.length > 0) this.log(`  Attached   ${pad('direct', 8)}${attachmentsLine(directAtt)}`)
+    if (byteAtt.length > 0) this.log(`  Attached   ${pad('byte', 8)}${attachmentsLine(byteAtt)}`)
     this.log('')
 
     return jsonEnvelope('single', payload)
