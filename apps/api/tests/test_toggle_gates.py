@@ -26,6 +26,7 @@ from byte_api.models import (
     ByteRequest,
     ByteRouterModel,
     ByteTriadValueModel,
+    Organization,
 )
 from byte_api.native_adapters import ByteNativeResult
 from fastapi.testclient import TestClient
@@ -558,7 +559,12 @@ def test_retrain_learned_models_covers_router_triad_temperature(monkeypatch: Any
 
     async def run() -> tuple[int, dict[str, Any], int, int, int]:
         async with SessionLocal() as session:
-            org = await services.ensure_org(session)
+            # Hermetic org: the seed org (#1) accumulates ByteCacheThreshold rows from earlier
+            # suite tests, and re-seeding the same (org, intent, risk) keys collides on the
+            # unique constraint. A fresh org keeps this test's telemetry premise self-contained.
+            org = Organization(name=f"Retrain {uuid4().hex[:8]}", slug=f"retrain-{uuid4().hex[:8]}")
+            session.add(org)
+            await session.flush()
             feature_json = json.dumps({"score_matrix": 0.6, "prompt_tokens": 120.0})
             evidence = {
                 "prompt_tokens": 900, "expected_output_tokens": 400, "approx_output_tokens": 1200,
