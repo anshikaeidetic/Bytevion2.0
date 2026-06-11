@@ -170,3 +170,51 @@ def test_densify_collapses_repeated_transcript_segments() -> None:
     gists = [digest.gist.lower() for digest in dense.section_digests]
     assert any("draining the connections" in gist for gist in gists)
     assert any("rollback completes" in gist for gist in gists)
+
+
+def test_figures_keep_trailing_units() -> None:
+    # Regression (the incident corruption): the digest used to capture only the label
+    # BEFORE a figure, so "Notice period of 1.5 weeks" rendered as "... 1.5" and the
+    # model verbalized a unitless duration ("one unit of time").
+    doc = _doc([
+        _section(0, "Terms", "Notice period of 1.5 weeks applies to every departure. The retention bonus vests over 4 years thereafter."),
+    ])
+    dense = densify(doc)
+    rendered = " ".join(dense.section_digests[0].numbers)
+    assert "1.5 weeks" in rendered
+    assert "4 years" in rendered
+
+
+def test_glued_currency_suffix_is_preserved() -> None:
+    doc = _doc([
+        _section(0, "Raise", "The company closed a $3M raise and projects $1.2bn revenue."),
+    ])
+    dense = densify(doc)
+    rendered = " ".join(dense.section_digests[0].numbers)
+    assert "$3M" in rendered
+    assert "$1.2bn" in rendered
+
+
+def test_unit_capture_stops_at_punctuation_and_stopwords() -> None:
+    doc = _doc([
+        _section(0, "Mixed", "Headcount reached 250, growing fast. The budget is 12 and the team is happy."),
+    ])
+    dense = densify(doc)
+    rendered = " ".join(dense.section_digests[0].numbers)
+    # "250," ends at the comma — no prose ridealong; "12 and ..." stops at the stopword.
+    assert "250 growing" not in rendered
+    assert "12 and" not in rendered
+
+
+def test_unit_capture_growth_is_bounded() -> None:
+    # The trailing-unit capture adds AT MOST two short tokens per figure (the unit),
+    # so a rendered number entry is label(<=3 words) + figure + <=2 unit words — the
+    # digest stays a digest. Also sanity: the dense layer remains far smaller than
+    # the document it summarizes.
+    doc = _large_doc()
+    dense = densify(doc)
+    for digest in dense.section_digests:
+        for entry in digest.numbers:
+            assert len(entry.split()) <= 7, entry
+    total = sum(d.token_estimate for d in dense.section_digests)
+    assert total < doc.token_estimate
