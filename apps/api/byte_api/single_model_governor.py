@@ -276,18 +276,29 @@ def compile_prompt_module(
     )
 
 
-def apply_prompt_hints(payload: dict[str, Any], capability: dict[str, Any], prompt_metrics: dict[str, Any], hints: dict[str, Any], metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+def apply_prompt_hints(payload: dict[str, Any], capability: dict[str, Any], prompt_metrics: dict[str, Any], hints: dict[str, Any], metadata: dict[str, Any] | None = None, *, provider_cache_signals: bool = True) -> dict[str, Any]:
     metadata = metadata or {}
     next_payload = dict(payload)
     cacheable_tokens = int(prompt_metrics.get("cacheable_prefix_tokens") or 0)
-    if cacheable_tokens and capability.get("supports_prompt_cache_key"):
+    if not provider_cache_signals:
+        # Org opt-out (D4): with provider_cache_signals off this writer emits NO provider cache
+        # directive (no prompt_cache_key / retention / enabled / boundary). Everything else the
+        # hint applier does (the explicit cached-content passthrough below, which forwards the
+        # CALLER's own pinned content rather than emitting a gateway directive) is unaffected.
+        prompt_metrics["provider_cache_hint"] = "disabled"
+    elif cacheable_tokens and capability.get("supports_prompt_cache_key"):
         next_payload["prompt_cache_key"] = str(hints.get("cache_key") or "")
         if capability.get("supports_extended_prompt_cache") and str(metadata.get("cache_retention") or "24h").lower() in {"24h", "extended"}:
             next_payload["prompt_cache_retention"] = "24h"
         prompt_metrics["provider_cache_hint"] = "prompt_cache_key"
     elif cacheable_tokens and capability.get("supports_prompt_cache_control"):
         next_payload["prompt_cache_enabled"] = True
-        next_payload["prompt_cache_boundary"] = int(hints.get("stable_prefix_boundary") or -1)
+        # Explicit None handling (D1): a stable-prefix boundary of 0 (ONE system message -- the
+        # textbook prompt-cache shape) is falsy, and ``int(value or -1)`` collapsed it to the -1
+        # sentinel, so the downstream adapter never marked the system block and provider prompt
+        # caching silently never engaged. Only a genuinely missing boundary maps to -1.
+        _boundary = hints.get("stable_prefix_boundary")
+        next_payload["prompt_cache_boundary"] = -1 if _boundary is None else int(_boundary)
         prompt_metrics["provider_cache_hint"] = "cache_control"
     elif capability.get("supports_implicit_prefix_cache"):
         prompt_metrics["provider_cache_hint"] = "implicit_prefix"

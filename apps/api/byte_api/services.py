@@ -83,6 +83,7 @@ from byte_output_compiler.engine import (
 )
 from byte_prefix_engine.engine import (
     apply_prefix_to_payload,
+    canonicalize_prefix,
     compute_prefix_immutability,
     observed_prefix_hit_ratio,
     prefix_immutability_metrics,
@@ -316,6 +317,7 @@ from .models import (
     ByteUsageMeter,
     ByteVerificationReceipt,
     ByteVerifierConfidenceModel,
+    ByteWarmPrefix,
     ByteWebhookEvent,
     ByteWorkClaim,
     ByteWorkflowRun,
@@ -5332,11 +5334,15 @@ async def execute_kv_cache_plan(
     forwarded_ledger = empty_ledger_snapshot()
     plan_route_key = route_key or f"{selected_org_id}:{alias}:{surface}"
     if provider_cache_signals and (capability or model_ref):
+        # The prior ledger is the LATEST event across both writers: the live plan's policy AND the
+        # off-peak warmer ("byte_cache_warmer"). The warmer's events fold the warm write into the same
+        # ledger shape, so the first live request after a warm pass plans against a warm, age-reset
+        # snapshot instead of a cold one (the warm rows used to be write-only: never read here).
         prior_event = (await session.execute(
             select(ByteKVCacheEvent)
             .where(ByteKVCacheEvent.org_id == selected_org_id)
             .where(ByteKVCacheEvent.alias == alias)
-            .where(ByteKVCacheEvent.policy_slug == plan.policy_slug)
+            .where(ByteKVCacheEvent.policy_slug.in_((plan.policy_slug, "byte_cache_warmer")))
             .order_by(ByteKVCacheEvent.id.desc())
             .limit(1)
         )).scalar_one_or_none()
@@ -5477,7 +5483,23 @@ async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> d
     for tier, count in tier_rows.all():
         native_tier = native_kv_tier(str(tier))
         tier_counts[native_tier] = tier_counts.get(native_tier, 0) + int(count)
-    latest_rows = await session.execute(select(ByteKVCacheEvent).where(ByteKVCacheEvent.org_id == selected_org_id).order_by(ByteKVCacheEvent.id.desc()).limit(20))
+    warmed_events = (
+        await session.execute(
+            select(func.count(ByteKVCacheEvent.id))
+            .where(ByteKVCacheEvent.org_id == selected_org_id)
+            .where(ByteKVCacheEvent.surface == "byte_warmup")
+        )
+    ).scalar_one()
+    # Warm-probe rows (surface byte_warmup) are pure cache WRITES with a structurally-zero hit rate;
+    # folding them into the live average would drag it toward 0 exactly when the warmer is doing its
+    # job. They are counted separately (warmed_events) and excluded from the rolling hit-rate window.
+    latest_rows = await session.execute(
+        select(ByteKVCacheEvent)
+        .where(ByteKVCacheEvent.org_id == selected_org_id)
+        .where(ByteKVCacheEvent.surface != "byte_warmup")
+        .order_by(ByteKVCacheEvent.id.desc())
+        .limit(20)
+    )
     latest = list(latest_rows.scalars())
     avg_hit_rate = sum(row.hit_rate for row in latest) / len(latest) if latest else 0.0
     return {
@@ -5485,6 +5507,7 @@ async def kv_cache_health(session: AsyncSession, org_id: int | None = None) -> d
         "policies": policies,
         "chunks": chunks,
         "events": events,
+        "warmed_events": int(warmed_events or 0),
         "cached_tokens": int(total_tokens or 0),
         "reuse_count": int(reused or 0),
         "avg_hit_rate": round(avg_hit_rate, 5),
@@ -7885,17 +7908,43 @@ def _enforce_window_budget(
             keep.append(msg)
         else:
             drop_candidates.append(idx)
-    # Re-add dropped messages from the most recent backwards until budget reached.
+    # Atomic tool-call units (D6): an assistant turn that declares tool_calls and its contiguous
+    # tool-result turns are ONE re-add unit (the same walk safe_tail_window does). Re-adding a
+    # tool turn without its declaring assistant turn (or vice versa) produces an orphan the
+    # adapter-side pairing backstop then silently drops -- content loss plus a token count that
+    # no longer matches what is actually sent. The unit is kept or dropped together.
+    unit_of: dict[int, tuple[int, ...]] = {}
+    scan = 0
+    total = len(messages)
+    while scan < total:
+        msg = messages[scan]
+        if isinstance(msg, dict) and str(msg.get("role") or "") == "assistant" and msg.get("tool_calls"):
+            end = scan + 1
+            while end < total and isinstance(messages[end], dict) and str(messages[end].get("role") or "") == "tool":
+                end += 1
+            unit = tuple(range(scan, end))
+            for member in unit:
+                unit_of[member] = unit
+            scan = end
+            continue
+        unit_of[scan] = (scan,)
+        scan += 1
+    # Re-add dropped messages from the most recent backwards (whole units at a time) until the
+    # budget is reached.
     keep_indices = {id(messages[i]) for i in range(len(messages)) if i == last_user_idx or str(messages[i].get("role") or "") == "system"}
+    budget_exhausted = False
     for idx in reversed(drop_candidates):
-        trial = sorted(
-            [*list(keep_indices), id(messages[idx])],
-            key=lambda obj_id: next(i for i, m in enumerate(messages) if id(m) == obj_id),
-        )
-        trial_msgs = [next(m for m in messages if id(m) == oid) for oid in trial]
-        if count_tokens(trial_msgs, model_ref=model_ref, adapter_profile=adapter_profile) > budget:
+        if budget_exhausted:
             break
-        keep_indices.add(id(messages[idx]))
+        if id(messages[idx]) in keep_indices:
+            continue  # already re-added as part of an earlier unit
+        unit = unit_of.get(idx, (idx,))
+        trial_ids = keep_indices | {id(messages[member]) for member in unit}
+        trial_msgs = [m for m in messages if id(m) in trial_ids]
+        if count_tokens(trial_msgs, model_ref=model_ref, adapter_profile=adapter_profile) > budget:
+            budget_exhausted = True
+            break
+        keep_indices = trial_ids
     trimmed = [m for m in messages if id(m) in keep_indices]
     final_count = count_tokens(trimmed, model_ref=model_ref, adapter_profile=adapter_profile)
     metrics["status"] = "trimmed"
@@ -10325,6 +10374,14 @@ async def _lookup_response_reuse(
     if not bool(optimizations.get("semantic_reuse", True)) or str(optimizations.get("cache_mode") or "hybrid") not in {"semantic", "hybrid"}:
         return base
     terms = semantic_terms(prompt_text)
+    # State-set asymmetry (intentional -- documented, not normalized): this SEMANTIC lane filters on
+    # QUALITY_GATE_CACHE_STATES ({quality_held, quality_improved, passed_basic}), a strict subset of
+    # the CACHE_PASS_STATES superset the exact/route lanes use (which adds "passed_verification").
+    # A "passed_verification" row was verified against ITS OWN prompt's claims; serving it verbatim
+    # for the byte-identical prompt (exact/route) inherits that verification, but serving it for a
+    # merely-similar prompt does not -- the verification evidence doesn't transfer across paraphrase,
+    # and stamping a semantically-matched answer "verified" would overclaim. So verified rows are
+    # exact-servable but deliberately invisible to semantic reuse.
     candidate_result = await session.execute(
         select(ByteCacheEntry)
         .where(ByteCacheEntry.org_id == org_id)
@@ -11294,39 +11351,57 @@ async def _apply_tool_result_cache(
         latency_ms = item.get("latency_ms")
         if isinstance(latency_ms, int | float) and latency_ms > 0:
             record_tool_cost(org_id, tool_name, float(latency_ms), float(item.get("usd") or 0.0))
-    reused_count = len(bound_turns) + len(reused_hints)
+    placed_turns: list[dict[str, Any]] = []
     if bound_turns:
         # Place each bound tool result immediately AFTER the assistant tool_calls turn that declared
         # its id, so the provider sees a well-paired transcript. Prepending to the front (the old
         # behaviour) produced an orphan tool turn at index 0 and tripped the provider 400
         # "Messages with role 'tool' must be a response to a preceding message with 'tool_calls'".
         # A bound result whose assistant tool_calls turn is not present in this request is surfaced
-        # as a reused-result hint instead of an unpairable role:tool message.
+        # as a reused-result hint instead of an unpairable role:tool message. A call id the
+        # transcript ALREADY answers is skipped outright (D7): inserting a second tool turn for the
+        # same id is a duplicate answer (provider-rejected or double-counted), and a hint would
+        # duplicate content the model already has.
         declared: dict[str, int] = {}
+        answered: set[str] = set()
         for idx, msg in enumerate(messages):
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "assistant":
                 for call in msg.get("tool_calls") or []:
                     if isinstance(call, dict) and call.get("id"):
                         declared[str(call.get("id"))] = idx
-        placeable = [t for t in bound_turns if str(t.get("tool_call_id") or "") in declared]
+            elif msg.get("role") == "tool" and msg.get("tool_call_id"):
+                answered.add(str(msg.get("tool_call_id")))
+        placed_turns = [
+            t
+            for t in bound_turns
+            if str(t.get("tool_call_id") or "") in declared and str(t.get("tool_call_id") or "") not in answered
+        ]
         messages = list(messages)
-        for turn in sorted(placeable, key=lambda t: declared[str(t.get("tool_call_id"))], reverse=True):
+        for turn in sorted(placed_turns, key=lambda t: declared[str(t.get("tool_call_id"))], reverse=True):
             messages.insert(declared[str(turn.get("tool_call_id"))] + 1, turn)
         for turn in bound_turns:
-            if str(turn.get("tool_call_id") or "") not in declared:
-                reused_hints.append(f"tool {turn.get('tool_call_id')}: {turn.get('content')}")
+            call_id = str(turn.get("tool_call_id") or "")
+            if call_id not in declared and call_id not in answered:
+                reused_hints.append(f"tool {call_id}: {turn.get('content')}")
     if reused_hints:
         messages = [
             {"role": "system", "content": "Byte reused deterministic tool results:\n" + "\n\n".join(reused_hints[:6])},
             *messages,
         ]
+    # Metrics AFTER placement/demotion (D7): ``bound`` counts only the turns actually inserted as
+    # paired tool answers, and ``reused`` is what was genuinely delivered (placed turns + hints).
+    # The old code counted every candidate as bound -- a demoted (or duplicate-skipped) turn was
+    # still reported as a binding, overstating the layer.
+    reused_count = len(placed_turns) + len(reused_hints)
     optimizations["tool_result_cache_metrics"] = {
         "status": "hit" if reused_count else "stored" if stored else "miss",
         "hit": bool(reused_count),
         "tokens_saved": tokens_saved,
         "stored": stored,
         "reused": reused_count,
-        "bound": len(bound_turns),
+        "bound": len(placed_turns),
         "saved_usd": round(saved_usd, 8),
         "saved_ms": round(saved_ms, 3),
     }
@@ -12547,6 +12622,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["prompt_module_metrics"],
             optimizations["prompt_module_hints"],
             request.metadata,
+            # D4: thread the org opt-out so the governor's prompt_cache_* writes stop with it
+            # (the toggle used to gate only the plan writer + accounting while this writer ran
+            # unconditionally -- "off" still emitted provider cache directives).
+            provider_cache_signals=bool(optimizations.get("provider_cache_signals", True)),
         )
     )
     compressed_messages = _apply_prefix_forge(payload, compressed_messages, kv_cache, capability_profile, optimizations)
@@ -12794,6 +12873,18 @@ def _apply_prefix_forge(
     the multi-breakpoint set + TTL reaches the messages payload."""
     forge = _forge_policy(optimizations)
     forge_metrics: dict[str, Any] = {"policy": forge.as_dict()}
+    # Division of labor between the two cache org toggles (D4 + the prefix_cache wiring):
+    #   * ``provider_cache_signals`` governs PROVIDER-FACING DIRECTIVES -- every prompt_cache_*
+    #     key on the outbound payload (the governor's hint writer, the prefix-immutability apply,
+    #     the provider cache plan) plus the plan/accounting layer. Off => the outgoing payload
+    #     carries NO prompt_cache_* key at all (hard-stripped below as the backstop for any
+    #     residual writer).
+    #   * ``prefix_cache`` governs the GATEWAY PREFIX-HINT MACHINERY -- the byte_prefix_cache_key
+    #     metadata stamp and the prefix engine's immutability pass (stable-first reorder + its
+    #     payload hints + the prefix_hash telemetry the cache warmer keys on). Off => both sites
+    #     are skipped entirely, byte-identical to the env-off behaviour.
+    _provider_signals_on = bool(optimizations.get("provider_cache_signals", True))
+    _prefix_cache_on = bool(optimizations.get("prefix_cache", True))
     # Forge-new: canonical tool serialization. Active reorders; shadow only measures the delta.
     tools = payload.get("tools") if isinstance(payload.get("tools"), list) else None
     if tools and forge.engaged:
@@ -12802,7 +12893,7 @@ def _apply_prefix_forge(
         if forge.active and tool_metrics.get("changed"):
             payload["tools"] = canonical_tools
     # Legacy behaviour 1 (own org flag): the stable prefix-key metadata hint.
-    if bool(optimizations.get("prefix_cache", True)):
+    if _prefix_cache_on:
         hint_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
         prefix = _canonical_messages(hint_messages[: max(1, min(len(hint_messages), 4))])
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
@@ -12811,8 +12902,10 @@ def _apply_prefix_forge(
         optimizations["prefix_cache_state"] = "prepared"
     else:
         optimizations["prefix_cache_state"] = "disabled"
-    # Legacy behaviour 2 (own platform env): prefix immutability.
-    if get_settings().prefix_immutability_enabled:
+    # Legacy behaviour 2: prefix immutability -- the platform env ceiling AND (now wired) the
+    # ``prefix_cache`` org toggle. The toggle used to gate only the decorative metadata stamp
+    # above; the actual prefix-hint machinery ran regardless, so opting out did nothing real.
+    if get_settings().prefix_immutability_enabled and _prefix_cache_on:
         try:
             result = compute_prefix_immutability(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability)
             if result.status == "immutable":
@@ -12822,7 +12915,7 @@ def _apply_prefix_forge(
         except Exception:
             optimizations["prefix_immutability_metrics"] = {"status": "error"}
     # Legacy behaviour 3 (provider_cache_signals opt-out): the provider cache plan, LAST writer.
-    if bool(optimizations.get("provider_cache_signals", True)):
+    if _provider_signals_on:
         plan = kv_cache.get("provider_cache_plan") if isinstance(kv_cache, dict) else None
         if isinstance(plan, dict) and plan.get("emit"):
             hint = str(plan.get("provider_hint") or "")
@@ -12836,6 +12929,12 @@ def _apply_prefix_forge(
                 if stable_key:
                     payload["prompt_cache_key"] = stable_key
                     optimizations["provider_cache_plan_state"] = "openai_stable_key"
+    else:
+        # D4 hard backstop: with the org toggle off, NO provider cache directive may leave the
+        # gateway -- strip every prompt_cache_* key any writer (governor hints, prefix apply, a
+        # future residual writer) may have placed on the payload.
+        for _cache_key_name in [key for key in payload if str(key).startswith("prompt_cache_")]:
+            payload.pop(_cache_key_name, None)
     # Forge-new: the prefix-affinity key for same-prefix grouping.
     if forge.engaged:
         affinity = prefix_affinity_key(payload.get("messages") if isinstance(payload.get("messages"), list) else messages, model_ref=str(payload.get("model_ref") or ""))
@@ -14150,6 +14249,131 @@ async def _one_arbiter(arbiter_payload: dict[str, Any], timeout_seconds: float) 
         return None
 
 
+# Adapter families with long-retention provider prompt caches -- the only ones worth warming
+# off-peak (short-TTL families expire before the first real request lands). Mirrors the
+# collector's cacheable-profile set in byte_cache_warmer.engine.
+_WARM_PREFIX_PROFILES = frozenset({"byte_compatible", "byte_reasoning"})
+# In-process upsert throttle: one durable snapshot write per (org, alias, prefix_hash) per
+# window. A hot recurring prefix would otherwise rewrite the same row on every request.
+_WARM_PREFIX_UPSERT_TTL_SECONDS = 600.0
+_WARM_PREFIX_UPSERT_AT: dict[tuple[int, str, str], float] = {}
+
+
+def _capture_warm_prefix_snapshot(payload: dict[str, Any], optimizations: dict[str, Any]) -> None:
+    """Capture the OUTGOING stable prefix right before the provider call (Fix 1, capture half).
+
+    Slices the payload's leading ``stable_message_count`` messages per the prefix engine's
+    immutability metrics and re-hashes the slice with the engine's lossless canonicalizer, so the
+    stored snapshot is content-addressed by the bytes actually sent (not by what an earlier
+    pipeline stage computed -- if a later pass mutated the head, the re-hash diverges and the
+    snapshot simply never matches a live request's prefix_hash: a safe miss, never a wrong warm).
+    Stages ``optimizations["warm_prefix_snapshot"]`` for the metrics finalizer's best-effort
+    upsert; never raises and never mutates the payload."""
+    try:
+        prefix_metrics = optimizations.get("prefix_immutability_metrics")
+        if not isinstance(prefix_metrics, dict) or str(prefix_metrics.get("status") or "") != "immutable":
+            return
+        stable_count = int(prefix_metrics.get("stable_message_count") or 0)
+        messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        if stable_count <= 0 or len(messages) < stable_count:
+            return
+        # Deep-copy via JSON so later payload mutations (fallback rebuilds, post-call edits)
+        # can never alias into the staged snapshot.
+        prefix_slice = json.loads(json.dumps(messages[:stable_count], ensure_ascii=False, default=str))
+        if not prefix_slice:
+            return
+        _canonical_text, prefix_hash = canonicalize_prefix(prefix_slice)
+        if not prefix_hash:
+            return
+        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        optimizations["warm_prefix_snapshot"] = {
+            "prefix_hash": prefix_hash,
+            "prompt_cache_key": str(payload.get("prompt_cache_key") or ""),
+            "messages": prefix_slice,
+            "tools": json.loads(json.dumps(tools, ensure_ascii=False, default=str)),
+            "prefix_tokens": int(prefix_metrics.get("stable_tokens") or 0),
+        }
+    except Exception:
+        # Snapshot capture is pure telemetry for the off-peak warmer; it must never affect a
+        # live request.
+        return
+
+
+async def _upsert_warm_prefix(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    alias_name: str,
+    adapter_profile: str,
+    optimizations: dict[str, Any],
+) -> None:
+    """Persist the captured warm-prefix snapshot (Fix 1, persist half). Best-effort: only for
+    successful requests on long-retention adapter families, throttled per (org, alias, hash) by
+    an in-process TTL so a hot prefix doesn't rewrite its row on every request. The snapshot body
+    (messages + tools) is encrypted at rest like every other cipher column. Never raises."""
+    try:
+        snapshot = optimizations.get("warm_prefix_snapshot")
+        if not isinstance(snapshot, dict):
+            return
+        prefix_hash = str(snapshot.get("prefix_hash") or "")
+        if not prefix_hash or not alias_name:
+            return
+        if str(adapter_profile or "") not in _WARM_PREFIX_PROFILES:
+            return
+        throttle_key = (int(org_id), str(alias_name), prefix_hash)
+        now_mono = time.monotonic()
+        last = _WARM_PREFIX_UPSERT_AT.get(throttle_key)
+        if last is not None and (now_mono - last) < _WARM_PREFIX_UPSERT_TTL_SECONDS:
+            return
+        body = json.dumps(
+            {"messages": snapshot.get("messages") or [], "tools": snapshot.get("tools") or []},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        row = (
+            await session.execute(
+                select(ByteWarmPrefix)
+                .where(ByteWarmPrefix.org_id == int(org_id))
+                .where(ByteWarmPrefix.alias == str(alias_name))
+                .where(ByteWarmPrefix.prefix_hash == prefix_hash)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            # Savepoint-guarded insert: a concurrent identical request (another worker, or an
+            # interleaved coroutine that passed the throttle check first) may win the unique
+            # (org, alias, prefix_hash) race; losing it must never fail the metrics commit.
+            await _add_cache_row(
+                session,
+                ByteWarmPrefix(
+                    org_id=int(org_id),
+                    alias=str(alias_name),
+                    prefix_hash=prefix_hash,
+                    adapter_profile=str(adapter_profile or "")[:40],
+                    prompt_cache_key=str(snapshot.get("prompt_cache_key") or "")[:160],
+                    snapshot_cipher=encrypt_text(body),
+                    prefix_tokens=int(snapshot.get("prefix_tokens") or 0),
+                    seen_count=1,
+                ),
+            )
+        else:
+            row.adapter_profile = str(adapter_profile or "")[:40]
+            row.prompt_cache_key = str(snapshot.get("prompt_cache_key") or "")[:160]
+            row.snapshot_cipher = encrypt_text(body)
+            row.prefix_tokens = int(snapshot.get("prefix_tokens") or 0)
+            row.seen_count = int(row.seen_count or 0) + 1
+        _WARM_PREFIX_UPSERT_AT[throttle_key] = now_mono
+        # Keep the throttle map bounded across very long-lived processes.
+        if len(_WARM_PREFIX_UPSERT_AT) > 4096:
+            cutoff = now_mono - _WARM_PREFIX_UPSERT_TTL_SECONDS
+            for stale_key in [k for k, ts in _WARM_PREFIX_UPSERT_AT.items() if ts < cutoff]:
+                _WARM_PREFIX_UPSERT_AT.pop(stale_key, None)
+    except Exception:
+        # The snapshot row is warm-up telemetry; failing to persist it must never fail metrics.
+        return
+
+
 async def _record_chat_metrics(
     session: AsyncSession,
     *,
@@ -15395,6 +15619,17 @@ async def _record_chat_metrics(
     elif work_claims_to_store:
         optimizations["work_graph_claims_stored"] = []
         optimizations["work_graph_store_status"] = "blocked_by_verifier_receipt"
+    # Persist the captured warm-prefix snapshot for the off-peak cache warmer (Fix 1). Only a
+    # SUCCESSFUL request may seed a warm probe (an errored body proves nothing about the prefix),
+    # and only the long-retention adapter families are worth warming. Best-effort + throttled.
+    if status == "ok":
+        await _upsert_warm_prefix(
+            session,
+            org_id=selected_org_id,
+            alias_name=alias.alias,
+            adapter_profile=str((optimizations.get("model_capability_profile") or {}).get("adapter_profile") or ""),
+            optimizations=optimizations,
+        )
     await session.commit()
     request_metric_context = {
         "adaptive_policy": adaptive_policy,
@@ -16207,6 +16442,10 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                     if skeleton_hit is not None:
                         content, telemetry = skeleton_hit
                     else:
+                        # Capture the outgoing stable prefix EXACTLY as it leaves for the provider
+                        # (Fix 1): every payload writer has run, so the snapshot is byte-identical
+                        # to what the provider caches and the warm probe can replay it verbatim.
+                        _capture_warm_prefix_snapshot(payload, optimizations)
                         provider_started = time.perf_counter()
                         content, telemetry, error_code, fallback, selected_alias = await _complete_with_slo_scheduler(
                             session, payload=payload, original_alias=alias, org_id=int(org_id or alias.org_id), request=request, surface=surface, optimizations=optimizations, fallback_enabled=bool(optimizations.get("provider_fallback", True)),
@@ -16867,6 +17106,9 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                         break
                 optimizations["stage_timings_ms"]["provider_call_ms"] = 0
             else:
+                # Capture the outgoing stable prefix EXACTLY as it leaves for the provider (Fix 1)
+                # -- mirror of the non-streaming call site, right before the stream is opened.
+                _capture_warm_prefix_snapshot(payload, optimizations)
                 attempts: list[tuple[dict[str, Any], ByteAlias, str]] = [(payload, alias, "")]
                 index = 0
                 try:

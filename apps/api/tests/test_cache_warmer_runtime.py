@@ -4,11 +4,20 @@ The runtime takes only injected callables (``WarmupDeps``); these tests bind
 recording fakes so we can assert the never-worse behavior without touching the
 DB, the provider client, or the embedder. Every test verifies the caller only
 ever WRITES and never raises.
+
+The rebuilt runtime replays a CAPTURED SNAPSHOT of the exact prefix live
+traffic sends (messages slice + tools + the request's final prompt_cache_key)
+instead of synthesizing a single concatenated system message under its own key
+-- the old shape never token-matched live traffic, so every warm write was paid
+and never read. It also performs NO semantic pre-record: a prefix is a prompt,
+not an answer, and the old pre-record could serve prompt text as a billed
+response.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,6 +35,26 @@ from byte_cache_warmer.runtime import (
 # --------------------------------------------------------------------------
 
 
+def _snapshot(
+    *,
+    prefix_hash: str = "abc123def456",
+    prompt_cache_key: str = "byte_oai_7_route_aaaa",
+    tools: list[dict[str, Any]] | None = None,
+    prefix_tokens: int = 320,
+) -> dict[str, Any]:
+    """A captured warm-prefix snapshot in the shape the execute path stages."""
+    return {
+        "prefix_hash": prefix_hash,
+        "prompt_cache_key": prompt_cache_key,
+        "messages": [
+            {"role": "system", "content": "SYSTEM PREFIX: you are a careful assistant."},
+            {"role": "system", "content": "Policy: preserve source identifiers."},
+        ],
+        "tools": list(tools or []),
+        "prefix_tokens": prefix_tokens,
+    }
+
+
 @dataclass
 class FakeDeps:
     """A recording stand-in that produces a real ``WarmupDeps`` via ``build``.
@@ -36,12 +65,11 @@ class FakeDeps:
 
     amortized_value: bool = True
     amortized_raises: bool = False
-    prefix_text_value: str | None = "SYSTEM PREFIX: you are a helpful assistant."
-    prefix_text_raises: bool = False
+    snapshot_value: dict[str, Any] | None = field(default_factory=_snapshot)
+    snapshot_raises: bool = False
     resolve_value: Any = ("alias-obj", "endpoint-obj")
     resolve_raises: bool = False
     warm_raises: bool = False
-    record_semantic_raises: bool = False
     embed_value: Any = field(default_factory=lambda: [0.1, 0.2, 0.3])
     embed_raises: bool = False
     kv_event_raises: bool = False
@@ -49,10 +77,9 @@ class FakeDeps:
 
     # Recorded interactions.
     amortized_calls: list[dict[str, Any]] = field(default_factory=list)
-    prefix_text_calls: list[tuple] = field(default_factory=list)
+    snapshot_calls: list[tuple] = field(default_factory=list)
     resolve_calls: list[tuple] = field(default_factory=list)
     warm_calls: list[dict[str, Any]] = field(default_factory=list)
-    semantic_calls: list[dict[str, Any]] = field(default_factory=list)
     embed_calls: list[str] = field(default_factory=list)
     kv_calls: list[dict[str, Any]] = field(default_factory=list)
 
@@ -71,11 +98,11 @@ class FakeDeps:
                 raise RuntimeError("amortization boom")
             return self.amortized_value
 
-        def recent_prefix_text(org_id: int, alias_name: str, prefix_hash: str) -> str | None:
-            self.prefix_text_calls.append((org_id, alias_name, prefix_hash))
-            if self.prefix_text_raises:
-                raise RuntimeError("prefix-text boom")
-            return self.prefix_text_value
+        def recent_prefix_snapshot(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, Any] | None:
+            self.snapshot_calls.append((org_id, alias_name, prefix_hash))
+            if self.snapshot_raises:
+                raise RuntimeError("snapshot boom")
+            return self.snapshot_value
 
         def resolve_alias(org_id: int, alias_name: str) -> Any:
             self.resolve_calls.append((org_id, alias_name))
@@ -84,21 +111,25 @@ class FakeDeps:
             return self.resolve_value
 
         async def warm_completion(
-            org_id: int, alias: Any, endpoint: Any, prefix_text: str, prompt_cache_key: str
+            org_id: int, alias: Any, endpoint: Any, snapshot: dict[str, Any], prompt_cache_key: str
         ) -> dict[str, Any]:
-            # Model the minimal max_tokens=1 provider payload the integrator's
-            # binding builds, so the test can assert the never-worse shape.
-            payload = {
-                "prompt_cache_key": prompt_cache_key,
+            # Model the provider payload the integrator's binding builds from the snapshot,
+            # so the test can assert the byte-identical replay contract.
+            payload: dict[str, Any] = {
                 "max_tokens": WARMUP_MAX_TOKENS,
-                "messages": [{"role": "system", "content": prefix_text}],
+                "messages": list(snapshot.get("messages") or []),
+                "stream": False,
             }
+            if snapshot.get("tools"):
+                payload["tools"] = snapshot["tools"]
+            if prompt_cache_key:
+                payload["prompt_cache_key"] = prompt_cache_key
             self.warm_calls.append(
                 {
                     "org_id": org_id,
                     "alias": alias,
                     "endpoint": endpoint,
-                    "prefix_text": prefix_text,
+                    "snapshot": snapshot,
                     "prompt_cache_key": prompt_cache_key,
                     "payload": payload,
                 }
@@ -106,13 +137,6 @@ class FakeDeps:
             if self.warm_raises:
                 raise RuntimeError("warm boom")
             return {"usage": {"cache_creation_input_tokens": 128}}
-
-        def record_semantic(org_id: int, alias_name: str, prefix_text: str, entry: dict[str, Any]) -> None:
-            self.semantic_calls.append(
-                {"org_id": org_id, "alias_name": alias_name, "prefix_text": prefix_text, "entry": entry}
-            )
-            if self.record_semantic_raises:
-                raise RuntimeError("semantic boom")
 
         def embed_text(text: str) -> Any:
             self.embed_calls.append(text)
@@ -139,8 +163,7 @@ class FakeDeps:
         return WarmupDeps(
             resolve_alias=resolve_alias,
             warm_completion=warm_completion,
-            recent_prefix_text=recent_prefix_text,
-            record_semantic=record_semantic,
+            recent_prefix_snapshot=recent_prefix_snapshot,
             embed_text=embed_text,
             record_kv_event=record_kv_event,
             amortized=amortized,
@@ -154,7 +177,7 @@ def _run(deps: WarmupDeps, org_id: int = 7, alias: str = "alias-a", prefix_hash:
 
 
 # --------------------------------------------------------------------------
-# warmup_cache_key
+# warmup_cache_key (fallback only -- the captured key is authoritative)
 # --------------------------------------------------------------------------
 
 
@@ -180,40 +203,54 @@ def test_warmup_max_tokens_is_one_or_less() -> None:
 
 
 # --------------------------------------------------------------------------
-# Happy path: all three writes fire
+# Happy path: provider + embedding writes fire off the snapshot
 # --------------------------------------------------------------------------
 
 
-def test_happy_path_all_three_writes_fire() -> None:
+def test_happy_path_both_writes_fire() -> None:
     fake = FakeDeps()
     result = _run(fake.build())
 
     assert result["warmed"] is True
     assert result["provider_warmed"] is True
-    assert result["semantic_warmed"] is True
     assert result["embed_warmed"] is True
     assert result["skipped_reason"] == ""
     assert result["prefix_hash"] == "abc123def456"
 
     # Each write was invoked exactly once.
     assert len(fake.warm_calls) == 1
-    assert len(fake.semantic_calls) == 1
     assert len(fake.embed_calls) == 1
     assert len(fake.kv_calls) == 1
 
 
-def test_happy_path_passes_byte_pfx_key_and_max_tokens_le_one() -> None:
-    fake = FakeDeps()
+def test_warm_replays_snapshot_with_captured_key() -> None:
+    """The probe carries the snapshot's EXACT message slice and the request's captured
+    prompt_cache_key (the old runtime's synthesized byte_pfx_ key never matched the live
+    plan writer's key, so the warm write was never read)."""
+    snapshot = _snapshot(prompt_cache_key="byte_oai_7_route_aaaa")
+    fake = FakeDeps(snapshot_value=snapshot)
     _run(fake.build(), prefix_hash="abc123def456")
 
     warm = fake.warm_calls[0]
-    # byte_pfx_ key, truncated to 24 hash chars, threaded through to the provider call.
-    assert warm["prompt_cache_key"] == "byte_pfx_abc123def456"
-    assert warm["prompt_cache_key"].startswith("byte_pfx_")
-    # The throwaway completion asks for <= 1 token of output.
+    assert warm["prompt_cache_key"] == "byte_oai_7_route_aaaa"
+    assert warm["snapshot"] is snapshot
+    # Byte-identical replay: the messages are the snapshot's, not a synthesized system turn.
+    assert warm["payload"]["messages"] == snapshot["messages"]
     assert warm["payload"]["max_tokens"] <= 1
-    # The stable prefix text is the body being warmed.
-    assert warm["payload"]["messages"][0]["content"] == fake.prefix_text_value
+    assert warm["payload"]["stream"] is False
+
+
+def test_warm_falls_back_to_prefix_key_when_snapshot_key_empty() -> None:
+    fake = FakeDeps(snapshot_value=_snapshot(prompt_cache_key=""))
+    _run(fake.build(), prefix_hash="abc123def456")
+    assert fake.warm_calls[0]["prompt_cache_key"] == warmup_cache_key("abc123def456")
+
+
+def test_warm_forwards_tools_when_present() -> None:
+    tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}]
+    fake = FakeDeps(snapshot_value=_snapshot(tools=tools))
+    _run(fake.build())
+    assert fake.warm_calls[0]["payload"]["tools"] == tools
 
 
 def test_happy_path_forwards_resolved_alias_and_endpoint() -> None:
@@ -227,8 +264,8 @@ def test_happy_path_forwards_resolved_alias_and_endpoint() -> None:
     assert fake.resolve_calls == [(42, "my-alias")]
 
 
-def test_happy_path_records_warm_kv_event() -> None:
-    fake = FakeDeps()
+def test_happy_path_records_warm_kv_event_with_snapshot_tokens() -> None:
+    fake = FakeDeps(snapshot_value=_snapshot(prefix_tokens=320))
     _run(fake.build(), org_id=9, alias="a", prefix_hash="hash-xyz")
 
     kv = fake.kv_calls[0]
@@ -237,29 +274,53 @@ def test_happy_path_records_warm_kv_event() -> None:
     assert kv["prefix_hash"] == "hash-xyz"
     assert kv["state"] == "warm"
     assert kv["ttl_class"] == "1h"
-    assert kv["write_tokens"] >= 1
+    # The captured token count is authoritative for the warm event.
+    assert kv["write_tokens"] == 320
+
+
+def test_kv_event_estimates_tokens_when_snapshot_count_missing() -> None:
+    fake = FakeDeps(snapshot_value=_snapshot(prefix_tokens=0))
+    _run(fake.build())
+    assert fake.kv_calls[0]["write_tokens"] >= 1
 
 
 def test_kv_event_respects_max_warm_tokens_cap() -> None:
-    fake = FakeDeps(prefix_text_value="x" * 4000, max_warm_tokens=10)
+    fake = FakeDeps(snapshot_value=_snapshot(prefix_tokens=4000), max_warm_tokens=10)
     _run(fake.build())
     assert fake.kv_calls[0]["write_tokens"] == 10
-
-
-def test_semantic_entry_carries_cache_key_and_source() -> None:
-    fake = FakeDeps()
-    _run(fake.build(), prefix_hash="abc123def456")
-
-    entry = fake.semantic_calls[0]["entry"]
-    assert entry["prefix_hash"] == "abc123def456"
-    assert entry["prompt_cache_key"] == "byte_pfx_abc123def456"
-    assert entry["source"] == "byte_cache_warmer"
 
 
 def test_caller_signature_matches_schedule_warmup_contract() -> None:
     # build_warmup_caller returns an async callable of (org_id, alias_name, prefix_hash).
     caller = build_warmup_caller(FakeDeps().build())
     assert inspect.iscoroutinefunction(caller)
+
+
+# --------------------------------------------------------------------------
+# No semantic pre-record: the answer cache is never touched by the warmer
+# --------------------------------------------------------------------------
+
+
+def test_runtime_has_no_semantic_pre_record() -> None:
+    """The old Write 2 seeded the per-(org, alias) semantic ANSWER cache with the prefix text
+    (prompt == content, zero completion tokens) -- a non-answer a later similar request could be
+    SERVED. The rebuilt runtime has no such dependency and reports no such write."""
+    field_names = {f.name for f in dataclasses.fields(WarmupDeps)}
+    assert "record_semantic" not in field_names
+    result = _run(FakeDeps().build())
+    assert "semantic_warmed" not in result
+
+
+def test_result_shape_is_writes_only() -> None:
+    fake = FakeDeps()
+    result = _run(fake.build())
+    assert set(result.keys()) == {
+        "prefix_hash",
+        "warmed",
+        "provider_warmed",
+        "embed_warmed",
+        "skipped_reason",
+    }
 
 
 # --------------------------------------------------------------------------
@@ -274,15 +335,13 @@ def test_amortization_false_skips_everything() -> None:
     assert result["warmed"] is False
     assert result["skipped_reason"] == "amortization"
     assert result["provider_warmed"] is False
-    assert result["semantic_warmed"] is False
     assert result["embed_warmed"] is False
 
     # Gate consulted; nothing else touched.
     assert len(fake.amortized_calls) == 1
-    assert fake.prefix_text_calls == []
+    assert fake.snapshot_calls == []
     assert fake.resolve_calls == []
     assert fake.warm_calls == []
-    assert fake.semantic_calls == []
     assert fake.embed_calls == []
     assert fake.kv_calls == []
 
@@ -300,7 +359,6 @@ def test_amortization_gate_raising_is_treated_as_skip() -> None:
     assert result["warmed"] is False
     assert result["skipped_reason"] == "amortization"
     assert fake.warm_calls == []
-    assert fake.semantic_calls == []
     assert fake.embed_calls == []
 
 
@@ -312,23 +370,12 @@ def test_amortization_gate_raising_is_treated_as_skip() -> None:
 def test_warm_completion_raising_is_swallowed() -> None:
     fake = FakeDeps(warm_raises=True)
     result = _run(fake.build())
-    # Provider warm failed, but semantic + embed still ran.
+    # Provider warm failed, but the embedding write still ran.
     assert result["provider_warmed"] is False
-    assert result["semantic_warmed"] is True
     assert result["embed_warmed"] is True
     assert result["warmed"] is True
     # The warm KV event is only recorded after a successful warm.
     assert fake.kv_calls == []
-
-
-def test_record_semantic_raising_is_swallowed() -> None:
-    fake = FakeDeps(record_semantic_raises=True)
-    result = _run(fake.build())
-    assert result["semantic_warmed"] is False
-    # Provider + embed unaffected.
-    assert result["provider_warmed"] is True
-    assert result["embed_warmed"] is True
-    assert result["warmed"] is True
 
 
 def test_embed_text_raising_is_swallowed() -> None:
@@ -336,7 +383,6 @@ def test_embed_text_raising_is_swallowed() -> None:
     result = _run(fake.build())
     assert result["embed_warmed"] is False
     assert result["provider_warmed"] is True
-    assert result["semantic_warmed"] is True
     assert result["warmed"] is True
 
 
@@ -350,34 +396,30 @@ def test_kv_event_raising_does_not_undo_provider_warm() -> None:
 
 def test_all_dependencies_raising_still_returns() -> None:
     fake = FakeDeps(
-        prefix_text_raises=True,
+        snapshot_raises=True,
         resolve_raises=True,
         warm_raises=True,
-        record_semantic_raises=True,
         embed_raises=True,
         kv_event_raises=True,
     )
-    # Must not raise; prefix-text failure means there is nothing to warm with.
+    # Must not raise; snapshot failure means there is nothing to warm with.
     result = _run(fake.build())
     assert result["warmed"] is False
     assert result["provider_warmed"] is False
-    assert result["semantic_warmed"] is False
     assert result["embed_warmed"] is False
     assert result["skipped_reason"] == ""
 
 
 # --------------------------------------------------------------------------
-# Never-worse: missing alias / missing text / model-less embedder
+# Never-worse: missing alias / missing snapshot / model-less embedder
 # --------------------------------------------------------------------------
 
 
-def test_missing_alias_skips_provider_but_runs_others() -> None:
+def test_missing_alias_skips_provider_but_runs_embed() -> None:
     fake = FakeDeps(resolve_value=None)
     result = _run(fake.build())
 
     assert result["provider_warmed"] is False
-    # The other two writes still fire.
-    assert result["semantic_warmed"] is True
     assert result["embed_warmed"] is True
     assert result["warmed"] is True
     # No provider call, and therefore no warm KV event.
@@ -385,31 +427,28 @@ def test_missing_alias_skips_provider_but_runs_others() -> None:
     assert fake.kv_calls == []
 
 
-def test_resolve_raising_skips_provider_but_runs_others() -> None:
+def test_resolve_raising_skips_provider_but_runs_embed() -> None:
     fake = FakeDeps(resolve_raises=True)
     result = _run(fake.build())
     assert result["provider_warmed"] is False
-    assert result["semantic_warmed"] is True
     assert result["embed_warmed"] is True
     assert fake.warm_calls == []
 
 
-def test_missing_prefix_text_noops_all_text_writes() -> None:
-    fake = FakeDeps(prefix_text_value=None)
+def test_missing_snapshot_noops_all_writes() -> None:
+    fake = FakeDeps(snapshot_value=None)
     result = _run(fake.build())
-    # Nothing to warm with -> every text-dependent write is skipped.
+    # Nothing byte-identical to warm with -> every snapshot-dependent write is skipped.
     assert result["warmed"] is False
     assert result["provider_warmed"] is False
-    assert result["semantic_warmed"] is False
     assert result["embed_warmed"] is False
     assert fake.resolve_calls == []
     assert fake.warm_calls == []
-    assert fake.semantic_calls == []
     assert fake.embed_calls == []
 
 
-def test_blank_prefix_text_is_treated_as_missing() -> None:
-    fake = FakeDeps(prefix_text_value="   ")
+def test_snapshot_without_messages_is_treated_as_missing() -> None:
+    fake = FakeDeps(snapshot_value={"prefix_hash": "h", "messages": [], "tools": []})
     result = _run(fake.build())
     assert result["warmed"] is False
     assert fake.warm_calls == []
@@ -421,9 +460,8 @@ def test_modelless_embedder_noops_embed_step() -> None:
     result = _run(fake.build())
     # embed_text returning None (no local embedder) is a clean no-op.
     assert result["embed_warmed"] is False
-    # Provider + semantic still succeeded.
+    # Provider warm still succeeded.
     assert result["provider_warmed"] is True
-    assert result["semantic_warmed"] is True
     assert result["warmed"] is True
     # The embedder was still consulted (it just declined).
     assert len(fake.embed_calls) == 1
@@ -435,19 +473,11 @@ def test_empty_embedding_vector_does_not_count_as_warmed() -> None:
     assert result["embed_warmed"] is False
 
 
-def test_caller_never_serves_only_writes() -> None:
-    # The result dict exposes only write outcomes; there is no served-response
-    # field and no read-cache interaction in the fakes.
+def test_embed_receives_snapshot_text() -> None:
     fake = FakeDeps()
-    result = _run(fake.build())
-    assert set(result.keys()) == {
-        "prefix_hash",
-        "warmed",
-        "provider_warmed",
-        "semantic_warmed",
-        "embed_warmed",
-        "skipped_reason",
-    }
+    _run(fake.build())
+    assert "SYSTEM PREFIX" in fake.embed_calls[0]
+    assert "Policy: preserve source identifiers." in fake.embed_calls[0]
 
 
 # --------------------------------------------------------------------------
@@ -468,7 +498,7 @@ def _candidate(prefix_hash: str, org_id: int = 1, alias: str = "alias-a") -> Pre
 
 
 def test_schedule_warmup_drives_caller_over_candidates() -> None:
-    fake = FakeDeps()
+    fake = FakeDeps(snapshot_value=_snapshot(prompt_cache_key=""))
     caller = build_warmup_caller(fake.build())
     candidates = [_candidate(f"hash{i:024d}") for i in range(4)]
 
@@ -478,11 +508,10 @@ def test_schedule_warmup_drives_caller_over_candidates() -> None:
     assert summary["issued"] == 4
     assert summary["succeeded"] == 4
     assert summary["failed"] == 0
-    # Every candidate produced one provider warm + semantic + embed write.
+    # Every candidate produced one provider warm + one embedding write.
     assert len(fake.warm_calls) == 4
-    assert len(fake.semantic_calls) == 4
     assert len(fake.embed_calls) == 4
-    # The byte_pfx key for each candidate was forwarded to the provider call.
+    # With no captured key, the per-candidate fallback key was forwarded.
     keys = {c["prompt_cache_key"] for c in fake.warm_calls}
     assert keys == {warmup_cache_key(f"hash{i:024d}") for i in range(4)}
 
@@ -499,7 +528,6 @@ def test_schedule_warmup_with_amortization_off_issues_no_writes() -> None:
     assert summary["succeeded"] == 3
     assert summary["failed"] == 0
     assert fake.warm_calls == []
-    assert fake.semantic_calls == []
     assert fake.embed_calls == []
 
 
@@ -507,7 +535,7 @@ def test_schedule_warmup_respects_bounded_concurrency_via_caller() -> None:
     state = {"current": 0, "peak": 0}
     base = FakeDeps().build()
 
-    async def warm_completion(org_id, alias, endpoint, prefix_text, prompt_cache_key):  # type: ignore[no-untyped-def]
+    async def warm_completion(org_id, alias, endpoint, snapshot, prompt_cache_key):  # type: ignore[no-untyped-def]
         state["current"] += 1
         state["peak"] = max(state["peak"], state["current"])
         await asyncio.sleep(0)
@@ -517,8 +545,7 @@ def test_schedule_warmup_respects_bounded_concurrency_via_caller() -> None:
     deps = WarmupDeps(
         resolve_alias=base.resolve_alias,
         warm_completion=warm_completion,
-        recent_prefix_text=base.recent_prefix_text,
-        record_semantic=base.record_semantic,
+        recent_prefix_snapshot=base.recent_prefix_snapshot,
         embed_text=base.embed_text,
         record_kv_event=base.record_kv_event,
         amortized=base.amortized,

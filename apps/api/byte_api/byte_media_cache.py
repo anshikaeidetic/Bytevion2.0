@@ -61,6 +61,15 @@ def _alias(fingerprint: str) -> str:
     return f"media:{fingerprint[:24]}"
 
 
+def _completion_estimate(content: str) -> int:
+    """A positive token estimate for the stored media answer (canonical chars/4 rounding).
+
+    Media answers never carried provider token counts, so the historical rows said 0; the
+    semantic engine now treats zero-completion entries as unservable non-answers, so the media
+    writer supplies the honest floor instead."""
+    return max(1, (len(content or "") + 3) // 4)
+
+
 def _decode_inmem(content: str, qhash: str) -> dict[str, Any] | None:
     """Parse an in-memory entry and confirm its embedded guard matches qhash."""
     try:
@@ -110,14 +119,17 @@ async def lookup(*, org_id: int, fingerprint: str, qhash: str, session: AsyncSes
         payload = json.loads(decrypt_text(row.answer_cipher))
     except (ValueError, TypeError):
         return None
-    # Rewarm the in-memory fast path so sibling requests skip the DB.
+    # Rewarm the in-memory fast path so sibling requests skip the DB. The stored payload IS the
+    # answer, so it carries an honest positive completion estimate — the semantic engine refuses
+    # zero-completion entries (they read as non-answers and are never served).
+    content = json.dumps({"_qhash": qhash, **payload}, separators=(",", ":"))
     record_semantic_response(
         org_id=org_id,
         alias=alias,
         prompt=qhash,
-        content=json.dumps({"_qhash": qhash, **payload}, separators=(",", ":")),
+        content=content,
         prompt_tokens=0,
-        completion_tokens=0,
+        completion_tokens=_completion_estimate(content),
     )
     return MediaCacheHit(fingerprint=fingerprint, payload=payload, age_seconds=0)
 
@@ -128,7 +140,7 @@ async def remember(*, org_id: int, fingerprint: str, qhash: str, payload: dict[s
         content = json.dumps({"_qhash": qhash, **payload}, separators=(",", ":"))
     except (ValueError, TypeError):
         return
-    record_semantic_response(org_id=org_id, alias=alias, prompt=qhash, content=content, prompt_tokens=0, completion_tokens=0)
+    record_semantic_response(org_id=org_id, alias=alias, prompt=qhash, content=content, prompt_tokens=0, completion_tokens=_completion_estimate(content))
     if session is None:
         return
     try:

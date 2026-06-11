@@ -324,6 +324,143 @@ def test_messages_payload_no_tools_breakpoint_leaves_tools_uncached() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 7) D1: stable-prefix boundary 0 (ONE system message) must engage caching
+# ---------------------------------------------------------------------------
+
+
+def test_apply_prompt_hints_boundary_zero_is_preserved() -> None:
+    """Governor unit (D1): a stable_prefix_boundary of 0 -- the textbook single-system-prompt
+    shape -- used to be collapsed to the -1 sentinel by ``int(value or -1)``, so provider prompt
+    caching silently never engaged on the most common cacheable request. Only a genuinely
+    missing boundary maps to -1."""
+    from byte_api.single_model_governor import apply_prompt_hints
+
+    capability = {"supports_prompt_cache_control": True}
+    metrics = {"cacheable_prefix_tokens": 2048}
+    out = apply_prompt_hints({}, capability, metrics, {"stable_prefix_boundary": 0})
+    assert out["prompt_cache_enabled"] is True
+    assert out["prompt_cache_boundary"] == 0  # old code: -1
+    assert metrics["provider_cache_hint"] == "cache_control"
+    # A genuinely missing boundary still maps to the -1 sentinel (back-compat).
+    out_missing = apply_prompt_hints({}, capability, {"cacheable_prefix_tokens": 2048}, {})
+    assert out_missing["prompt_cache_boundary"] == -1
+
+
+def test_messages_payload_boundary_zero_marks_first_system_block() -> None:
+    """Adapter unit (D1): boundary 0 used to read as absent (``int(0 or default)``) and fall to
+    the LAST system part; with multiple system blocks the mark landed on the wrong block, and a
+    -1 sentinel from upstream marked nothing at all."""
+    body = _messages_payload(
+        [{"role": "system", "content": "S0"}, {"role": "system", "content": "S1"}, {"role": "user", "content": "hi"}],
+        {"prompt_cache_enabled": True, "prompt_cache_boundary": 0}, "claude-sonnet-4",
+    )
+    marked = [b["text"] for b in body["system"] if "cache_control" in b]
+    assert marked == ["S0"]  # old code: ["S1"]
+
+
+def test_governor_to_adapter_chain_single_system_message_is_cache_marked() -> None:
+    """Integration-shaped D1 regression: drive the governor->adapter chain with ONE system
+    message (resolver boundary 0). Old code: the governor emitted prompt_cache_boundary=-1, the
+    adapter computed min(-1, 0) = -1, and NO system block carried the cache-control mark -- the
+    provider never cached the textbook >=1024-token prefix."""
+    from byte_api.single_model_governor import apply_prompt_hints
+
+    capability = model_capability_profile("byte_messages", "claude-sonnet-4")
+    assert capability["supports_prompt_cache_control"] is True
+    messages = [{"role": "system", "content": _system(2000)}, {"role": "user", "content": "go"}]
+    compiled = compile_prompt_module(messages, adapter_profile="byte_messages", model_ref="claude-sonnet-4")
+    assert int(compiled.hints["stable_prefix_boundary"]) == 0  # one system message -> boundary 0
+    payload = {"model_ref": "claude-sonnet-4", "messages": compiled.messages}
+    payload = apply_prompt_hints(payload, capability, compiled.metrics, compiled.hints)
+    assert payload["prompt_cache_boundary"] == 0
+    body = _messages_payload(compiled.messages, payload, "claude-sonnet-4")
+    blocks = body["system"]
+    assert isinstance(blocks, list)
+    assert any("cache_control" in block for block in blocks)
+    assert blocks[0]["cache_control"] == {"type": "ephemeral"}
+
+
+# ---------------------------------------------------------------------------
+# 8) D4 + prefix_cache wiring: the two org toggles actually gate their layers
+# ---------------------------------------------------------------------------
+
+
+def _forge_inputs(*, provider_cache_signals: bool, prefix_cache: bool):
+    """payload/messages/kv_cache/capability/optimizations for _apply_prefix_forge with a plan
+    that WOULD emit a stable provider key, against a key-capable model."""
+    capability = model_capability_profile("byte_compatible", "gpt-4o")
+    messages = [
+        {"role": "system", "content": _system(1500)},
+        {"role": "user", "content": "first question about the cache policy"},
+    ]
+    payload = {
+        "model_ref": "gpt-4o",
+        "adapter_profile": "byte_compatible",
+        "messages": [dict(m) for m in messages],
+    }
+    kv_cache = {
+        "provider_cache_plan": {"emit": True, "provider_hint": "openai", "cache_key": "byte_oai_1_route_x", "ttl_class": "1h"},
+    }
+    optimizations: dict = {
+        "provider_cache_signals": provider_cache_signals,
+        "prefix_cache": prefix_cache,
+    }
+    return payload, messages, kv_cache, capability, optimizations
+
+
+def test_provider_cache_signals_off_strips_every_prompt_cache_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D4: with the org toggle OFF the outgoing payload carries NO prompt_cache_* key at all.
+    Old code: the toggle gated only the plan writer + accounting, while the governor's hint
+    writer and the prefix-immutability apply still emitted directives -- "off" was not off."""
+    from byte_api.single_model_governor import apply_prompt_hints
+
+    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=True))
+    payload, messages, kv_cache, capability, optimizations = _forge_inputs(provider_cache_signals=False, prefix_cache=True)
+    # The governor's hint writer threads the same flag (it used to run unconditionally).
+    payload.update(apply_prompt_hints(
+        payload, capability, {"cacheable_prefix_tokens": 4096}, {"cache_key": "byte_governor_key", "stable_prefix_boundary": 0},
+        provider_cache_signals=False,
+    ))
+    services._apply_prefix_forge(payload, messages, kv_cache, capability, optimizations)
+    assert not [key for key in payload if str(key).startswith("prompt_cache_")]
+    # The prefix-HINT machinery (prefix_cache toggle, still on) is unaffected by the signals toggle.
+    assert "byte_prefix_cache_key" in (payload.get("metadata") or {})
+
+
+def test_apply_prompt_hints_signals_off_emits_no_directives() -> None:
+    from byte_api.single_model_governor import apply_prompt_hints
+
+    capability = model_capability_profile("byte_compatible", "gpt-4o")
+    metrics = {"cacheable_prefix_tokens": 4096}
+    out = apply_prompt_hints({}, capability, metrics, {"cache_key": "byte_x", "stable_prefix_boundary": 0}, provider_cache_signals=False)
+    assert not [key for key in out if str(key).startswith("prompt_cache_")]
+    assert metrics["provider_cache_hint"] == "disabled"
+
+
+def test_prefix_cache_off_skips_stamp_and_prefix_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """prefix_cache wiring: the org toggle now gates the WHOLE gateway prefix-hint machinery --
+    the metadata stamp AND the prefix engine's immutability pass. It used to gate only the
+    decorative stamp (which nothing reads), so opting out did nothing real."""
+    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=True))
+    payload, messages, kv_cache, capability, optimizations = _forge_inputs(provider_cache_signals=True, prefix_cache=False)
+    services._apply_prefix_forge(payload, messages, kv_cache, capability, optimizations)
+    assert "byte_prefix_cache_key" not in (payload.get("metadata") or {})
+    assert optimizations["prefix_cache_state"] == "disabled"
+    # The prefix engine never ran: no immutability metrics, byte-identical to the env-off path.
+    assert "prefix_immutability_metrics" not in optimizations
+
+
+def test_both_toggles_on_keeps_todays_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=True))
+    payload, messages, kv_cache, capability, optimizations = _forge_inputs(provider_cache_signals=True, prefix_cache=True)
+    services._apply_prefix_forge(payload, messages, kv_cache, capability, optimizations)
+    # The prefix-hint machinery stamped, and the plan (LAST writer) emitted its stable key.
+    assert "byte_prefix_cache_key" in (payload.get("metadata") or {})
+    assert optimizations["prefix_cache_state"] == "prepared"
+    assert payload.get("prompt_cache_key") == "byte_oai_1_route_x"
+
+
+# ---------------------------------------------------------------------------
 # test helpers
 # ---------------------------------------------------------------------------
 

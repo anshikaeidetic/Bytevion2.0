@@ -733,6 +733,13 @@ def lookup_semantic_response(
         best_entry = bucket.index.get(best_key)
         if best_entry is None or best_score < threshold:
             return None
+        # Zero-completion guard (D5): an entry whose stored answer cost zero completion tokens is
+        # a primer / non-answer (e.g. a pre-seeded prompt text), not something that can be SERVED
+        # as a billed response. Writers are guarded too (record_semantic_response early-returns on
+        # completion_tokens <= 0), so this read-side check is the backstop for entries written by
+        # older processes. Returned as a miss, untouched (no recency bump, no serve count).
+        if int(best_entry.completion_tokens or 0) <= 0:
+            return None
         # Touch the entry so LRU recency keeps it warm, and count the serve so the savings
         # ledger can amortize the reuse credit per answer (D3).
         bucket.recency.pop(best_key, None)
@@ -778,6 +785,12 @@ def record_semantic_response(
       reuse it without re-embedding. When omitted the prompt is embedded here.
     """
     if not prompt.strip() or not content.strip():
+        return
+    # Zero-completion guard (D5): refuse to store a non-answer. An entry recorded with zero
+    # completion tokens (a pre-seeded prefix text, a primer, an empty generation) could later be
+    # served as a billed answer by a semantically-similar lookup. Callers caching real answers
+    # always have a positive completion count (estimate when the provider did not report one).
+    if int(completion_tokens or 0) <= 0:
         return
     bucket_key = _bucket_key(org_id, alias)
     if vector:
