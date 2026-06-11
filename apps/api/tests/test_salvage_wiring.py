@@ -37,7 +37,7 @@ def _signup(client: TestClient) -> tuple[dict[str, str], dict[str, Any]]:
     return {"Authorization": f"Bearer {body['access_token']}"}, body
 
 
-def _create_alias(client: TestClient, headers: dict[str, str], alias_name: str, *, input_price: float = 3.0, output_price: float = 15.0) -> None:
+def _create_alias(client: TestClient, headers: dict[str, str], alias_name: str, *, input_price: float = 3.0, output_price: float = 15.0, model_ref: str = "private-model") -> None:
     endpoint = client.post(
         "/api/v1/endpoints",
         headers=headers,
@@ -55,7 +55,7 @@ def _create_alias(client: TestClient, headers: dict[str, str], alias_name: str, 
         json={
             "endpoint_id": endpoint.json()["id"],
             "alias": alias_name,
-            "model_ref": "private-model",
+            "model_ref": model_ref,
             "input_price_per_million": input_price,
             "output_price_per_million": output_price,
         },
@@ -292,8 +292,13 @@ def test_cascade_escalation_hands_the_probe_draft_to_the_strong_model(monkeypatc
             suffix = uuid4().hex[:8]
             eff_alias = f"byte-eff-{suffix}"
             strong_alias = f"byte-strong-{suffix}"
-            _create_alias(client, headers, eff_alias, input_price=0.4, output_price=1.6)
-            _create_alias(client, headers, strong_alias, input_price=3.0, output_price=15.0)
+            # Distinct model_refs, mirroring reality: a cascade pair is a CHEAP model vs a STRONG
+            # model. With one shared ref the two aliases are same-model channel twins, and provider
+            # arbitrage (correctly, by design) best-executes the strong lane onto the cheap channel
+            # once any earlier test seeds channel-health evidence — which collapses the cascade this
+            # test exists to exercise.
+            _create_alias(client, headers, eff_alias, input_price=0.4, output_price=1.6, model_ref=f"eff-model-{suffix}")
+            _create_alias(client, headers, strong_alias, input_price=3.0, output_price=15.0, model_ref=f"strong-model-{suffix}")
 
             from byte_api.models import ByteAlias
             from byte_router.engine import ByteDecision
