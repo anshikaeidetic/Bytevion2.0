@@ -954,6 +954,8 @@ def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class
         result.setdefault("verified", result["state"] == "passed_verification")
         result.setdefault("verifier_failed", result["state"] == "failed_verification")
         result.setdefault("failures", [])
+        result.setdefault("claims", 0)
+        result.setdefault("measured", bool(result.get("verified")))
         return result
     resolved_intent = intent_class or _intent_class(request)
     contract = output_contract or str((request.metadata or {}).get("output_contract") or "")
@@ -998,6 +1000,10 @@ def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class
         "verified": bool(verification_results) and not failed_results,
         "verifier_failed": state == "failed_verification",
         "failures": [dict(f) for item in failed_results for f in (getattr(item, "failures", None) or []) if isinstance(f, dict)],
+        # measured = at least one verifiable claim existed; zero-claims answers must read
+        # as not_measured in compare accuracy instead of outscoring verified work.
+        "claims": len(verification_results),
+        "measured": bool(verification_results),
     }
 
 def _usage_count(source: dict[str, Any] | None, *keys: str) -> int | None:

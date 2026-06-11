@@ -210,7 +210,9 @@ class ByteArtifact:
 
 
 _FENCE_RE = re.compile(r"```([A-Za-z0-9_+\-]*)\r?\n?(.*?)```", re.DOTALL)
-_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+# Scheme matching is case-insensitive ("HTTPS://..." is a URL too); without it an
+# uppercase-scheme citation never became a citation artifact, so it dodged grounding.
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 _DIFF_HUNK_RE = re.compile(r"(?m)^@@[ \t].*@@")
 _SQL_LEAD_RE = re.compile(
     r"(?is)\b(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+(?:TABLE|INDEX|VIEW)|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX|VIEW)|WITH)\b"
@@ -639,26 +641,46 @@ def _parse_number(token: str) -> float | None:
         return None
 
 
-# Number, optional percent, optional unit token. Currency symbol may lead.
+# Number, optional percent, optional unit token. A LEADING CURRENCY SYMBOL IS CAPTURED:
+# when present, a short alpha suffix is a money MULTIPLIER (k/M/bn/...), never a physical
+# unit — "$2.5M" used to parse as 2.5 metres through the unit table and false-fail correct
+# financial answers against their own sources.
 _QUANTITY_RE = re.compile(
-    r"[" + re.escape(_CURRENCY_SYMBOLS) + r"]?\s*"
+    r"([" + re.escape(_CURRENCY_SYMBOLS) + r"])?\s*"
     r"(-?\d[\d,]*\.?\d*)\s*"
     r"(%|[A-Za-zµ]{1,6}\b)?"
 )
+
+# Money multipliers for currency-led figures ("$2.5M", "€3bn"). Case-insensitive.
+_CURRENCY_MULTIPLIERS: dict[str, float] = {
+    "k": 1e3,
+    "m": 1e6, "mn": 1e6, "mm": 1e6,
+    "b": 1e9, "bn": 1e9,
+    "t": 1e12, "tn": 1e12,
+}
 
 
 def _extract_quantities(text: str) -> list[_Quantity]:
     quantities: list[_Quantity] = []
     for match in _QUANTITY_RE.finditer(text or ""):
-        number_token = match.group(1)
+        currency = (match.group(1) or "").strip()
+        number_token = match.group(2)
         magnitude = _parse_number(number_token)
         if magnitude is None:
             continue
-        suffix = (match.group(2) or "").strip()
+        suffix = (match.group(3) or "").strip()
         is_percent = suffix == "%"
         unit: str | None = None
         dimension: str | None = None
-        if not is_percent and suffix:
+        if currency and not is_percent:
+            # Currency-led figure: the suffix (if any) is a magnitude multiplier, and the
+            # unit table is never consulted — "$5" must not cross-match "5 km" either.
+            multiplier = _CURRENCY_MULTIPLIERS.get(suffix.lower()) if suffix else None
+            if multiplier is not None:
+                magnitude = magnitude * multiplier
+            dimension = "currency"
+            unit = currency
+        elif not is_percent and suffix:
             lowered = suffix.lower()
             entry = _UNIT_TABLE.get(lowered)
             if entry is not None:
@@ -713,7 +735,13 @@ def _check_equation(text: str) -> tuple[bool, dict[str, Any]] | None:
     claimed = _parse_number(claimed_src)
     if computed is None or claimed is None:
         return None
-    ok = _close(computed, claimed, rel_tol=1e-9, abs_tol=1e-9)
+    # Precision-aware tolerance: a claimed value in prose is rounded to its printed
+    # precision, so the honest bar is half an ulp OF THE CLAIM ("10/3 = 3.33" passes:
+    # |3.3333 - 3.33| <= 0.005; "2+2=5" still fails). The old rel_tol=1e-9 false-failed
+    # every legitimately rounded division and minted bogus failed_verification states.
+    cleaned_claim = claimed_src.strip().replace(",", "")
+    decimals = len(cleaned_claim.split(".")[1]) if "." in cleaned_claim else 0
+    ok = _close(computed, claimed, rel_tol=1e-6, abs_tol=0.5 * (10.0 ** -decimals))
     detail = {
         "expression": expr_src.strip(),
         "claimed": claimed,
@@ -785,6 +813,23 @@ def _apply_binop(op: ast.operator, left: float, right: float) -> float:
 # ---------------------------------------------------------------------------
 # Citation verifier.
 # ---------------------------------------------------------------------------
+_URL_IN_TEXT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def _normalize_citation_url(url: str) -> str:
+    """Lower-case scheme+host, strip one trailing slash; path case is preserved."""
+    stripped = url.rstrip("/")
+    match = re.match(r"(?i)^(https?://)([^/]+)(.*)$", stripped)
+    if not match:
+        return stripped
+    return match.group(1).lower() + match.group(2).lower() + match.group(3)
+
+
+def _normalize_url_text(text: str) -> str:
+    """Rewrite every URL in ``text`` to its normalized form for containment checks."""
+    return _URL_IN_TEXT_RE.sub(lambda m: _normalize_citation_url(m.group(0).rstrip(".,;:)")), text)
+
+
 def _citation_verifier(
     *,
     claim: ByteClaim,
@@ -796,18 +841,25 @@ def _citation_verifier(
     if claim.claim_type != "evidence":
         return None
     claim_text = claim.content or ""
-    urls = re.findall(r"https?://\S+", claim_text)
+    # IGNORECASE mirrors _URL_IN_TEXT_RE: an "HTTPS://..." citation must still be
+    # extracted (and then ground via normalization) instead of skipping verification.
+    urls = re.findall(r"https?://\S+", claim_text, re.IGNORECASE)
     if not urls:
         return None
     ctx_text = ""
     if context_messages:
         for msg in context_messages:
             ctx_text += " " + str(msg.get("content", ""))
+    # Normalized comparison: scheme/host are case-insensitive and a trailing slash is
+    # cosmetic, so "HTTPS://Example.com/doc/" must ground against "https://example.com/doc".
+    # (Grounding quality also depends on the CALLER passing the EXECUTED, attachment-expanded
+    # messages — the compare path previously judged against the un-expanded request.)
+    ctx_norm = _normalize_url_text(ctx_text)
     cited_found = 0
     missing: list[dict[str, Any]] = []
     for url in urls:
         clean = url.rstrip(".,;:)")
-        if clean in ctx_text:
+        if _normalize_citation_url(clean) in ctx_norm:
             cited_found += 1
         else:
             missing.append(

@@ -9289,12 +9289,12 @@ def evaluate_answer_quality(
     intent = intent_class or _intent_class(request)
     contract = output_contract or str((request.metadata or {}).get("output_contract") or "")
     if not content.strip():
-        return {"state": "failed_guard", "score": 0.0, "passed": False, "verified": False, "verifier_failed": False, "failures": []}
+        return {"state": "failed_guard", "score": 0.0, "passed": False, "verified": False, "verifier_failed": False, "failures": [], "claims": 0, "measured": False}
     try:
         claims = _work_claims_for_response(request=request, optimizations={}, output_content=content, intent_class=intent)
         results = _verify_work_claims(request=request, claims=claims, output_content=content, intent_class=intent, output_contract=contract)
     except Exception:
-        return {"state": "review", "score": 0.5, "passed": False, "verified": False, "verifier_failed": True, "failures": []}
+        return {"state": "review", "score": 0.5, "passed": False, "verified": False, "verifier_failed": True, "failures": [], "claims": 0, "measured": False}
     required_terms_preserved = _required_terms_preserved(request, content, intent)
     gate = byte_quality_gate_v2(
         request=request, content=content, intent_class=intent, status="ok", finish_reason="stop",
@@ -9305,10 +9305,18 @@ def evaluate_answer_quality(
     return {
         "state": state,
         "score": float(gate.get("score") or 0.0),
-        "passed": state == "quality_held",
+        # Every PASS state counts: quality_improved / passed_verification used to read as
+        # failures here, which silently skewed compare accuracy_lift against the lane that
+        # earned the STRONGER verdict.
+        "passed": state in QUALITY_GATE_PASS_STATES,
         "verified": bool(results),
         "verifier_failed": bool(failed),
         "failures": list(gate.get("verification_failures") or []),
+        # measured = the verifier had at least one verifiable claim to judge. A zero-claims
+        # answer is NOT evidence of quality; compare-lane accuracy must treat it as
+        # not_measured instead of letting unverifiable prose outscore verified work.
+        "claims": len(results or []),
+        "measured": bool(results),
     }
 
 
@@ -13368,14 +13376,13 @@ def _required_terms_preserved(request: ChatRequest, content: str, intent_class: 
         css_specific = "css" in prompt and not any(term in prompt for term in ("html", "website", "page", "app", "clone"))
         if css_specific and "{" not in output:
             return False
+    # Quoted-term extraction with non-letter boundaries on single quotes: split-on-"'"
+    # treated every APOSTROPHE as a quote delimiter, so a possessive ("the company's
+    # results, isn't it") fabricated required terms like "s results, isn" and false-failed
+    # correct answers — the likely direct-lane failed_verification in the incident.
     quoted_terms = []
-    for marker in ("`", '"', "'"):
-        parts = prompt.split(marker)
-        quoted_terms.extend(
-            part.strip()
-            for index, part in enumerate(parts)
-            if index % 2 == 1 and 2 <= len(part.strip()) <= 80 and "\n" not in part
-        )
+    for pattern in (r"`([^`\n]{2,80})`", r'"([^"\n]{2,80})"', r"(?<![a-z0-9])'([^'\n]{2,80})'(?![a-z0-9])"):
+        quoted_terms.extend(match.strip() for match in re.findall(pattern, prompt) if match.strip())
     return all(not (term and term not in output) for term in quoted_terms[:12])
 
 async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias, fallback: dict[str, Any] | None = None) -> ByteAlias:

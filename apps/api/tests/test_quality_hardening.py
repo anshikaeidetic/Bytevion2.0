@@ -3,11 +3,20 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import byte_api.product as product
+import byte_api.services as services
+import pytest
 from byte_api.optimization_overview import measured_impact
 from byte_api.request_metrics import build_layer_deltas, build_optimization_layers
+from byte_api.schemas import ByteMessage, ChatRequest
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+def _request(text: str) -> ChatRequest:
+    return ChatRequest(model="byte-model", messages=[ByteMessage(role="user", content=text)])
 
 
 def load_quality_module():
@@ -129,6 +138,102 @@ def test_request_metric_layer_helpers_keep_signed_outcomes() -> None:
     assert deltas["verified_reuse"] == 0.012
     assert deltas["single_model_governor"] == 20
     assert deltas["streaming_coalescing"] == 2
+
+
+# ==========================================================================
+# C0a quality-verdict honesty: required-terms quoting + evaluate_answer_quality.
+# ==========================================================================
+def test_required_terms_possessive_apostrophes_are_not_quotes() -> None:
+    # Old code split the prompt on every "'", so a possessive/contraction pair fabricated a
+    # required term like "s results, isn" that no correct answer contains -> false failed_guard
+    # (the likely direct-lane failure in the incident pair).
+    request = _request("Summarize the company's results, isn't that the priority?")
+    assert services._required_terms_preserved(request, "The results were strong across regions.", "analysis") is True
+
+
+def test_required_terms_real_single_quotes_still_enforced() -> None:
+    # The fix narrows quote detection, it does not disable it: a genuinely 'quoted term'
+    # (non-letter boundaries on both sides) is still required verbatim.
+    request = _request("Include the term 'sprocket' in your answer.")
+    assert services._required_terms_preserved(request, "No such word appears here.", "explanation") is False
+    assert services._required_terms_preserved(request, "Every sprocket is accounted for.", "explanation") is True
+
+
+def test_required_terms_mixed_possessive_and_quote() -> None:
+    # A possessive in the same prompt must not poison the real quoted term's extraction.
+    request = _request("Explain the team's policy and mention 'gadget' explicitly.")
+    assert services._required_terms_preserved(request, "The policy covers every gadget.", "explanation") is True
+    assert services._required_terms_preserved(request, "The policy is strict.", "explanation") is False
+
+
+def test_evaluate_answer_quality_counts_every_pass_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Old code: passed = (state == "quality_held"), so the STRONGER verdicts quality_improved /
+    # passed_verification (repair-ladder and verified outcomes) read as FAILURES and skewed
+    # compare accuracy_lift against the lane that earned them.
+    def _gate_returning(state: str):
+        def _gate(**_kwargs: Any) -> dict[str, Any]:
+            return {"state": state, "score": 0.9, "reasons": ["seeded"]}
+
+        return _gate
+
+    request = _request("What is 2+2? Show the equation.")
+    for state in ("quality_held", "quality_improved", "passed_verification"):
+        monkeypatch.setattr(services, "byte_quality_gate_v2", _gate_returning(state))
+        verdict = services.evaluate_answer_quality(request=request, content="The answer is 2+2=4.")
+        assert verdict["state"] == state
+        assert verdict["passed"] is True, state
+    monkeypatch.setattr(services, "byte_quality_gate_v2", _gate_returning("failed_verification"))
+    failed = services.evaluate_answer_quality(request=request, content="The answer is 2+2=4.")
+    assert failed["passed"] is False
+
+
+def test_evaluate_answer_quality_returns_claims_and_measured(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The verdict must say HOW MUCH was measured: compare-lane accuracy needs claims/measured to
+    # tell a verified pass from unverifiable prose instead of letting the latter outscore the former.
+    request = _request("What is 2+2? Show the equation.")
+    verified = services.evaluate_answer_quality(request=request, content="The answer is 2+2=4.")
+    assert verified["passed"] is True
+    assert verified["claims"] >= 1
+    assert verified["measured"] is True
+
+    empty = services.evaluate_answer_quality(request=request, content="")
+    assert empty == {
+        "state": "failed_guard", "score": 0.0, "passed": False, "verified": False,
+        "verifier_failed": False, "failures": [], "claims": 0, "measured": False,
+    }
+
+    def _boom(**_kwargs: Any) -> list[Any]:
+        raise RuntimeError("seeded verifier crash")
+
+    monkeypatch.setattr(services, "_work_claims_for_response", _boom)
+    crashed = services.evaluate_answer_quality(request=request, content="The answer is 2+2=4.")
+    assert crashed["state"] == "review"
+    assert crashed["passed"] is False
+    assert crashed["claims"] == 0 and crashed["measured"] is False
+
+
+def test_product_evaluate_answer_quality_carries_claims_and_measured(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = _request("What is 2+2? Show the equation.")
+    # Shared-delegation path (services.evaluate_answer_quality available).
+    shared = product._evaluate_answer_quality(request=request, content="The answer is 2+2=4.")
+    assert shared["passed"] is True and shared["claims"] >= 1 and shared["measured"] is True
+
+    # An old-shaped shared result (no claims/measured) is back-filled, never KeyErrors.
+    def _legacy_shape(**_kwargs: Any) -> dict[str, Any]:
+        return {"state": "quality_held", "score": 0.9, "passed": True, "verified": True, "verifier_failed": False, "failures": []}
+
+    monkeypatch.setattr(services, "evaluate_answer_quality", _legacy_shape)
+    legacy = product._evaluate_answer_quality(request=request, content="The answer is 2+2=4.")
+    assert legacy["claims"] == 0 and legacy["measured"] is True  # measured falls back to verified
+
+    # Fallback path (no shared callable): the in-place composition returns the same keys.
+    # (Its thinner extract_claims keys on decimal figures, so the fixture carries one.)
+    monkeypatch.setattr(services, "evaluate_answer_quality", None)
+    fallback = product._evaluate_answer_quality(request=request, content="Throughput improved to 12.75 overall.")
+    assert fallback["passed"] is True
+    assert fallback["claims"] >= 1 and fallback["measured"] is True
+    fallback_empty = product._evaluate_answer_quality(request=request, content="")
+    assert fallback_empty["claims"] == 0 and fallback_empty["measured"] is False
 
 
 def test_measured_impact_aggregates_selected_rows() -> None:
