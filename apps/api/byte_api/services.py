@@ -664,7 +664,14 @@ def _apply_triad_plan(optimizations: dict[str, Any], decision: ByteTriadDecision
             optimizations[key] = False
         optimizations["work_graph"] = bool(optimizations.get("section_reuse") and optimizations.get("work_graph"))
         optimizations["answer_change_detector"] = bool(optimizations.get("section_reuse") and optimizations.get("answer_change_detector"))
-        optimizations["deterministic_verifier"] = bool(optimizations.get("section_reuse") and optimizations.get("deterministic_verifier"))
+        # B11: the verifier consumes claims from the OUTPUT (and the distill/bound/repair layers),
+        # not just section reuse — keep it armed whenever any consumer layer is on, mirroring the
+        # optimization_flags conjunction. The old section_reuse-only gate silenced the verifier
+        # for every section_reuse-off org on a no-opportunity triad verdict.
+        optimizations["deterministic_verifier"] = bool(
+            (optimizations.get("section_reuse") or optimizations.get("context_distill") or optimizations.get("output_bound") or optimizations.get("repair_not_retry"))
+            and optimizations.get("deterministic_verifier")
+        )
         optimizations["decision_reason"] = decision.reason
         return
     controlled = (
@@ -846,6 +853,7 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
         session_memory_enabled=True,
         verifier_receipts_v2_enabled=True,
         streaming_coalescing_enabled=True,
+        stream_interceptor_enabled=True,
         tool_result_cache_enabled=True,
         adaptive_calibration_enabled=True,
         capability_route_planner_enabled=True,
@@ -1004,6 +1012,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "session_memory": bool(getattr(settings, "session_memory_enabled", True)),
         "verifier_receipts_v2": bool(getattr(settings, "verifier_receipts_v2_enabled", True)),
         "streaming_coalescing": bool(getattr(settings, "streaming_coalescing_enabled", True)),
+        "stream_interceptor": bool(getattr(settings, "stream_interceptor_enabled", True)),
         "tool_result_cache": bool(getattr(settings, "tool_result_cache_enabled", True)),
         "adaptive_calibration": bool(getattr(settings, "adaptive_calibration_enabled", True)),
         "capability_route_planner": bool(getattr(settings, "capability_route_planner_enabled", True)),
@@ -1080,6 +1089,15 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
                 settings.runtime_evidence_enabled = False
             if key in {"routing", "claim_level_cascade"} and not bool(values[key]):
                 settings.multi_model_routing_enabled = False
+            # B5: the first-class contract columns were decorative — enforcement reads the proof
+            # fields (tool_contract_gate_enabled / output_bound_enabled) only. Mirror a contract
+            # PATCH onto its proof field (the reasoning_budget_gate -> reasoning_governor_enabled
+            # pattern, reversed) so the org's toggle actually gates the layer; reads stay on the
+            # proof fields.
+            if key == "tool_contract":
+                _apply_virtual_proof_setting(settings, "tool_contract_gate", bool(values[key]))
+            if key == "output_contract":
+                _apply_virtual_proof_setting(settings, "output_bound", bool(values[key]))
             for alias_key in OPTIMIZATION_ALIASES.get(key, ()):
                 alias_field = OPTIMIZATION_FIELDS.get(alias_key)
                 if alias_field:
@@ -1211,6 +1229,15 @@ def optimization_flags(settings: ByteOptimizationSettings, request: ChatRequest 
     flags["answer_change_detector"] = bool(flags.get("section_reuse") and flags.get("answer_change_detector"))
     flags["deterministic_verifier"] = bool((flags.get("section_reuse") or flags.get("context_distill") or flags.get("output_bound") or flags.get("repair_not_retry")) and flags.get("deterministic_verifier"))
     flags["claim_level_cascade"] = bool(flags.get("multi_model_routing") and flags.get("claim_level_cascade"))
+    # B7/D8: the BYTE_*_ENABLED envs are real operator kill-switches, not decoration. Each is
+    # ANDed into the snapshot here so env=0 forces the layer off for every org while the org
+    # column is left untouched (re-enabling the env restores the org's own choice). The
+    # claim_level_cascade env is consumed at its escalation rung, not here.
+    _env = get_settings()
+    flags["work_graph"] = bool(flags.get("work_graph") and _env.work_graph_enabled)
+    flags["answer_change_detector"] = bool(flags.get("answer_change_detector") and _env.answer_change_detector_enabled)
+    flags["deterministic_verifier"] = bool(flags.get("deterministic_verifier") and _env.deterministic_verifier_enabled)
+    flags["typed_context"] = bool(flags.get("typed_context") and _env.typed_context_enabled)
     flags["reasoning_budget_gate"] = bool(flags.get("reasoning_budget_gate"))
     flags["prediction_prepared_tokens"] = bool(flags.get("prediction_prepared_tokens"))
     for key in RETIRED_OPTIMIZATION_KEYS:
@@ -6811,20 +6838,37 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
 
 async def retrain_learned_models(session: AsyncSession, *, max_orgs: int = 500) -> dict[str, Any]:
     """Retrain every learned phase: the global defaults (covers brand-new orgs immediately) plus the
-    per-org models for any org that has accrued compressor/reranker telemetry. Idempotent and
-    holdout-gated, so it is safe to call on a schedule (e.g. AWS EventBridge -> POST
-    /api/v1/optimizers/retrain). Per-org models that clear the gate take priority over the global."""
+    per-org models for any org that has accrued telemetry. Idempotent and holdout-gated, so it is
+    safe to call on a schedule (e.g. AWS EventBridge -> POST /api/v1/optimizers/retrain). Per-org
+    models that clear the gate take priority over the global.
+
+    E13: the scheduled pass covers ALL five per-org learned families — compressor + reranker
+    (request telemetry), the win-probability ROUTER (compare-pair outcomes; the same trainer
+    behind POST /api/v1/router/train, previously manual-only), the TRIAD value model (measured
+    triad savings), and the ADAPTIVE-TEMPERATURE policy (the org's observed intent mix) — so
+    "retrained daily" is true for every learned phase, not two of five. Each trainer enforces its
+    own telemetry floor and raises ValueError below it (recorded as insufficient_data)."""
+    from byte_triad.learned import TRIAD_VALUE_MODES
     summary: dict[str, Any] = {"global": await train_global_models(session), "orgs": []}
     gid = await _global_models_org_id(session)
     comp_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.compressor_decision_json.notin_(("{}", "[]", ""))).distinct().limit(max_orgs))).scalars().all()
     rer_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.reranker_trace_json.notin_(("{}", "[]", ""))).distinct().limit(max_orgs))).scalars().all()
-    org_ids = sorted({int(o) for o in (*comp_orgs, *rer_orgs) if o is not None and int(o) != (gid or -1)})
+    router_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.is_comparison.is_(True)).where(ByteRequest.compare_side == "byte").distinct().limit(max_orgs))).scalars().all()
+    triad_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.triad_mode.in_(list(TRIAD_VALUE_MODES))).distinct().limit(max_orgs))).scalars().all()
+    temp_orgs = (await session.execute(select(ByteCacheThreshold.org_id).where(ByteCacheThreshold.sample_count > 0).distinct().limit(max_orgs))).scalars().all()
+    org_ids = sorted({int(o) for o in (*comp_orgs, *rer_orgs, *router_orgs, *triad_orgs, *temp_orgs) if o is not None and int(o) != (gid or -1)})
     for oid in org_ids:
         entry: dict[str, Any] = {"org_id": oid}
-        for name, fn in (("compressor", train_compressor_model), ("reranker", train_reranker_model)):
+        for name, fn in (
+            ("compressor", train_compressor_model),
+            ("reranker", train_reranker_model),
+            ("router", train_router_model),
+            ("triad", train_triad_model_db),
+            ("adaptive_temperature", train_adaptive_temperature_model_db),
+        ):
             try:
                 item = await fn(session, oid)
-                entry[name] = item.status
+                entry[name] = str(getattr(item, "status", None) or (item.get("status") if isinstance(item, dict) else "") or "unknown")
             except ValueError:
                 entry[name] = "insufficient_data"
         summary["orgs"].append(entry)
@@ -6912,6 +6956,104 @@ async def train_router_model(session: AsyncSession, org_id: int, kind: str = "by
     await session.commit()
     _LEARNED_ROUTER_CACHE.pop((int(org_id), kind), None)
     return item
+
+
+# Per-org telemetry floors for the scheduled triad / adaptive-temperature retrains (E13). Kept
+# deliberately low: both module trainers hold out ~20% and only PROMOTE a model that beats the
+# coefficient/band heuristic there, so a thin-telemetry org simply gets a shadow row.
+_TRIAD_DB_MIN_TRAIN = 24
+_ADAPTIVE_TEMP_DB_MIN_SAMPLES = 24
+
+
+async def train_triad_model_db(session: AsyncSession, org_id: int, kind: str = "byte_triad", *, min_train: int | None = None) -> dict[str, Any]:
+    """Per-org triad value trainer from PERSISTED telemetry: every finished request whose triad
+    mode ran carries its evidence numerics (triad_evidence_json) and the MEASURED tokens saved —
+    exactly the ``{mode, features, actual_tokens_saved}`` example shape the module trainer
+    calibrates on. Holdout-gated by train_triad_value_model_with_holdout (promotes only when it
+    beats the coefficient blocks on held-out saving MAE), persisted via the shared learned-row
+    store, loader cache invalidated. Raises ValueError below the telemetry floor."""
+    from byte_triad.learned import TRIAD_VALUE_MODES, train_triad_value_model_with_holdout
+    rows = (await session.execute(
+        select(ByteRequest)
+        .where(ByteRequest.org_id == org_id)
+        .where(ByteRequest.triad_mode.in_(list(TRIAD_VALUE_MODES)))
+        .where(ByteRequest.status == "ok")
+        .order_by(ByteRequest.id.desc())
+        .limit(5000)
+    )).scalars().all()
+    examples: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            evidence = json.loads(row.triad_evidence_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(evidence, dict) or not evidence:
+            continue
+        examples.append({
+            "mode": str(row.triad_mode or ""),
+            "features": evidence,
+            "actual_tokens_saved": max(0, int(row.actual_tokens_saved or 0)),
+            "approx_output_tokens": float(evidence.get("approx_output_tokens") or 0.0),
+            "actual_output_tokens": max(0, int(row.generated_output_tokens or row.tokens_out or 0)),
+            "weight": max(0.1, float(row.quality_guard_score or 0.5)),
+        })
+    floor = _TRIAD_DB_MIN_TRAIN if min_train is None else int(min_train)
+    if len(examples) < floor:
+        raise ValueError("BYTE_TRIAD_INSUFFICIENT_TRAINING_DATA")
+    serialized, metrics = train_triad_value_model_with_holdout(examples, org_id=int(org_id), kind=kind, version=1)
+    out = await _store_global_learned_row(
+        session, int(org_id), kind, model_cls=ByteTriadValueModel, serialized=serialized,
+        promote=bool(metrics.get("promoted")), n_train=int(metrics.get("n_train") or 0),
+        auc=float(metrics.get("model_auc") or 0.5), holdout_pgr=float(metrics.get("holdout_pgr") or 0.0),
+    )
+    _TRIAD_VALUE_MODEL_CACHE.pop((int(org_id), kind), None)
+    return out
+
+
+async def train_adaptive_temperature_model_db(session: AsyncSession, org_id: int, kind: str = "byte_adaptive_temp", *, min_train: int | None = None) -> dict[str, Any]:
+    """Per-org adaptive-temperature trainer conditioned on the org's OBSERVED intent mix. No
+    per-request temperature features are persisted (prompts are not stored), so the honest
+    per-org signal is the org's live intent distribution: the runtime maintains a per-(org,
+    intent_class) sample counter (ByteCacheThreshold), and the module's ground-truth example
+    bank carries each example's intent. The trainer fits over the bank RESTRICTED to the org's
+    observed intents, weighted by per-intent traffic share — a per-org calibration of the band
+    policy over the org's real workload. Promotion stays holdout-gated (must beat the band on
+    held-out temperature MAE); below the telemetry floor raises ValueError."""
+    import math as _math
+
+    from byte_adaptive_temperature.learned import temperature_training_examples, train_adaptive_temperature_model
+    threshold_rows = (await session.execute(
+        select(ByteCacheThreshold)
+        .where(ByteCacheThreshold.org_id == org_id)
+        .where(ByteCacheThreshold.sample_count > 0)
+    )).scalars().all()
+    mix: dict[str, int] = {}
+    for row in threshold_rows:
+        intent = str(row.intent_class or "").strip()
+        if intent and intent != "unknown":
+            mix[intent] = mix.get(intent, 0) + max(0, int(row.sample_count or 0))
+    floor = _ADAPTIVE_TEMP_DB_MIN_SAMPLES if min_train is None else int(min_train)
+    if sum(mix.values()) < floor:
+        raise ValueError("BYTE_ADAPTIVE_TEMP_INSUFFICIENT_TRAINING_DATA")
+    bank = temperature_training_examples()
+    examples = []
+    for example in bank:
+        intent = str((example.get("features") or {}).get("intent_class") or "")
+        if intent in mix:
+            examples.append({**example, "weight": float(example.get("weight") or 1.0) * (1.0 + _math.log1p(mix[intent]))})
+    if len(examples) < 20:
+        raise ValueError("BYTE_ADAPTIVE_TEMP_INSUFFICIENT_TRAINING_DATA")
+    serialized, metrics = train_adaptive_temperature_model(
+        examples, org_id=int(org_id), kind=kind, version=1,
+        min_auc=get_settings().adaptive_temperature_min_auc,
+    )
+    out = await _store_global_learned_row(
+        session, int(org_id), kind, model_cls=ByteAdaptiveTempModel, serialized=serialized,
+        promote=bool(metrics.get("promoted")), n_train=int(metrics.get("n_train") or 0),
+        auc=float(metrics.get("model_auc") or 0.5), holdout_pgr=float(metrics.get("holdout_pgr") or 0.0),
+    )
+    _ADAPTIVE_TEMP_MODEL_CACHE.pop((int(org_id), kind), None)
+    return out
 
 
 # Phase 3 online router policy. Scope = (intent_class, risk_state, preset, kind), the same
@@ -7861,6 +8003,24 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
     if caller is not None and not isinstance(caller, int | float):
         return
     provider_max = provider_temperature_max(capability or {})
+    # E10: the BAND mutation (floor-raise, intent-default injection, ceiling-nudge) is an
+    # optimization choice, so it is gated on the org toggle AND the env mode like every other
+    # layer. ONLY the provider-max safety clamp stays unconditional: it removes a guaranteed
+    # provider 4xx (a too-high caller value) and never expresses an opinion about quality.
+    org_enabled = bool(optimizations.get("adaptive_temperature", True))
+    env_enabled = get_settings().adaptive_temperature_mode != "off"
+    if not (org_enabled and env_enabled):
+        clamped = isinstance(caller, int | float) and float(caller) > provider_max
+        if clamped:
+            payload["temperature"] = float(provider_max)
+        optimizations["adaptive_temperature_metrics"] = {
+            "status": "observed",
+            "reason": "org_toggle_off" if not org_enabled else "env_off",
+            "caller_value": float(caller) if isinstance(caller, int | float) else -1.0,
+            "provider_max": float(provider_max),
+            "provider_clamped": bool(clamped),
+        }
+        return
     new_temp, metrics = adaptive_temperature(
         intent_class=intent_class,
         caller_temperature=float(caller) if isinstance(caller, int | float) else None,
@@ -8221,6 +8381,10 @@ def _apply_interceptor_stop_sequences(payload: dict[str, Any], optimizations: di
     (merge, never override) and respects the provider cap, reusing the ``_apply_output_stop_sequences``
     merge pattern. Never-worse: gated on ``stream_interceptor_stop_inject`` and skipped when empty."""
     if not get_settings().stream_interceptor_stop_inject:
+        return
+    # Fix 7: stop-sequence injection is an interceptor EFFECT (it mutates the provider payload),
+    # so the org toggle + platform ceiling gate it like the other three sites.
+    if not _stream_interceptor_org_enabled(optimizations):
         return
     # BYTE-4 defense-in-depth: a tools-bearing turn must never receive an interceptor structural stop
     # (`}`/`]`). Today json_detected is seeded only from has_response_format (not from tools), so a pure
@@ -8607,6 +8771,21 @@ def _metadata_rag_chunks(metadata: dict[str, Any]) -> list[dict[str, str]]:
             chunks.append({"id": chunk_id[:80], "source": source[:160], "text": text})
     return chunks
 
+def _verbatim_evidence_message(chunks: list[dict[str, str]]) -> dict[str, Any]:
+    """The verbatim evidence-delivery vehicle (B3). The within-budget and controller-disabled
+    paths used to return the messages untouched, so ``metadata.rag_context`` chunks NEVER reached
+    the provider unless the optimizer happened to sketch them — callers who relied on the gateway
+    to deliver retrieval evidence silently lost it exactly when it fit the budget. This injects
+    every chunk verbatim (IDs + sources preserved) with zero savings claimed."""
+    lines: list[str] = []
+    for item in chunks:
+        source = f" ({item['source']})" if item.get("source") else ""
+        lines.append(f"[{item['id']}]{source} {item['text']}")
+    return {
+        "role": "system",
+        "content": "Byte retrieved evidence: answer from the evidence below; preserve source IDs.\n\n" + "\n\n".join(lines),
+    }
+
 def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any], *, reranker_model: Any | None = None) -> list[dict[str, Any]]:
     metadata = request.metadata or {}
     chunks = _metadata_rag_chunks(metadata)
@@ -8621,6 +8800,10 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
             "tokens_after": before_tokens,
             "tokens_saved": 0,
         }
+        # B3: controller off means NO optimization — not no evidence. Raw chunks are still
+        # delivered verbatim so disabling the layer can never silently drop retrieval context.
+        if chunks:
+            return [_verbatim_evidence_message(chunks), *messages]
         return messages
     if not chunks:
         optimizations["rag_budget_metrics"] = {
@@ -8646,13 +8829,19 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
     ranked = None
     if reranker_mode != "off" and bool(optimizations.get("rag_reranker", True)) and len(chunks) >= 2:
         from byte_rag import rerank_chunks
-        # A promoted per-org learned model (R3) joins the fusion as the "learned" mode; otherwise the
-        # configured lexical/hybrid mode runs. rerank_chunks ignores the model unless mode=="learned".
-        eff_mode = "learned" if reranker_model is not None else reranker_mode
+        # Mode resolution (Fix 5): the env mode is the operator ceiling; the org's rag_cross_encoder
+        # opt-out demotes cross_encoder -> hybrid; a promoted per-org learned model (R3) promotes
+        # ONLY the lexical family (lexical/hybrid/learned) to "learned". In cross_encoder mode the
+        # model is KEPT and rerank_chunks fuses BOTH score lists into the RRF (backend
+        # rrf_cross_encoder_learned) instead of the old learned-replaces-CE behavior.
+        eff_mode = reranker_mode
         if eff_mode == "cross_encoder" and not optimizations.get("rag_cross_encoder", True):
             eff_mode = "hybrid"  # org opted out of the R4 local cross-encoder; fall back to fused lexical+dense
+        if eff_mode in {"lexical", "hybrid", "learned"} and reranker_model is not None:
+            eff_mode = "learned"
         ranked, rerank_metrics = rerank_chunks(request_prompt(request), chunks, top_n=max_chunks * 2, mode=eff_mode, model=reranker_model)
         chunks = [r.chunk for r in ranked]
+        rerank_metrics["eff_mode"] = eff_mode
         optimizations["rag_reranker_metrics"] = rerank_metrics
     selected, sketch_metrics, sketch_text = build_evidence_sketch(
         chunks,
@@ -8672,8 +8861,12 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
     weak_coverage = float(sketch_metrics.get("coverage") or 0.0) < 0.18 and before_chunks > max_chunks
     after_tokens = int(sketch_metrics.get("tokens_after") or sum(approx_tokens(item["text"]) for item in selected))
     if len(selected) == before_chunks and after_tokens >= before_tokens:
+        # B3: within budget (or coverage-guarded) means EVERY chunk is delivered verbatim —
+        # the old path returned the messages untouched, so the evidence never reached the
+        # provider precisely when no trimming was needed. tokens_saved stays 0 (no savings
+        # are ever booked for plain delivery).
         optimizations["rag_budget_metrics"] = {
-            "status": "preserved" if weak_coverage else "skipped",
+            "status": "preserved" if weak_coverage else "injected",
             "reason": "coverage guard" if weak_coverage else "within budget",
             "chunks_before": before_chunks,
             "chunks_after": before_chunks,
@@ -8683,11 +8876,11 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
             "coverage": float(sketch_metrics.get("coverage") or 0.0),
         }
         optimizations["evidence_sketch_metrics"] = {
-            "status": "preserved" if weak_coverage else "skipped",
+            "status": "preserved" if weak_coverage else "injected",
             "coverage": float(sketch_metrics.get("coverage") or 0.0),
             "tokens_saved": 0,
         }
-        return messages
+        return [_verbatim_evidence_message(chunks), *messages]
 
     budget_message = {
         "role": "system",
@@ -9265,6 +9458,7 @@ async def _attempt_salvage(
     similarity: float | None,
     semantic_veto: bool = False,
     scope_prefix: str = "",
+    extra_instruction: str = "",
 ) -> tuple[str, dict[str, Any], ByteAlias] | None:
     """Run one verified draft-transmutation attempt. Returns (content, telemetry, billed_alias)
     on an accepted salvage (telemetry is the REAL provider usage of the salvage call, billed at
@@ -9322,7 +9516,7 @@ async def _attempt_salvage(
     if verdict_route is not None:
         salvage_payload.update(verdict_route)
         optimizations["salvage_metrics"]["verdict_alias"] = verdict_alias.alias
-    salvage_payload["messages"] = build_salvage_messages(payload.get("messages") or [], draft, json_mode=json_mode)
+    salvage_payload["messages"] = build_salvage_messages(payload.get("messages") or [], draft, json_mode=json_mode, extra_instruction=extra_instruction)
     capability = dict(optimizations.get("model_capability_profile") or {})
     salvage_payload["max_tokens"] = salvage_call_max_tokens(draft_tokens, model_output_cap=int(capability.get("max_output_tokens") or 0))
     salvage_payload["temperature"] = 0
@@ -11482,7 +11676,11 @@ def _verifier_receipt_status(receipts: list[dict[str, Any]]) -> str:
         return "needs_review"
     if any(item.get("type") in {"json_schema", "table_shape", "code_shape"} for item in receipts):
         return "held"
-    return "held"
+    # B15: both terminal branches used to return "held", so a generic-only pass (required terms /
+    # non-empty output, no structural receipt) claimed the same structural-contract confidence a
+    # real schema/table/code verification earns (dominance_benchmark credits +0.12 for "held").
+    # A generic pass is honest about what it proved: basic checks passed, no contract was held.
+    return "passed_basic"
 
 def _adaptive_scope(alias_name: str, intent_class: str) -> str:
     return _scope_hash("adaptive", alias_name, intent_class)
@@ -11508,13 +11706,23 @@ async def _apply_adaptive_policy(
     )
     disabled: list[str] = []
     version = 1
+    # B1 exemption: an org-enabled layer (its column/flag is True in this snapshot) may only be
+    # force-disabled when the org actually runs quality_guard AND the policy row's disable came
+    # from REAL measured regressions. Without quality measurement every request scored
+    # "not_measured", which the old update path booked as a loss — two requests silently
+    # stripped layers the org explicitly keeps on. No-opportunity disables never override an
+    # enabled org column either; they only confirm a layer that is already off.
+    quality_guard_on = bool(optimizations.get("quality_guard", True))
     for row in result.scalars():
         version = max(version, int(row.version or 1))
         if row.action_key in explicit_overrides:
             continue
-        if row.action_key in optimizations:
-            optimizations[row.action_key] = False
-            disabled.append(row.action_key)
+        if row.action_key not in optimizations:
+            continue
+        if bool(optimizations.get(row.action_key)) and not (quality_guard_on and str(row.reason or "") == "recent regressions"):
+            continue
+        optimizations[row.action_key] = False
+        disabled.append(row.action_key)
     optimizations["adaptive_policy"] = {"status": "active", "version": version, "disabled_actions": disabled}
 
 async def _update_adaptive_policy(
@@ -11534,7 +11742,14 @@ async def _update_adaptive_policy(
     version = 1
     if not activated_actions:
         return version
-    negative = cost_delta_usd > 0.0000001 or latency_delta_ms > 0 or normalize_quality_gate_state(quality_guard_state) not in QUALITY_GATE_PASS_STATES
+    # B1 honesty: an UNMEASURED quality state is NEUTRAL evidence, not a loss. The old predicate
+    # treated everything outside the pass set as negative, so a quality_guard-off org (whose
+    # every request scores "not_measured") accumulated phantom losses and auto-disabled its
+    # layers after two requests. Only a real quality failure counts as a quality loss; cost and
+    # latency regressions remain losses on their own measured axes.
+    quality_state = normalize_quality_gate_state(quality_guard_state)
+    quality_loss = quality_state in {"failed_guard", "failed_verification"}
+    negative = cost_delta_usd > 0.0000001 or latency_delta_ms > 0 or quality_loss
     now = datetime.now(UTC)
     for action in activated_actions:
         if action in {"savings_ledger", "runtime_evidence"}:
@@ -12688,8 +12903,21 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         preset=str(optimizations.get("preset") or "balanced"),
         effort_override=_reasoning_effort_override,
     )
-    payload.clear()
-    payload.update(governed_payload)
+    if bool(optimizations.get("reasoning_governor", True)):
+        payload.clear()
+        payload.update(governed_payload)
+    else:
+        # B4: with the org's reasoning_governor toggle OFF the governor only OBSERVES — the
+        # caller's reasoning_effort / thinking params (or their absence) pass through to the
+        # provider exactly as sent. The old path mutated the payload unconditionally and the
+        # toggle gated only a metrics-side no-op block, so "off" still changed provider behavior.
+        reasoning_metrics = {
+            **reasoning_metrics,
+            "status": "observed",
+            "observed_applied": str(reasoning_metrics.get("applied") or "none"),
+            "applied": "none",
+            "budget_tokens": 0,
+        }
     removed_params: list[str] = []
     for param in capability_profile.get("unsupported_params") or []:
         if param in payload:
@@ -12807,13 +13035,26 @@ def _record_stream_interceptor(optimizations: dict[str, Any], state: Interceptor
     if state is None:
         return
     try:
-        optimizations["stream_interceptor_metrics"] = interceptor_metrics(interceptor_result(state, tokens_out))
+        metrics = interceptor_metrics(interceptor_result(state, tokens_out))
+        optimizations["stream_interceptor_metrics"] = metrics
+        # The DURABLE interceptor record: ByteRequest.early_close_status is the column the
+        # optimization card's "seen" predicate reads ("terminated" == an early close actually
+        # happened). It was never written before, so the card could never leave "ready".
+        optimizations["early_close_status"] = str(metrics.get("status") or "")
     except Exception:
         optimizations["stream_interceptor_metrics"] = {"status": "error"}
 
+def _stream_interceptor_org_enabled(optimizations: dict[str, Any]) -> bool:
+    """Fix 7: the stream interceptor arms only when BOTH the platform env (the operator ceiling,
+    BYTE_STREAM_INTERCEPTOR_ENABLED) AND the org's stream_interceptor column agree. The single
+    helper gates all four effect sites — the early-close disarm, the redaction flag, the
+    lookahead window, and the payload stop-sequence injection — so no behavior can leak past a
+    disabled toggle. Default True when the snapshot lacks the key (transient/unit callers)."""
+    return bool(get_settings().stream_interceptor_enabled) and bool(optimizations.get("stream_interceptor", True))
+
 def _create_stream_interceptor(optimizations: dict[str, Any]) -> InterceptorState:
     state = create_interceptor(intent_class=str(optimizations.get("intent_class") or ""), preset=str(optimizations.get("preset") or "balanced"), has_code_context=str(optimizations.get("context_kind") or "") == "code", has_json_format=bool(optimizations.get("has_response_format")))
-    if not get_settings().stream_interceptor_enabled:
+    if not _stream_interceptor_org_enabled(optimizations):
         state.min_content_chars = 2**31
     return state
 
@@ -14705,7 +14946,10 @@ async def _record_chat_metrics(
     verification_results: list[Any] | None = None
     work_claims_to_store: list[ByteClaim] = []
     work_fingerprint = str(optimizations.get("work_graph_fingerprint") or "")
-    if optimizations.get("work_graph") and status == "ok" and finish_reason not in {"length", "max_tokens", "max_output_tokens"}:
+    # B11: deterministic_verifier alone is enough to extract + verify claims here (the quality
+    # gate then sees real verifier evidence); claim PERSISTENCE below still requires work_graph,
+    # so a verifier-only org never grows work-graph state it did not ask for.
+    if (optimizations.get("work_graph") or optimizations.get("deterministic_verifier")) and status == "ok" and finish_reason not in {"length", "max_tokens", "max_output_tokens"}:
         try:
             output_contract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
             pre_claims = optimizations.get("pre_work_claims")
@@ -15606,7 +15850,7 @@ async def _record_chat_metrics(
             request_id=record.id,
             quality_guard_state=quality_guard_state,
         )
-    if work_claims_to_store and quality_guard_state in QUALITY_GATE_PASS_STATES and verifier_receipt_status != "needs_review":
+    if work_claims_to_store and optimizations.get("work_graph") and quality_guard_state in QUALITY_GATE_PASS_STATES and verifier_receipt_status != "needs_review":
         stored_claim_rows = await _persist_work_graph_state(
             session,
             request_id=record.id,
@@ -16480,7 +16724,10 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                             alias=selected_alias or alias,
                         )
             content = _repair_not_retry_content(request, content, telemetry, optimizations)
-            if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and content.strip():
+            # B11: the verifier runs on its OWN toggle. Claims come from _work_claims_for_response
+            # (output + section claims) and never need the work graph; the old work_graph
+            # conjunction left deterministic_verifier-only orgs at "not_checked" forever.
+            if optimizations.get("deterministic_verifier") and content.strip():
                 try:
                     pre_claims = _work_claims_for_response(
                         request=request,
@@ -16567,6 +16814,127 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                                 "tokens_in": _t3_in + int((optimizations.get("salvage_pending_extra") or {}).get("tokens_in") or 0),
                                 "tokens_out": _t3_out + int((optimizations.get("salvage_pending_extra") or {}).get("tokens_out") or 0),
                             }
+                    # Claim-level cascade (Fix 6) — the THIRD repair rung: claims STILL fail after
+                    # the deterministic ladder and the T3 micro-patch. One manifest-guided salvage
+                    # call escalates exactly the failed claims (verified claims are pinned as
+                    # final), with the verdict lane pinned UP to the strong/baseline alias when the
+                    # router's efficiency lane served this answer. The patch is kept ONLY when the
+                    # answer then fully re-verifies. Gated on the operator env (this finally
+                    # consumes BYTE_CLAIM_LEVEL_CASCADE_ENABLED) AND the org's claim_level_cascade
+                    # toggle; non-stream only; never on a cache-served answer; the salvage policy
+                    # still rules inside _attempt_salvage (shadow mode stamps, never calls).
+                    if (
+                        any(not bool(getattr(item, "passed", False)) for item in pre_results)
+                        and not request.stream
+                        and not optimizations.get("provider_call_skipped")
+                    ):
+                        _cc_env_ok = bool(get_settings().claim_level_cascade_enabled)
+                        _cc_org_ok = bool(optimizations.get("claim_level_cascade"))
+                        if not (_cc_env_ok and _cc_org_ok):
+                            optimizations["claim_level_cascade_state"] = {
+                                **dict(optimizations.get("claim_level_cascade_state") or {}),
+                                "escalation": "skipped",
+                                "escalation_reason": "env_off" if not _cc_env_ok else "org_off",
+                            }
+                        else:
+                            _cc_failed_ids = {str(getattr(item, "claim_id", "")) for item in pre_results if not bool(getattr(item, "passed", False))}
+                            _cc_passed_claims = [c for c in pre_claims if str(getattr(c, "claim_id", "")) not in _cc_failed_ids]
+                            _cc_required: list[str] = []
+                            for item in pre_results:
+                                if bool(getattr(item, "passed", False)):
+                                    continue
+                                _cc_claim_text = next(
+                                    (str(getattr(c, "content", "") or getattr(c, "claim_id", "")) for c in pre_claims if str(getattr(c, "claim_id", "")) == str(getattr(item, "claim_id", ""))),
+                                    str(getattr(item, "claim_id", "")),
+                                )
+                                _cc_fail_bits = "; ".join(
+                                    str(f.get("message") or f.get("keyword") or "")
+                                    for f in (getattr(item, "failures", None) or [])[:3]
+                                    if isinstance(f, dict)
+                                ).strip("; ")
+                                _cc_required.append(f"{_cc_claim_text[:160]} ({_cc_fail_bits})" if _cc_fail_bits else _cc_claim_text[:160])
+                            # Lane pinning: a cascade escalation verdict must not run on the cheap
+                            # lane that produced the failure. When an auto-routing decision exists
+                            # and the served alias is not the baseline, rebuild the salvage payload
+                            # onto the strong lane (the same 4-key route shape _salvage_verdict_lane
+                            # emits); any resolution failure keeps the served lane (never-worse).
+                            _cc_alias = selected_alias or alias
+                            _cc_payload = payload
+                            if decision is not None:
+                                try:
+                                    _cc_strong = await routing_baseline_alias(session=session, org_id=int(org_id or alias.org_id), decision=decision, optimizations=optimizations, auto_router_profile=AUTO_ROUTER_PROFILE, auto_pair_status_fn=auto_pair_status, resolve_alias_fn=resolve_alias)
+                                    if _cc_strong is not None and _cc_strong.alias != _cc_alias.alias:
+                                        _cc_endpoint = await session.get(ByteEndpoint, int(_cc_strong.endpoint_id))
+                                        if _cc_endpoint is not None:
+                                            _cc_payload = {
+                                                **payload,
+                                                "endpoint_url": decrypt_text(_cc_endpoint.endpoint_cipher),
+                                                "secret_key": decrypt_text(_cc_endpoint.secret_cipher),
+                                                "model_ref": decrypt_text(_cc_strong.model_cipher),
+                                                "adapter_profile": _normalize_native_adapter(_cc_endpoint.adapter_profile),
+                                            }
+                                            _cc_alias = _cc_strong
+                                except Exception:
+                                    _cc_alias, _cc_payload = selected_alias or alias, payload
+                            # Stash any prior sunk salvage spend: _attempt_salvage REPLACES the
+                            # pending-extra dict on an internal failure, and a clobbered T3 stash
+                            # would hide tokens the provider already billed.
+                            _cc_prior_pending = optimizations.pop("salvage_pending_extra", None)
+                            _cc = await _attempt_salvage(
+                                session,
+                                org_id=int(org_id or alias.org_id),
+                                alias=_cc_alias,
+                                payload=_cc_payload,
+                                request=request,
+                                optimizations=optimizations,
+                                draft=content,
+                                draft_source="failed_claims",
+                                similarity=None,
+                                scope_prefix="claim_cascade:",
+                                extra_instruction=_reuse_manifest(_cc_passed_claims, _cc_required),
+                            )
+                            _cc_state: dict[str, Any] = {
+                                **dict(optimizations.get("claim_level_cascade_state") or {}),
+                                "failed_claims": len(_cc_failed_ids),
+                                "verdict_alias": _cc_alias.alias,
+                                "escalated_lane": "strong" if _cc_alias.alias != (selected_alias or alias).alias else "served",
+                            }
+                            if _cc is None:
+                                _cc_state["escalation"] = "skipped"
+                                _cc_state["escalation_reason"] = str(optimizations.get("salvage_state") or "not_admitted")
+                            else:
+                                _cc_content, _cc_tel, _cc_billed = _cc
+                                _cc_in = int(usage_count(_cc_tel, "prompt_tokens", "input_tokens", "tokens_in") or 0)
+                                _cc_out = int(usage_count(_cc_tel, "completion_tokens", "output_tokens", "tokens_out") or 0)
+                                _cc_intent = str(optimizations.get("intent_class") or _intent_class(request))
+                                _cc_contract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+                                _cc_claims = _work_claims_for_response(request=request, optimizations=optimizations, output_content=_cc_content, intent_class=_cc_intent)
+                                _cc_results = _verify_work_claims(request=request, claims=_cc_claims, output_content=_cc_content, intent_class=_cc_intent, output_contract=_cc_contract)
+                                if _cc_results and all(bool(getattr(item, "passed", False)) for item in _cc_results):
+                                    content = _cc_content
+                                    pre_claims = _cc_claims
+                                    pre_results = _cc_results
+                                    optimizations["pre_work_claims"] = pre_claims
+                                    optimizations["pre_verification_results"] = pre_results
+                                    optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                                    optimizations["repair_status"] = "repaired_claim_cascade"
+                                    _cc_state["escalation"] = "repaired"
+                                else:
+                                    # keep-only-if-fully-reverified: the patch did not clear every
+                                    # claim, so the original answer stands (never-worse).
+                                    _cc_state["escalation"] = "patch_unverified"
+                                # Either way the call happened: it rides the extra-cost channel.
+                                optimizations["salvage_pending_extra"] = {
+                                    "tokens_in": _cc_in + int((optimizations.get("salvage_pending_extra") or {}).get("tokens_in") or 0),
+                                    "tokens_out": _cc_out + int((optimizations.get("salvage_pending_extra") or {}).get("tokens_out") or 0),
+                                }
+                            if _cc_prior_pending:
+                                _cc_pending = dict(optimizations.get("salvage_pending_extra") or {})
+                                optimizations["salvage_pending_extra"] = {
+                                    "tokens_in": int(_cc_pending.get("tokens_in") or 0) + int(_cc_prior_pending.get("tokens_in") or 0),
+                                    "tokens_out": int(_cc_pending.get("tokens_out") or 0) + int(_cc_prior_pending.get("tokens_out") or 0),
+                                }
+                            optimizations["claim_level_cascade_state"] = _cc_state
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
                 except Exception:
                     optimizations["verification_status"] = "error"
@@ -17125,8 +17493,12 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             fallback["alias"] = current_fallback_alias
                         try:
                             _si_state = _create_stream_interceptor(optimizations)
-                            _si_state.max_lookahead = get_settings().stream_interceptor_lookahead_k
-                            _si_redact = get_settings().stream_interceptor_redact == "active"
+                            # Fix 7: lookahead shaping and live redaction are interceptor effects
+                            # too — an org that turned the layer off gets a pure pass-through
+                            # (k=0, no masking), not just a suppressed early-close.
+                            _si_armed = _stream_interceptor_org_enabled(optimizations)
+                            _si_state.max_lookahead = get_settings().stream_interceptor_lookahead_k if _si_armed else 0
+                            _si_redact = _si_armed and get_settings().stream_interceptor_redact == "active"
                             # BYTE-4 runtime carve-out (the actual fix): on an agentic tool turn the
                             # model may stream leading assistant TEXT and THEN a tool_calls block. That
                             # leading text can trip should_terminate (filler / json_root_closed /
@@ -17271,7 +17643,8 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     await _stream_coalescing_fail(stream_key, "BYTE_NATIVE_UNAVAILABLE")
                     raise
             streamed_content = "".join(content_parts)
-            if optimizations.get("deterministic_verifier") and optimizations.get("work_graph") and streamed_content.strip():
+            # B11: same relaxation as the non-streaming site — the verifier's own toggle is enough.
+            if optimizations.get("deterministic_verifier") and streamed_content.strip():
                 try:
                     pre_claims = _work_claims_for_response(
                         request=request,

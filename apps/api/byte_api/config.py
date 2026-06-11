@@ -252,7 +252,6 @@ class Settings:
         self.sandbox_compile_memory_limit = int(os.getenv("BYTE_SANDBOX_COMPILE_MEMORY_LIMIT", "536870912"))
         self.sandbox_run_memory_limit = int(os.getenv("BYTE_SANDBOX_RUN_MEMORY_LIMIT", "268435456"))
         self.sandbox_output_preview_chars = int(os.getenv("BYTE_SANDBOX_OUTPUT_PREVIEW_CHARS", "4096"))
-        self.deep_context_enabled = os.getenv("BYTE_DEEP_CONTEXT_ENABLED", "1") == "1"
         # Early exact-hit fast path: when an exact, reusable cache row already exists for a request
         # whose skipped preflight stages are provably no-ops, prepare returns a minimal payload and
         # the cached answer is served without paying the planning stages. Deterministic kill-switch.
@@ -301,10 +300,15 @@ class Settings:
         self.exchange_mode = os.getenv("BYTE_EXCHANGE_MODE", "shadow").strip().lower() or "shadow"
         self.exchange_plan_ttl_seconds = int(os.getenv("BYTE_EXCHANGE_PLAN_TTL_SECONDS", "300"))
         self.exchange_latency_budget_ms = int(os.getenv("BYTE_EXCHANGE_LATENCY_BUDGET_MS", "150"))
-        self.work_graph_enabled = os.getenv("BYTE_WORK_GRAPH_ENABLED", "0") == "1"
-        self.answer_change_detector_enabled = os.getenv("BYTE_ANSWER_CHANGE_DETECTOR_ENABLED", "0") == "1"
+        # Operator kill-switches (ceilings) for the work-graph family. Default ON (the layers are
+        # org-controlled and run by default); setting an env to 0 forces the layer OFF for every
+        # org -- optimization_flags() ANDs these into the snapshot. claim_level_cascade is the one
+        # default-OFF env: it arms the claim-level escalation rung (a paid extra call), so the
+        # operator must opt in explicitly (prod CloudFormation pins it to 1).
+        self.work_graph_enabled = os.getenv("BYTE_WORK_GRAPH_ENABLED", "1") == "1"
+        self.answer_change_detector_enabled = os.getenv("BYTE_ANSWER_CHANGE_DETECTOR_ENABLED", "1") == "1"
         self.claim_level_cascade_enabled = os.getenv("BYTE_CLAIM_LEVEL_CASCADE_ENABLED", "0") == "1"
-        self.deterministic_verifier_enabled = os.getenv("BYTE_DETERMINISTIC_VERIFIER_ENABLED", "0") == "1"
+        self.deterministic_verifier_enabled = os.getenv("BYTE_DETERMINISTIC_VERIFIER_ENABLED", "1") == "1"
         self.reasoning_governor_enabled = os.getenv("BYTE_REASONING_GOVERNOR_ENABLED", "1") == "1"
         self.typed_context_enabled = os.getenv("BYTE_TYPED_CONTEXT_ENABLED", "1") == "1"
         self.output_compiler_enabled = os.getenv("BYTE_OUTPUT_COMPILER_ENABLED", "1") == "1"

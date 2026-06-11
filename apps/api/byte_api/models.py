@@ -173,6 +173,10 @@ class ByteOptimizationSettings(Base):
     session_memory_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     verifier_receipts_v2_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     streaming_coalescing_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Stream interceptor (early-close / lookahead shaping / redaction) — per-org opt-OUT, default
+    # ON. BYTE_STREAM_INTERCEPTOR_ENABLED stays the platform ceiling; the interceptor only ever
+    # arms when BOTH agree (it is content-affecting, so the org must be able to turn it off).
+    stream_interceptor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_result_cache_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     adaptive_calibration_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     capability_route_planner_enabled: Mapped[bool] = mapped_column(Boolean, default=True)

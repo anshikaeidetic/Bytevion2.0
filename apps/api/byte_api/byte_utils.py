@@ -41,6 +41,9 @@ OPTIMIZATION_FIELDS = {
     "session_memory": "session_memory_enabled",
     "verifier_receipts_v2": "verifier_receipts_v2_enabled",
     "streaming_coalescing": "streaming_coalescing_enabled",
+    # Stream interceptor org opt-out (default on). BYTE_STREAM_INTERCEPTOR_ENABLED is the
+    # platform ceiling; all four effect sites gate on BOTH via _stream_interceptor_org_enabled.
+    "stream_interceptor": "stream_interceptor_enabled",
     "tool_result_cache": "tool_result_cache_enabled",
     "adaptive_calibration": "adaptive_calibration_enabled",
     "capability_route_planner": "capability_route_planner_enabled",
