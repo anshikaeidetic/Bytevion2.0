@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { aggregate, jsonEnvelope, runCompareOnce, tCritical95, tInterval, toSample, type SampleMetrics } from './compare'
-import { diffAgainstBaseline, metricsFromRun, parseSuite, type BaselineMetrics } from '../lib/compare-suite'
+import { aggregate, foldSamples, jsonEnvelope, runCompareOnce, tCritical95, tInterval, tokensOf, toSample, verdictLine, type SampleMetrics } from './compare'
+import { diffAgainstBaseline, metricsFromRun, parseSuite, runSuite, type BaselineMetrics, type SuiteRunner } from '../lib/compare-suite'
+
+// Strip ANSI color codes so verdict assertions read the words, not the theme escapes.
+const strip = (s: string): string => s.replace(/\u001B\[[0-9;]*m/g, '')
 
 // These exercise the PURE statistics + SSE-folding logic that the multi-sample compare path
 // is built on. The api client is mocked as a plain async generator (no network, no server).
@@ -317,4 +323,238 @@ test('jsonEnvelope tags every compare --json shape with a stable discriminator (
   assert.equal(suite.mode, 'suite')
   // the result is carried through untouched (no shape coercion).
   assert.deepEqual(suite.result, { total: 3, regressed: 0 })
+})
+
+// ==========================================================================================
+// C5: the verdict line speaks the FULL dominance vocabulary. The old renderer knew only
+// dominant/regressed; partial/failed/baseline/not_measured all fell into the cheaper/faster
+// heuristic and (with zero savings) rendered a calm "Neutral — no clear difference".
+// ==========================================================================================
+
+test('verdictLine renders a PARTIAL pair as a one-axis win, never "Neutral" (C5)', () => {
+  const line = strip(verdictLine('partial', 'quality_held', 0, 0, 0))
+  assert.match(line, /Byte wins on one axis/)
+  assert.ok(!line.includes('Neutral'), `partial must not read as Neutral: ${line}`)
+})
+
+test('verdictLine renders a FAILED pair as a loud comparison failure, NEVER "Neutral" (C5)', () => {
+  const line = strip(verdictLine('failed', 'not_measured', 0, 0, 0))
+  assert.match(line, /Comparison failed — a lane errored/)
+  assert.ok(!line.includes('Neutral'), `failed must never read as Neutral: ${line}`)
+  // Even with positive panel savings, a failed pair claims NO win: nothing was compared.
+  const withSavings = strip(verdictLine('failed', 'quality_held', 0.02, 50, 100))
+  assert.match(withSavings, /Comparison failed/)
+  assert.ok(!withSavings.includes('cheaper'))
+})
+
+test('verdictLine renders baseline / not_measured as muted reference states, not Neutral (C5)', () => {
+  assert.match(strip(verdictLine('baseline', 'not_measured', 0, 0, 0)), /Baseline — reference measurement only/)
+  assert.match(strip(verdictLine('not_measured', 'not_measured', 0, 0, 0)), /Not measured — no quality verdict/)
+})
+
+test('verdictLine suffixes EVERY verdict with the divergence flag from compare_summary (B12)', () => {
+  for (const d of ['dominant', 'partial', 'failed', 'regressed', 'baseline', 'not_measured', 'neutral-ish']) {
+    const line = strip(verdictLine(d, 'quality_held', 0.01, 10, 5, true))
+    assert.match(line, /content divergence risk/, `divergence suffix missing on "${d}": ${line}`)
+  }
+  // and never appears when the summary does not flag it.
+  assert.ok(!strip(verdictLine('dominant', 'quality_held', 0.01, 10, 5, false)).includes('divergence'))
+})
+
+test('verdictLine "cheaper" gates on real dollars, not a rounding-artifact pct (C12)', () => {
+  // savings_usd == 0 with a positive savings_pct must NOT claim a win.
+  const line = strip(verdictLine('something_else', 'quality_held', 0, 12, 0))
+  assert.ok(!line.includes('cheaper'), `zero-dollar pct must not claim cheaper: ${line}`)
+  assert.match(line, /Neutral/)
+  // savings_usd > 0 claims the win exactly as before, with the pct as display.
+  assert.match(strip(verdictLine('something_else', 'quality_held', 0.004, 12, 0)), /12% cheaper/)
+  // a real-but-sub-half-percent win says "cheaper" without a misleading "0% cheaper".
+  const tiny = strip(verdictLine('something_else', 'quality_held', 0.0001, 0.2, 0))
+  assert.match(tiny, /Byte wins — cheaper/)
+  assert.ok(!tiny.includes('0% cheaper'))
+})
+
+// ==========================================================================================
+// C6: compare-suite dominance ranking covers the full vocabulary, with partial BETWEEN the
+// full wins and neutral, and failed at the bottom alongside regressed.
+// ==========================================================================================
+
+test('suite rank: baseline partial → current neutral FLAGS a regression (C6)', () => {
+  // Old table: partial was unknown → unmeasured rank 1, BELOW neutral 2, so this exact drop
+  // (a one-axis win degrading to no difference) silently passed as an "improvement".
+  const partialBase: BaselineMetrics = { ...base, dominance: 'partial' }
+  const d = diffAgainstBaseline({ ...partialBase, dominance: 'neutral' }, partialBase)
+  assert.equal(d.regressed, true)
+  assert.match(d.reasons.join(' '), /dominance partial → neutral/)
+})
+
+test('suite rank: baseline neutral → current partial is an IMPROVEMENT, never a flag (C6)', () => {
+  // Old table false-flagged this (neutral 2 → unknown-partial 1 read as a drop).
+  const neutralBase: BaselineMetrics = { ...base, dominance: 'neutral' }
+  assert.equal(diffAgainstBaseline({ ...neutralBase, dominance: 'partial' }, neutralBase).regressed, false)
+})
+
+test('suite rank: full ordering dominant/improved > partial > neutral > unmeasured > failed/regressed (C6)', () => {
+  // dominant → partial drops: a clean sweep degrading to a one-axis win flags.
+  assert.equal(diffAgainstBaseline({ ...base, dominance: 'partial' }, base).regressed, true)
+  // partial → dominant improves.
+  const partialBase: BaselineMetrics = { ...base, dominance: 'partial' }
+  assert.equal(diffAgainstBaseline({ ...partialBase, dominance: 'dominant' }, partialBase).regressed, false)
+  // neutral → failed is a regression: an errored pair is never a held bar.
+  const neutralBase: BaselineMetrics = { ...base, dominance: 'neutral' }
+  assert.equal(diffAgainstBaseline({ ...neutralBase, dominance: 'failed' }, neutralBase).regressed, true)
+  // not_measured → failed still flags: failed ranks BELOW the unmeasured states (the old
+  // table folded failed to the same unmeasured rank, so this drop passed silently).
+  const naBase: BaselineMetrics = { ...base, dominance: 'not_measured' }
+  assert.equal(diffAgainstBaseline({ ...naBase, dominance: 'failed' }, naBase).regressed, true)
+  // failed → failed holds (no drop), and failed → anything measured is an improvement.
+  const failedBase: BaselineMetrics = { ...base, dominance: 'failed' }
+  assert.equal(diffAgainstBaseline({ ...failedBase, dominance: 'failed' }, failedBase).regressed, false)
+  assert.equal(diffAgainstBaseline({ ...failedBase, dominance: 'neutral' }, failedBase).regressed, false)
+  // baseline ranks with the unmeasured states: neutral → baseline flags (lost the signal).
+  assert.equal(diffAgainstBaseline({ ...neutralBase, dominance: 'baseline' }, neutralBase).regressed, true)
+})
+
+// ==========================================================================================
+// C7: lane errors surface. runCompareOnce folds status:"error" / error_code / SSE error
+// events into per-lane errors; foldSamples EXCLUDES errored runs from every interval.
+// ==========================================================================================
+
+test('runCompareOnce surfaces a per-panel status:"error" + error_code as a lane error (C7)', async () => {
+  const api = mockApi([
+    { panel: 'direct', metrics: { cost_usd: 0.03 } },
+    { panel: 'byte', metrics: { status: 'error', error_code: 'BYTE_UPSTREAM_TIMEOUT' } },
+  ])
+  const run = await runCompareOnce(api, {})
+  assert.equal(run.errors.byte?.code, 'BYTE_UPSTREAM_TIMEOUT')
+  assert.equal(run.errors.direct, undefined)
+  // the healthy lane's panel still folds normally.
+  assert.equal(run.direct.cost_usd, 0.03)
+})
+
+test('runCompareOnce surfaces a dedicated SSE error event with a panel name (C7)', async () => {
+  const api = mockApi([
+    { type: 'error', panel: 'direct', error: { code: 'BYTE_PROVIDER_DOWN', message: 'upstream 503' } },
+    { panel: 'byte', metrics: { cost_usd: 0.01, compare_summary: {} } },
+  ])
+  const run = await runCompareOnce(api, {})
+  assert.equal(run.errors.direct?.code, 'BYTE_PROVIDER_DOWN')
+  assert.equal(run.errors.direct?.message, 'upstream 503')
+  assert.equal(run.errors.byte, undefined)
+  assert.equal(run.byte.cost_usd, 0.01)
+})
+
+test('runCompareOnce marks BOTH lanes on a panel-less error event; healthy runs carry {} (C7)', async () => {
+  const errored = await runCompareOnce(mockApi([{ type: 'error', error: 'gateway exploded' }]), {})
+  assert.equal(errored.errors.direct?.message, 'gateway exploded')
+  assert.equal(errored.errors.byte?.message, 'gateway exploded')
+  // a healthy stream reports an EMPTY errors object — never invented errors.
+  const healthy = await runCompareOnce(
+    mockApi([{ panel: 'byte', metrics: { cost_usd: 0.01, compare_summary: {} } }]),
+    {},
+  )
+  assert.deepEqual(healthy.errors, {})
+})
+
+test('foldSamples EXCLUDES errored samples from the intervals and counts them (C7)', () => {
+  const runs = [
+    { direct: { cost_usd: 0.03 }, byte: { cost_usd: 0.01 }, errors: {} },
+    { direct: {}, byte: {}, errors: { byte: { code: 'BYTE_UPSTREAM_TIMEOUT', message: 'x' } } },
+    { direct: { cost_usd: 0.05 }, byte: { cost_usd: 0.03 }, errors: {} },
+  ]
+  const { samples, errors } = foldSamples(runs)
+  assert.equal(errors, 1)
+  assert.equal(samples.length, 2)
+  const agg = aggregate(samples)
+  // The errored run's zeroed panels are NOT averaged in: the mean is over the 2 clean runs
+  // ((0.01+0.03)/2), not pulled toward zero by a third all-zero sample.
+  assert.equal(agg.n, 2)
+  assert.ok(Math.abs(agg.byte.cost.mean - 0.02) < 1e-12)
+  assert.ok(Math.abs(agg.direct.cost.mean - 0.04) < 1e-12)
+})
+
+test('runSuite marks an errored prompt regressed ("lane error") and never sets its bar (C7)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'byte-cli-suite-'))
+  const prevHome = process.env.BYTE_HOME
+  process.env.BYTE_HOME = home
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.BYTE_HOME
+    else process.env.BYTE_HOME = prevHome
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const healthy = {
+    direct: { cost_usd: 0.03 },
+    byte: { cost_usd: 0.01, dominance_status: 'dominant' },
+    summary: { savings_usd: 0.02, dominance_status: 'dominant' },
+    errors: {},
+  }
+  const errored = {
+    direct: {},
+    byte: {},
+    summary: {},
+    errors: { byte: { code: 'BYTE_ATTACHMENT_NOT_READY', message: 'still extracting' } },
+  }
+  const runner: SuiteRunner = async (body) =>
+    String((body.messages as any[])[0]?.content ?? '').includes('bad') ? errored : healthy
+
+  const report = await runSuite({
+    suite: join(home, 'suite.txt'),
+    prompts: ['1\tgood prompt', '2\tbad prompt'],
+    model: 'auto',
+    runner,
+  })
+  assert.equal(report.total, 2)
+  assert.equal(report.regressed, 1)
+  const bad = report.results.find((r) => r.id === '2')!
+  assert.equal(bad.regressed, true)
+  assert.match(bad.reasons.join(' '), /lane error \(byte: BYTE_ATTACHMENT_NOT_READY\)/)
+  assert.equal(bad.current.dominance, 'failed')
+  // The errored prompt never records a bar: the written baseline carries only the healthy one.
+  const baseline = JSON.parse(readFileSync(report.baselinePath, 'utf8'))
+  assert.equal(baseline.prompts['1'].dominance, 'dominant')
+  assert.equal(baseline.prompts['2'], undefined)
+})
+
+// ==========================================================================================
+// C8: one token accounting. toSample/aggregate count EVERY billed token via tokensOf
+// (in + out + reasoning + cached), exactly like the single-run table.
+// ==========================================================================================
+
+test('toSample/aggregate count reasoning + cached tokens via tokensOf, like the single path (C8)', () => {
+  const m = { tokens_in: 10, tokens_out: 20, reasoning_tokens: 5, cached_input_tokens: 3 }
+  assert.equal(tokensOf(m), 38)
+  const s = toSample(m)
+  assert.equal(s.tokens, 38)
+  const agg = aggregate([{ direct: toSample(m), byte: toSample(m) }])
+  // The aggregate token interval uses the SAME accounting as the single render — the old
+  // bespoke in+out subset read 30 here and silently disagreed with the single-run table.
+  assert.equal(agg.byte.tokens.mean, 38)
+  assert.equal(agg.direct.tokens.mean, 38)
+  // alias fields still fold (older/alternate panel shapes).
+  assert.equal(tokensOf({ tokens_in: 1, tokens_out: 1, reasoning_output_tokens: 2, cached_tokens: 4 }), 8)
+})
+
+// ==========================================================================================
+// Pair-basis fields read SUMMARY-FIRST (the reconciled basis); panels are the fallback.
+// ==========================================================================================
+
+test('metricsFromRun reads SUMMARY-FIRST for every pair-basis field', () => {
+  // Conflicting panel-vs-summary values: the reconciled summary wins on all five fields.
+  const m = metricsFromRun({
+    byte: { dominance_status: 'dominant', accuracy_lift: 0.5, savings_usd: 9, savings_pct: 90, latency_saved_ms: 900 },
+    summary: { dominance_status: 'partial', accuracy_lift_fraction: 0.03, savings_usd: 0.02, savings_pct: 40, latency_saved_ms: 50 },
+  })
+  assert.equal(m.dominance, 'partial')
+  assert.equal(m.accuracy_lift, 0.03)
+  assert.equal(m.savings_usd, 0.02)
+  assert.equal(m.savings_pct, 40)
+  assert.equal(m.latency_saved_ms, 50)
+})
+
+test('metricsFromRun prefers the unit-named accuracy_lift_fraction over the legacy key', () => {
+  const m = metricsFromRun({ byte: {}, summary: { accuracy_lift_fraction: 0.07, accuracy_lift: 7 } })
+  assert.equal(m.accuracy_lift, 0.07)
+  // and the legacy summary key still reads when the fraction field is absent.
+  assert.equal(metricsFromRun({ byte: {}, summary: { accuracy_lift: 0.05 } }).accuracy_lift, 0.05)
 })
