@@ -269,6 +269,12 @@ Resources:
               Value: /app/.byte_models/byte_optimizers/byte_compressor_pruner.int8.onnx
             - Name: BYTE_RAG_CROSS_ENCODER_PATH
               Value: /app/.byte_models/byte_optimizers/byte_rag_cross_encoder.int8.onnx
+            # R4 enablement: the cross-encoder model ships above, but the reranker mode used to
+            # stay at its hybrid default so the ONNX file was dormant in prod. cross_encoder fuses
+            # the CE (and a promoted R3 model) into the RRF; the per-org rag_cross_encoder opt-out
+            # demotes a single org back to hybrid.
+            - Name: BYTE_RAG_RERANKER_MODE
+              Value: cross_encoder
             # Train the global default learned compressor/reranker from the offline synthetic dataset
             # at startup (once, if none active) so a proven model is on-by-default for every org.
             - Name: BYTE_GLOBAL_OPTIMIZERS_AUTOTRAIN
@@ -278,8 +284,6 @@ Resources:
             - Name: BYTE_KV_CACHE_ENABLED
               Value: "1"
             - Name: BYTE_NATIVE_OUTCOME_ENABLED
-              Value: "1"
-            - Name: BYTE_DEEP_CONTEXT_ENABLED
               Value: "1"
             - Name: BYTE_WORK_GRAPH_ENABLED
               Value: "1"
@@ -343,6 +347,11 @@ Resources:
               Value: active
             - Name: BYTE_SELF_CONSISTENCY_LEARNED_MODE
               Value: active
+            # E15: the self-consistency MASTER switch. The learned mode above is active but the
+            # master env defaulted to 0, so the learned fan-out gate sat behind an unreachable
+            # branch in prod. Per-org opt-out (self_consistency column) still applies.
+            - Name: BYTE_SELF_CONSISTENCY_ENABLED
+              Value: "1"
             # Four-component batch: the two gated layers that have a live consumer, turned on in prod.
             # token-economics learned acceptance feeds the net-dollar spend planner (promotion-gated to
             # active status + the planner's <=0 floor only ever removes a strategy -> never-worse);

@@ -276,7 +276,11 @@ def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) ->
         assert metrics["provider_call_skipped"] is True
         assert metrics["response_cache_status"] == "hit"
         assert metrics["decision_reason"] == "same-session exact turn replay"
-        assert metrics["same_model_savings_usd"] > 0
+        # D3 honesty (landed in the cache-stack commit): the session-replay lane carries no
+        # per-answer reuse counter, so it cannot prove "first reuse" and takes NO avoided-cost
+        # credit (the old behavior booked the FULL avoided cost on every repeat). The replay
+        # itself still works: one provider call total, the turn served from the session.
+        assert metrics["same_model_savings_usd"] == 0.0
 
 
 def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch: Any) -> None:
@@ -1062,7 +1066,9 @@ def test_next_depth_runtime_metrics_memory_and_clear_flow(monkeypatch: Any) -> N
         assert first.status_code == 200
         first_metrics = first.json()["metrics"]
         assert first_metrics["provider_payload_compiler_status"] == "compiled"
-        assert first_metrics["verifier_receipt_status"] in {"held", "needs_review"}
+        # B15: "held" is reserved for a STRUCTURAL receipt (json/table/code shape); an
+        # all-generic pass is honest about what it proved and reports passed_basic.
+        assert first_metrics["verifier_receipt_status"] in {"held", "needs_review", "passed_basic"}
         assert first_metrics["verifier_receipt_count"] >= 1
         assert first_metrics["capability_route_reason"] == "observed local model capability"
         assert isinstance(first_metrics["decision_trace"], dict)
@@ -1170,7 +1176,11 @@ def test_deterministic_verifier_card_requires_receipts(monkeypatch: Any) -> None
             },
         )
         assert response.status_code == 200
-        assert response.json()["metrics"]["verification_status"] == ""
+        # B11: the deterministic verifier runs on its OWN toggle — claims come from the output
+        # and never needed the work graph, so a verifier-on/work-graph-off org now gets a REAL
+        # verification verdict instead of being silently inert ("" forever).
+        assert response.json()["metrics"]["verification_status"] in {"verified", "failed", "not_checked"}
+        assert response.json()["metrics"]["verification_status"] != ""
 
         overview = client.get("/api/v1/optimizations", headers=headers).json()
         cards = {item["key"]: item for item in overview["layers"]}

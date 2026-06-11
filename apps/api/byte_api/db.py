@@ -170,6 +170,7 @@ async def init_db() -> None:
                 "session_memory_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "verifier_receipts_v2_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "streaming_coalescing_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "stream_interceptor_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "tool_result_cache_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "adaptive_calibration_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "capability_route_planner_enabled": "BOOLEAN NOT NULL DEFAULT 1",

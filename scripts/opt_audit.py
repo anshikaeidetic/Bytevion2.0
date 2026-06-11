@@ -222,7 +222,7 @@ def main() -> int:
             gap("web", f"card keys the admin UI offers as toggles but PATCH rejects: {broken_cards}")
         else:
             ok("web", f"{len(card_keys) - len(platform_cards)} org card keys PATCHable; {len(platform_cards)} platform-managed badged")
-        expected_platform = {"stream_interceptor", "prefix_immutability", "token_economics", "media_cache", "provider_arbitrage"}
+        expected_platform = {"prefix_immutability", "token_economics", "media_cache", "provider_arbitrage"}
         for key in sorted(expected_platform - platform_cards):
             gap("web", f"env-managed card not marked managed_by=platform (UI would render a dead toggle): {key}")
         for key in sorted(expected_platform - set(card_keys)):

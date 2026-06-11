@@ -195,15 +195,21 @@ def build_salvage_messages(
     draft: str,
     *,
     json_mode: bool = False,
+    extra_instruction: str = "",
 ) -> list[dict[str, Any]]:
     """The salvage conversation: the original request messages followed by one user turn that
-    carries the draft and the verdict contract. Deterministic; no message mutation."""
+    carries the draft and the verdict contract. Deterministic; no message mutation.
+    ``extra_instruction`` (optional) is appended between the contract and the draft — the
+    claim-level cascade uses it to carry the failed-claim manifest so the verdict lane knows
+    exactly which sections are final and which must be regenerated. Empty (the default) keeps
+    the messages byte-identical to before the parameter existed."""
     merge_clause = (
         "\nFor a JSON draft you may instead supply a single JSON merge patch (null deletes a key):\n"
         "@@@ MERGE\n{\"key\": \"new value\"}\n@@@ END\n"
         if json_mode
         else ""
     )
+    extra_clause = f"{extra_instruction.strip()}\n\n" if extra_instruction.strip() else ""
     instruction = (
         "[Byte salvage check]\n"
         "A draft answer for the conversation above is between the markers below. Judge it strictly\n"
@@ -222,6 +228,7 @@ def build_salvage_messages(
         "3. The draft is wrong or unusable; write the full corrected answer yourself:\n"
         "BYTE-SALVAGE: REWRITE\n"
         "<the complete corrected answer>\n\n"
+        f"{extra_clause}"
         f"{DRAFT_BEGIN}\n{draft}\n{DRAFT_END}"
     )
     return [*[dict(item) for item in request_messages], {"role": "user", "content": instruction}]

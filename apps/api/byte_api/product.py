@@ -724,6 +724,8 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "cacheable_prefix_tokens": getattr(row, "cacheable_prefix_tokens", 0), "reasoning_budget_state": getattr(row, "reasoning_budget_state", ""),
         "evidence_sketch_status": getattr(row, "evidence_sketch_status", ""), "evidence_sketch_coverage": getattr(row, "evidence_sketch_coverage", 0.0),
         "deterministic_prework_status": getattr(row, "deterministic_prework_status", ""), "output_governor_status": getattr(row, "output_governor_status", ""),
+        # Fix 7: the interceptor's durable activity record (the optimization card's seen column).
+        "early_close_status": getattr(row, "early_close_status", ""),
         "provider_payload_compiler_status": getattr(row, "provider_payload_compiler_status", ""),
         "payload_bytes_before": getattr(row, "payload_bytes_before", 0),
         "payload_bytes_after": getattr(row, "payload_bytes_after", 0),
@@ -1073,9 +1075,8 @@ def _layer_status(enabled: bool, configured: bool, used: bool) -> str:
         return "needs_setup"
     return "active" if used else "measuring"
 
-def _billing_instrument_cards(app_settings: Any, rows: list, si_seen: Any, pfx_seen: Any, te_seen: Any, proof_card: Any) -> list[dict[str, Any]]:
+def _billing_instrument_cards(app_settings: Any, rows: list, pfx_seen: Any, te_seen: Any, proof_card: Any) -> list[dict[str, Any]]:
     specs = [
-        ("stream_interceptor", "Streaming Completion Interceptor", "Terminate streams when useful content is structurally complete.", "Byte closes the HTTP connection when JSON closes, code fences balance, or filler begins.", app_settings.stream_interceptor_enabled, si_seen, "stream termination measured", "ready for streaming requests", "Requires streaming requests with structured or conversational output."),
         ("prefix_immutability", "Prefix Immutability Engine", "Guarantee byte-identical prefixes to maximize provider cache hits.", "Byte freezes stable history into an immutable prefix and sets cache breakpoints for 50-90% provider discounts.", app_settings.prefix_immutability_enabled, pfx_seen, "prefix immutability applied", "ready for multi-turn conversations", "Requires multi-turn conversations with stable system prompts."),
         ("token_economics", "Token Economics Engine", "Convert expensive output tokens to cheap input tokens.", "Byte uses assistant prefill and prediction injection to shift generation from output to cheaper input billing.", app_settings.token_economics_enabled, te_seen, "token economics applied", "ready for structured output requests", "Requires providers that support assistant prefill or prediction."),
     ]
@@ -1089,7 +1090,11 @@ def _billing_instrument_cards(app_settings: Any, rows: list, si_seen: Any, pfx_s
         cards.append(card)
     return cards
 
-_stream_interceptor_seen = lambda row: bool(getattr(row, "stream_interceptor_status", "") or "")
+# Fix 7: the interceptor's durable activity record is ByteRequest.early_close_status (written by
+# _record_stream_interceptor on every intercepted stream; "terminated" == an early close actually
+# fired). The old predicate read a stream_interceptor_status column that never existed on
+# ByteRequest, so the card's "seen" state could never become true.
+_stream_interceptor_seen = lambda row: str(getattr(row, "early_close_status", "") or "") == "terminated"
 _prefix_immutability_seen = lambda row: bool(getattr(row, "prefix_immutability_status", "") or "")
 _token_economics_seen = lambda row: bool(getattr(row, "token_economics_status", "") or "")
 
@@ -1550,7 +1555,21 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
             predicate=reasoning_seen,
             activation_condition="Requires reasoning-capable models and the reasoning governor enabled.",
         ),
-        *_billing_instrument_cards(app_settings, rows, _stream_interceptor_seen, _prefix_immutability_seen, _token_economics_seen, proof_card),
+        # Fix 7: the stream interceptor is an ORG setting now (stream_interceptor_enabled column;
+        # the env stays the platform ceiling), so it renders as a normal toggleable card instead
+        # of a platform-badged instrument.
+        proof_card(
+            key="stream_interceptor",
+            title="Streaming Completion Interceptor",
+            plain_label="Terminate streams when useful content is structurally complete.",
+            help_text="Byte closes the HTTP connection when JSON closes, code fences balance, or filler begins.",
+            enabled=bool(settings_body["stream_interceptor"]) and bool(app_settings.stream_interceptor_enabled),
+            status="measured" if any(_stream_interceptor_seen(row) for row in rows) else "ready",
+            reason="stream termination measured" if any(_stream_interceptor_seen(row) for row in rows) else "ready for streaming requests",
+            predicate=_stream_interceptor_seen,
+            activation_condition="Requires streaming requests with structured or conversational output.",
+        ),
+        *_billing_instrument_cards(app_settings, rows, _prefix_immutability_seen, _token_economics_seen, proof_card),
         proof_card(
             key="voice_silence_gate",
             title="Audio Silence Gate",
