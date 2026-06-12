@@ -10309,6 +10309,7 @@ async def _lookup_response_reuse(
         return {**base, "reason": "structured response exact miss", "semantic_risk_state": "structured_exact_only"}
     if not bool(optimizations.get("semantic_reuse", True)) or str(optimizations.get("cache_mode") or "hybrid") not in {"semantic", "hybrid"}:
         return base
+    from byte_semantic_cache.engine import _tail_agreement as _semantic_tail_agreement
     terms = _semantic_terms_for_request(prompt_text, request)
     # State-set asymmetry (intentional -- documented, not normalized): this SEMANTIC lane filters on
     # QUALITY_GATE_CACHE_STATES ({quality_held, quality_improved, passed_basic}), a strict subset of
@@ -10388,6 +10389,13 @@ async def _lookup_response_reuse(
         if not bool(getattr(row, "speculative", False)) and score > best_score and _semantic_calibrator.should_reuse(
             score, delta=_calibrator_delta(semantic_risk_state, learned_threshold), explore=0.0,
         ):
+            # The live ask sits at the prompt tail; whole-prompt similarity bridges two prompts
+            # sharing a huge context prefix but asking DIFFERENT questions, so the stored
+            # prompt's tail must independently agree before this row may serve (the same gate
+            # the in-memory lane enforces).
+            stored_prompt = _decrypt_or_empty(row.prompt_cipher)
+            if stored_prompt and _semantic_tail_agreement(stored_prompt, prompt_text or request_prompt(request)) < 0.5:
+                continue
             best_score = score
             best_row = row
             best_vector = row_vector
