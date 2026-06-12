@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 
 import { BaseCommand } from '../base'
 import { ByteApi } from '../lib/api'
+import { getProfileByteKey } from '../lib/credentials'
 import { ByteError } from '../lib/errors'
 import { parseConfig, stringifyConfig, type SettingsFormat } from '../lib/config-formats'
 import { detectTools } from '../lib/detect'
@@ -159,7 +160,7 @@ export default class Integrate extends BaseCommand {
     // carries the {tool, workspace} scope so the gateway can attribute this tool's traffic
     // precisely; without --scoped-key (or in dry-run) we reuse the saved profile key
     // exactly as before, so the default path is byte-identical to today (never-worse).
-    let byteKey = flags.key || this.requireByteKey(flags)
+    let byteKey = flags.key || this.wiringByteKey(flags)
     let minted: MintedScopedKey | undefined
     if (!flags.key && flags['scoped-key'] && flags.write && !dryRun) {
       minted = await this.mintScopedKey(flags, integ.key, modelAlias)
@@ -411,7 +412,7 @@ export default class Integrate extends BaseCommand {
     if (typeof integ.endpointFrom !== 'function') return undefined
     const endpoint = integ.endpointFrom(parsedConfig)
     if (!endpoint) return undefined
-    const byteKey = flags.key || this.optionalByteKey(flags) || fallbackKey
+    const byteKey = flags.key || getProfileByteKey(this.profileFrom(flags)) || this.optionalByteKey(flags) || fallbackKey
     const probe = await verifyWiredConfig(integ, parsedConfig, byteKey, modelAlias)
     if (this.jsonEnabled()) return probe
     if (probe.ok) {

@@ -82,6 +82,18 @@ export function getByteKey(profile: string): string | undefined {
   return process.env.BYTE_API_KEY || load()[profile]?.byte_key
 }
 
+export function getProfileByteKey(profile: string): string | undefined {
+  return load()[profile]?.byte_key
+}
+
+// A shell exporting a stale BYTE_API_KEY (a managed env block written before a key rotation
+// or a server-side reset) silently outvotes a fresh login; wiring flows surface and repair it.
+export function byteKeyMismatch(profile: string): { env: string; stored: string } | undefined {
+  const env = process.env.BYTE_API_KEY
+  const stored = load()[profile]?.byte_key
+  return env && stored && env !== stored ? { env, stored } : undefined
+}
+
 // Non-secret identity for a Byte key: the first 24 chars, matching the server's stored
 // `key_prefix` (`byte_sk_live_` boilerplate + 11 chars of the random tail). 24 is exactly
 // what `keys list` returns per row, so the active key can be matched to its listing row

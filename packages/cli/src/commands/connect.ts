@@ -59,7 +59,7 @@ export default class Connect extends BaseCommand {
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Connect)
     // A Byte key is what gets written into each tool's config, so require one up front.
-    const byteKey = this.requireByteKey(flags)
+    const byteKey = this.wiringByteKey(flags)
     const model = flags.model || 'auto'
     const bin = this.config.bin
 

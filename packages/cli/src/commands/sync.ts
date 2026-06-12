@@ -1,8 +1,10 @@
 import { Flags } from '@oclif/core'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 
 import { BaseCommand } from '../base'
 import { checksum, renderConfig, verifyWiredConfig, type RegistryEntry, type VerifyOutcome } from './integrate'
 import { findIntegration } from '../lib/integrations'
+import { profilePathFor, upsertManagedBlock } from '../lib/shell'
 import * as ui from '../lib/ui'
 import { addWiredTool, getWiring, recordVerified, setSelectedModel } from '../lib/wiring'
 
@@ -30,7 +32,7 @@ export default class Sync extends BaseCommand {
 
   async run(): Promise<unknown> {
     const { flags } = await this.parse(Sync)
-    const byteKey = this.requireByteKey(flags)
+    const byteKey = this.wiringByteKey(flags)
     const profile = this.profileFrom(flags)
     const base = this.baseUrlFrom(flags)
     const wiring = getWiring(profile)
@@ -48,9 +50,34 @@ export default class Sync extends BaseCommand {
       rows.push(await this.reconcileOne(flags, entry.key, model, base, byteKey))
     }
 
-    if (this.jsonEnabled()) return { synced: rows, model }
+    const refreshed = this.refreshManagedEnvBlocks(byteKey)
+    if (this.jsonEnabled()) return { synced: rows, model, envBlocks: refreshed }
     for (const r of rows) this.log(`${r.target.padEnd(16)} ${describe(r)}`)
-    return { synced: rows, model }
+    for (const path of refreshed) this.log(`${'env block'.padEnd(16)} refreshed ${path}`)
+    return { synced: rows, model, envBlocks: refreshed }
+  }
+
+  // A rotated or re-minted key leaves stale BYTE_API_KEY exports in shell profiles, which
+  // then outvote the fresh key in every new terminal; sync rewrites every managed block
+  // that exists with the current key.
+  private refreshManagedEnvBlocks(byteKey: string): string[] {
+    const refreshed: string[] = []
+    for (const shell of ['powershell', 'bash', 'zsh', 'fish'] as const) {
+      const path = profilePathFor(shell)
+      if (!path || !existsSync(path)) continue
+      try {
+        const before = readFileSync(path, 'utf8')
+        if (!before.includes('BYTE_API_KEY')) continue
+        const next = upsertManagedBlock(before, shell, [['BYTE_API_KEY', byteKey]])
+        if (next !== before) {
+          writeFileSync(path, next)
+          refreshed.push(path)
+        }
+      } catch {
+        continue
+      }
+    }
+    return refreshed
   }
 
   // Reconcile ONE tool: compare what's on disk to what Byte would write now. Only re-write

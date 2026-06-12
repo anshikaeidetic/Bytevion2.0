@@ -3,7 +3,7 @@ import { Command, Flags } from '@oclif/core'
 import { ByteApi } from './lib/api'
 import { silentRefresh } from './lib/auth'
 import { DEFAULT_BASE_URL, getProfile, profileName } from './lib/config'
-import { getByteKey, getToken, getTokenExpiry } from './lib/credentials'
+import { byteKeyMismatch, getByteKey, getToken, getTokenExpiry } from './lib/credentials'
 import { ByteError } from './lib/errors'
 import { friendlyError, renderErrorPanel } from './lib/friendly'
 import { renderTable } from './lib/output'
@@ -241,6 +241,18 @@ export abstract class BaseCommand extends Command {
       throw new ByteError('No Byte API key for this profile. Run `bytevion init` or `bytevion keys create`.', 'BYTE_KEY_REQUIRED', 4)
     }
     return key
+  }
+
+  // Wiring flows (integrate/connect/sync) write configs that outlive this shell, so the
+  // signed-in profile key wins over a divergent BYTE_API_KEY env value; runtime commands
+  // keep env-first semantics for CI overrides.
+  protected wiringByteKey(flags: Record<string, any>): string {
+    const mismatch = byteKeyMismatch(this.profileFrom(flags))
+    if (mismatch) {
+      this.logToStderr('BYTE_API_KEY in this shell differs from your signed-in profile key; wiring with the profile key. Run `bytevion sync` to refresh shell env blocks, or unset BYTE_API_KEY.')
+      return mismatch.stored
+    }
+    return this.requireByteKey(flags)
   }
 
   protected optionalByteKey(flags: Record<string, any>): string | undefined {
