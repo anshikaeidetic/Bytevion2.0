@@ -1980,9 +1980,11 @@ def test_compare_failed_verifier_byte_lane_is_not_dominant_and_signs_accuracy_li
     def _seeded_eval(*, request: Any, content: str, intent_class: str = "", output_contract: str = "") -> dict[str, Any]:
         # The compare assembly evaluates the direct lane first, then the byte lane.
         # Seed a verifier failure on the byte lane (2nd call); the direct lane passes.
+        # C2a measured-claims gating: both lanes must carry measured=True (>=1
+        # verifiable claim) or the comparison reads not_measured by design.
         calls["n"] += 1
         if calls["n"] == 1:
-            return {"state": "quality_held", "score": 0.94, "passed": True, "verified": False, "verifier_failed": False, "failures": []}
+            return {"state": "quality_held", "score": 0.94, "passed": True, "verified": True, "verifier_failed": False, "failures": [], "claims": 2, "measured": True}
         return {
             "state": "failed_verification",
             "score": 0.2,
@@ -1990,6 +1992,8 @@ def test_compare_failed_verifier_byte_lane_is_not_dominant_and_signs_accuracy_li
             "verified": False,
             "verifier_failed": True,
             "failures": [{"verifier_type": "numeric", "reason": "seeded failure"}],
+            "claims": 2,
+            "measured": True,
         }
 
     with _ModelServer() as base_url, TestClient(create_app()) as client:
@@ -2030,11 +2034,12 @@ def test_compare_failed_verifier_byte_lane_is_not_dominant_and_signs_accuracy_li
         assert byte["accuracy_lift"] == -1.0
         assert summary["accuracy_lift"] == -1.0
         assert byte["direct_quality_state"] == "quality_held"
-        # Per-provider attribution: both lanes resolve to the OpenAI-compatible native API.
-        assert byte["direct_provider"] == "openai_compatible"
-        assert byte["byte_provider"] == "openai_compatible"
-        assert summary["direct_provider"] == "openai_compatible"
-        assert summary["byte_provider"] == "openai_compatible"
+        # B4/C15: provider labels resolve the REAL channel via detect_provider_channel
+        # (the byte_compatible profile's honest channel), not the adapter-shape map.
+        assert byte["direct_provider"] == "openai_direct"
+        assert byte["byte_provider"] == "openai_direct"
+        assert summary["direct_provider"] == "openai_direct"
+        assert summary["byte_provider"] == "openai_direct"
 
         latest = asyncio.run(_latest_byte_compare_request(auth["org"]["id"]))
         # The persisted row carries the authoritative real-verifier verdict.

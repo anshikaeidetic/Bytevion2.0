@@ -23,7 +23,7 @@ from .engine import (
     SectionFacts,
     approx_tokens,
 )
-from .optimizer import _STOPWORDS, _table_aggregates, _terms
+from .optimizer import _STOPWORDS, _sniff_delimiter, _table_aggregates, _terms
 
 GIST_TOKENS = 26
 DOC_GIST_TOKENS = 96
@@ -197,7 +197,7 @@ def _build_section_facts(section: DocumentSection) -> SectionFacts | None:
         return None
     header, body = lines[0], lines[1:]
     columns = [str(column).strip() for column in (section.meta.get("columns") or header.split(","))]
-    aggregates = _table_aggregates(header, body)
+    aggregates = _table_aggregates(header, body, _sniff_delimiter(header))
     sample_rows = body[:TABLE_SAMPLE_ROWS]
     rendered = "\n".join([*aggregates, *sample_rows])
     return SectionFacts(
