@@ -955,6 +955,17 @@ class ByteRequest(Base):
     # above stays the provider-COST currency, USD). Named distinctly so the two never collide.
     invoice_currency: Mapped[str] = mapped_column(String(8), default="INR")
     billable: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Ground-truth columns (0107, additive). provider_cached_discount_usd is the PROVIDER's own
+    # prompt-cache discount on this request - its own surface, never folded into savings_usd.
+    # optimization_layers_json carries the typed per-layer attribution rows; forensics_json the
+    # full per-request story (mutations, cache provenance, provider channel, carve-out stamp).
+    # context_trimmed_tokens/_source record transcript content Byte DELETED (session memory /
+    # window budget / distill) - surfaced as telemetry, never booked as savings.
+    provider_cached_discount_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    optimization_layers_json: Mapped[str] = mapped_column(Text, default="[]")
+    forensics_json: Mapped[str] = mapped_column(Text, default="{}")
+    context_trimmed_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    context_trim_source: Mapped[str] = mapped_column(String(40), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

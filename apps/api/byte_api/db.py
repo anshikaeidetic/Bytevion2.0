@@ -418,6 +418,11 @@ async def init_db() -> None:
                 "prefix_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
                 "adapter_profile": "VARCHAR(80) NOT NULL DEFAULT ''",
                 "message_count": "INTEGER NOT NULL DEFAULT 0",
+                "provider_cached_discount_usd": "FLOAT NOT NULL DEFAULT 0",
+                "optimization_layers_json": "TEXT NOT NULL DEFAULT '[]'",
+                "forensics_json": "TEXT NOT NULL DEFAULT '{}'",
+                "context_trimmed_tokens": "INTEGER NOT NULL DEFAULT 0",
+                "context_trim_source": "VARCHAR(40) NOT NULL DEFAULT ''",
             })
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_requests_prefix_hash ON byte_requests (prefix_hash)"))
             await add_missing_columns("byte_work_claims", {
