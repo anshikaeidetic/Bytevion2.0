@@ -12197,6 +12197,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
     optimizations["byte_vision_images"] = list((request.metadata or {}).get("byte_vision_images") or [])
+    # C1: surface which documents this request actually delivered (id + sha + token
+    # counts + level) so the recorded metrics -- and a compare pair's summary -- can
+    # prove the lane's document set instead of inferring it from token gaps.
+    _attachments_used = list((request.metadata or {}).get("byte_attachments_used") or [])
+    if _attachments_used:
+        optimizations["byte_attachments_used"] = _attachments_used
     # Within-request media dedup: a single multimodal turn often carries the SAME tile twice (a pasted
     # screenshot, a static-shot keyframe). Drop the provably-redundant tiles BEFORE the turn is built so
     # the provider re-prefills fewer tiles for an identical answer. Shadow (default OFF) measures only;
@@ -16005,6 +16011,8 @@ async def _record_chat_metrics(
         "created": int(record.created_at.timestamp()) if getattr(record, "created_at", None) else int(time.time()),
         "alias": requested_model,
         "selected_alias": alias.alias,
+        # C1: the documents this request actually delivered (id + sha + tokens + level).
+        "attachments_used": list(optimizations.get("byte_attachments_used") or []),
         "latency_ms": latency_ms,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
@@ -17898,6 +17906,16 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     error_detail=error_detail,
                     error_status=error_status,
                 ))
+            if surface == "byte_compare":
+                # Transient: the EXECUTED transcript (post expansion/compression -- what the
+                # provider actually saw) for the compare finalizer's per-lane evaluation.
+                # The compare endpoint pops it before any SSE frame is emitted; scoped to
+                # the compare surface so chat persistence never stores full transcripts.
+                metrics["_executed_messages"] = [
+                    {"role": str(item.get("role") or ""), "content": _message_text_for_core(item)}
+                    for item in (payload.get("messages") or [])
+                    if isinstance(item, dict)
+                ]
         yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
 
 async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surface: str = "byte_compatible", org_id: int | None = None) -> AsyncIterator[bytes]:

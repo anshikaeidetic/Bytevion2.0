@@ -1040,6 +1040,9 @@ class ByteChatMessage(Base):
     cache_hit: Mapped[bool] = mapped_column(Boolean, default=False)
     request_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
     byte_metrics_json: Mapped[str] = mapped_column(Text, default="{}")
+    # A4: the attachment set this (user) turn was asked over, so a session's later
+    # turns can carry the documents forward instead of silently dropping them.
+    attachment_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

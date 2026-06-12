@@ -33,7 +33,12 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_prove, byte_receipts, services
-from .attachments import expand_request_attachments_full
+from .attachments import (
+    MAX_REQUEST_ATTACHMENTS,
+    AttachmentNotReady,
+    await_attachments_ready,
+    expand_request_attachments_full,
+)
 from .auth import (
     ASSIGNABLE_ROLES,
     CurrentUser,
@@ -81,6 +86,7 @@ from .db import SessionLocal, get_session
 from .dominance_benchmark import run_dominance_optimization_benchmark
 from .models import (
     ByteAlias,
+    ByteAttachment,
     ByteBatchJob,
     ByteChatMessage,
     ByteChatSession,
@@ -250,6 +256,13 @@ class ChatSend(BaseModel):
 
 class CompareRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
+    # D1 per-lane transcripts: compare turns are never persisted server-side, and the
+    # two panels accumulate DIFFERENT answers -- replaying one shared history poisons
+    # whichever lane didn't author it (the incident's wrong-document leg). A client
+    # that tracks both panels sends each lane its own history; absent, both lanes use
+    # ``messages`` (CLI/back-compat unchanged).
+    direct_messages: list[dict[str, str]] | None = None
+    byte_messages: list[dict[str, str]] | None = None
     session_id: str | None = None
     model: str = "auto"
     context_kind: str = Field(default="chat", pattern=r"^(chat|code)$")
@@ -863,21 +876,64 @@ def _workspace_payload(payload: WorkspaceContextPayload | None, context_kind: st
     }
     return metadata, [context_message]
 
-def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]]) -> ChatRequest:
+def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]], *, attachment_ids: list[str] | None = None) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
     if payload.context_kind == "code":
         metadata["task"] = payload.content
     messages = [*context_messages, *_messages_from_dicts(history)]
-    return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
+    return ChatRequest(
+        model=payload.model,
+        messages=messages,
+        metadata=metadata,
+        optimization_overrides=payload.optimization_overrides,
+        attachment_ids=list(attachment_ids) if attachment_ids is not None else payload.attachment_ids,
+    )
+
+
+async def _session_attachment_ids(session: AsyncSession, rows: list[ByteChatMessage], current_ids: list[str]) -> list[str]:
+    """A4 carry: union the session's persisted per-message attachment ids into the
+    outgoing request -- newest first, deduped, capped at MAX_REQUEST_ATTACHMENTS.
+
+    The CURRENT send's ids always ride (the strict readiness gate protects them);
+    HISTORICAL ids are filtered to rows that still exist and are READY, so a
+    later-deleted or failed document can never brick the whole session with a
+    perpetual 409."""
+    ordered: list[str] = [str(item) for item in current_ids if str(item)]
+    historical: list[str] = []
+    for item in reversed(rows):  # newest turn first
+        try:
+            ids = json.loads(item.attachment_ids_json or "[]")
+        except json.JSONDecodeError:
+            ids = []
+        if isinstance(ids, list):
+            historical.extend(str(value) for value in ids if value)
+    historical = [aid for aid in dict.fromkeys(historical) if aid not in set(ordered)]
+    if historical:
+        ready_rows = (
+            await session.execute(
+                select(ByteAttachment.id).where(
+                    ByteAttachment.id.in_(historical),
+                    ByteAttachment.status == "ready",
+                )
+            )
+        ).scalars().all()
+        ready = set(ready_rows)
+        historical = [aid for aid in historical if aid in ready]
+    return list(dict.fromkeys([*ordered, *historical]))[:MAX_REQUEST_ATTACHMENTS]
 
 def _chat_request_for_compare(payload: CompareRequest, *, byte_side: bool = True) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
     if payload.session_id:
         metadata["session_id"] = payload.session_id
+    # D1: byte_side is REAL -- each lane gets its own transcript when the client
+    # supplies one (the byte lane's prior answers must never become the direct
+    # lane's history, and vice versa). Absent per-lane histories, both lanes use
+    # the shared ``messages`` exactly as before.
+    lane_messages = (payload.byte_messages if byte_side else payload.direct_messages) or payload.messages
     if payload.context_kind == "code":
-        latest_user = next((str(item.get("content") or "") for item in reversed(payload.messages) if item.get("role") == "user"), "")
+        latest_user = next((str(item.get("content") or "") for item in reversed(lane_messages) if item.get("role") == "user"), "")
         metadata["task"] = latest_user
-    messages = [*context_messages, *_messages_from_dicts(payload.messages)]
+    messages = [*context_messages, *_messages_from_dicts(lane_messages)]
     return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
 
 def _compare_optimization_overrides(overrides: OptimizationOverrides | None, *, routed: bool) -> OptimizationOverrides:
@@ -2301,7 +2357,14 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
     direct_chat = _chat_request_for_compare(request, byte_side=False)
-    direct_chat = await expand_request_attachments_full(session, direct_chat, org_id)
+    try:
+        direct_chat = await expand_request_attachments_full(session, direct_chat, org_id)
+    except AttachmentNotReady as exc:
+        # The pair gate ran before the lanes, so this only fires on a mid-pair race
+        # (deletion / failed flip). Loud per-panel error, never a document-less answer.
+        await queue.put({"panel": "direct", "error": exc.code})
+        await queue.put({"panel": "direct", "complete": True, "content": "", "metrics": {"latency_ms": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "status": "error", "error_code": exc.code}})
+        return
     direct_messages = [message.model_dump() if hasattr(message, "model_dump") else dict(message) for message in direct_chat.messages]
     payload: dict[str, Any] = {
         "endpoint_url": endpoint_url,
@@ -2404,6 +2467,14 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
             "direct_model_alias": alias.alias,
             "status": status,
             "error_code": error_code,
+            # C1 per-lane attachment proof + the transient executed transcript the
+            # finalizer evaluates against (popped before SSE emission).
+            "attachments_used": list((direct_chat.metadata or {}).get("byte_attachments_used") or []),
+            "_executed_messages": [
+                {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
+                for item in direct_messages
+                if isinstance(item, dict)
+            ],
         },
     })
 
@@ -4132,7 +4203,10 @@ def register_product_routes(app: FastAPI) -> None:
         try:
             await _compare_alias(session, payload, current.org_id)
             compare_mode = await _compare_mode(session, payload, current.org_id)
-            _chat_request_for_compare(payload)
+            # Validate BOTH lanes' transcripts up front (a per-lane history without a
+            # user turn is a 400, not a mid-stream surprise).
+            _chat_request_for_compare(payload, byte_side=True)
+            _chat_request_for_compare(payload, byte_side=False)
         except LookupError as exc:
             detail = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
             status_code = 400 if detail == "BYTE_AUTO_PAIR_INCOMPLETE" else 404
@@ -4141,6 +4215,31 @@ def register_product_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=400, detail=str(exc))
 
         async def generate() -> AsyncIterator[bytes]:
+            # C1 pair readiness gate: resolve the documents ONCE before either lane
+            # launches. The lanes previously expanded independently at different
+            # times (the byte lane could dispatch before extraction committed while
+            # the direct lane ran after -- maximal divergence); a non-ready pair now
+            # fails BOTH panels loudly instead of answering from different documents.
+            if payload.attachment_ids:
+                try:
+                    async with SessionLocal() as ready_session:
+                        await await_attachments_ready(ready_session, payload.attachment_ids, current.org_id)
+                except AttachmentNotReady as exc:
+                    error_code = exc.code
+                    error_metrics = {
+                        "latency_ms": 0,
+                        "tokens_in": 0,
+                        "tokens_out": 0,
+                        "cost_usd": 0.0,
+                        "status": "error",
+                        "error_code": error_code,
+                        "compare_pair_id": pair_id,
+                    }
+                    for panel in ("direct", "byte"):
+                        yield f"data: {json.dumps({'panel': panel, 'error': error_code, 'done': False})}\n\n".encode()
+                    for panel in ("direct", "byte"):
+                        yield f"data: {json.dumps({'panel': panel, 'done': True, 'metrics': error_metrics})}\n\n".encode()
+                    return
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             completed: dict[str, dict[str, Any]] = {}
 
@@ -4191,6 +4290,11 @@ def register_product_routes(app: FastAPI) -> None:
                             yield f"data: {json.dumps({'panel': panel, 'delta': item.get('delta') or '', 'done': False})}\n\n".encode()
                     direct_metrics = dict((completed.get("direct") or {}).get("metrics") or {})
                     byte_metrics = dict((completed.get("byte") or {}).get("metrics") or {})
+                    # Transient per-lane EXECUTED transcripts: carried on lane metrics for
+                    # the finalizer's per-lane evaluation (C2a) and popped here so the full
+                    # message lists never ride the SSE payload to the client.
+                    direct_metrics.pop("_executed_messages", None)
+                    byte_metrics.pop("_executed_messages", None)
                     direct_metrics["compare_pair_id"] = pair_id
                     byte_metrics["compare_pair_id"] = pair_id
                     byte_savings = float(direct_metrics.get("cost_usd") or 0.0) - float(byte_metrics.get("cost_usd") or 0.0)
@@ -4330,6 +4434,10 @@ def register_product_routes(app: FastAPI) -> None:
                         "method_family": str(byte_metrics.get("method_family") or ""),
                         "opportunity_state": str(byte_metrics.get("opportunity_state") or ""),
                         "reasoning_budget_state": str(byte_metrics.get("reasoning_budget_state") or "standard"),
+                        # Per-lane attachment proof (C1): which documents each lane actually
+                        # delivered to its provider call -- id + content sha + token counts.
+                        "direct_attachments_used": list(direct_metrics.get("attachments_used") or []),
+                        "byte_attachments_used": list(byte_metrics.get("attachments_used") or []),
                     }
                     byte_metrics["compare_summary"] = compare_summary
                     direct_metrics["compare_mode"] = compare_mode
@@ -4473,13 +4581,22 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
+        user_msg = ByteChatMessage(
+            id=str(uuid4()),
+            session_id=session_id,
+            role="user",
+            content=payload.content,
+            panel="byte",
+            attachment_ids_json=json.dumps([str(item) for item in payload.attachment_ids if str(item)]),
+        )
         session.add(user_msg)
         await session.commit()
         result = await session.execute(select(ByteChatMessage).where(ByteChatMessage.session_id == session_id).order_by(ByteChatMessage.created_at))
-        history = [{"role": item.role, "content": item.content} for item in result.scalars() if item.role in {"user", "assistant"}]
+        rows = [item for item in result.scalars() if item.role in {"user", "assistant"}]
+        history = [{"role": item.role, "content": item.content} for item in rows]
+        request_attachment_ids = await _session_attachment_ids(session, rows, payload.attachment_ids)
         try:
-            chat_request = _chat_request_for_send(payload, history)
+            chat_request = _chat_request_for_send(payload, history, attachment_ids=request_attachment_ids)
             chat_request.metadata.update({"session_id": session_id, "user_id": current.id, "workspace_id": str(current.org_id)})
             content, metrics = await execute_chat(session, chat_request, "byte_chat", org_id=current.org_id)
         except LookupError as exc:
@@ -4513,13 +4630,22 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
+        user_msg = ByteChatMessage(
+            id=str(uuid4()),
+            session_id=session_id,
+            role="user",
+            content=payload.content,
+            panel="byte",
+            attachment_ids_json=json.dumps([str(item) for item in payload.attachment_ids if str(item)]),
+        )
         session.add(user_msg)
         await session.commit()
         result = await session.execute(select(ByteChatMessage).where(ByteChatMessage.session_id == session_id).order_by(ByteChatMessage.created_at))
-        history = [{"role": item.role, "content": item.content} for item in result.scalars() if item.role in {"user", "assistant"}]
+        rows = [item for item in result.scalars() if item.role in {"user", "assistant"}]
+        history = [{"role": item.role, "content": item.content} for item in rows]
+        request_attachment_ids = await _session_attachment_ids(session, rows, payload.attachment_ids)
         try:
-            chat_request = _chat_request_for_send(payload, history)
+            chat_request = _chat_request_for_send(payload, history, attachment_ids=request_attachment_ids)
             chat_request.metadata.update({"session_id": session_id, "user_id": current.id, "workspace_id": str(current.org_id)})
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
