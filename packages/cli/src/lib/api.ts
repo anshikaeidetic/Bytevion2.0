@@ -494,6 +494,12 @@ export class ByteApi {
     return this.request('GET', `/api/v1/requests/${encodeURIComponent(String(id))}`)
   }
 
+  // Verifier/repair receipts + the persisted decision trace for one request - the data
+  // `bytevion inspect` renders under the cost/token movement sections.
+  decisionTrace(id: string | number) {
+    return this.request('GET', `/api/v1/requests/${encodeURIComponent(String(id))}/decision-trace`)
+  }
+
   // --- receipts (F-receipts): the signed, append-only economic hash chain ---
   // Export the org's receipt document: the entry chain + a single signed checkpoint
   // envelope, scoped to an optional [since, until) window. The server emits the canonical
