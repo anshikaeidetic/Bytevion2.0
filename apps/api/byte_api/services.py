@@ -356,7 +356,7 @@ from .native_adapters import (
 from .native_adapters import (
     stream as native_stream,
 )
-from .provider_capabilities import estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
+from .provider_capabilities import cached_input_price_ratio, estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
 from .request_metrics import build_layer_deltas, build_optimization_layers
 from .round2 import (
     load_antibody_rule,
@@ -2437,6 +2437,19 @@ def _pricing_from_model_payload(item: dict[str, Any]) -> tuple[float | None, flo
     currency = str(pricing.get("currency") or item.get("currency") or "USD").upper()[:8]
     return input_price, output_price, currency or "USD"
 
+def _cached_pricing_from_model_payload(item: dict[str, Any]) -> float | None:
+    """Cached-input price per million from a registry payload (litellm
+    cache_read_input_token_cost, openrouter pricing.input_cache_read, *_per_1m variants)."""
+    pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+    sources: list[dict[str, Any]] = [item, pricing]
+    return _first_available_price(
+        (
+            _first_price(sources, ("cached_input_per_1m", "cached_input_price_per_million", "cache_read_price_per_million")),
+            _first_price(sources, ("cache_read_input_token_cost", "cached_input_cost_per_token", "cache_read_cost_per_token"), 1_000_000.0),
+            _first_price([pricing], ("input_cache_read", "cache_read"), 1_000_000.0),
+        )
+    )
+
 def _normalize_model_payload(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, dict):
         raw_items = payload.get("data") or payload.get("models") or payload.get("items") or []
@@ -2560,12 +2573,14 @@ def _public_pricing_entries(source_url: str, payload: Any) -> list[dict[str, Any
             context_value = int(context_window)
         except (TypeError, ValueError):
             context_value = 0
+        cached_input_price = _cached_pricing_from_model_payload(item)
         entries.append(
             {
                 "model_id": model_id,
                 "display_label": str(item.get("name") or item.get("label") or item.get("display_name") or model_id),
                 "input_price_per_million": float(input_price),
                 "output_price_per_million": float(output_price),
+                "cached_input_price_per_million": float(cached_input_price) if cached_input_price is not None else None,
                 "currency": currency,
                 "context_window": max(0, context_value),
                 "source_url": source_url,
@@ -3862,6 +3877,9 @@ async def request_billing_summary(
     cache_savings_usd: float = 0.0, baseline_alias_name: str = "",
     compression_engaged: bool | None = None,
     work_class_hash: str = "",
+    provider_cached_tokens: int = 0,
+    provider_cached_discount_usd: float = 0.0,
+    cached_ratio_fallback: float = 0.5,
 ) -> dict[str, Any]:
     """The SAVINGS/PROOF ledger for one request (Wave 1, leak-proof).
 
@@ -3881,10 +3899,23 @@ async def request_billing_summary(
     """
     work_class_hash = str(work_class_hash or "")
 
-    in_full = max(0, original_tokens)
     in_compressed = max(0, billed_tokens_in)
+    # The would-have-paid counterfactual is never quoted on fewer tokens than the provider
+    # actually billed: original_tokens is Byte's tokenizer estimate, billed_tokens_in is the
+    # provider's count, and direct use would have sent at least what Byte sent.
+    in_full = max(0, original_tokens, in_compressed)
     byte_cost = float(actual_cost_usd)
     cache_savings = float(cache_savings_usd)
+
+    def _direct_discount(input_price_per_million: float, model_ref: str) -> float:
+        # The prefix-cache discount the user would get DIRECT on a baseline model: same cached
+        # tokens (capped at the billed input), that model's published ratio. Dollars-equal
+        # fallback when only a reported dollar amount exists.
+        cached = min(max(0, int(provider_cached_tokens)), in_compressed)
+        if cached > 0:
+            ratio = cached_input_price_ratio(model_ref, fallback=cached_ratio_fallback)
+            return (cached / 1_000_000) * float(input_price_per_million or 0.0) * (1.0 - ratio)
+        return max(0.0, float(provider_cached_discount_usd))
 
     if baseline_alias_name:
         # Explicit override (compare/probe path): a single pinned same-model baseline = degenerate mixture.
@@ -3892,8 +3923,9 @@ async def request_billing_summary(
         assert baseline_alias.org_id == org_id and baseline_alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
         original_quote = await billing_quote_for_alias(session, in_full, tokens_out, baseline_alias)
         compressed_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, baseline_alias)
-        raw_cost = float(original_quote["cost_usd"])
-        compressed_cost = float(compressed_quote["cost_usd"])
+        _baseline_discount = _direct_discount(float(baseline_alias.input_price_per_million or 0.0), _decrypt_or_empty(baseline_alias.model_cipher))
+        raw_cost = float(original_quote["cost_usd"]) - _baseline_discount
+        compressed_cost = float(compressed_quote["cost_usd"]) - _baseline_discount
         baseline_pricing_status = str(original_quote["pricing_status"])
         baseline_verified = baseline_pricing_status == "verified" and bool(original_quote.get("price_snapshot_id"))
         baseline_alias_label = baseline_alias.alias
@@ -3912,6 +3944,7 @@ async def request_billing_summary(
             # Quote EVERY route in the mixture for both the full and the compressed input.
             quotes_full: dict[str, Any] = {}
             quotes_compressed: dict[str, Any] = {}
+            _mixture_discount = 0.0
             for route in routes:
                 route_alias = alias_map.get(str(route["alias"]))
                 if route_alias is None:
@@ -3920,10 +3953,13 @@ async def request_billing_summary(
                 assert route_alias.org_id == org_id and route_alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
                 quotes_full[str(route["alias"])] = await billing_quote_for_alias(session, in_full, tokens_out, route_alias)
                 quotes_compressed[str(route["alias"])] = await billing_quote_for_alias(session, in_compressed, tokens_out, route_alias)
+                _route_prob = float(route.get("route_probability") or 0.0)
+                if _route_prob > 0.0:
+                    _mixture_discount += _route_prob * _direct_discount(float(route_alias.input_price_per_million or 0.0), _decrypt_or_empty(route_alias.model_cipher))
             full_mix = baseline_engine.mixture_counterfactual_cost(routes, quotes_full)
             compressed_mix = baseline_engine.mixture_counterfactual_cost(routes, quotes_compressed)
-            raw_cost = float(full_mix["cost_usd"])
-            compressed_cost = float(compressed_mix["cost_usd"])
+            raw_cost = float(full_mix["cost_usd"]) - _mixture_discount
+            compressed_cost = float(compressed_mix["cost_usd"]) - _mixture_discount
             baseline_verified = bool(full_mix["verified"])
             baseline_pricing_status = str(full_mix["pricing_status"])
             baseline_alias_label = str(routes[0]["alias"])
@@ -3933,8 +3969,9 @@ async def request_billing_summary(
             assert alias.org_id == org_id and alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
             original_quote = await billing_quote_for_alias(session, in_full, tokens_out, alias)
             compressed_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, alias)
-            raw_cost = float(original_quote["cost_usd"])
-            compressed_cost = float(compressed_quote["cost_usd"])
+            _served_discount = _direct_discount(float(alias.input_price_per_million or 0.0), _decrypt_or_empty(alias.model_cipher))
+            raw_cost = float(original_quote["cost_usd"]) - _served_discount
+            compressed_cost = float(compressed_quote["cost_usd"]) - _served_discount
             baseline_pricing_status = str(original_quote["pricing_status"])
             baseline_verified = baseline_pricing_status == "verified" and bool(original_quote.get("price_snapshot_id"))
 
@@ -15085,6 +15122,9 @@ async def _record_chat_metrics(
         native_outcome["provider_cache_state"] = "disabled"
     cache_savings_source = "none"
     cache_savings_usd = 0.0
+    # The provider's own prompt-cache discount: it reduces the real bill (cost) and is
+    # surfaced on its own column, never inside Byte's savings channels.
+    provider_cached_discount_usd = 0.0
     provider_cache_write_premium_usd = 0.0
     prediction_accepted_tokens = int(code_delta.get("prediction_accepted_tokens") or usage_count(usage, "prediction_accepted_tokens", "accepted_prediction_tokens") or 0)
     prediction_rejected_tokens = int(code_delta.get("prediction_rejected_tokens") or usage_count(usage, "prediction_rejected_tokens", "rejected_prediction_tokens") or 0)
@@ -15105,28 +15145,28 @@ async def _record_chat_metrics(
         cache_savings_source = "response_cache"
     elif usage and usage.get("cache_savings_usd") is not None:
         try:
-            # SIGNED savings (Wave 1, Invariant #4): the byte cost reflects the true net after the
-            # provider's reported cache benefit. No max(0,...) clamp - if the benefit exceeds the gross
-            # the net is preserved honestly rather than truncated, so raw-cost minus byte-cost stays exact.
-            cache_savings_usd = float(usage["cache_savings_usd"]); cost = cost - cache_savings_usd
+            # Provider-reported cache benefit: a real billing reduction (cost drops), but the
+            # provider's discount, not Byte's saving - it rides the discount surface.
+            provider_cached_discount_usd = float(usage["cache_savings_usd"]); cost = cost - provider_cached_discount_usd
             cache_savings_source = "provider"
         except (TypeError, ValueError):
-            cache_savings_usd = 0.0
+            provider_cached_discount_usd = 0.0
     elif cached_input_tokens:
-        # cache_savings_usd is a token*price product (always >= 0 by construction, not a clamp); the byte
-        # cost subtraction stays SIGNED (no max(0,...)) so the net is never truncated (Invariant #4).
-        input_price = float(billing["input_price_per_million"]); cache_savings_usd = (cached_input_tokens / 1_000_000) * input_price * (1.0 - get_settings().provider_cached_input_price_ratio); cost = cost - cache_savings_usd; cache_savings_source = "provider_cached_tokens"
-    # Honest net: subtract the 1.25x cache-WRITE premium from the cache savings (plan B / C5). The
-    # write was actually billed, so it is also added back to cost; the NET cache benefit (read savings
-    # minus the write premium) stays inside cache_savings_usd and is attributed to the cache channel by
-    # request_billing_summary. A write that earned no read this request therefore correctly shows a
-    # NEGATIVE net cache saving, never a phantom saving. Skipped when the provider call was skipped
-    # entirely (response-reuse path already books the full avoided cost below).
+        # token*price product with the SERVED model's published cached-input ratio; SIGNED cost
+        # subtraction (no clamp) so the net is never truncated.
+        input_price = float(billing["input_price_per_million"])
+        _cached_ratio = cached_input_price_ratio(_decrypt_or_empty(alias.model_cipher), fallback=get_settings().provider_cached_input_price_ratio)
+        provider_cached_discount_usd = (cached_input_tokens / 1_000_000) * input_price * (1.0 - _cached_ratio)
+        cost = cost - provider_cached_discount_usd
+        cache_savings_source = "provider_cached_tokens"
+    # The 1.25x cache-WRITE premium was actually billed: add it to cost and net it against the
+    # provider discount surface. A write that earned no read shows a negative provider-cache net,
+    # never a phantom saving. Skipped when the call was skipped (reuse path books its own credit).
     if provider_cache_write_tokens and not provider_call_skipped:
         input_price = float(billing["input_price_per_million"])
         provider_cache_write_premium_usd = (provider_cache_write_tokens / 1_000_000) * input_price * _PROVIDER_CACHE_WRITE_PREMIUM_RATIO
         cost = cost + provider_cache_write_premium_usd
-        cache_savings_usd = cache_savings_usd - provider_cache_write_premium_usd
+        provider_cached_discount_usd = provider_cached_discount_usd - provider_cache_write_premium_usd
         if cache_savings_source == "none":
             cache_savings_source = "provider_cache_write_only"
     provider_cached_tokens = cached_input_tokens
@@ -15146,7 +15186,7 @@ async def _record_chat_metrics(
     _prefix_metrics = optimizations.get("prefix_immutability_metrics")
     if isinstance(_prefix_metrics, dict):
         _prefix_metrics["observed_prefix_hit_ratio"] = observed_prefix_hit_ratio(cached_input_tokens, int(_prefix_metrics.get("stable_tokens") or 0))
-    provider_cache_net_savings_usd = cache_savings_usd if cache_savings_source in {"provider_cached_tokens", "provider_cache_write_only"} else 0.0
+    provider_cache_net_savings_usd = provider_cached_discount_usd if cache_savings_source in {"provider", "provider_cached_tokens", "provider_cache_write_only"} else 0.0
     # Fold this request's OBSERVED provider read/creation tokens into the cross-call ledger (plan B /
     # C2) so the next request's plan_provider_cache sees real reuse cadence. Gated with the rest of the
     # provider-cache layer; only runs when the KV planner stamped an event id and the provider reported
@@ -15184,6 +15224,11 @@ async def _record_chat_metrics(
         tokens_out=output_tokens_avoided if provider_call_skipped else tokens_out,
         actual_cost_usd=cost,
         cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
+        # Baseline-side provider discount: direct use would enjoy the same prefix cache, so the
+        # would-have-paid quote is discounted too (kills the double-dip against an undiscounted raw).
+        provider_cached_tokens=0 if provider_call_skipped else int(provider_cached_tokens or 0),
+        provider_cached_discount_usd=0.0 if provider_call_skipped else float(provider_cached_discount_usd or 0.0),
+        cached_ratio_fallback=float(get_settings().provider_cached_input_price_ratio),
         # Engagement is the token outcome itself (status-agnostic): any compression-family pass
         # (compressor, byte_fallback, context_distill) that actually shrank the prompt owns the
         # original-vs-billed delta; otherwise the delta is not a compression outcome.
@@ -15191,14 +15236,9 @@ async def _record_chat_metrics(
         # The baseline mixture is keyed on the same alias-invariant class the decision row carries.
         work_class_hash=_route_class_hash,
     )
-    # The provider-cache NET benefit (read savings minus the 1.25x write premium) is ALREADY fully booked
-    # in cache_savings_usd: cache_savings_usd was reduced by the write premium above, so it equals the net,
-    # and request_billing_summary attributes it to the cache channel (pulled out of routing). It must NOT
-    # also be added to runtime_savings_usd - that double-books the same dollars in two channels, balanced
-    # only by a compensating negative unattributed. The 5-channel sum still reconciled, but the no_baseline
-    # same-model rebooking (compression + cache + runtime, which drops unattributed) then counted the cache
-    # benefit twice, inflating single_model_savings above cache_savings. The provider-cache net stays a
-    # standalone informational metric (provider_cache_net_savings_usd) without owning a second channel slot.
+    # The provider-cache NET (read discount minus the 1.25x write premium) lives on the
+    # provider_cached_discount_usd surface: it reduces cost AND the baseline quote, so it never
+    # enters any Byte savings channel. provider_cache_net_savings_usd stays informational.
     if provider_call_skipped:
         # L11 leak fix (Wave 1): the reuse credit is the AMORTIZED cache_savings_usd (the full avoided cost
         # once on the first reuse, 0 thereafter), NOT the full baseline on every hit. byte_cost is 0 (no
@@ -15377,7 +15417,6 @@ async def _record_chat_metrics(
         + input_tokens_removed
         + schema_tokens_avoided
         + output_tokens_avoided
-        + (0 if provider_call_skipped else provider_cached_tokens)
         + max(0, int(session_memory.get("tokens_saved") or 0))
         + max(0, int(tool_result_cache.get("tokens_saved") or 0))
         + output_contract_tokens_saved
@@ -15897,6 +15936,7 @@ async def _record_chat_metrics(
         provider_cache_state=str(native_outcome.get("provider_cache_state") or ""),
         cached_input_tokens=cached_input_tokens,
         provider_cached_tokens=provider_cached_tokens,
+        provider_cached_discount_usd=float(provider_cached_discount_usd or 0.0),
         price_snapshot_id=str(billing["price_snapshot_id"]),
         pricing_status=str(billing["pricing_status"]),
         usage_source=usage_source,
@@ -16427,6 +16467,7 @@ async def _record_chat_metrics(
         "context_distill_original_tokens": int(context_distill.get("original_tokens") or 0),
         "context_distill_distilled_tokens": int(context_distill.get("distilled_tokens") or 0),
         "cache_savings_source": cache_savings_source,
+        "provider_cached_discount_usd": float(provider_cached_discount_usd or 0.0),
         "price_snapshot_id": str(billing["price_snapshot_id"]),
         "pricing_status": str(billing["pricing_status"]),
         "usage_source": usage_source,

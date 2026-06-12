@@ -634,6 +634,7 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "provider_cache_state": row.provider_cache_state,
         "cached_input_tokens": row.cached_input_tokens,
         "provider_cached_tokens": row.provider_cached_tokens,
+        "provider_cached_discount_usd": float(getattr(row, "provider_cached_discount_usd", 0.0) or 0.0),
         "exact_hit_tokens": row.exact_hit_tokens,
         "semantic_hit_tokens": row.semantic_hit_tokens,
         "semantic_similarity": row.semantic_similarity,
@@ -3367,6 +3368,8 @@ def register_product_routes(app: FastAPI) -> None:
         raw_cost = sum(row.raw_cost_usd for row in priced_rows)
         byte_cost = sum(row.byte_cost_usd for row in priced_rows)
         savings = sum(row.savings_usd for row in priced_rows)
+        provider_discounted = sum(1 for row in billable_rows if int(row.provider_cached_tokens or row.cached_input_tokens or 0) > 0)
+        provider_discount_usd = sum(float(getattr(row, "provider_cached_discount_usd", 0.0) or 0.0) for row in priced_rows)
         avg_latency = int(sum(row.latency_ms for row in billable_rows) / total) if total else 0
         # Provider/model counts so the dash's connections + enabled-model panel lights up instead
         # of reading 0. Reuses the same org-scoped connection/model query the model-connections
@@ -3390,6 +3393,9 @@ def register_product_routes(app: FastAPI) -> None:
             "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,
             "cache_hit_rate_delta_pct": 0,
             "served_from_cache": cached,
+            "provider_discounted": provider_discounted,
+            "provider_cached_discount_usd": provider_discount_usd,
+            "would_have_paid_usd": raw_cost,
             "avg_latency_ms": avg_latency,
             "avg_latency_delta_pct": 0,
             "total_savings_usd": savings,
@@ -3461,6 +3467,9 @@ def register_product_routes(app: FastAPI) -> None:
                 "cost_raw_usd": sum(item.raw_cost_usd for item in priced_items),
                 "cost_byte_usd": sum(item.byte_cost_usd for item in priced_items),
                 "savings_usd": sum(item.savings_usd for item in priced_items),
+                "would_have_paid_usd": sum(item.raw_cost_usd for item in priced_items),
+                "provider_discounted": sum(1 for item in items if int(item.provider_cached_tokens or item.cached_input_tokens or 0) > 0),
+                "provider_cached_discount_usd": sum(float(getattr(item, "provider_cached_discount_usd", 0.0) or 0.0) for item in priced_items),
                 "pricing_pending": sum(1 for item in items if item.pricing_status in {"pending", "stale"}),
                 "avg_latency_ms": int(sum(item.latency_ms for item in items) / total) if total else 0,
                 "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,

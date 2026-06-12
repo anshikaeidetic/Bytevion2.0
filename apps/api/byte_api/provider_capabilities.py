@@ -115,6 +115,66 @@ _KNOWN: list[tuple[str, str | None, ProviderCapability]] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Provider cached-input price ratios
+# ---------------------------------------------------------------------------
+
+# What the provider charges for a CACHED input token, as a fraction of its regular
+# input price. Fragment-matched against the model ref, longest fragment wins; models
+# not listed fall back to BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO. Rates verified
+# 2026-06 against the live litellm/openrouter catalogs (cache_read / input cost):
+# OpenAI gpt-5.x 10% / 4.1+o3/o4 25% / 4o+o1 50%; Anthropic 10%; Gemini 2.5+/3.x 10%
+# (2.0 25%); DeepSeek v3.2-era 10%; xAI grok-3/4 25%, 4.2x 10%, 4.3 16%; Kimi k2 25%,
+# k2.5/k2.6 ~16.7%; GLM 4.x 18.3% / 5 20%; MiniMax M2.x 10% / M3 20%; Nova 25%;
+# Qwen 3.5+/3.7-Max 10%; Groq-hosted oss + llama hosts 50%.
+_CACHED_INPUT_PRICE_RATIOS: dict[str, float] = {
+    "gpt-5": 0.10,
+    "gpt-4.1": 0.25,
+    "gpt-4o": 0.50,
+    "o1": 0.50,
+    "o3": 0.25,
+    "o4": 0.25,
+    "codex": 0.25,
+    "gpt-oss": 0.50,
+    "claude": 0.10,
+    "gemini-2.0": 0.25,
+    "gemini": 0.10,
+    "deepseek": 0.10,
+    "grok-4.3": 0.16,
+    "grok-4.2": 0.10,
+    "grok": 0.25,
+    "kimi-latest": 0.075,
+    "kimi-k2.5": 0.167,
+    "kimi-k2.6": 0.169,
+    "kimi-k2-turbo": 0.13,
+    "kimi": 0.25,
+    "moonshot": 0.25,
+    "glm-5": 0.20,
+    "glm": 0.183,
+    "minimax-m3": 0.20,
+    "minimax": 0.10,
+    "nova": 0.25,
+    "qwen": 0.10,
+    "llama": 0.50,
+}
+
+
+def cached_input_price_ratio(model_ref: str, adapter_profile: str | None = None, *, fallback: float = 0.5) -> float:
+    """The provider's cached-input price as a fraction of its regular input price.
+
+    Longest matching fragment wins so "gpt-4o" beats "o4" for gpt-4o refs; equal-length
+    ties keep table order. Unknown models (and self-hosted refs the table cannot price)
+    return ``fallback`` (the env-configured flat ratio)."""
+    lowered = str(model_ref or "").lower()
+    best: tuple[int, float] | None = None
+    for fragment, ratio in _CACHED_INPUT_PRICE_RATIOS.items():
+        if fragment in lowered and (best is None or len(fragment) > best[0]):
+            best = (len(fragment), ratio)
+    if best is None:
+        return max(0.0, min(1.0, float(fallback)))
+    return best[1]
+
+
 def capabilities_for(adapter_profile: str | None, model_ref: str) -> ProviderCapability:
     """Return capability record for the given (adapter_profile, model_ref) pair.
 

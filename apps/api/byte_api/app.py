@@ -610,6 +610,8 @@ def request_out(item: ByteRequest) -> RequestOutBilled:
         context_reuse_state=item.context_reuse_state,
         provider_cache_state=item.provider_cache_state,
         cached_input_tokens=item.cached_input_tokens,
+        provider_cached_tokens=int(getattr(item, "provider_cached_tokens", 0) or 0),
+        provider_cached_discount_usd=float(getattr(item, "provider_cached_discount_usd", 0.0) or 0.0),
         price_snapshot_id=item.price_snapshot_id,
         pricing_status=item.pricing_status,
         usage_source=item.usage_source,

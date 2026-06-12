@@ -377,6 +377,7 @@ class RequestOut(BaseModel):
     semantic_hit_tokens: int = 0
     semantic_similarity: float = 0.0
     provider_cached_tokens: int = 0
+    provider_cached_discount_usd: float = 0.0
     prompt_tokens_saved: int = 0
     dictionary_tokens_saved: int = 0
     context_tokens_saved: int = 0
