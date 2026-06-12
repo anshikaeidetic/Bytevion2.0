@@ -152,7 +152,6 @@ def _incident_summary() -> dict:
 
 
 def _reconcile_incident(panel: dict, summary: dict, **overrides) -> dict:
-    from byte_api.product import _reconcile_compare_pair
 
     kwargs = dict(
         byte_metrics=panel,
