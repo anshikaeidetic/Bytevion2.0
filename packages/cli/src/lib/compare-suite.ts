@@ -17,22 +17,33 @@ import { byteDir } from './paths'
 // noise around the same value should not flag; a real drop should.
 const ACCURACY_EPSILON = 0.005
 
-// Dominance ranked best→worst. A drop in rank (e.g. dominant → neutral) is a regression.
+// Dominance ranked best→worst across the FULL gateway vocabulary (C5/C6). A drop in rank
+// (e.g. dominant → partial, partial → neutral) is a regression.
 //
-// BV-030: "not_measured" / "n/a" must rank STRICTLY BELOW "neutral". A measured-neutral baseline
-// degrading to an unmeasured current is a silent loss of the quality signal and must flag, so
-// the unmeasured states sit at rank 1 (below neutral=2) but still ABOVE a real regression
-// (rank 0), since failing to measure is not the same as measuring a loss. An unknown status
-// folds to this same unmeasured rank so a never-seen token can only ever flag a regression, not
-// mask one.
+// C6: "partial" (Byte won on one axis, not a clean sweep) sits BETWEEN the full wins and
+// neutral. The old table did not know the token, so it folded to the unmeasured rank (1):
+// a baseline partial degrading to a measured neutral passed SILENTLY (1 → 2 read as an
+// improvement) and a neutral improving to partial FALSE-FLAGGED (2 → 1). "failed" (a lane
+// errored — the pair was never actually compared) ranks WITH regressed at the bottom: a
+// comparison that cannot run is never a held bar, and a baseline that measured ANYTHING
+// degrading to failed must flag.
+//
+// BV-030 (kept): "not_measured"/"n/a"/"baseline" rank STRICTLY BELOW "neutral" — a measured
+// baseline degrading to an unmeasured current is a silent loss of the quality signal — but
+// ABOVE failed/regressed, since failing to measure is not the same as measuring a loss. An
+// unknown/future token folds to the same unmeasured rank so it can only ever flag a
+// regression, never mask one.
 const DOMINANCE_RANK: Record<string, number> = {
-  dominant: 3,
-  improved: 3,
+  dominant: 4,
+  improved: 4,
+  partial: 3,
   neutral: 2,
   'n/a': 1,
   'n-a': 1,
   not_measured: 1,
   unmeasured: 1,
+  baseline: 1,
+  failed: 0,
   regressed: 0,
 }
 const UNMEASURED_RANK = 1
@@ -83,8 +94,22 @@ export interface SuiteReport {
   results: SuiteResult[]
 }
 
+// One folded lane failure (C7). Lives in this shared lib module so the compare command and
+// the suite runner type the exact same shape (compare-suite must not import the command).
+export interface LaneError {
+  code: string
+  message: string
+}
+export interface LaneErrors {
+  direct?: LaneError
+  byte?: LaneError
+}
+
 // One direct-vs-Byte pass, injected so the suite logic is testable without the network.
-export type SuiteRunner = (body: Record<string, unknown>) => Promise<{ direct: any; byte: any; summary: any }>
+// `errors` is optional so an older runner (or a test mock) without it still typechecks.
+export type SuiteRunner = (
+  body: Record<string, unknown>,
+) => Promise<{ direct: any; byte: any; summary: any; errors?: LaneErrors }>
 
 // Parse a prompt set. JSON files may be an array of strings or of {id?, prompt}. Plain text
 // is one prompt per line; blank lines and `#` comments are skipped, and each line's number
@@ -156,16 +181,21 @@ export function writeBaseline(path: string, baseline: Baseline): void {
   writeFileSync(path, JSON.stringify(baseline, null, 2), { mode: 0o600 })
 }
 
-// Pull the comparison metrics off a single run's panels. Prefers the byte panel; falls back
-// to the compare_summary the gateway attaches.
+// Pull the comparison metrics off a single run's panels. SUMMARY-FIRST for EVERY pair-basis
+// field: the gateway's reconciliation pass writes compare_summary as the one place all
+// pair-basis numbers (dominance, accuracy lift, savings, latency saved) land on a single
+// basis, while the per-panel copies can be stale request-time values frozen on a different
+// baseline. The byte panel stays as the fallback so an older server still renders.
+// `accuracy_lift_fraction` is the unit-named field (a FRACTION, never a pct) and wins over
+// the legacy `accuracy_lift` when both are present.
 export function metricsFromRun(run: { byte: any; summary: any }): BaselineMetrics {
   const b = run.byte || {}
   const s = run.summary || {}
   return {
-    dominance: String(b.dominance_status ?? s.dominance_status ?? 'n/a'),
-    accuracy_lift: num(b.accuracy_lift ?? s.accuracy_lift),
+    dominance: String(s.dominance_status ?? b.dominance_status ?? 'n/a'),
+    accuracy_lift: num(s.accuracy_lift_fraction ?? s.accuracy_lift ?? b.accuracy_lift_fraction ?? b.accuracy_lift),
     savings_usd: num(s.savings_usd ?? b.savings_usd),
-    savings_pct: num(b.savings_pct ?? s.savings_pct),
+    savings_pct: num(s.savings_pct ?? b.savings_pct),
     latency_saved_ms: num(s.latency_saved_ms ?? b.latency_saved_ms),
   }
 }
@@ -216,9 +246,32 @@ export async function runSuite(opts: {
     i += 1
     opts.onProgress?.(i, prompts.length)
     const run = await opts.runner({ messages: [{ role: 'user', content: p.prompt }], model: opts.model })
+    const base = existing?.prompts?.[p.id]
+
+    // C7: an errored lane means the pair was never actually compared. The prompt is marked
+    // regressed with an explicit "lane error" reason (so the suite exits non-zero instead of
+    // gating on a confident zero row), its dominance is folded to "failed", and the run NEVER
+    // sets or clears the bar: the previous baseline entry, when one exists, is carried forward
+    // untouched, so a transient lane failure cannot erase or zero a recorded measurement.
+    const laneErrs = run.errors ?? {}
+    const erroredLanes = (['direct', 'byte'] as const).filter((lane) => laneErrs[lane])
+    if (erroredLanes.length > 0) {
+      const detail = erroredLanes.map((lane) => `${lane}: ${laneErrs[lane]!.code}`).join(', ')
+      if (base) nextBaseline.prompts[p.id] = base
+      results.push({
+        id: p.id,
+        prompt: p.prompt,
+        current: { ...metricsFromRun(run), dominance: 'failed' },
+        baseline: base,
+        regressed: true,
+        reasons: [`lane error (${detail})`],
+        isNew: !base,
+      })
+      continue
+    }
+
     const current = metricsFromRun(run)
     nextBaseline.prompts[p.id] = current
-    const base = existing?.prompts?.[p.id]
     const { regressed, reasons } = diffAgainstBaseline(current, base)
     results.push({ id: p.id, prompt: p.prompt, current, baseline: base, regressed, reasons, isNew: !base })
   }

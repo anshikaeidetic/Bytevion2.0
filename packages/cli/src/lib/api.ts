@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { openAsBlob } from 'node:fs'
+import { basename } from 'node:path'
 
 import { getByteKeyPrefix } from './credentials'
 import { ByteError, byteErrorFromResponse } from './errors'
@@ -47,6 +49,12 @@ export interface ByteApiOptions {
 
 interface RequestOptions extends ByteApiOptions {
   body?: unknown
+  // A pre-encoded multipart body (attachment uploads) handed to fetch VERBATIM: never
+  // JSON-encoded, and never given a Content-Type here — fetch derives the multipart
+  // boundary header from the FormData itself. Mutually exclusive with `body`. (Typed as
+  // FormData, the one non-JSON body shape this client sends; @types/node exposes no global
+  // BodyInit to widen to.)
+  rawBody?: FormData
   auth?: string
   // Explicit Idempotency-Key value. When set the request is retry-safe regardless of
   // method, and the value is sent so the server can dedupe replays of the same write.
@@ -152,7 +160,12 @@ export class ByteApi {
       const res = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers,
-        body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+        body:
+          opts.rawBody !== undefined
+            ? opts.rawBody
+            : opts.body === undefined
+              ? undefined
+              : JSON.stringify(opts.body),
         signal,
       })
       return { res }
@@ -832,6 +845,52 @@ export class ByteApi {
       } catch {
         /* already closed/aborted */
       }
+    }
+  }
+
+  // --- attachments (compare --attach): upload + readiness ---
+  // Upload one local file as a chat/compare attachment. Multipart POST — the gateway reads
+  // the bytes + original filename off the form — and the ONE non-JSON body in this client,
+  // so it rides the shared transport via rawBody (fetch sets the multipart boundary header
+  // itself). Returns the attachment row ({id, status: ready|extracting|failed, ...}). Not
+  // auto-retried: re-posting bytes is a write (the server dedupes by content hash, but the
+  // client stays conservative), and a failed upload must surface immediately so a compare
+  // never dispatches doc-less.
+  async uploadAttachment(filePath: string): Promise<any> {
+    const form = new FormData()
+    form.append('file', await openAsBlob(filePath), basename(filePath))
+    return this.request('POST', '/api/v1/attachments', { rawBody: form })
+  }
+
+  // Poll one attachment row until extraction is READY, so a compare never dispatches with a
+  // document a lane cannot see yet (the wrong-document incident class). Resolves with the
+  // row on status==="ready". Throws a usage-class ByteError (exit 2) carrying the ROW's
+  // error_code when the row reports status==="failed", and the designed
+  // BYTE_ATTACHMENT_NOT_READY code when timeoutMs elapses first — loud and actionable,
+  // never a silent skip. The id is encodeURIComponent'd so a hostile value can never
+  // reshape the path onto a different resource (BV-041 pattern). `pollMs` exists for tests.
+  async waitAttachmentReady(id: string | number, timeoutMs = 120_000, pollMs = 500): Promise<any> {
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+    for (;;) {
+      const row: any = await this.request('GET', `/api/v1/attachments/${encodeURIComponent(String(id))}`)
+      const status = String(row?.status ?? '')
+      if (status === 'ready') return row
+      if (status === 'failed') {
+        const code = String(row?.error_code || 'BYTE_ATTACHMENT_FAILED')
+        throw new ByteError(
+          `Attachment ${id} failed to extract (${code}). Re-upload the file or check its format.`,
+          code,
+          2,
+        )
+      }
+      if (Date.now() >= deadline) {
+        throw new ByteError(
+          `Attachment ${id} was not ready within ${Math.round(timeoutMs / 1000)}s (status: ${status || 'unknown'}).`,
+          'BYTE_ATTACHMENT_NOT_READY',
+          2,
+        )
+      }
+      await delay(pollMs)
     }
   }
 
