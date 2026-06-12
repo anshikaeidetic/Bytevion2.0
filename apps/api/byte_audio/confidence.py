@@ -1,9 +1,11 @@
 """byte_voice_confidence_gate — flag low-confidence segments for rescore.
 
-Reads per-segment confidence scores (returned by the chosen provider
-where available; defaulted to 1.0 when the provider does not surface
-them), compares against `BYTE_VOICE_CONF_TAU_1` and `BYTE_VOICE_CONF_TAU_2`,
-and marks segments below threshold for the rescorer to handle.
+Reads per-segment confidence scores (returned by the chosen provider where
+available; a provider that surfaces none yields the UNKNOWN sentinel, a
+negative value), compares against `BYTE_VOICE_CONF_TAU_1` and
+`BYTE_VOICE_CONF_TAU_2`, and marks segments below threshold for the rescorer
+to handle. Unknown-confidence segments are never flagged and never counted
+in the mean/min — an unmeasured score is not a low score.
 """
 
 from __future__ import annotations
@@ -31,15 +33,21 @@ def evaluate(segments: list[SegmentLike], *, threshold: float | None = None) -> 
     cutoff = settings.voice_conf_tau_1 if threshold is None else threshold
 
     flagged: list[int] = []
-    confidences = [float(seg.confidence) for seg in segments]
     for seg in segments:
         conf = float(seg.confidence)
+        if conf < 0.0:
+            continue  # unknown sentinel — unmeasured, not low
         if conf < cutoff:
             flagged.append(seg.seq)
 
-    durations = [max(1, int(getattr(seg, 'end_ms', 0)) - int(getattr(seg, 'start_ms', 0))) for seg in segments]
-    total_duration = sum(durations)
-    mean_conf = sum(c * d for c, d in zip(confidences, durations, strict=False)) / total_duration if total_duration > 0 else (sum(confidences) / len(confidences) if confidences else 0.0)
+    measured = [
+        (float(seg.confidence), max(1, int(getattr(seg, 'end_ms', 0)) - int(getattr(seg, 'start_ms', 0))))
+        for seg in segments
+        if float(seg.confidence) >= 0.0
+    ]
+    confidences = [conf for conf, _ in measured]
+    total_duration = sum(duration for _, duration in measured)
+    mean_conf = sum(c * d for c, d in measured) / total_duration if total_duration > 0 else (sum(confidences) / len(confidences) if confidences else 0.0)
     min_conf = min(confidences) if confidences else 0.0
     fraction = len(flagged) / len(segments)
     return ConfidenceVerdict(

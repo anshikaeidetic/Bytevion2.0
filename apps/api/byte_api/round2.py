@@ -161,18 +161,23 @@ async def round2_prefill(
                 )
             ).scalars().all()
             lines: list[str] = []
+            vaccinated_signatures: list[str] = []
             for row in rows:
                 stats = ImmuneStats.from_dict(_json_dict(row.stats_json))
                 if should_vaccinate(stats):
                     line = vaccine_line(row.signature)
                     if line:
                         lines.append(line)
+                        vaccinated_signatures.append(str(row.signature))
                 if len(lines) >= 2:
                     break
             if lines:
                 metrics["immune"] = {"status": "vaccinated" if immune.active else "shadow_would_vaccinate", "lines": len(lines)}
                 optimizations["immune_vaccinated"] = bool(immune.active)
                 if immune.active:
+                    # Which signatures actually carried a line — the fold needs this to
+                    # attribute vaccinated outcomes (and false positives) per signature.
+                    optimizations["immune_vaccinated_signatures"] = vaccinated_signatures
                     suffixes.append("[Byte guidance] " + " ".join(lines))
 
         # Lexicon offer: at most three verified motifs for this scope.
@@ -190,6 +195,9 @@ async def round2_prefill(
                 metrics["lexicon"] = {"status": "offered" if lexicon.active else "shadow_would_offer", "motifs": len(offered)}
                 optimizations["lexicon_offered"] = [motif.model_dump() for motif in offered]
                 optimizations["lexicon_scope"] = scope
+                # Compliance may only fold when the model actually SAW the offer:
+                # shadow would-offers must not decay motifs toward delisting.
+                optimizations["lexicon_offer_injected"] = bool(lexicon.active and block)
                 if lexicon.active and block:
                     suffixes.append(block)
 
@@ -217,7 +225,7 @@ def round2_expand_answer(content: str, optimizations: dict[str, Any]) -> str:
 
         offered = [LexiconMotif.from_dict(body) for body in offered_bodies if isinstance(body, dict)]
         policy = _policies(optimizations)["lexicon"]
-        expanded, expanded_tokens, unknown = expand_macros(content, offered)
+        expanded, expanded_tokens, unknown, used_ids = expand_macros(content, offered)
         if unknown:
             optimizations["lexicon_unknown_markers"] = unknown
         if not policy.active:
@@ -225,6 +233,8 @@ def round2_expand_answer(content: str, optimizations: dict[str, Any]) -> str:
             return content
         if expanded_tokens:
             optimizations["lexicon_expanded_tokens"] = expanded_tokens
+            # Only the motifs whose markers actually expanded earn compliance credit.
+            optimizations["lexicon_used_ids"] = used_ids
             optimizations.setdefault("round2_metrics", {})["lexicon_expand"] = {"status": "expanded", "tokens": expanded_tokens}
         return expanded
     except Exception:
@@ -250,49 +260,43 @@ async def round2_fold_outcome(
         if immune.engaged:
             signature = failure_signature(verification_failures)
             scope = _round2_scope(optimizations, model_ref)
-            if signature:
-                row = (
-                    await session.execute(
-                        select(ByteImmuneStat)
-                        .where(ByteImmuneStat.org_id == org_id, ByteImmuneStat.scope == scope, ByteImmuneStat.signature == signature)
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                stats = ImmuneStats.from_dict(_json_dict(row.stats_json) if row else {})
-                fold_outcome(stats, failed=True, was_vaccinated=bool(optimizations.get("immune_vaccinated")))
-                if row is None:
-                    row = ByteImmuneStat(org_id=org_id, scope=scope, signature=signature)
-                    session.add(row)
+            rows = (
+                await session.execute(
+                    select(ByteImmuneStat).where(ByteImmuneStat.org_id == org_id, ByteImmuneStat.scope == scope)
+                )
+            ).scalars().all()
+            by_signature = {str(row.signature): row for row in rows}
+            if signature and signature not in by_signature:
+                row = ByteImmuneStat(org_id=org_id, scope=scope, signature=signature)
+                session.add(row)
+                by_signature[signature] = row
+            # EVERY outcome folds into EVERY tracked signature of the scope —
+            # failed only for the matching one. Folding failures alone pinned
+            # the EWMA at 1.0 and made the recurrence-rate floor dead.
+            vaccinated_signatures = {str(item) for item in (optimizations.get("immune_vaccinated_signatures") or [])}
+            for tracked_signature, row in by_signature.items():
+                stats = ImmuneStats.from_dict(_json_dict(row.stats_json))
+                fold_outcome(
+                    stats,
+                    failed=(tracked_signature == signature),
+                    was_vaccinated=tracked_signature in vaccinated_signatures,
+                )
                 row.stats_json = _json_dumps(stats.model_dump())
-                # A successful salvage patch distills into a DORMANT antibody rule.
-                if salvage_original and salvage_repaired:
-                    rule = antibody_from_patch(signature, salvage_original, salvage_repaired)
-                    if rule is not None:
-                        rule_row = (
-                            await session.execute(
-                                select(ByteImmuneRule)
-                                .where(ByteImmuneRule.org_id == org_id, ByteImmuneRule.scope == scope, ByteImmuneRule.signature == signature)
-                                .limit(1)
-                            )
-                        ).scalar_one_or_none()
-                        if rule_row is None:
-                            rule_row = ByteImmuneRule(org_id=org_id, scope=scope, signature=signature)
-                            session.add(rule_row)
-                        rule_row.rule_json = _json_dumps(rule.model_dump())
-            elif bool(optimizations.get("immune_vaccinated")):
-                # A vaccinated request that PASSED still folds (effectiveness tracking)
-                # against every signature this scope vaccinated on this request: kept
-                # simple — fold success into all of the scope's gated signatures.
-                rows = (
-                    await session.execute(
-                        select(ByteImmuneStat).where(ByteImmuneStat.org_id == org_id, ByteImmuneStat.scope == scope)
-                    )
-                ).scalars().all()
-                for row in rows:
-                    stats = ImmuneStats.from_dict(_json_dict(row.stats_json))
-                    if should_vaccinate(stats):
-                        fold_outcome(stats, failed=False, was_vaccinated=True)
-                        row.stats_json = _json_dumps(stats.model_dump())
+            # A successful salvage patch distills into a DORMANT antibody rule.
+            if signature and salvage_original and salvage_repaired:
+                rule = antibody_from_patch(signature, salvage_original, salvage_repaired)
+                if rule is not None:
+                    rule_row = (
+                        await session.execute(
+                            select(ByteImmuneRule)
+                            .where(ByteImmuneRule.org_id == org_id, ByteImmuneRule.scope == scope, ByteImmuneRule.signature == signature)
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if rule_row is None:
+                        rule_row = ByteImmuneRule(org_id=org_id, scope=scope, signature=signature)
+                        session.add(rule_row)
+                    rule_row.rule_json = _json_dumps(rule.model_dump())
 
         lexicon = policies["lexicon"]
         if lexicon.engaged and quality_passed and content.strip():
@@ -304,12 +308,13 @@ async def round2_fold_outcome(
             ).scalar_one_or_none()
             motifs = _read_motifs(row.motifs_json) if row else []
             offered_bodies = optimizations.get("lexicon_offered") or []
-            if offered_bodies:
+            # Compliance folds ONLY for offers the model actually received: a shadow
+            # would-offer was never in the prompt, so used=False there would delist
+            # motifs before the layer ever activates. Credit goes per expanded marker.
+            if offered_bodies and bool(optimizations.get("lexicon_offer_injected")):
                 from byte_lexicon.engine import LexiconMotif
 
-                used_ids = set()
-                if optimizations.get("lexicon_expanded_tokens"):
-                    used_ids = {str(body.get("motif_id")) for body in offered_bodies if isinstance(body, dict)}
+                used_ids = {str(item) for item in (optimizations.get("lexicon_used_ids") or [])}
                 by_id = {motif.motif_id: motif for motif in motifs}
                 for body in offered_bodies:
                     offered_motif = LexiconMotif.from_dict(body) if isinstance(body, dict) else None

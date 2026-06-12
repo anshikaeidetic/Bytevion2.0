@@ -56,6 +56,11 @@ _MAX_OFFERED = 3
 _MAX_MOTIFS_PER_SCOPE = 12
 _DELIST_COMPLIANCE = 0.4
 _EWMA_ALPHA = 0.3
+# EV gate inputs: the offer line wraps the motif text in '[[byte:mN]] = "..."',
+# and the saved tokens are OUTPUT tokens, which bill roughly 3x the offer's
+# input tokens at typical provider price ratios.
+_OFFER_MARKER_OVERHEAD_TOKENS = 6
+_OUTPUT_INPUT_PRICE_WEIGHT = 3.0
 
 
 @dataclass
@@ -143,13 +148,20 @@ def mine_motifs(verified_answers: list[str], *, existing: list[LexiconMotif] | N
     # New sentences enter as CANDIDATES with their batch count — recurrence accrues
     # ACROSS calls (answers usually arrive one at a time), and only a motif whose
     # accumulated occurrences clear the floor is ever OFFERED (offer_block gates).
+    # When the slots are full, a single-occurrence never-offered squatter is evicted
+    # so the scope can never be permanently filled by sentences that don't recur.
     candidates = sorted(
         ((sentence, count) for sentence, count in counts.items() if count >= 1 and sentence not in known_texts),
         key=lambda item: (-item[1] * len(item[0]), item[0]),
     )
     for sentence, count in candidates:
         if len(motifs) >= _MAX_MOTIFS_PER_SCOPE:
-            break
+            evictable = [motif for motif in motifs if motif.occurrences <= 1 and motif.offered == 0 and motif.used == 0]
+            if not evictable:
+                break
+            victim = min(evictable, key=lambda motif: (motif.occurrences * len(motif.text), motif.motif_id))
+            motifs.remove(victim)
+            used_ids.discard(victim.motif_id)
         next_id = next((f"m{index}" for index in range(1, _MAX_MOTIFS_PER_SCOPE + 1) if f"m{index}" not in used_ids), "")
         if not next_id:
             break
@@ -158,17 +170,29 @@ def mine_motifs(verified_answers: list[str], *, existing: list[LexiconMotif] | N
     return motifs
 
 
+def _offer_ev_positive(motif: LexiconMotif) -> bool:
+    """EV gate: offer token cost must be under the expected expansion saving —
+    motif tokens x historical use-rate, weighted by the output:input price ratio."""
+    motif_tokens = max(1, len(motif.text) // 4)
+    offer_cost_tokens = motif_tokens + _OFFER_MARKER_OVERHEAD_TOKENS
+    use_rate = max(0.0, min(1.0, motif.compliance_ewma))
+    return offer_cost_tokens < motif_tokens * use_rate * _OUTPUT_INPUT_PRICE_WEIGHT
+
+
 def offer_block(motifs: list[LexiconMotif], *, max_offered: int = _MAX_OFFERED) -> tuple[str, list[LexiconMotif]]:
     """The "[Byte macros]" offer for the BEST few listed motifs, EV-gated per motif.
 
     EV: offering a motif costs its text once (the offer line); it pays when the model
-    uses it (saving ~the motif's tokens). A motif with a healthy compliance EWMA and
-    real recurrence clears; a delisted or low-compliance motif never offers.
-    Returns (offer_text, offered_motifs).
+    uses it (saving ~the motif's tokens at output prices). A motif with a healthy
+    compliance EWMA and real recurrence clears; a delisted, low-compliance, or
+    EV-negative motif never offers. Returns (offer_text, offered_motifs).
     """
     eligible = [
         motif for motif in motifs
-        if not motif.delisted and motif.compliance_ewma >= _DELIST_COMPLIANCE and motif.occurrences >= _MIN_OCCURRENCES
+        if not motif.delisted
+        and motif.compliance_ewma >= _DELIST_COMPLIANCE
+        and motif.occurrences >= _MIN_OCCURRENCES
+        and _offer_ev_positive(motif)
     ]
     if not eligible:
         return "", []
@@ -182,19 +206,22 @@ def offer_block(motifs: list[LexiconMotif], *, max_offered: int = _MAX_OFFERED) 
     return block, offered
 
 
-def expand_macros(answer: str, offered: list[LexiconMotif]) -> tuple[str, int, list[str]]:
+def expand_macros(answer: str, offered: list[LexiconMotif]) -> tuple[str, int, list[str], list[str]]:
     """Expand [[byte:mN]] markers to their motif text.
 
-    Returns (expanded_answer, expanded_tokens, unknown_markers). Expansion happens
-    BEFORE verification/caching/billing so the verifier judges the full answer.
-    ``expanded_tokens`` approximates the gateway-authored tokens (chars/4) for the
-    divergence-guard stamp. Unknown markers are returned for the caller to treat as a
-    verification failure — an answer never ships with a raw marker.
+    Returns (expanded_answer, expanded_tokens, unknown_markers, used_motif_ids).
+    Expansion happens BEFORE verification/caching/billing so the verifier judges
+    the full answer. ``expanded_tokens`` approximates the gateway-authored tokens
+    (chars/4) for the divergence-guard stamp. ``used_motif_ids`` lists only the
+    offered motifs whose markers actually appeared — compliance is credited per
+    motif, never to the whole offer. Unknown markers are returned for the caller
+    to treat as a verification failure — an answer never ships with a raw marker.
     """
     if not answer or "[[byte:" not in answer:
-        return answer, 0, []
+        return answer, 0, [], []
     by_id = {motif.motif_id: motif for motif in offered}
     unknown: list[str] = []
+    used_ids: list[str] = []
     expanded_chars = 0
 
     def replace(match: re.Match[str]) -> str:
@@ -204,10 +231,11 @@ def expand_macros(answer: str, offered: list[LexiconMotif]) -> tuple[str, int, l
             unknown.append(match.group(1))
             return match.group(0)
         expanded_chars += len(motif.text)
+        used_ids.append(motif.motif_id)
         return motif.text
 
     expanded = _MARKER_RE.sub(replace, answer)
-    return expanded, expanded_chars // 4, sorted(set(unknown))
+    return expanded, expanded_chars // 4, sorted(set(unknown)), sorted(set(used_ids))
 
 
 def fold_compliance(motif: LexiconMotif, *, used: bool) -> LexiconMotif:

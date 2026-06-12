@@ -385,9 +385,12 @@ def test_voice_route_metrics_sums_deltas_and_dedupes() -> None:
             return await _voice_route_metrics(session, [aid])
 
     metrics = asyncio.run(_run())
-    assert "voice_single_model_cost_delta_usd" in metrics
+    # The delta is informational only — the booked key is gone (the ingest-time
+    # route decision already carries the savings once) and the stamp says so.
+    assert "voice_single_model_cost_delta_usd" not in metrics
+    assert metrics["booked"] is False
     # Deduped to a single (most recent) decision row.
-    assert metrics["voice_single_model_cost_delta_usd"] in (0.25, 0.40)
+    assert metrics["voice_route_cost_delta_usd"] in (0.25, 0.40)
 
 
 def test_voice_route_metrics_zero_total_returns_empty() -> None:
@@ -556,7 +559,10 @@ def test_expand_request_injects_dense_and_metrics() -> None:
     assert stats["count"] == 1
     assert "byte_interaction" in expanded.metadata
     assert "byte_attachment_bundle" in expanded.metadata
-    assert expanded.metadata["av_request_metrics"]["voice_single_model_cost_delta_usd"] == 0.5
+    # Informational stamp only: chat requests must never re-book the ingest-time delta.
+    assert expanded.metadata["av_request_metrics"]["voice_route_cost_delta_usd"] == 0.5
+    assert expanded.metadata["av_request_metrics"]["booked"] is False
+    assert "voice_single_model_cost_delta_usd" not in expanded.metadata["av_request_metrics"]
 
 
 def test_expand_request_carries_vision_image_from_seed() -> None:

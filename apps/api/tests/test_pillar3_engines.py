@@ -222,14 +222,17 @@ def test_lexicon_offer_expand_roundtrip_and_unknown_markers() -> None:
     assert offered and offered[0].text == _BOILERPLATE
     marker = f"[[byte:{offered[0].motif_id}]]"
     answer = f"{marker} Total rows: 9."
-    expanded, expanded_tokens, unknown = expand_macros(answer, offered)
+    expanded, expanded_tokens, unknown, used_ids = expand_macros(answer, offered)
     assert _BOILERPLATE in expanded
     assert marker not in expanded
     assert expanded_tokens > 0
     assert unknown == []
+    # Compliance credit is per marker actually expanded, never the whole offer.
+    assert used_ids == [offered[0].motif_id]
     # An unknown marker is surfaced for the caller to fail the answer.
-    _expanded2, _tokens2, unknown2 = expand_macros("[[byte:m9]] tail", offered)
+    _expanded2, _tokens2, unknown2, used2 = expand_macros("[[byte:m9]] tail", offered)
     assert unknown2 == ["m9"]
+    assert used2 == []
 
 
 def test_lexicon_compliance_delists_ignored_scopes() -> None:

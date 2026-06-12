@@ -64,6 +64,14 @@ _CONVERT_RE = re.compile(
     r"\b(?:convert\s+)?(\d[\d,]*(?:\.\d+)?)\s*(km|kilometers?|kilometres?|miles?|mi|kg|kilograms?|pounds?|lbs?|celsius|fahrenheit|hours?|minutes?|seconds?|days?|weeks?|gb|mb|tb)\s+(?:to|in|into)\s+(km|kilometers?|kilometres?|miles?|mi|kg|kilograms?|pounds?|lbs?|celsius|fahrenheit|hours?|minutes?|seconds?|days?|weeks?|gb|mb|tb)\b",
     re.IGNORECASE,
 )
+# A bare two-operand "a - b" / "a x b" is usually a range, dimension, or phone
+# number, not math. It computes only when the text carries an arithmetic cue.
+_ARITHMETIC_CUE_RE = re.compile(
+    r"(?:\bcalculat\w*|\bcomput\w*|\bevaluat\w*|\bsolve\b|\bwhat\s+is\b|\bhow\s+much\b|\bequals?\b"
+    r"|\bminus\b|\btimes\b|\bmultipl\w*|\bsubtract\w*|\bdivid\w*|\bdifference\b|\bproduct\b"
+    r"|\bsum\b|\btotal\b|\bresult\b|=)",
+    re.IGNORECASE,
+)
 
 # Linear unit table: canonical unit + factor to canonical. Temperature is affine and
 # handled explicitly. Conservative: only unambiguous, dimension-matched conversions.
@@ -124,6 +132,36 @@ def _dec(token: str) -> Decimal:
     return Decimal(token.replace(",", ""))
 
 
+def _year_like(token: str) -> bool:
+    return len(token) == 4 and token.isdigit() and 1000 <= int(token) <= 2999
+
+
+def _phone_like(expr: str, tokens: list[str]) -> bool:
+    # Unspaced hyphen-grouped integer runs totalling 7+ digits ("555-1234",
+    # "98765-43210"); a spaced "1000 - 250" stays arithmetic.
+    if " " in expr or any("." in token for token in tokens):
+        return False
+    return sum(len(token) for token in tokens) >= 7
+
+
+def _arithmetic_rejected(expr: str, text: str) -> bool:
+    """True when a matched expression must NOT become a fact (finding: ranges,
+    dimensions, and phone numbers are not arithmetic)."""
+    canonical = expr.replace("\u00d7", "x")
+    operands = [token.replace(",", "") for token in re.findall(r"\d[\d,]*(?:\.\d+)?", canonical)]
+    operators = re.findall("[-+*/x]", re.sub(r"\d[\d,]*(?:\.\d+)?", "", canonical))
+    if len(operands) != 2 or len(operators) != 1 or operators[0] not in {"-", "x"}:
+        return False
+    if operators[0] == "-":
+        if all(_year_like(token) for token in operands):
+            return True  # "2019-2024" is a year range even next to a cue
+        if _phone_like(expr, operands):
+            return True
+    elif all(_year_like(token) for token in operands):
+        return True  # "1920x1080" is a resolution
+    return not _ARITHMETIC_CUE_RE.search(text)
+
+
 def detect_computables(text: str, *, max_items: int = _MAX_FACTS) -> list[Computable]:
     """Fixed-grammar detection over the USER text. Every operand must be literal."""
     if not text:
@@ -149,6 +187,8 @@ def detect_computables(text: str, *, max_items: int = _MAX_FACTS) -> list[Comput
         add("unit_conversion", match.group(0), (match.group(1), match.group(2).lower(), match.group(3).lower()))
     for match in _ARITHMETIC_RE.finditer(text):
         if match.group(0) in seen_spans:
+            continue
+        if _arithmetic_rejected(match.group(1), text):
             continue
         add("arithmetic", match.group(0), (match.group(1),))
     return found

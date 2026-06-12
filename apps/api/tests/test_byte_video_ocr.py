@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from byte_image import ocr as image_ocr
 from byte_video import ocr as video_ocr
+
+
+@pytest.fixture(autouse=True)
+def _reset_ocr_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The shared byte_image engine is a process-wide singleton; the stub module
+    # planted per test must not be shadowed by a previously cached instance.
+    monkeypatch.setattr(image_ocr, "_ENGINE", None)
 
 
 def test_blur_rejected_returns_empty_text() -> None:

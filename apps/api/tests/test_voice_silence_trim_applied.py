@@ -152,7 +152,8 @@ def test_intake_passes_trimmed_bytes_to_provider(monkeypatch) -> None:
         base_url: str = "http://fake"
         secret_key: str = "sk-fake"
         adapter_profile: str = "BYTE_COMPATIBLE"
-        estimated_cost_per_minute_usd: float = 0.006
+        cost_rank: float = 0.006
+        price_per_minute_usd: float | None = None
         detail: str = ""
 
     @dataclass

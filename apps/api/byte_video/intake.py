@@ -24,8 +24,10 @@ from byte_api.models import (
     ByteVideoChapter,
     ByteVideoKeyframe,
     ByteVideoScene,
+    ByteVideoSegmentEmbedding,
 )
 from byte_image.preflight import inline_jpeg_data_uri
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chapters as video_chapters
@@ -84,8 +86,24 @@ async def ingest(
         ]
         candidates = []
 
+    # Re-ingest (extractor bump / retry) must not duplicate or trip the unique
+    # constraints on the derived index: drop this attachment's prior rows now
+    # that the new bytes decoded. Children first — SQLite test runs don't
+    # enforce the FK cascade.
+    await session.execute(delete(ByteVideoSegmentEmbedding).where(ByteVideoSegmentEmbedding.attachment_id == attachment.id))
+    await session.execute(delete(ByteVideoKeyframe).where(ByteVideoKeyframe.attachment_id == attachment.id))
+    await session.execute(delete(ByteVideoScene).where(ByteVideoScene.attachment_id == attachment.id))
+    await session.execute(delete(ByteVideoChapter).where(ByteVideoChapter.attachment_id == attachment.id))
+    await session.execute(
+        delete(ByteFrameFingerprint).where(
+            ByteFrameFingerprint.org_id == org_id,
+            ByteFrameFingerprint.attachment_id == attachment.id,
+        )
+    )
+
     # Persist scenes first so keyframe rows can FK them.
     scene_id_by_ordinal: dict[int, int] = {}
+    span_by_ordinal: dict[int, video_scene_segmenter.SceneSpan] = {}
     for span in scene_spans:
         row = ByteVideoScene(
             attachment_id=attachment.id,
@@ -100,17 +118,21 @@ async def ingest(
         session.add(row)
         await session.flush()
         scene_id_by_ordinal[span.ordinal] = int(row.id)
+        span_by_ordinal[span.ordinal] = span
 
     # 4. OCR + persist keyframes + frame fingerprints
     #    (candidates were produced by the single-pass decode above)
     ocr_results: list[video_ocr.OCRResult] = []
     keyframes_per_scene: dict[int, int] = {}
+    ocr_text_by_scene: dict[int, list[str]] = {}
     for cand in candidates:
         scene_id = scene_id_by_ordinal.get(cand.scene_ordinal)
         if scene_id is None:
             continue
         ocr_result = video_ocr.ocr_frame(cand.pixels, blur_score=cand.blur_score)
         ocr_results.append(ocr_result)
+        if ocr_result.text:
+            ocr_text_by_scene.setdefault(cand.scene_ordinal, []).append(ocr_result.text)
         keyframes_per_scene[cand.scene_ordinal] = keyframes_per_scene.get(cand.scene_ordinal, 0) + 1
         session.add(
             ByteVideoKeyframe(
@@ -144,11 +166,20 @@ async def ingest(
             )
         )
 
-    # Update keyframe_count on each scene now that we know the totals.
+    # Update keyframe_count + deterministic scene summary now that totals are known.
+    # The summary (span + motion band + OCR snippet when present) is the writer
+    # summary_cipher never had: it keeps OCR-less/silent videos resolvable into
+    # canonical sections instead of bricking on an empty transcript.
+    summary_by_ordinal: dict[int, str] = {}
     for ordinal, scene_id in scene_id_by_ordinal.items():
         scene = await session.get(ByteVideoScene, scene_id)
         if scene is not None:
             scene.keyframe_count = keyframes_per_scene.get(ordinal, 0)
+            span = span_by_ordinal.get(ordinal)
+            if span is not None:
+                summary = _scene_summary(span, ocr_text_by_scene.get(ordinal, []))
+                summary_by_ordinal[ordinal] = summary
+                scene.summary_cipher = encrypt_text(summary)
 
     # 5. Chapters
     chapter_inputs = [
@@ -165,6 +196,12 @@ async def ingest(
         chapter_inputs, min_chapter_ms=get_settings().video_chapter_min_seconds * 1000
     )
     for chapter in chapter_spans:
+        member_summaries = [
+            summary_by_ordinal[s.ordinal]
+            for s in scene_spans
+            if s.ordinal in summary_by_ordinal and chapter.start_ms <= s.start_ms < max(chapter.end_ms, chapter.start_ms + 1)
+        ]
+        chapter_summary = " ".join(member_summaries)
         session.add(
             ByteVideoChapter(
                 attachment_id=attachment.id,
@@ -172,7 +209,7 @@ async def ingest(
                 start_ms=chapter.start_ms,
                 end_ms=chapter.end_ms,
                 title=f"chapter {chapter.ordinal + 1}",
-                summary_cipher="",
+                summary_cipher=encrypt_text(chapter_summary) if chapter_summary else "",
                 prefix_hash="",
             )
         )
@@ -194,3 +231,18 @@ async def ingest(
             "container": probe.container,
         },
     )
+
+
+def _scene_summary(span: video_scene_segmenter.SceneSpan, ocr_texts: list[str]) -> str:
+    """Deterministic per-scene summary: span + motion band + OCR snippet when present."""
+    if span.mean_motion >= 0.5:
+        band = "high"
+    elif span.mean_motion >= 0.2:
+        band = "medium"
+    else:
+        band = "low"
+    text = f"Scene {span.ordinal + 1} ({span.start_ms / 1000.0:.1f}s-{span.end_ms / 1000.0:.1f}s): {band} motion"
+    snippet = " ".join(" ".join(ocr_texts).split())[:120]
+    if snippet:
+        text += f'; on-screen text: "{snippet}"'
+    return text

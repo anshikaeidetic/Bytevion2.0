@@ -377,6 +377,79 @@ def test_intake_probe_path_runs_without_breaking_ingest(monkeypatch: pytest.Monk
     asyncio.run(go())
 
 
+def _set_silence_gate_flag(org_id: int, enabled: bool) -> None:
+    async def go() -> None:
+        async with SessionLocal() as session:
+            row = (
+                await session.execute(select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == org_id))
+            ).scalar_one_or_none()
+            if row is None:
+                session.add(ByteOptimizationSettings(org_id=org_id, voice_silence_gate_enabled=enabled))
+            else:
+                row.voice_silence_gate_enabled = enabled
+            await session.commit()
+
+    asyncio.run(go())
+
+
+def test_intake_silence_gate_flag_off_sends_original_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """voice_silence_gate off: the provider receives the ORIGINAL bytes (no trim),
+    no trim cost delta is booked, and the route decision says the gate was disabled."""
+
+    org_id = _bootstrap_org()
+    attachment, _ = asyncio.run(_seed_attachment_and_voice_connection(org_id))
+    _set_silence_gate_flag(org_id, False)
+
+    # Half speech, half silence — the gate WOULD trim this when enabled.
+    sample_rate = 16_000
+    speech = (np.sin(np.linspace(0, 2 * np.pi * 220, sample_rate)) * 14_000).astype(np.int16)
+    silence = np.zeros(sample_rate, dtype=np.int16)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(np.concatenate([speech, silence]).tobytes())
+    raw = buffer.getvalue()
+
+    received: list[bytes] = []
+
+    async def fake_transcribe(**kwargs):  # type: ignore[no-untyped-def]
+        received.append(kwargs["audio_bytes"])
+        return voice_native_bridge.VoiceTranscribeResult(
+            text="hello byte",
+            language="en",
+            segments=[voice_native_bridge.VoiceSegmentPayload(seq=0, start_ms=0, end_ms=900, text="hello byte", confidence=0.95)],
+            provider_latency_ms=120,
+            raw={},
+        )
+
+    monkeypatch.setattr(voice_intake.voice_native_bridge, "transcribe", fake_transcribe)
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            refreshed = await session.get(ByteAttachment, attachment.id)
+            result = await voice_intake.ingest(session, attachment=refreshed, audio_bytes=raw)
+            await session.commit()
+        assert result.ok is True
+        assert result.diagnostics.get("silence_gate") == "disabled"
+        # Original (untrimmed) bytes shipped to the provider.
+        assert received and received[0] == raw
+
+        async with SessionLocal() as session:
+            decisions = list((await session.execute(
+                select(ByteVoiceRouteDecision).where(
+                    ByteVoiceRouteDecision.attachment_id == attachment.id,
+                    ByteVoiceRouteDecision.tier_chosen >= 1,
+                )
+            )).scalars())
+            assert decisions
+            assert decisions[-1].dominance_status == "disabled"
+            assert decisions[-1].cost_delta_usd == 0.0
+
+    asyncio.run(go())
+
+
 def test_intake_skips_silence_only_audio() -> None:
     org_id = _bootstrap_org()
     attachment, _ = asyncio.run(_seed_attachment_and_voice_connection(org_id))

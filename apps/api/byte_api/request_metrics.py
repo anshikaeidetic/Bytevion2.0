@@ -322,7 +322,13 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "stream_interceptor": _nested_int(optimizations, "stream_interceptor_metrics", "estimated_tokens_saved"),
         "prefix_immutability": _nested_int(optimizations, "prefix_immutability_metrics", "stable_tokens"),
         "token_economics": _nested_int(optimizations, "token_economics_metrics", "prefill_tokens") + _nested_int(optimizations, "token_economics_metrics", "predicted_tokens"),
-        "byte_multimodal_coalesce": _nested_int(optimizations, "media_coalesce_metrics", "tokens_saved_est"),
+        # Shadow coalescing never dropped a tile from the real request — only an
+        # ACTIVE pass may ride the deltas (the figure keeps its _est name).
+        "byte_multimodal_coalesce": (
+            _nested_int(optimizations, "media_coalesce_metrics", "tokens_saved_est")
+            if _dict(optimizations, "media_coalesce_metrics").get("status") == "active"
+            else 0
+        ),
     }
 
 

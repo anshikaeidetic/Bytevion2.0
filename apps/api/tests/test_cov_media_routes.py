@@ -556,9 +556,12 @@ def test_video_question_impl_tier1_transcript_path(monkeypatch: pytest.MonkeyPat
             assert payload["tier"] == 1
             assert payload["answer"] == "transcript-derived answer"
             assert payload["frames_uploaded"] == 0
-            assert payload["tokens_avoided"] > 0
+            # No keyframes were ever extracted for this attachment: the honest
+            # avoided-token figure is 0, never a scene-count invention.
+            assert payload["tokens_avoided"] == 0
             assert payload["provider_alias"] == "byte_alias_vid"
-            assert payload["dominance_status"] in {"win", "neutral"}
+            assert payload["cost_basis"] == "estimate"
+            assert payload["dominance_status"] == "neutral"
             assert fake_complete.calls, "native complete should have been invoked"
 
             # A route-decision row was persisted.
@@ -575,6 +578,56 @@ def test_video_question_impl_tier1_transcript_path(monkeypatch: pytest.MonkeyPat
             )
             assert cached["cache_hit"] is True
             assert cached["tier"] == 0
+
+    asyncio.run(go())
+
+
+def test_video_question_impl_tier1_avoidance_counts_real_keyframes(monkeypatch: pytest.MonkeyPatch) -> None:
+    org_id = _bootstrap_org()
+    fake_complete = _RecordingComplete(content="transcript answer with frames indexed")
+    monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
+    _patch_provider_choice(monkeypatch, _FakeChoice())
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            attachment_id = _seed_video_with_transcript(
+                session, org_id, confidence=0.95, transcript_text="byte indexes keyframes too"
+            )
+            scene = ByteVideoScene(attachment_id=attachment_id, ordinal=8, start_ms=0, end_ms=2_000)
+            session.add(scene)
+            await session.flush()
+            for index in range(2):
+                session.add(
+                    ByteVideoKeyframe(
+                        attachment_id=attachment_id,
+                        scene_id=scene.id,
+                        frame_index=index,
+                        timestamp_ms=index * 400,
+                        bytes_uri="",
+                        ocr_text_cipher="",
+                    )
+                )
+            await session.commit()
+
+            payload = await _video_question_impl(
+                session, org_id=org_id, attachment_id=attachment_id, payload={"question": "summarize this video"}
+            )
+            assert payload["tier"] == 1
+            assert payload["frames_uploaded"] == 0
+            # 2 REAL extracted keyframes (under the 4-frame window) x 85 tokens.
+            assert payload["tokens_avoided"] == 170
+            assert payload["cost_basis"] == "estimate"
+            # A token-heuristic delta never claims a measured win.
+            assert payload["dominance_status"] == "estimate"
+            assert payload["cost_delta_usd"] > 0
+
+            rows = list(await session.execute(
+                ByteVideoRouteDecision.__table__.select().where(
+                    ByteVideoRouteDecision.attachment_id == attachment_id
+                )
+            ))
+            assert len(rows) == 1
+            assert "basis=estimate" in rows[0].decision_reason
 
     asyncio.run(go())
 
@@ -657,7 +710,8 @@ def test_video_question_impl_tier2_transcript_fallback(monkeypatch: pytest.Monke
             assert payload["answer"] == "fallback transcript answer"
             assert payload["frames_uploaded"] == 0
             assert payload["tier"] == 1
-            assert payload["tokens_avoided"] > 0
+            # Zero extracted keyframes -> zero honestly-avoided frame tokens.
+            assert payload["tokens_avoided"] == 0
 
     asyncio.run(go())
 

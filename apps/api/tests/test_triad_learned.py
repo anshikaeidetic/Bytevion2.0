@@ -371,3 +371,12 @@ def test_learned_gate_can_admit_via_bandit_explore_above_cost_floor() -> None:
     assert learned.state in {"candidate", "no_opportunity", "baseline"}
     if learned.state == "candidate":
         assert learned.evidence.projected_cost_delta_usd <= 0.0
+
+
+def test_degenerate_in_sample_holdout_never_promotes() -> None:
+    # Two same-mode rows force the (rows, rows) split: the "holdout" IS the training set,
+    # so even a perfect in-sample fit must stay shadow.
+    bank = [ex for ex in triad_value_training_examples() if str(ex.get("mode") or "") == "context_distill"]
+    _blob, metrics = train_triad_value_model_with_holdout(bank[:2])
+    assert metrics["promoted"] is False
+    assert metrics["status"] == "shadow"

@@ -504,22 +504,36 @@ def _extract_archive(filename: str, data: bytes) -> list[DocumentSection]:
         return []
     sections: list[DocumentSection] = []
     consumed = 0
+    omitted = 0
     with zipfile.ZipFile(buffer) as archive:
-        members = [name for name in archive.namelist() if not name.endswith("/")]
-        for name in members[:MAX_ARCHIVE_FILES]:
-            if detect_file_kind(name) in {"archive", "image", "audio", "video", "binary"}:
+        members = [info for info in archive.infolist() if not info.filename.endswith("/")]
+        readable = [info for info in members if detect_file_kind(info.filename) not in {"archive", "image", "audio", "video", "binary"}]
+        omitted += max(0, len(readable) - MAX_ARCHIVE_FILES)
+        for info in readable[:MAX_ARCHIVE_FILES]:
+            remaining = MAX_ARCHIVE_BYTES - consumed
+            # Bomb guard: the DECLARED inflated size is checked before any read so
+            # one member can never expand past the byte budget in memory.
+            if remaining <= 0 or info.file_size > remaining:
+                omitted += 1
                 continue
             try:
-                inner = archive.read(name)
+                with archive.open(info) as handle:
+                    # +1 catches a lying header: anything past the budget is dropped.
+                    inner = handle.read(remaining + 1)
             except Exception:
                 continue
             consumed += len(inner)
             if consumed > MAX_ARCHIVE_BYTES:
-                break
-            for section in extract(name, inner).sections:
+                omitted += 1
+                continue
+            for section in extract(info.filename, inner).sections:
                 sections.append(
-                    _section(len(sections), section.kind, f"{name} - {section.title}", section.text, section.meta)
+                    _section(len(sections), section.kind, f"{info.filename} - {section.title}", section.text, section.meta)
                 )
+    if omitted > 0 and sections:
+        sections.append(
+            _section(len(sections), "note", "Archive truncated", f"({omitted} files omitted)", {"omitted_files": omitted})
+        )
     return sections
 
 
@@ -683,6 +697,10 @@ def extract(filename: str, data: bytes, mime_type: str = "") -> CanonicalDocumen
             sections = _extract_xlsx(data)
         elif file_kind == "archive":
             sections = _extract_archive(filename, data)
+            if not sections:
+                # Nothing readable inside: saying "ready" with zero sections would
+                # let chat answer as if the archive had been ingested.
+                return _unsupported(file_kind, filename, "BYTE_ATTACHMENT_ARCHIVE_EMPTY")
         elif file_kind == "image":
             sections, image_b64, image_media_type = _extract_image(data)
         else:

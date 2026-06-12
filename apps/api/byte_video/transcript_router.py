@@ -14,9 +14,9 @@ from dataclasses import dataclass
 import av
 import numpy as np
 
-# PCM mixdown/resample helpers are shared with the audio pipeline (byte-identical
-# bodies lived here before; byte_audio never imports byte_video, so no cycle).
-from byte_audio.preflight import _resample, _to_mono
+# PCM decode/mixdown/resample helpers are shared with the audio pipeline
+# (byte_audio never imports byte_video, so no cycle).
+from byte_audio.preflight import _resample, _to_mono, frame_to_planar_int16
 
 _TARGET_SAMPLE_RATE = 16_000
 
@@ -48,14 +48,10 @@ def demux_audio(data: bytes) -> DemuxedAudio | None:
         chunks: list[np.ndarray] = []
         for frame in container.decode(audio_stream):
             try:
-                arr = frame.to_ndarray()
+                arr = frame_to_planar_int16(frame)
             except Exception:
                 continue
-            if np.issubdtype(arr.dtype, np.floating):
-                arr = np.clip(arr.astype(np.float32) * 32767.0, -32768.0, 32767.0).astype(np.int16)
-            elif arr.dtype != np.int16:
-                arr = arr.astype(np.int16, copy=False)
-            chunks.append(arr if arr.ndim == 1 else arr)
+            chunks.append(arr if arr.ndim == 1 else _to_mono(arr))
         if not chunks:
             return None
         merged = np.concatenate(chunks, axis=-1)

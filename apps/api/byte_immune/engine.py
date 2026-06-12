@@ -71,6 +71,7 @@ _VACCINES: dict[str, str] = {
 _EWMA_ALPHA = 0.3
 _VACCINE_RATE_FLOOR = 0.25
 _VACCINE_MIN_SAMPLES = 5
+_VACCINE_FP_KILL_RATE = 0.02  # documented kill criterion: vaccinated false-positive rate
 _ARM_CONSECUTIVE_KEEPS = 3
 _RETIRE_KEEP_EWMA = 0.9
 _MAX_RULE_OPS = 2
@@ -182,7 +183,14 @@ def fold_outcome(stats: ImmuneStats, *, failed: bool, was_vaccinated: bool = Fal
 
 
 def should_vaccinate(stats: ImmuneStats) -> bool:
-    """EV gate: the signature must RECUR (rate and sample floors) before one line is spent."""
+    """EV gate: the signature must RECUR (rate and sample floors) before one line is spent.
+
+    Kill criterion (documented above): once enough vaccinated samples exist, a
+    vaccinated false-positive rate above 2% — requests that carried the vaccine
+    line and still failed the same signature — demotes the signature.
+    """
+    if stats.vaccinated >= _VACCINE_MIN_SAMPLES and (stats.vaccinated_failures / stats.vaccinated) > _VACCINE_FP_KILL_RATE:
+        return False
     return stats.seen >= _VACCINE_MIN_SAMPLES and stats.failure_ewma >= _VACCINE_RATE_FLOOR
 
 

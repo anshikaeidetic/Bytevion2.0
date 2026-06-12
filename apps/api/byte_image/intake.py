@@ -139,13 +139,17 @@ async def ingest(
         select(ByteImageFingerprint)
         .where(ByteImageFingerprint.org_id == org_id,
                ByteImageFingerprint.attachment_id != attachment.id)
-        .limit(50)  # Check at most 50 recent fingerprints
+        .order_by(ByteImageFingerprint.created_at.desc())
+        .limit(50)  # Check the 50 most recent fingerprints
     )).scalars().all()
     fingerprint_match_attachment_id = ""
     for fp_row in similar_rows:
-        if is_near_duplicate(phash_hex, fp_row.phash_8x8):
-            fingerprint_match_attachment_id = fp_row.attachment_id
-            break
+        try:
+            if is_near_duplicate(phash_hex, fp_row.phash_8x8):
+                fingerprint_match_attachment_id = fp_row.attachment_id
+                break
+        except (ValueError, TypeError):
+            continue  # legacy row with a malformed hash must never fail ingest
 
     return ImageIngestResult(
         ok=True,

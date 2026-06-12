@@ -76,6 +76,7 @@ async def ingest(
         )
     ).scalar_one_or_none()
     segment_reuse_enabled = opt_settings is None or bool(getattr(opt_settings, "voice_segment_reuse_enabled", True))
+    silence_gate_enabled = opt_settings is None or bool(getattr(opt_settings, "voice_silence_gate_enabled", True))
 
     # 1. Preflight (PyAV decode)
     try:
@@ -83,10 +84,11 @@ async def ingest(
     except (ValueError, RuntimeError, Exception) as exc:
         return VoiceIngestResult(ok=False, skipped_reason="preflight_failed", diagnostics={"error": str(exc)[:240]})
 
-    # 2. Silence gate
+    # 2. Silence gate. Spans are always computed (spoken_ms is a stat); with the org
+    # toggle off the gate never ACTS — no silence-only skip, no trim, no span cleaning.
     spans = voice_silence_gate.trim(prep.pcm, sample_rate=prep.sample_rate)
     spoken_ms = voice_silence_gate.total_spoken_ms(spans)
-    if spoken_ms <= 0:
+    if silence_gate_enabled and spoken_ms <= 0:
         return VoiceIngestResult(ok=False, skipped_reason="silence_only", duration_ms=prep.duration_ms)
 
     # 3. Acoustic fingerprint + Tier-0 cache hit. With `voice_segment_reuse` off the
@@ -174,9 +176,10 @@ async def ingest(
 
     # 5. Native bridge call — use silence-trimmed audio so provider only bills
     # for speech. Skip re-encoding only when silence is negligible (>98% spoken)
-    # because the overhead outweighs the tiny billing difference.
+    # because the overhead outweighs the tiny billing difference. With the org
+    # toggle off the original bytes ship untouched.
     spoken_ratio = spoken_ms / max(1, prep.duration_ms)
-    if spoken_ratio > 0.98:
+    if not silence_gate_enabled or spoken_ratio > 0.98:
         provider_bytes = audio_bytes
         provider_filename = attachment.filename or "audio.wav"
         trim_applied = False
@@ -203,12 +206,20 @@ async def ingest(
             diagnostics={"detail": exc.detail[:240] if exc.detail else ""},
         )
 
-    # 6. Clean + confidence
+    # 6. Clean + confidence. Trimmed audio puts provider timestamps in the
+    # concatenated-spans timeline; map them back to ORIGINAL coordinates first so
+    # the silence-span check is valid and persisted start/end are original-timeline.
     raw_segments = [
         voice_clean.SegmentLike(seq=s.seq, start_ms=s.start_ms, end_ms=s.end_ms, text=s.text, confidence=s.confidence)
         for s in bridge_result.segments
     ]
-    silence_spans = [(span.start_ms, span.end_ms) for span in _silence_spans_complement(prep.duration_ms, spans)]
+    if trim_applied:
+        raw_segments = _segments_to_original_timeline(raw_segments, spans)
+    silence_spans = (
+        [(span.start_ms, span.end_ms) for span in _silence_spans_complement(prep.duration_ms, spans)]
+        if silence_gate_enabled
+        else []
+    )
     cleaned = voice_clean.clean(raw_segments, silence_spans_ms=silence_spans)
     verdict = voice_confidence.evaluate(cleaned.kept)
 
@@ -232,7 +243,8 @@ async def ingest(
         spoken_ms=spoken_ms,
         model_tier=_tier_label(selection.tier),
         model_ref=selection.model_ref,
-        wer_estimate=0.0,
+        # wer_estimate is intentionally NOT set: it stays at the schema default until
+        # a wer_shadow probe actually measures it — never an asserted zero.
         confidence_mean=verdict.confidence_mean,
         confidence_min=verdict.confidence_min,
         hallucination_score=cleaned.hallucination_score,
@@ -295,12 +307,23 @@ async def ingest(
     # 8. Dominance route record.
     # direct_cost = full audio duration billed (what a naive direct call pays).
     # byte_cost   = what was ACTUALLY sent to the provider (trimmed or full).
+    # Costs are real USD only when the route carries a real per-minute price;
+    # otherwise they persist as 0 with an explicit "unmeasured" verdict (the
+    # ranking figure is per-million-token and must never pose as dollars).
+    # wer_delta stays at the schema default — no probe measured it here.
     overhead_ms = int(perf_counter() * 1000) - started_ms - bridge_result.provider_latency_ms
-    rate = selection.estimated_cost_per_minute_usd
-    full_cost_usd = (prep.duration_ms / 60_000.0) * rate
-    byte_cost_usd = (spoken_ms / 60_000.0) * rate if trim_applied else full_cost_usd
-    cost_delta = full_cost_usd - byte_cost_usd
-    dominance_status = "win" if cost_delta > 0.001 else ("loss" if cost_delta < -0.001 else "neutral")
+    rate = selection.price_per_minute_usd
+    if rate is not None and rate > 0:
+        full_cost_usd = (prep.duration_ms / 60_000.0) * rate
+        byte_cost_usd = (spoken_ms / 60_000.0) * rate if trim_applied else full_cost_usd
+        cost_delta = full_cost_usd - byte_cost_usd
+        priced_status = "win" if cost_delta > 0.001 else ("loss" if cost_delta < -0.001 else "neutral")
+    else:
+        full_cost_usd = 0.0
+        byte_cost_usd = 0.0
+        cost_delta = 0.0
+        priced_status = "unmeasured"
+    dominance_status = priced_status if silence_gate_enabled else "disabled"
     await voice_dominance.record_voice_route(
         session,
         voice_dominance.RouteDecisionRecord(
@@ -314,7 +337,6 @@ async def ingest(
             byte_cost_usd=byte_cost_usd,
             cost_delta_usd=cost_delta,
             latency_delta_ms=0,
-            wer_delta=0.0,
             dominance_status=dominance_status,
         ),
     )
@@ -343,6 +365,9 @@ async def ingest(
                     full_duration_ms=prep.duration_ms,
                 )
 
+    diagnostics = {"language": bridge_result.language or "", "filtered": str(len(cleaned.dropped))}
+    if not silence_gate_enabled:
+        diagnostics["silence_gate"] = "disabled"
     return VoiceIngestResult(
         ok=True,
         transcript_id=transcript_id,
@@ -351,7 +376,7 @@ async def ingest(
         duration_ms=prep.duration_ms,
         tier_chosen=selection.tier,
         provider_chosen=selection.provider_alias,
-        diagnostics={"language": bridge_result.language or "", "filtered": str(len(cleaned.dropped))},
+        diagnostics=diagnostics,
     )
 
 
@@ -361,6 +386,50 @@ async def _bump_attachment_voice_pointer(session: AsyncSession, attachment: Byte
     attachment.voice_duration_ms = duration_ms
     attachment.voice_fingerprint = fingerprint
     await session.flush()
+
+
+def _segments_to_original_timeline(
+    segments: list[voice_clean.SegmentLike],
+    spans: list[voice_silence_gate.SpokenSpan],
+) -> list[voice_clean.SegmentLike]:
+    """Map trimmed-audio segment times back to original-audio coordinates.
+
+    The provider transcribed the concatenation of the spoken spans, so its
+    timestamps count only spoken milliseconds; each is offset back through the
+    span table. Times past the trimmed total clamp to the last span's end.
+    """
+    if not spans:
+        return segments
+    ordered = sorted(spans, key=lambda span: span.start_ms)
+    table: list[tuple[int, int, int]] = []  # (trimmed_start, original_start, duration)
+    cursor = 0
+    for span in ordered:
+        table.append((cursor, span.start_ms, span.duration_ms))
+        cursor += span.duration_ms
+    trimmed_total = cursor
+
+    def to_original(ms: int, *, is_end: bool) -> int:
+        # A span-boundary instant belongs to the EARLIER span for segment ends and
+        # the LATER span for segment starts, so boundary segments stay inside their
+        # own spoken span instead of bleeding into the preceding silence.
+        clamped = max(0, min(int(ms), trimmed_total))
+        for trimmed_start, original_start, duration in table:
+            within = clamped <= trimmed_start + duration if is_end else clamped < trimmed_start + duration
+            if within:
+                return original_start + (clamped - trimmed_start)
+        last_trimmed_start, last_original_start, last_duration = table[-1]
+        return last_original_start + last_duration
+
+    return [
+        voice_clean.SegmentLike(
+            seq=segment.seq,
+            start_ms=to_original(segment.start_ms, is_end=False),
+            end_ms=to_original(segment.end_ms, is_end=True),
+            text=segment.text,
+            confidence=segment.confidence,
+        )
+        for segment in segments
+    ]
 
 
 def _silence_spans_complement(duration_ms: int, spoken: list[voice_silence_gate.SpokenSpan]) -> list[voice_silence_gate.SpokenSpan]:

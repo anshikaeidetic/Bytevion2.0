@@ -182,3 +182,14 @@ def test_effort_model_shape_is_stable() -> None:
     model = cold_start_effort_model(org_id=9)
     assert isinstance(model, ByteReasoningEffortModel)
     assert len(model.weights) == len(FEATURE_ORDER) == len(model.feature_means) == len(model.feature_scales)
+
+
+def test_degenerate_in_sample_holdout_never_promotes() -> None:
+    # Two distinct-label rows force the (rows, rows) split: the "holdout" IS the training set,
+    # so even a perfect in-sample fit must stay shadow.
+    bank = reasoning_training_examples()
+    low = min(bank, key=lambda ex: float(ex["label"]))
+    high = max(bank, key=lambda ex: float(ex["label"]))
+    _payload, metrics = train_reasoning_model([low, high])
+    assert metrics["promoted"] is False
+    assert metrics["status"] == "shadow"

@@ -228,6 +228,65 @@ def test_intake_runs_full_pipeline(synthetic_mp4: bytes) -> None:
     asyncio.run(go())
 
 
+def test_intake_reingest_replaces_index_without_duplication(synthetic_mp4: bytes) -> None:
+    """Re-running ingest on the same attachment must replace the derived index,
+    not duplicate it (or trip the unique scene/chapter/fingerprint constraints)."""
+    org_id = _bootstrap_org()
+    attachment_id = _seed_attachment(org_id, len(synthetic_mp4))
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            attachment = await session.get(ByteAttachment, attachment_id)
+            first = await video_intake.ingest(session, attachment=attachment, video_bytes=synthetic_mp4)
+            await session.commit()
+        async with SessionLocal() as session:
+            attachment = await session.get(ByteAttachment, attachment_id)
+            second = await video_intake.ingest(session, attachment=attachment, video_bytes=synthetic_mp4)
+            await session.commit()
+        assert first.ok and second.ok
+
+        async with SessionLocal() as session:
+            scenes = list((await session.execute(select(ByteVideoScene).where(ByteVideoScene.attachment_id == attachment_id))).scalars())
+            keyframes = list((await session.execute(select(ByteVideoKeyframe).where(ByteVideoKeyframe.attachment_id == attachment_id))).scalars())
+            chapters = list((await session.execute(select(ByteVideoChapter).where(ByteVideoChapter.attachment_id == attachment_id))).scalars())
+            fingerprints = list((await session.execute(select(ByteFrameFingerprint).where(
+                ByteFrameFingerprint.org_id == org_id, ByteFrameFingerprint.attachment_id == attachment_id
+            ))).scalars())
+            assert len(scenes) == second.scenes
+            assert len(keyframes) == second.keyframes
+            assert len(chapters) == second.chapters
+            assert len(fingerprints) <= second.keyframes
+
+    asyncio.run(go())
+
+
+def test_intake_writes_deterministic_summaries_for_silent_video(synthetic_mp4: bytes) -> None:
+    """A silent (no-audio) video still gets scene + chapter summaries at intake, so
+    resolve_media_canonical can produce sections without a transcript."""
+    from byte_api.crypto import decrypt_text
+
+    org_id = _bootstrap_org()
+    attachment_id = _seed_attachment(org_id, len(synthetic_mp4))
+
+    async def go() -> None:
+        async with SessionLocal() as session:
+            attachment = await session.get(ByteAttachment, attachment_id)
+            result = await video_intake.ingest(session, attachment=attachment, video_bytes=synthetic_mp4)
+            await session.commit()
+        assert result.ok
+
+        async with SessionLocal() as session:
+            scenes = list((await session.execute(select(ByteVideoScene).where(ByteVideoScene.attachment_id == attachment_id))).scalars())
+            chapters = list((await session.execute(select(ByteVideoChapter).where(ByteVideoChapter.attachment_id == attachment_id))).scalars())
+            assert scenes and all(scene.summary_cipher for scene in scenes)
+            assert chapters and any(chapter.summary_cipher for chapter in chapters)
+            first_summary = decrypt_text(scenes[0].summary_cipher)
+            assert "Scene 1" in first_summary
+            assert "motion" in first_summary
+
+    asyncio.run(go())
+
+
 def test_intake_rejects_bad_bytes_gracefully() -> None:
     org_id = _bootstrap_org()
     attachment_id = _seed_attachment(org_id, 16)

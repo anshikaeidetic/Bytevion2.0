@@ -10,8 +10,16 @@ import sys
 import types
 
 import numpy as np
+import pytest
 from byte_image import ocr as image_ocr
 from byte_image.ocr import ImageOCRResult, ocr
+
+
+@pytest.fixture(autouse=True)
+def _reset_ocr_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The engine is a process-wide singleton; each test plants its own stub module,
+    # so the cached instance must be dropped per test.
+    monkeypatch.setattr(image_ocr, "_ENGINE", None)
 
 
 def test_ocr_returns_empty_result_on_none_input() -> None:

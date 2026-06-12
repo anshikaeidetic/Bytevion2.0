@@ -24,14 +24,34 @@ class ImageOCRResult:
     density: float  # chars per 10k pixels
 
 
-def _try_run_rapidocr(frame_rgb: np.ndarray) -> str:
+# Process-wide engine: RapidOCR construction loads the ONNX models from disk,
+# far too expensive to repeat per frame. Failures are not cached so a transient
+# import/construction error can recover on a later call.
+_ENGINE = None
+
+
+def _get_engine():
+    global _ENGINE
+    if _ENGINE is not None:
+        return _ENGINE
     try:
         from rapidocr_onnxruntime import RapidOCR
     except Exception:
         _LOG.warning("BYTE_OCR_RAPIDOCR_IMPORT_FAILED", exc_info=True)
+        return None
+    try:
+        _ENGINE = RapidOCR()
+    except Exception:
+        _LOG.warning("BYTE_OCR_RAPIDOCR_RUNTIME_FAILED", exc_info=True)
+        return None
+    return _ENGINE
+
+
+def _try_run_rapidocr(frame_rgb: np.ndarray) -> str:
+    engine = _get_engine()
+    if engine is None:
         return ""
     try:
-        engine = RapidOCR()
         result, _elapse = engine(frame_rgb)
     except Exception:
         _LOG.warning("BYTE_OCR_RAPIDOCR_RUNTIME_FAILED", exc_info=True)

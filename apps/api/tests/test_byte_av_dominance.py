@@ -113,11 +113,12 @@ def test_dominance_respects_accuracy_floor(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 class _Sel:
-    """Duck-typed stand-in for a VoiceRouteChoice."""
+    """Duck-typed stand-in for a VoiceRouteChoice (rate = a REAL per-minute price)."""
 
-    def __init__(self, model_ref: str, rate: float, provider: str = "byte_compatible") -> None:
+    def __init__(self, model_ref: str, rate: float | None, provider: str = "byte_compatible") -> None:
         self.model_ref = model_ref
-        self.estimated_cost_per_minute_usd = rate
+        self.price_per_minute_usd = rate
+        self.cost_rank = rate or 0.0
         self.provider_alias = provider
         self.base_url = "http://provider.test"
         self.secret_key = "k"
@@ -238,6 +239,9 @@ def test_probe_from_video_route_builds_cost_estimate_probe() -> None:
     assert probe.single_model.cost_usd == pytest.approx(0.004)
     assert probe.multi_model.cost_usd == pytest.approx(0.004)
     assert probe.accuracy_method == "cost_estimate"
+    # Never measured for a route replay -> never asserted constants.
+    assert probe.single_model.latency_ms is None
+    assert probe.single_model.accuracy_score is None
     (single_cost, single_latency), (multi_cost, _multi_latency) = probe.signed_deltas()
     assert single_cost == pytest.approx(0.003)
     assert multi_cost == pytest.approx(0.003)
@@ -255,7 +259,10 @@ def test_probe_from_video_route_defaults_for_sparse_rows() -> None:
     assert probe.qclass == "video_question"
     assert probe.provider_chosen == ""
     assert probe.byte_cost_usd == 0.0
-    assert probe.single_model.cost_usd == 0.0
+    # An unpriced route has no baseline cost to replay — None, never a 0.0 claim.
+    assert probe.single_model.cost_usd is None
+    get_settings.cache_clear()
+    assert probe.dominance_status() == NEUTRAL
 
 
 def test_record_probe_persists_and_summary_rolls_up() -> None:
@@ -270,15 +277,29 @@ def test_record_probe_persists_and_summary_rolls_up() -> None:
                     multi=BaselineResult(provider="byte_messages", alias="omega", cost_usd=byte_cost + 0.005, latency_ms=800, accuracy_score=0.0),
                 )
                 await record_probe(session, org_id=org_id, request_id=None, probe=probe)
+            # A derived cost_estimate probe must appear in totals but never in win-rates.
+            estimate_probe = byte_av_dominance.probe_from_voice_intake(
+                provider_alias="byte_compatible",
+                model_ref="alpha",
+                full_cost_usd=0.009,
+                byte_cost_usd=0.001,
+                provider_latency_ms=120,
+                transcript_text="hello",
+            )
+            await record_probe(session, org_id=org_id, request_id=None, probe=estimate_probe)
             await session.commit()
 
             summary = await workspace_summary(session, org_id=org_id, limit=10)
-            assert summary["total_probes"] == 3
+            assert summary["total_probes"] == 4
+            assert summary["measured_probes"] == 3
+            # cost_estimate rows ride totals/recent but are excluded from win-rates.
             assert summary["single_model_win_rate"] == 1.0
             assert summary["multi_model_win_rate"] == 1.0
             assert summary["both_sides_win_rate"] == 1.0
-            assert len(summary["recent"]) == 3
-            for row in summary["recent"]:
+            assert len(summary["recent"]) == 4
+            measured = [row for row in summary["recent"] if row["qclass"] == "transcribe"]
+            assert len(measured) == 3
+            for row in measured:
                 assert row["dominance_status"] == byte_av_dominance.WIN
                 assert row["single_model_signed_cost_delta"] is not None
                 assert row["multi_model_signed_cost_delta"] is not None

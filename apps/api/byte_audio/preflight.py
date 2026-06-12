@@ -32,6 +32,48 @@ def _to_mono(samples: np.ndarray) -> np.ndarray:
     return samples.mean(axis=0).astype(samples.dtype, copy=False)
 
 
+def _frame_channels(frame) -> int:
+    layout = getattr(frame, "layout", None)
+    count = getattr(layout, "nb_channels", None) if layout is not None else None
+    if isinstance(count, int) and count > 0:
+        return count
+    raw = getattr(layout, "channels", None) if layout is not None else None
+    if isinstance(raw, int) and raw > 0:
+        return raw
+    try:
+        return max(1, len(raw))
+    except TypeError:
+        return 1
+
+
+def _scale_to_int16(samples: np.ndarray) -> np.ndarray:
+    """Rescale a decoded PCM buffer to int16 — astype on wide formats wraps around."""
+    if samples.dtype == np.int16:
+        return samples
+    if np.issubdtype(samples.dtype, np.floating):
+        return np.clip(samples.astype(np.float32) * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    if samples.dtype == np.int32:
+        return (samples >> 16).astype(np.int16)  # covers s32 and s24-in-32
+    if samples.dtype == np.uint8:
+        return ((samples.astype(np.int16) - 128) << 8).astype(np.int16)  # u8 is offset-binary
+    return samples.astype(np.int16)
+
+
+def frame_to_planar_int16(frame) -> np.ndarray:
+    """Decode one PyAV audio frame to int16 with channels on axis 0.
+
+    Packed/interleaved frames decode as (1, samples*channels); a stereo WAV fed
+    to the channel-mean unreshaped would double its duration instead of
+    downmixing, so reshape via the frame's channel count first.
+    """
+    samples = frame.to_ndarray()
+    channels = _frame_channels(frame)
+    is_planar = bool(getattr(getattr(frame, "format", None), "is_planar", False))
+    if samples.ndim == 2 and samples.shape[0] == 1 and channels > 1 and not is_planar:
+        samples = samples.reshape(-1, channels).T
+    return _scale_to_int16(samples)
+
+
 def _resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
     if src_rate == dst_rate or len(samples) == 0:
         return samples
@@ -72,15 +114,7 @@ def preflight(data: bytes) -> VoicePreflight:
         original_rate = int(stream.rate or TARGET_SAMPLE_RATE)
         chunks: list[np.ndarray] = []
         for frame in container.decode(stream):
-            frame_array = frame.to_ndarray()
-            if frame_array.dtype != np.int16:
-                # Reinterpret to int16 via float scaling — PyAV may decode to
-                # float32 depending on codec; we use 16-bit downstream.
-                floats = frame_array.astype(np.float32)
-                if np.issubdtype(frame_array.dtype, np.floating):
-                    floats = np.clip(floats * 32767.0, -32768.0, 32767.0)
-                frame_array = floats.astype(np.int16)
-            chunks.append(frame_array)
+            chunks.append(frame_to_planar_int16(frame))
         if not chunks:
             raise ValueError("BYTE_VOICE_DECODE_EMPTY")
         joined = np.concatenate([c if c.ndim == 1 else _to_mono(c) for c in chunks], axis=-1)

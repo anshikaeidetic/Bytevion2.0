@@ -743,7 +743,10 @@ async def _voice_route_metrics(session: AsyncSession, attachment_ids: list[str])
         total_delta += float(row.cost_delta_usd or 0.0)
     if total_delta == 0.0:
         return {}
-    return {"voice_single_model_cost_delta_usd": total_delta}
+    # Informational ONLY: the delta was booked ONCE at ingest on the route-decision
+    # row. Emitting it under voice_single_model_cost_delta_usd would re-book the
+    # same savings into every chat request that references the attachment.
+    return {"voice_route_cost_delta_usd": total_delta, "booked": False}
 
 
 def _attachment_identity(rows: list[ByteAttachment]) -> str:

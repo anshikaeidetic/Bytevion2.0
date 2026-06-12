@@ -118,7 +118,10 @@ def _dominance_status(
         if single_win or multi_win:
             return "partial_win"
         return "loss"
-    # Only one baseline measured: cannot claim a full win regardless of sign.
+    # Only one baseline measured: cannot claim a full win regardless of sign,
+    # but a measured NEGATIVE delta is an honest loss, never neutral.
     if single_win or multi_win:
         return "partial_win"
+    if (single_measured and single_cost_delta < 0.0) or (multi_measured and multi_cost_delta < 0.0):
+        return "loss"
     return "neutral"

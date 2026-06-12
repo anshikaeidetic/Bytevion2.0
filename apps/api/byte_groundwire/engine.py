@@ -153,9 +153,11 @@ def audit_answer(answer: str, anchors: list[GroundAnchor]) -> list[GroundViolati
         ("in 1.5" / "1.5 units of time" where the source said "1.5 weeks").
       * money: the mantissa appears without the currency symbol or without the
         magnitude suffix ("4.2" or "4.2 M" where the source said "$4.2M").
-    Dates and identifiers are exact-presence spans: an answer either carries them or
-    does not reference them — there is no partial form to confuse, so they are never
-    flagged (the contract still instructs exact copying).
+    EVERY occurrence of the mantissa is audited: when ANY occurrence carries the
+    unit (spaced, hyphenated, glued, or singular/plural variant), the anchor is
+    not corrupted. Dates and identifiers are exact-presence spans: an answer
+    either carries them or does not reference them — there is no partial form to
+    confuse, so they are never flagged (the contract still instructs exact copying).
     """
     if not answer or not anchors:
         return []
@@ -167,29 +169,46 @@ def audit_answer(answer: str, anchors: list[GroundAnchor]) -> list[GroundViolati
             continue
         # The answer must reference the mantissa as a standalone figure.
         mantissa_re = re.compile(r"(?<![\d.])" + re.escape(anchor.mantissa) + r"(?![\d.])")
-        found = mantissa_re.search(answer)
-        if not found:
+        matches = list(mantissa_re.finditer(answer))
+        if not matches:
             continue
-        window = answer[found.end(): found.end() + 16]
         if anchor.kind == "number_unit":
             unit = anchor.span.split()[-1]
-            if re.match(r"\s+" + re.escape(unit) + r"\b", window, re.IGNORECASE):
-                continue  # unit survived with different spacing — not a corruption
+            if any(_unit_adjacent(answer[m.end(): m.end() + 16], unit) for m in matches):
+                continue  # the unit survived at some occurrence — not a corruption
+            found = matches[0]
             violations.append(GroundViolation(kind="unit_stripped", anchor=anchor, found=_found_span(answer, found.start(), found.end())))
         else:  # money
-            before = answer[max(0, found.start() - 2): found.start()]
-            if any(symbol in before for symbol in "$€£¥₹"):
-                # Currency symbol survived; check the magnitude suffix when the source had one.
-                suffix = re.sub(r"^[$€£¥₹]\s?[\d,.]+", "", anchor.span).strip()
-                if not suffix or re.match(r"\s?" + re.escape(suffix), window, re.IGNORECASE):
-                    continue
+            suffix = re.sub(r"^[$€£¥₹]\s?[\d,.]+", "", anchor.span).strip()
+            if any(_money_intact(answer, m, suffix) for m in matches):
+                continue
+            found = matches[0]
             violations.append(GroundViolation(kind="magnitude_mismatch", anchor=anchor, found=_found_span(answer, found.start(), found.end())))
     return violations
 
 
+def _money_intact(answer: str, match: re.Match[str], suffix: str) -> bool:
+    """Currency symbol survived before the mantissa AND the magnitude suffix (when
+    the source had one) survived after — spaced, hyphenated, or glued."""
+    before = answer[max(0, match.start() - 2): match.start()]
+    if not any(symbol in before for symbol in "$€£¥₹"):
+        return False
+    window = answer[match.end(): match.end() + 16]
+    return not suffix or bool(re.match(r"[\s-]?" + re.escape(suffix), window, re.IGNORECASE))
+
+
+def _unit_adjacent(window: str, unit: str) -> bool:
+    """Unit carried right after the mantissa — spaced, hyphenated, or glued, with a
+    singular/plural tail tolerance ("week"/"weeks")."""
+    base = unit[:-1] if unit.lower().endswith("s") else unit
+    return bool(re.match(r"[\s-]?" + re.escape(base) + r"s?\b", window, re.IGNORECASE))
+
+
 def _found_span(answer: str, start: int, end: int) -> str:
-    """The corrupted span: the mantissa plus its immediate trailing word, if any."""
-    tail = re.match(r"\s+[A-Za-z][A-Za-z/-]{0,11}", answer[end: end + 16])
+    """The corrupted span: the mantissa plus its trailing word — including glued or
+    hyphenated suffixes ("4.2M", "1.5-week") so a restore replaces the WHOLE shape
+    and can never emit "4.2MM" / "1.5 weeks-week"."""
+    tail = re.match(r"[\s-]*[A-Za-z][A-Za-z/-]{0,11}", answer[end: end + 16])
     return answer[start: end + (tail.end() if tail else 0)]
 
 

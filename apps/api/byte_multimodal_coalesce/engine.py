@@ -373,6 +373,10 @@ def coalesce_media(
         reuse_staged=False,
         order_key=None,
         min_keep=keep_floor,
+        # Exactly two images is the compare-question shape ("what differs between
+        # these?"): near-duplicates ARE the question, so only byte-identical
+        # tiles (zero signal even for a compare) may collapse.
+        exact_only=len(src_images) == 2,
     )
     kept_frames, frame_exact, frame_near = _dedup_modality(
         src_frames,
@@ -420,12 +424,14 @@ def _dedup_modality(
     reuse_staged: bool,
     order_key: Any,
     min_keep: int,
+    exact_only: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Run exact then near dedup for one modality, honoring the keep floor.
 
     `order_key` (when given) sorts the items first using a STABLE sort, so video
     frames collapse only across temporally-adjacent near-duplicates and survivors
-    come back in timestamp order. Returns (survivors, exact_drops, near_drops).
+    come back in timestamp order. `exact_only` skips the lossy near pass entirely.
+    Returns (survivors, exact_drops, near_drops).
     """
 
     if not items:
@@ -441,7 +447,7 @@ def _dedup_modality(
     after_exact, _mask, exact_drops = _exact_dedup(ordered)
     # If the lossless pass already met the floor exactly, do not run the (lossy-
     # adjacent) near pass: there is nothing left to safely drop.
-    if len(after_exact) <= effective_floor:
+    if exact_only or len(after_exact) <= effective_floor:
         return after_exact, exact_drops, 0
 
     after_near, near_drops = _near_dedup(

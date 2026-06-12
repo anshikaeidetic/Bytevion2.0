@@ -48,6 +48,12 @@ def test_dominance_neutral_when_baselines_unmeasured() -> None:
     assert status == "neutral"
 
 
+def test_dominance_loss_when_single_measured_delta_is_negative() -> None:
+    # A one-sided MEASURED loss is a loss, never neutral.
+    assert _dominance_status(single_cost_delta=-0.03, multi_cost_delta=None, accuracy_state="") == "loss"
+    assert _dominance_status(single_cost_delta=None, multi_cost_delta=-0.03, accuracy_state="") == "loss"
+
+
 def test_dominance_partial_win_when_one_baseline_unmeasured_other_wins() -> None:
     # With only one baseline measured we cannot claim a full win regardless
     # of how positive that one delta is -- the unmeasured baseline could

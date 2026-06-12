@@ -199,3 +199,14 @@ def test_train_with_holdout_metrics_shape() -> None:
     assert isinstance(result["serialized"], str)
     # Round-trips back into a model.
     assert deserialize(result["serialized"]) is not None
+
+
+def test_degenerate_in_sample_holdout_never_promotes() -> None:
+    # Two distinct-label rows force the (rows, rows) split: the "holdout" IS the training set,
+    # so even a perfect in-sample fit must stay shadow.
+    bank = fanout_training_examples()
+    low = next(ex for ex in bank if int(ex["label"]) == 0)
+    high = next(ex for ex in bank if int(ex["label"]) == 1)
+    result = train_fanout_model_with_holdout([low, high], org_id=1)
+    assert result["promote"] is False
+    assert result["status"] == "shadow"

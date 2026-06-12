@@ -29,6 +29,11 @@ from byte_api.native_adapters import (
 
 _OPENAI_TRANSCRIPTIONS_PATH = "/audio/transcriptions"
 
+# Provider surfaced no avg_logprob: confidence is UNKNOWN, not "0.5". The gate
+# (byte_audio.confidence) treats negatives as unmeasured — never flagged for
+# rescore, never folded into confidence_mean.
+CONFIDENCE_UNKNOWN = -1.0
+
 
 @dataclass(slots=True)
 class VoiceSegmentPayload:
@@ -127,11 +132,12 @@ def _parse_openai_transcription(body: dict[str, Any], *, host: str, elapsed_ms: 
         text_part = str(raw.get("text") or "").strip()
         # OpenAI exposes `avg_logprob` (negative = lower confidence).
         # Map to (0, 1] via sigmoid-ish so a 0.78 threshold makes sense.
+        # A missing avg_logprob is the UNKNOWN sentinel, not a sub-threshold score.
         log_prob = raw.get("avg_logprob")
         confidence = (
             max(0.0, min(1.0, 1.0 - min(1.0, -float(log_prob) / 2.0)))
             if isinstance(log_prob, int | float)
-            else 0.5
+            else CONFIDENCE_UNKNOWN
         )
         segments.append(
             VoiceSegmentPayload(

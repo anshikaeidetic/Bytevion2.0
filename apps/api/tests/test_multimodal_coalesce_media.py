@@ -125,11 +125,22 @@ def test_two_distinct_images_both_kept() -> None:
 # --- near dedup (images) -----------------------------------------------------------------
 
 
-def test_near_dup_images_collapse_to_first() -> None:
-    # PNG then near-identical JPEG of the same field.
-    result = coalesce_media([_img(A_PNG, tag="keep"), _img(A_JPG, tag="drop")], [], intent_class="qa")
-    assert len(result.images) == 1
-    assert result.images[0]["tag"] == "keep"
+def test_exactly_two_near_dup_images_are_preserved_for_compare() -> None:
+    # Exactly two images is the compare-question shape ("what differs between
+    # these?") — near-duplicates ARE the question, so only exact dups may collapse.
+    result = coalesce_media([_img(A_PNG, tag="left"), _img(A_JPG, tag="right")], [], intent_class="qa")
+    assert len(result.images) == 2
+    assert [img["tag"] for img in result.images] == ["left", "right"]
+    assert result.metrics["near_drops"] == 0
+    assert result.metrics["tokens_saved_est"] == 0
+
+
+def test_near_dup_images_collapse_to_first_above_pair_count() -> None:
+    # Three tiles: PNG, near-identical JPEG of the same field, and a distinct field.
+    result = coalesce_media(
+        [_img(A_PNG, tag="keep"), _img(A_JPG, tag="drop"), _img(B_PNG, tag="distinct")], [], intent_class="qa"
+    )
+    assert [img["tag"] for img in result.images] == ["keep", "distinct"]
     assert result.metrics["exact_drops"] == 0
     assert result.metrics["near_drops"] == 1
     assert result.metrics["tokens_saved_est"] == 85

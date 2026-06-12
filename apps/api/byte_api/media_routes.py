@@ -310,9 +310,6 @@ async def _media_dominance_probe_impl(session: AsyncSession, *, org_id: int, pay
             full_cost_usd=float(decision.direct_cost_estimate_usd or 0.0),
             byte_cost_usd=float(decision.byte_cost_usd or 0.0),
             provider_latency_ms=int(decision.provider_latency_ms or 0),
-            duration_ms=int(transcript.duration_ms or 0),
-            spoken_ms=int(transcript.spoken_ms or 0),
-            trim_applied=bool(transcript.spoken_ms and transcript.spoken_ms < transcript.duration_ms),
             transcript_text=transcript_text,
         )
     elif kind == "video":
@@ -328,7 +325,9 @@ async def _media_dominance_probe_impl(session: AsyncSession, *, org_id: int, pay
     else:
         raise HTTPException(status_code=409, detail="BYTE_MEDIA_PROBE_UNSUPPORTED_MODALITY")
 
-    row = await byte_av_dominance.record_probe(session, org_id=org_id, request_id=None, probe=probe, attachment_id=attachment_id)
+    # Derived (cost_estimate) probes upsert per attachment: re-POSTing replays the
+    # same route decision and must refresh, not duplicate, the row.
+    row = await byte_av_dominance.upsert_attachment_probe(session, org_id=org_id, probe=probe, attachment_id=attachment_id)
     await session.commit()
     return {"status": "recorded", "probe": byte_av_dominance.probe_payload(row)}
 
@@ -510,7 +509,8 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
         spoken_ms=transcript.spoken_ms,
         model_tier="verified",
         model_ref=choice.model_ref,
-        wer_estimate=transcript.wer_estimate,
+        # wer_estimate intentionally NOT carried: the prior value was never measured;
+        # the column stays at its schema default until a wer_shadow probe sets it.
         confidence_mean=verdict.confidence_mean,
         confidence_min=verdict.confidence_min,
         hallucination_score=transcript.hallucination_score,
@@ -564,7 +564,6 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
         byte_cost_usd=byte_cost_usd,
         cost_delta_usd=cost_delta_usd,
         latency_delta_ms=0,
-        wer_delta=0.0,
         dominance_status=dominance_status,
     ))
     await session.commit()
@@ -1123,14 +1122,12 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         decision_reason=plan.reason,
     )
 
-    # Probe with estimated baselines:
-    # single-model = same model, full-res image (no downscale).
-    # multi-model  = strongest enabled model, full-res image.
+    # Probe row: the bytes-as-milli-token figure is an ESTIMATE, not a measured
+    # baseline cost — baselines persist None and accuracy is explicitly
+    # "unmeasured", so the row can never book an estimate "win". The aliases
+    # still record what each baseline WOULD have been.
     byte_cost_est = _estimate_cost_usd(choice.input_price_per_million, bytes_uploaded)
-    single_baseline_cost = _estimate_cost_usd(choice.input_price_per_million, preflighted.size_bytes_original)
     multi_choice = await image_provider_arb.baseline_user_default(session, org_id=org_id)
-    multi_price = multi_choice.input_price_per_million if isinstance(multi_choice, image_provider_arb.ImageProviderChoice) else choice.input_price_per_million
-    multi_baseline_cost = _estimate_cost_usd(multi_price, preflighted.size_bytes_original)
     await image_measure.record_probe(
         session,
         org_id=org_id,
@@ -1140,9 +1137,10 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
         byte_cost_usd=byte_cost_est,
         byte_latency_ms=answer.provider_latency_ms,
         single_model_baseline_alias=choice.provider_alias,
-        single_model_baseline_cost_usd=single_baseline_cost,
+        single_model_baseline_cost_usd=None,
         multi_model_baseline_alias=multi_choice.provider_alias if isinstance(multi_choice, image_provider_arb.ImageProviderChoice) else "",
-        multi_model_baseline_cost_usd=multi_baseline_cost,
+        multi_model_baseline_cost_usd=None,
+        accuracy_state="unmeasured",
     )
     attachment.image_tier_last = plan.tier
     await session.commit()
@@ -1186,8 +1184,6 @@ async def _video_tier2_answer(
     kf_rows: list,
     transcript_text: str,
     question: str,
-    scene_count: int,
-    max_frames: int,
     _native_complete: Any,
     video_index_block: str = "",
 ) -> tuple[str, int, int, int]:
@@ -1219,7 +1215,9 @@ async def _video_tier2_answer(
         }
         t0 = int(_t2.perf_counter() * 1000)
         res = await _native_complete(call_payload)
-        return res.content, 0, min(max_frames, max(1, scene_count)) * 85, int(_t2.perf_counter() * 1000) - t0
+        # Avoided frames = the EXTRACTED keyframe rows the vision path would have
+        # uploaded (already capped by the caller's query) — never a scene-count guess.
+        return res.content, 0, len(kf_rows) * _VIDEO_VISION_TOKENS_PER_FRAME, int(_t2.perf_counter() * 1000) - t0
     raise HTTPException(status_code=404, detail="BYTE_VIDEO_INSUFFICIENT_CONTEXT")
 
 
@@ -1404,7 +1402,12 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         answer_text = native_result.content
         provider_alias = choice.provider_alias
         frames_uploaded = 0
-        tokens_avoided = min(4, max(1, scene_count)) * 85
+        # Avoided frames = the keyframes ACTUALLY extracted for this attachment
+        # (capped at the Tier-2 upload window) — never a scene-count guess.
+        kf_count = (await session.execute(
+            select(func.count(ByteVideoKeyframe.id)).where(ByteVideoKeyframe.attachment_id == attachment_id)
+        )).scalar_one() or 0
+        tokens_avoided = min(int(kf_count), 4) * _VIDEO_VISION_TOKENS_PER_FRAME
     else:
         # Tier 2/3: load keyframes if available, otherwise fall back to transcript.
         max_frames = 4 if plan.tier <= 2 else 6
@@ -1424,8 +1427,6 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
             kf_rows=kf_rows,
             transcript_text=transcript_text,
             question=question,
-            scene_count=scene_count,
-            max_frames=max_frames,
             _native_complete=_native_complete,
             video_index_block=video_index_block,
         )
@@ -1435,16 +1436,16 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
 
     # Cost attribution (token-based, so it doesn't inherit the bytes-as-tokens
     # coarseness of the image probe). byte tokens = uploaded frames at the vision
-    # per-frame rate + any transcript text sent. The naive direct baseline would
-    # have shipped `tokens_avoided` more input tokens (no keyframe gating / no
-    # transcript routing), so cost_delta is the per-request cost win.
+    # per-frame rate + any transcript text sent; the baseline adds the avoided
+    # frames derived from REAL extracted keyframes. The delta stays SIGNED and the
+    # row carries basis=estimate — an estimated delta never claims a measured win.
     _price = float(getattr(choice, "input_price_per_million", 0.0) or 0.0)
     _transcript_chars = min(len(transcript_text), 8000) if tier_used == 1 else 0
     _byte_tokens = frames_uploaded * _VIDEO_VISION_TOKENS_PER_FRAME + (_transcript_chars // 4)
     byte_cost_usd = _video_token_cost_usd(_price, _byte_tokens)
     direct_cost_estimate_usd = _video_token_cost_usd(_price, _byte_tokens + tokens_avoided)
-    cost_delta_usd = max(0.0, direct_cost_estimate_usd - byte_cost_usd)
-    dominance_status = "win" if cost_delta_usd > 1e-9 else "neutral"
+    cost_delta_usd = direct_cost_estimate_usd - byte_cost_usd
+    dominance_status = "estimate" if abs(cost_delta_usd) > 1e-9 else "neutral"
 
     session.add(ByteVideoRouteDecision(
         request_id=None,
@@ -1457,7 +1458,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         motion_density=mean_motion,
         frames_uploaded=frames_uploaded,
         tokens_avoided=tokens_avoided,
-        decision_reason=plan.reason[:240],
+        decision_reason=f"{plan.reason};basis=estimate"[:240],
         byte_cost_usd=byte_cost_usd,
         direct_cost_estimate_usd=direct_cost_estimate_usd,
         cost_delta_usd=cost_delta_usd,
@@ -1485,6 +1486,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         "byte_cost_usd": byte_cost_usd,
         "direct_cost_estimate_usd": direct_cost_estimate_usd,
         "cost_delta_usd": cost_delta_usd,
+        "cost_basis": "estimate",
         "dominance_status": dominance_status,
         "reason": plan.reason,
     }

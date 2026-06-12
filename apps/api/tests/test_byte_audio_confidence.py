@@ -30,3 +30,17 @@ def test_evaluate_flags_below_threshold(monkeypatch: pytest.MonkeyPatch) -> None
 def test_evaluate_honors_explicit_threshold_override() -> None:
     verdict = evaluate([_seg(0, 0.50), _seg(1, 0.90)], threshold=0.60)
     assert verdict.flagged_segment_seqs == [0]
+
+
+def test_evaluate_unknown_sentinel_never_flags_and_never_averages() -> None:
+    from byte_audio.native_bridge import CONFIDENCE_UNKNOWN
+
+    verdict = evaluate([_seg(0, CONFIDENCE_UNKNOWN), _seg(1, 0.90)], threshold=0.80)
+    # Unmeasured confidence is not low confidence: no rescore flag, no mean drag.
+    assert verdict.flagged_segment_seqs == []
+    assert verdict.confidence_mean == pytest.approx(0.90)
+    assert verdict.confidence_min == pytest.approx(0.90)
+    # All-unknown: nothing measured, the verdict stays neutral instead of flagging everything.
+    all_unknown = evaluate([_seg(0, CONFIDENCE_UNKNOWN), _seg(1, CONFIDENCE_UNKNOWN)], threshold=0.80)
+    assert all_unknown.flagged_segment_seqs == []
+    assert all_unknown.confidence_mean == 0.0

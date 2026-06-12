@@ -78,7 +78,9 @@ def trim(samples: np.ndarray, sample_rate: int = 16_000) -> list[SpokenSpan]:
             if current_start is not None:
                 silence_run += 1
                 if silence_run >= min_gap_frames:
-                    end_frame = idx - silence_run
+                    # idx - silence_run is the LAST speech frame; the span end is exclusive,
+                    # so +1 keeps that frame's full 20ms inside the span.
+                    end_frame = idx - silence_run + 1
                     spans.append(SpokenSpan(current_start * _FRAME_MS, end_frame * _FRAME_MS))
                     current_start = None
                     silence_run = 0

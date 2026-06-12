@@ -31,7 +31,11 @@ class VoiceRouteChoice:
     base_url: str
     secret_key: str
     model_ref: str
-    estimated_cost_per_minute_usd: float
+    # Per-million-input-token figure: orders candidates by cheapness ONLY.
+    cost_rank: float
+    # Real USD-per-minute transcription price; None until the catalog carries one,
+    # so cost figures persist as unmeasured instead of token-price-as-minutes fiction.
+    price_per_minute_usd: float | None
     reason: str
 
 
@@ -52,11 +56,17 @@ def _is_voice_capable(model: ByteProviderModel) -> bool:
     return any(marker in lowered for marker in _VOICE_MODEL_MARKERS)
 
 
-def _cost_per_minute(model: ByteProviderModel) -> float:
-    # Provider transcription is billed per minute of audio; we approximate
-    # using the model's per-million-input-token price as a stable ranking
-    # signal until the catalog grows a dedicated per-minute column.
+def _cost_rank(model: ByteProviderModel) -> float:
+    # Ranking signal ONLY: the per-million-input-token price orders models by
+    # cheapness but is NOT a USD-per-minute audio price and must never be
+    # multiplied into a dollar figure.
     return float(model.input_price_per_million or 0.0)
+
+
+def _price_per_minute(model: ByteProviderModel) -> float | None:
+    # The catalog has no per-minute transcription price column yet.
+    _ = model
+    return None
 
 
 async def _enabled_voice_models(session: AsyncSession, org_id: int) -> list[ByteProviderModel]:
@@ -83,7 +93,7 @@ async def choose_tier(session: AsyncSession, *, org_id: int, duration_ms: int, s
     # Cheapest-first ranking. Tier 1 reserved for the shortest path; if duration
     # exceeds the long-form ceiling we promote straight to Tier 2 so callers
     # can spend the higher-tier latency budget.
-    candidates.sort(key=_cost_per_minute)
+    candidates.sort(key=_cost_rank)
     tier = TIER_1 if duration_ms <= settings.voice_long_form_seconds * 1000 and slo_class != "quality" else TIER_2
     selected = candidates[0] if tier == TIER_1 else candidates[-1]
 
@@ -111,6 +121,7 @@ async def choose_tier(session: AsyncSession, *, org_id: int, duration_ms: int, s
         base_url=base_url,
         secret_key=secret_key,
         model_ref=selected.model_id,
-        estimated_cost_per_minute_usd=_cost_per_minute(selected),
+        cost_rank=_cost_rank(selected),
+        price_per_minute_usd=_price_per_minute(selected),
         reason="cheapest_voice_capable",
     )
