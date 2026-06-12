@@ -180,7 +180,14 @@ def test_compression_fires_on_padded_prompts_and_is_governed(monkeypatch: Any) -
         f"Reference note {index}: this background paragraph repeats boilerplate context that adds no task signal {index}."
         for index in range(40)
     )
-    prompt = f"{filler}\n\nQuestion: list the two Byte invoice dispute steps."
+    # P2-3 (D9): the FINAL user message is never compressed, so the padded filler
+    # rides an earlier history turn and the live question comes last.
+    def _messages(suffix: str = "") -> list[dict[str, str]]:
+        return [
+            {"role": "user", "content": filler + suffix},
+            {"role": "assistant", "content": "Context noted for the dispute review."},
+            {"role": "user", "content": "Question: list the two Byte invoice dispute steps."},
+        ]
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
         alias = f"byte-vc-comp-{uuid4().hex[:8]}"
@@ -191,7 +198,7 @@ def test_compression_fires_on_padded_prompts_and_is_governed(monkeypatch: Any) -
         response = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
-            json={"model": alias, "messages": [{"role": "user", "content": prompt}]},
+            json={"model": alias, "messages": _messages()},
         )
         assert response.status_code == 200
         detail = _latest_detail(client, headers)
@@ -205,7 +212,7 @@ def test_compression_fires_on_padded_prompts_and_is_governed(monkeypatch: Any) -
         response_off = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
-            json={"model": alias, "messages": [{"role": "user", "content": prompt + " (second run)"}]},
+            json={"model": alias, "messages": _messages(" (second run)")},
         )
         assert response_off.status_code == 200
         detail_off = _latest_detail(client, headers)

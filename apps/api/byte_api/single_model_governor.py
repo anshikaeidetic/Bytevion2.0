@@ -265,11 +265,17 @@ def compile_prompt_module(
             "dictionary_distill_entries": int(body_metrics.get("dictionary_distill_entries") or 0),
             "dictionary_distill_tokens_saved": int(body_metrics.get("dictionary_distill_tokens_saved") or 0),
             "cacheable_prefix_source": stable_source if cacheable else "",
+            # Only the methods that actually ran -- empty placeholder strings used to
+            # leak into UI arrays ("Byte Prompt Cache Alignment", "", "", "").
             "byte_method_stack": [
-                "Byte Prompt Cache Alignment",
-                "Byte Local Splitter" if body_metrics.get("local_splitter_status") == "optimized" else "",
-                "Byte Adaptive Shots" if body_metrics.get("adaptive_shots_status") == "optimized" else "",
-                "Byte Prompt Distill" if body_metrics.get("prompt_distill_status") == "optimized" else "",
+                name
+                for name, ran in (
+                    ("Byte Prompt Cache Alignment", True),
+                    ("Byte Local Splitter", body_metrics.get("local_splitter_status") == "optimized"),
+                    ("Byte Adaptive Shots", body_metrics.get("adaptive_shots_status") == "optimized"),
+                    ("Byte Prompt Distill", body_metrics.get("prompt_distill_status") == "optimized"),
+                )
+                if ran
             ],
         },
         hints=hints,
@@ -327,6 +333,15 @@ def govern_reasoning_payload(
         # caller passes None for a cold-start / untrained org (and whenever the phase is off or shadow),
         # so the heuristic level is untouched there -- never-worse. Clamp into the governor's band.
         level = max(1, min(10, int(effort_override)))
+    # P2-5 (D8): a MULTI-PART ask (two+ questions, conjoined tasks) needs at least a
+    # medium budget — the classifier scores each part as simple and the answer to the
+    # second part went dark on minimal effort.
+    user_text = "\n".join(str(item.get("content") or "") for item in messages if str(item.get("role") or "user") == "user")
+    multi_part = user_text.count("?") >= 2 or bool(
+        re.search(r"\b(?:and (?:also|then)|then also|additionally|as well as)\b|;\s*(?:then|also)\b", user_text, re.IGNORECASE)
+    )
+    if multi_part:
+        level = max(level, 6)
     difficulty = "simple" if level <= 3 else "hard" if level >= 8 else "normal"
     next_payload = dict(payload)
     applied = "none"
@@ -336,11 +351,17 @@ def govern_reasoning_payload(
                       6: "medium", 7: "medium", 8: "medium", 9: "high", 10: "high"}
         if preset in {"max_savings", "lowest_latency", "maximum"}:
             effort_map.update({3: "minimal", 4: "minimal", 5: "low", 6: "low", 7: "medium"})
+        effort = effort_map.get(level, "medium")
+        # P2-5 (D8): the effort never drops below the provider default ("medium")
+        # unless the prompt is CONFIDENTLY simple — savings presets used to push a
+        # normal-difficulty prompt to minimal/low and starve the answer.
+        if difficulty != "simple" and effort in {"minimal", "low"}:
+            effort = "medium"
         # Clamp the globally-chosen tier into the target family's accepted reasoning_effort
         # vocabulary: gpt-5* never emits "minimal" (its API 4xxes on it), the o-series keeps the
         # full set, and an unknown reasoning model drops to low|medium|high. The clamp only ever
         # rounds an unaccepted tier UP to the nearest accepted one, so it is never-worse on quality.
-        effort = _clamp_reasoning_effort_to_family(effort_map.get(level, "medium"), str(capability.get("model_ref") or ""))
+        effort = _clamp_reasoning_effort_to_family(effort, str(capability.get("model_ref") or ""))
         next_payload["reasoning_effort"] = effort
         applied = f"reasoning_effort:{effort}"
     elif capability.get("supports_thinking_budget"):
@@ -376,6 +397,12 @@ def govern_reasoning_payload(
     }
 
 
+# D5: when Byte itself introduces a ceiling on a reasoning model, the hidden
+# reasoning pass spends from the same budget as the visible answer — the ceiling
+# carries headroom so the answer is never starved by its own thinking.
+_REASONING_CAP_HEADROOM = 4
+
+
 def govern_output_payload(
     payload: dict[str, Any],
     *,
@@ -385,6 +412,7 @@ def govern_output_payload(
     output_bound_enabled: bool,
     compiler_enabled: bool,
     has_response_format: bool,
+    capability: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not compiler_enabled:
         return dict(payload), {"status": "disabled", "tokens_saved": 0}
@@ -398,18 +426,31 @@ def govern_output_payload(
     next_payload = dict(payload)
     current = next_payload.get("max_tokens")
     if current is None:
-        if preset in {"balanced", "max_savings", "lowest_latency", "maximum"}:
-            next_payload["max_tokens"] = cap
-            return next_payload, {"status": "bounded", "cap": cap, "tokens_saved": 0}
-        return payload, {"status": "skipped", "tokens_saved": 0}
+        # P2-2 (D5): a CAP-LESS request is never given an arbitrary ceiling on a
+        # plain model — the old injected cap truncated full answers (the resume-
+        # thinness mechanism). Only a reasoning-capable model gets a ceiling, with
+        # headroom for the hidden reasoning pass, and the injection is stamped
+        # ``cap_injected`` so the request card shows Byte introduced it.
+        profile = capability or {}
+        supports_reasoning = bool(
+            profile.get("supports_reasoning_effort")
+            or profile.get("supports_thinking_budget")
+            or profile.get("supports_thinking_level")
+            or profile.get("supports_adaptive_effort")
+        )
+        if supports_reasoning and preset in {"balanced", "max_savings", "lowest_latency", "maximum"}:
+            reasoning_cap = cap * _REASONING_CAP_HEADROOM
+            next_payload["max_tokens"] = reasoning_cap
+            return next_payload, {"status": "bounded", "cap": reasoning_cap, "tokens_saved": 0, "cap_injected": True}
+        return dict(payload), {"status": "uncapped_passthrough", "tokens_saved": 0, "cap_injected": False}
     try:
         numeric = int(current)
     except (TypeError, ValueError):
         return dict(payload), {"status": "skipped", "tokens_saved": 0}
     if numeric <= cap:
-        return dict(payload), {"status": "already_bounded", "cap": numeric, "tokens_saved": 0}
+        return dict(payload), {"status": "already_bounded", "cap": numeric, "tokens_saved": 0, "cap_injected": False}
     next_payload["max_tokens"] = cap
-    return next_payload, {"status": "bounded", "cap": cap, "tokens_saved": max(0, numeric - cap)}
+    return next_payload, {"status": "bounded", "cap": cap, "tokens_saved": max(0, numeric - cap), "cap_injected": False}
 
 
 # Written by byte_rag.reranker on each chunk; when present we order by the reranker's final
@@ -543,13 +584,22 @@ def _compile_prompt_items(
     body_items: list[dict[str, Any]] = []
     metrics = _empty_body_metrics()
     seen_system: set[str] = set()
-    for message in messages:
+    # P2-3 (D12): the FINAL user message is the live question — the repetition
+    # rewrite, splitter, shot selector, and prompt distill never touch it.
+    last_user_index = -1
+    for index, message in enumerate(messages):
+        if str(message.get("role") or "user") == "user" and _message_text(dict(message)).strip():
+            last_user_index = index
+    for index, message in enumerate(messages):
         item = dict(message)
         text = _message_text(item)
         if str(message.get("role") or "user") == "system":
             system_item = _compile_system_item(item, text, seen_system)
             if system_item is not None:
                 system_items.append(system_item)
+            continue
+        if index == last_user_index:
+            body_items.append(item)
             continue
         body_item, body_metrics = _compile_body_item(item, text, query_text=query_text, preset=preset, context_kind=context_kind, intent_class=intent_class)
         body_items.append(body_item)

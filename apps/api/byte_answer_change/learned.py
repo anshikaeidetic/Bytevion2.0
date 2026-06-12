@@ -47,6 +47,9 @@ from typing import Any
 #   * ``entity_delta``      count of changed quoted / capitalized entities (HARD negative).
 #   * ``number_delta``      count of changed bare numbers (HARD negative).
 #   * ``token_delta``       normalized |len_new - len_cached| token-count difference (coarse size).
+#   * ``attribute_flip``    1.0 when an audience/tone/format/language/unit/temporal attribute
+#                           differs (HARD negative; P2-4/D16 — APPENDED per the append-only rule,
+#                           so a 7-weight pre-D16 model still scores via the bounded predict loop).
 # A feature missing/None at inference defaults to 0.0 (see ``_vec``); a bool coerces to 1.0/0.0.
 FEATURE_ORDER: tuple[str, ...] = (
     "cosine",
@@ -56,6 +59,7 @@ FEATURE_ORDER: tuple[str, ...] = (
     "entity_delta",
     "number_delta",
     "token_delta",
+    "attribute_flip",
 )
 _N = len(FEATURE_ORDER)
 
@@ -63,7 +67,7 @@ _N = len(FEATURE_ORDER)
 # floor can mask; the cold-start gives them large negative weights so the logistic itself drives a
 # hard negative toward ~0 (mirroring the engine's ``critical_change`` veto direction). Surfaced as a
 # named set so the trainset / tests reason about the veto class without re-deriving it.
-_CRITICAL_FEATURES: tuple[str, ...] = ("polarity_flip", "entity_delta", "number_delta")
+_CRITICAL_FEATURES: tuple[str, ...] = ("polarity_flip", "entity_delta", "number_delta", "attribute_flip")
 
 
 @dataclass
@@ -256,6 +260,7 @@ _COLD_START_WEIGHTS: dict[str, float] = {
     "entity_delta": -12.0,
     "number_delta": -12.0,
     "token_delta": -1.0,
+    "attribute_flip": -16.0,
 }
 _COLD_START_BIAS: float = 1.0
 

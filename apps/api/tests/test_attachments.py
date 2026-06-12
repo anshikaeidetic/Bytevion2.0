@@ -370,29 +370,66 @@ def test_compare_request_carries_attachment_ids() -> None:
     assert chat.attachment_ids == ["att-1", "att-2"]
 
 
-def test_compare_direct_gets_full_byte_gets_distilled() -> None:
+def _incident_term_sheet() -> bytes:
+    """A doc engineered so the answer-bearing sentence lives ONLY in the raw section
+    text -- never in the dense digest. Every word of the target sentence appears in
+    every section (low IDF -> low salience), while three per-section decoy sentences
+    carry section-unique tokens + figures (high IDF + number boost) and claim the
+    gist and all three key-claim slots. The target has no digits, no capitalized
+    entities, and never forms the asserted phrase anywhere else -- so a dense-prefix-
+    only payload provably CANNOT contain the phrase."""
+    target = (
+        "the agreement quietly grants holders a participating preference share on exit outcomes "
+        "alongside ordinary distribution mechanics."
+    )
+    common = (
+        "ordinary holders review participating economics and agreement mechanics. "
+        "distribution outcomes quietly track share preference levels near exit. "
+        "grants of preference move alongside ordinary distribution mechanics. "
+    )
+    parts = []
+    for index in range(8):
+        decoys = (
+            f"Decoyalpha{index} ledger anchors tranche {index} at {2_000_000 + index} dollars priority. "
+            f"Decoybeta{index} conversion applies a {1 + index}x multiple under clause {index * 7 + 3}. "
+            f"Decoygamma{index} redemption window spans {30 + index} days from notice issuance. "
+        )
+        filler = common * 10
+        if index == 1:
+            parts.append(f"## Economics {index}\n\n{decoys}{target} {filler}")
+        else:
+            parts.append(f"## Economics {index}\n\n{decoys}{filler}")
+    return "\n\n".join(parts).encode("utf-8")
+
+
+_INCIDENT_PHRASE = "participating preference share on exit outcomes"
+_INCIDENT_QUESTION = "Tell me about this in pointers."
+
+
+def test_compare_direct_gets_full_byte_gets_document_text_for_anaphoric_question() -> None:
+    """The incident's lane asymmetry, replayed with its ANAPHORIC question.
+
+    Old code: plan_dense found no anchor ("Tell me about this in pointers." is all
+    stopwords + one term absent from the doc), escalated NOTHING, and the byte lane
+    got only the detached dense prefix -- the answer-bearing section text never
+    entered its payload (the wrong-document mechanism). New code: the unanchored
+    plan falls through to distill(), which widens to the broad tier and rides
+    ADJACENT to the question."""
     get_settings.cache_clear()
     try:
         with TestClient(create_app()) as client:
             headers, auth = _signup(client)
-            parts = []
-            for index in range(8):
-                if index == 5:
-                    parts.append("## Rollback\n\n" + "Draining connections before rollback is mandatory. " * 30)
-                else:
-                    parts.append(f"## Background {index}\n\n" + "Unrelated narrative filler content here. " * 30)
-            body = "\n\n".join(parts).encode("utf-8")
             created = client.post(
                 "/api/v1/attachments",
                 headers=headers,
-                files={"file": ("ops.md", body, "text/markdown")},
+                files={"file": ("term-sheet.md", _incident_term_sheet(), "text/markdown")},
             ).json()
             org_id = auth["org"]["id"]
-
+            # Dense MUST be ready so the old code would have taken the dense-prefix path.
             assert _wait_dense(client, headers, created["id"]) == "ready"
 
-            async def _both() -> tuple[str, str]:
-                question = ByteMessage(role="user", content="How does rollback drain connections?")
+            async def _both() -> tuple[ChatRequest, ChatRequest]:
+                question = ByteMessage(role="user", content=_INCIDENT_QUESTION)
                 async with SessionLocal() as session:
                     distilled = await expand_request_attachments(
                         session,
@@ -405,17 +442,75 @@ def test_compare_direct_gets_full_byte_gets_distilled() -> None:
                         ChatRequest(model="byte-auto", messages=[question], attachment_ids=[created["id"]]),
                         org_id,
                     )
-                return (
-                    " ".join(message.content for message in distilled.messages),
-                    " ".join(message.content for message in full.messages),
-                )
+                return distilled, full
 
-            distilled_text, full_text = asyncio.run(_both())
+            distilled, full = asyncio.run(_both())
+            distilled_text = " ".join(message.content for message in distilled.messages)
+            full_text = " ".join(message.content for message in full.messages)
+            # The byte lane's expanded payload MUST contain the document's section text.
+            assert _INCIDENT_PHRASE in distilled_text
+            assert _INCIDENT_PHRASE in full_text
+            # Still the optimized lane: smaller than the direct lane's full injection.
             assert len(full_text) > len(distilled_text)
-            assert "Draining connections before rollback" in distilled_text
-            assert "Draining connections before rollback" in full_text
     finally:
         get_settings.cache_clear()
+
+
+def test_pronoun_only_question_gets_distilled_content_adjacent_to_question() -> None:
+    """A2: for an unanchored question the document text rides IN the same user message
+    as the question (the suffix path), not as a detached prefix the model can treat as
+    unrelated background."""
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            headers, auth = _signup(client)
+            created = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("term-sheet.md", _incident_term_sheet(), "text/markdown")},
+            ).json()
+            org_id = auth["org"]["id"]
+            assert _wait_dense(client, headers, created["id"]) == "ready"
+
+            async def _expand() -> ChatRequest:
+                async with SessionLocal() as session:
+                    return await expand_request_attachments(
+                        session,
+                        ChatRequest(
+                            model="byte-auto",
+                            messages=[ByteMessage(role="user", content=_INCIDENT_QUESTION)],
+                            attachment_ids=[created["id"]],
+                        ),
+                        org_id,
+                    )
+
+            expanded = asyncio.run(_expand())
+            last_user = expanded.messages[-1]
+            assert last_user.role == "user"
+            assert _INCIDENT_PHRASE in last_user.content
+            assert _INCIDENT_QUESTION in last_user.content
+            stats = expanded.metadata["byte_attachments"]
+            assert stats["levels"] == ["distill"]
+    finally:
+        get_settings.cache_clear()
+
+
+def test_plan_dense_unanchored_returns_empty_plan() -> None:
+    from byte_attachments.densify import densify
+    from byte_attachments.optimizer import plan_dense
+
+    sections = [
+        _section(f"s{i}", f"Topic {i}", f"rollout metric {i} measured in detail across the platform trace. " * 20)
+        for i in range(6)
+    ]
+    doc = _canonical("notes.txt", "text", sections)
+    doc.dense = densify(doc)
+    unanchored = plan_dense(doc, "Tell me about this in pointers.")
+    assert unanchored.dense_prefix == ""
+    assert unanchored.level_used == "unanchored"
+    anchored = plan_dense(doc, "What is rollout metric 3?")
+    assert anchored.dense_prefix
+    assert anchored.level_used in {"dense", "dense+escalated"}
 
 
 def test_extract_image_metadata() -> None:

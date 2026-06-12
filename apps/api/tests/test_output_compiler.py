@@ -53,8 +53,36 @@ def test_compile_code_example_contract() -> None:
         context_kind="code",
     )
     assert contract.status == "compiled"
-    assert "preamble" in contract.contract_text.lower()
+    # P2-2 (D4): code leads but a brief explanation is ALLOWED — the old contract
+    # forbade any explanation and produced the incident's degraded code answers.
+    assert "lead with the code" in contract.contract_text.lower()
+    assert "brief explanation" in contract.contract_text.lower()
+    assert "no trailing explanation" not in contract.contract_text.lower()
     assert contract.estimated_savings_pct >= 0.25
+
+
+def test_compile_unknown_intent_gets_no_contract() -> None:
+    # P2-2 (D4): no classification, no shaping. The old fallback injected a generic
+    # "Be direct and concise..." contract on every request the classifier could not
+    # place (the incident's Java request).
+    contract = compile_output_contract(
+        messages=_messages("Write a Java program that prints two lines"),
+        intent_class="unknown",
+        preset="balanced",
+        has_response_format=False,
+        context_kind="chat",
+    )
+    assert contract.contract_text == ""
+    assert contract.status == "skipped"
+    other = compile_output_contract(
+        messages=_messages("hello there"),
+        intent_class="other",
+        preset="max_savings",
+        has_response_format=False,
+        context_kind="chat",
+    )
+    assert other.contract_text == ""
+    assert other.status == "skipped"
 
 
 def test_compile_short_answer_contract() -> None:
@@ -241,8 +269,8 @@ def test_expand_strips_preamble() -> None:
     assert "```python" in expanded
 
 
-def test_expand_strips_trailing_summary() -> None:
-    contract = ByteOutputContract(
+def _trailing_contract() -> ByteOutputContract:
+    return ByteOutputContract(
         intent_class="explanation",
         contract_text="test",
         estimated_savings_pct=0.2,
@@ -251,9 +279,45 @@ def test_expand_strips_trailing_summary() -> None:
         strip_trailing=True,
         strip_hedging=False,
     )
-    content = "The answer is 42. This works because of quantum mechanics. The underlying principle involves wave-particle duality and the observer effect. When we consider the full implications, the measurement problem becomes apparent and the solution follows from first principles of quantum field theory.\n\nIn summary, the answer is 42."
-    expanded, info = expand_compiled_output(content, contract)
+
+
+def test_expand_strips_trailing_summary() -> None:
+    # D19: a SHORT digit-free sign-off at the very end is removable.
+    content = "The answer follows from quantum mechanics. The underlying principle involves wave-particle duality and the observer effect. When we consider the full implications, the measurement problem becomes apparent and the solution follows from first principles of quantum field theory and decoherence across measurement bases everywhere.\n\nIn summary, it follows from first principles."
+    expanded, info = expand_compiled_output(content, _trailing_contract())
     assert "In summary" not in expanded
+    assert "trailing_summary_stripped" in info["style_mutations"]
+
+
+def test_expand_keeps_trailing_section_with_numbers() -> None:
+    # D19: a closing section carrying NUMBERS is content, never a removable sign-off.
+    content = (
+        "The benchmark covers latency and cost across every percentile measured in the gateway "
+        "run, with full per-region detail and a complete method appendix in the report body. "
+        "Each region's controls were replicated twice and the spread between replicas stayed "
+        "within the agreed tolerance band for the entire measurement window of the experiment "
+        "across all deployments and configurations measured throughout the campaign period."
+        "\n\nIn summary, p50 fell 120ms and cost fell 37 percent."
+    )
+    expanded, info = expand_compiled_output(content, _trailing_contract())
+    assert "In summary" in expanded
+    assert "p50 fell 120ms" in expanded
+    assert "trailing_summary_stripped" not in info["style_mutations"]
+
+
+def test_expand_keeps_midanswer_summary_heading() -> None:
+    # D19: "In summary" heading a real section MID-answer (long content follows) is
+    # untouched — the old 40% window could amputate it.
+    content = (
+        "The analysis examined throughput under load and the cache behaviour across deployments. "
+        "In summary, the cache stays warm and the routing layer absorbs bursts; the sections below "
+        "expand each finding with the full experiment design, the controls used, the replication "
+        "steps for every cluster size, and the residual risks that remain open for follow-up work "
+        "across the remaining environments and the planned verification runs."
+    )
+    expanded, info = expand_compiled_output(content, _trailing_contract())
+    assert "In summary" in expanded
+    assert "trailing_summary_stripped" not in info["style_mutations"]
 
 
 def test_expand_strips_hedging() -> None:

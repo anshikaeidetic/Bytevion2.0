@@ -50,6 +50,23 @@ def test_extract_claims_finds_facts() -> None:
     assert len(fact_claims) >= 1
 
 
+def test_extract_claims_keeps_currency_decorations_on_facts() -> None:
+    # The bare \d+\.\d+ extractor stripped "$4.2M" down to "4.2"; the verifier then
+    # parsed the claim as a unitless 4.2 and failed the answer's own 4.2e6 currency
+    # figure (value_absent on a CORRECT answer — the incident-replay E2E's direct lane).
+    messages = ["Kae Capital invests $4.2M at a pre-money valuation, closing in 1.5 weeks."]
+    claims = extract_claims(messages, intent_class="analysis")
+    facts = {c.content for c in claims if c.claim_type == "fact"}
+    assert "$4.2M" in facts, facts
+    assert "1.5" in facts, facts
+    assert "4.2" not in facts, facts
+    # Multiplier suffixes never swallow real words ("4.2Min" is not a money figure).
+    follow = extract_claims(["Latency was 4.2Mins overall, budget €3.5bn."], intent_class="analysis")
+    follow_facts = {c.content for c in follow if c.claim_type == "fact"}
+    assert "€3.5bn" in follow_facts, follow_facts
+    assert all(not f.endswith("M") or f == "$4.2M" for f in follow_facts), follow_facts
+
+
 def test_extract_claims_finds_signatures() -> None:
     messages = ["Here is code:\n```python\ndef calculate(x):\n    return x * 2\n```"]
     claims = extract_claims(messages, intent_class="code_edit")

@@ -43,10 +43,11 @@ def test_single_model_governor_compiles_prompt_cache_and_minimal_reasoning() -> 
     assert compiled.metrics["cacheable_prefix_tokens"] >= 1024
     assert payload["prompt_cache_key"].startswith("byte_")
     assert payload["prompt_cache_retention"] == "24h"
-    # BYTE-2: gpt-5* rejects reasoning_effort="minimal"; the lowest tier is clamped to "low".
-    assert reasoning["applied"] == "reasoning_effort:low"
+    # P2-5 (D8): a normal-difficulty prompt never drops below the provider default —
+    # the savings preset used to push it to low and starve the answer.
+    assert reasoning["applied"] == "reasoning_effort:medium"
     assert body["prompt_cache_key"] == payload["prompt_cache_key"]
-    assert body["reasoning_effort"] == "low"
+    assert body["reasoning_effort"] == "medium"
 
 
 def test_gateway_native_payload_shapes_preserve_provider_specific_controls() -> None:
@@ -127,8 +128,14 @@ def test_prompt_distillation_reduces_long_same_model_context_without_losing_key_
             for index in range(70)
         ]
     )
+    # P2-3 (D12): the FINAL user message is never distilled, so the long context
+    # rides an earlier turn and the live question comes last.
     result = compile_prompt_module(
-        [{"role": "user", "content": facts + "\nTask: summarize invoice latency cost accuracy facts with source IDs."}],
+        [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "Recorded the findings list."},
+            {"role": "user", "content": "Task: summarize invoice latency cost accuracy facts with source IDs."},
+        ],
         adapter_profile="byte_compatible",
         model_ref="gpt-5-mini",
         metadata={"preset": "max_savings", "query_text": "summarize invoice latency cost accuracy facts with source IDs"},
@@ -141,6 +148,19 @@ def test_prompt_distillation_reduces_long_same_model_context_without_losing_key_
     assert "src-19" in text
     assert "src-27" in text
     assert "Background 35" not in text
+    # The live question is byte-identical.
+    assert result.messages[-1]["content"] == "Task: summarize invoice latency cost accuracy facts with source IDs."
+
+
+def test_prompt_module_never_touches_the_final_user_message() -> None:
+    repeated_question = "List the deployment steps. " * 12  # repetition the rewriter would normally fold
+    result = compile_prompt_module(
+        [{"role": "user", "content": repeated_question}],
+        adapter_profile="byte_compatible",
+        model_ref="gpt-5-mini",
+        metadata={"preset": "max_savings"},
+    )
+    assert result.messages[-1]["content"] == repeated_question
 
 
 def test_governor_difficulty_delegates_to_canonical_estimator() -> None:
@@ -171,8 +191,9 @@ def test_govern_reasoning_payload_contract_unchanged_after_unification() -> None
         preset="max_savings",
     )
     assert reasoning["status"] == "applied"
-    # BYTE-2: gpt-5-mini's lowest tier clamps to "low" (its API rejects "minimal").
-    assert reasoning["applied"] == "reasoning_effort:low"
+    # P2-5 (D8): "Summarize the incident handoff." scores normal difficulty, so the
+    # savings preset can no longer push it below the provider default.
+    assert reasoning["applied"] == "reasoning_effort:medium"
     assert 1 <= reasoning["difficulty_level"] <= 10
 
 
@@ -278,3 +299,118 @@ def test_provider_temperature_max_anthropic_vs_openai_compatible() -> None:
     assert provider_temperature_max(model_capability_profile("byte_reasoning", "o3")) == 2.0
     # A missing/unknown profile defaults to the permissive 2.0 (only Anthropic is restrictive).
     assert provider_temperature_max({}) == 2.0
+
+
+def test_byte_method_stack_lists_only_methods_that_ran() -> None:
+    # B8 (incident): the stack rendered as ["Byte Prompt Cache Alignment", "", "", ""] —
+    # placeholder empties for methods that never ran. Only executed methods are listed.
+    compiled = compile_prompt_module(
+        [{"role": "user", "content": "Say hello."}],
+        adapter_profile="byte_compatible",
+        model_ref="gpt-5-mini",
+        metadata={"session_id": "s-stack"},
+    )
+    stack = compiled.metrics["byte_method_stack"]
+    assert stack[0] == "Byte Prompt Cache Alignment"
+    assert all(name for name in stack), f"empty placeholder leaked into the stack: {stack!r}"
+
+
+def test_output_governor_never_caps_a_capless_plain_model() -> None:
+    # P2-2 (D5): a request that sent NO max_tokens is never given an arbitrary
+    # ceiling on a non-reasoning model — the old injected cap truncated full
+    # answers (the resume-thinness mechanism).
+    payload, metrics = govern_output_payload(
+        {"model_ref": "gpt-4o-mini", "adapter_profile": "byte_compatible"},
+        prompt="Explain the resume in detail.",
+        intent_class="explanation",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability={},
+    )
+    assert "max_tokens" not in payload
+    assert metrics["status"] == "uncapped_passthrough"
+    assert metrics["cap_injected"] is False
+
+
+def test_output_governor_reasoning_cap_carries_headroom_and_is_stamped() -> None:
+    # A reasoning model's hidden pass spends from the same budget, so the ONLY
+    # Byte-introduced ceiling is reasoning-aware (intent cap x headroom) and the
+    # injection is stamped cap_injected for the request card.
+    capability = model_capability_profile("byte_compatible", "gpt-5-mini")
+    assert capability["supports_reasoning_effort"] is True
+    payload, metrics = govern_output_payload(
+        {"model_ref": "gpt-5-mini", "adapter_profile": "byte_compatible"},
+        prompt="Explain the resume in detail.",
+        intent_class="explanation",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability=capability,
+    )
+    assert metrics["status"] == "bounded"
+    assert metrics["cap_injected"] is True
+    assert payload["max_tokens"] == metrics["cap"]
+    baseline, _ = govern_output_payload(
+        {"model_ref": "gpt-4o-mini", "adapter_profile": "byte_compatible", "max_tokens": 10_000},
+        prompt="Explain the resume in detail.",
+        intent_class="explanation",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability={},
+    )
+    # The reasoning ceiling is a multiple of the plain intent cap (headroom).
+    assert payload["max_tokens"] == int(baseline["max_tokens"]) * 4
+
+
+def test_output_governor_still_lowers_an_oversized_caller_cap() -> None:
+    payload, metrics = govern_output_payload(
+        {"model_ref": "gpt-4o-mini", "adapter_profile": "byte_compatible", "max_tokens": 10_000},
+        prompt="What is the capital of France?",
+        intent_class="short_answer",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability={},
+    )
+    assert metrics["status"] == "bounded"
+    assert metrics["cap_injected"] is False
+    assert metrics["tokens_saved"] > 0
+    assert payload["max_tokens"] < 10_000
+
+
+def test_reasoning_effort_floors_at_provider_default_unless_simple() -> None:
+    # P2-5 (D8): savings presets pushed normal-difficulty prompts to minimal/low and
+    # starved the answer; the floor is the provider default unless confidently simple.
+    capability = model_capability_profile("byte_compatible", "o3-mini")
+    messages = [{"role": "user", "content": "Compare the two reconciliation strategies for the ledger and recommend one with reasons."}]
+    _payload, reasoning = govern_reasoning_payload(
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=capability, messages=messages, intent_class="analysis", preset="max_savings",
+    )
+    applied = str(reasoning.get("applied") or "")
+    assert applied.startswith("reasoning_effort:")
+    assert applied.split(":", 1)[1] not in {"minimal", "low"}
+    # A confidently simple prompt may still ride the savings tier.
+    simple_messages = [{"role": "user", "content": "hi"}]
+    _p2, simple = govern_reasoning_payload(
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible", "messages": simple_messages},
+        capability=capability, messages=simple_messages, intent_class="short_answer", preset="max_savings",
+    )
+    assert str(simple.get("applied") or "").split(":", 1)[1] in {"minimal", "low"}
+
+
+def test_multi_part_questions_get_at_least_medium_effort() -> None:
+    capability = model_capability_profile("byte_compatible", "o3-mini")
+    messages = [{"role": "user", "content": "What is the SLA? And what is the refund policy? Also list the escalation owner."}]
+    _payload, reasoning = govern_reasoning_payload(
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=capability, messages=messages, intent_class="short_answer", preset="max_savings",
+    )
+    effort = str(reasoning.get("applied") or "").split(":", 1)[1]
+    assert effort in {"medium", "high"}

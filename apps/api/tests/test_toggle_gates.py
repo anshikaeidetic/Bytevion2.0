@@ -220,45 +220,49 @@ def test_reasoning_governor_toggle_gates_payload_mutation(monkeypatch: Any) -> N
 def test_adaptive_temperature_band_gated_safety_clamp_unconditional(monkeypatch: Any) -> None:
     captured: list[dict[str, Any]] = []
     monkeypatch.setattr(services, "native_complete", _capture_provider(captured))
-    with TestClient(create_app()) as client:
-        headers = _signup(client, "atemp")
-        alias_name = f"byte-atemp-{uuid4().hex[:8]}"
-        _create_alias(client, headers, alias_name)
-        key = _api_key(client, headers)
-        # Reuse lanes off: a semantic match would serve later phases from phase 1's answer and
-        # the captured provider payload would be stale.
-        assert client.patch("/api/v1/optimizations", headers=headers, json={"verified_reuse": False}).status_code == 200
+    # P2-4 (D18): the band mutates ONLY in env mode "active" — the default "shadow"
+    # is log-only now (it used to mutate under shadow).
+    monkeypatch.setenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "active")
+    services.get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            headers = _signup(client, "atemp")
+            alias_name = f"byte-atemp-{uuid4().hex[:8]}"
+            _create_alias(client, headers, alias_name)
+            key = _api_key(client, headers)
+            # Reuse lanes off: a semantic match would serve later phases from phase 1's answer and
+            # the captured provider payload would be stale.
+            assert client.patch("/api/v1/optimizations", headers=headers, json={"verified_reuse": False}).status_code == 200
 
-        def creative(phase: str, temperature: float) -> dict[str, Any]:
-            return {"model": alias_name, "messages": [{"role": "user", "content": f"Compose a story for the ledger keeper of the old workspace, chapter {phase}."}], "temperature": temperature}
+            def creative(phase: str, temperature: float) -> dict[str, Any]:
+                return {"model": alias_name, "messages": [{"role": "user", "content": f"Compose a story for the ledger keeper of the old workspace, chapter {phase}."}], "temperature": temperature}
 
-        on = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("one", 0.2))
-        assert on.status_code == 200
-        assert captured[-1]["temperature"] == pytest.approx(0.7), "toggle on: the creative floor raises 0.2 (today's band)"
+            on = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("one", 0.2))
+            assert on.status_code == 200
+            assert captured[-1]["temperature"] == pytest.approx(0.7), "active mode: the creative floor raises 0.2 (the band)"
 
-        assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": False}).status_code == 200
-        off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("two", 0.2))
-        assert off.status_code == 200
-        # Old code ran the band unconditionally: a deliberate 0.2 on a creative prompt was
-        # floor-raised to 0.7 even with the toggle off.
-        assert captured[-1]["temperature"] == pytest.approx(0.2)
-
-        # The provider-max SAFETY clamp survives the gate (it removes a guaranteed 4xx).
-        clamped = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("three", 3.0))
-        assert clamped.status_code == 200
-        assert captured[-1]["temperature"] == pytest.approx(2.0)
-
-        # env off (org back on) kills the band the same way.
-        assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": True}).status_code == 200
-        monkeypatch.setenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "off")
-        services.get_settings.cache_clear()
-        try:
-            env_off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("four", 0.2))
-            assert env_off.status_code == 200
+            assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": False}).status_code == 200
+            off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("two", 0.2))
+            assert off.status_code == 200
+            # Old code ran the band unconditionally: a deliberate 0.2 on a creative prompt was
+            # floor-raised to 0.7 even with the toggle off.
             assert captured[-1]["temperature"] == pytest.approx(0.2)
-        finally:
-            monkeypatch.delenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", raising=False)
+
+            # The provider-max SAFETY clamp survives the gate (it removes a guaranteed 4xx).
+            clamped = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("three", 3.0))
+            assert clamped.status_code == 200
+            assert captured[-1]["temperature"] == pytest.approx(2.0)
+
+            # SHADOW (org back on) is log-only: the deliberate 0.2 survives untouched.
+            assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": True}).status_code == 200
+            monkeypatch.setenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "shadow")
             services.get_settings.cache_clear()
+            shadow = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("four", 0.2))
+            assert shadow.status_code == 200
+            assert captured[-1]["temperature"] == pytest.approx(0.2)
+    finally:
+        monkeypatch.delenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", raising=False)
+        services.get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -629,37 +633,44 @@ def test_stream_interceptor_patch_roundtrip_and_org_card(monkeypatch: Any) -> No
 
 
 def test_interceptor_stop_sequences_respect_org_toggle() -> None:
+    # P2-1/D3: structural stop injection is retired outright — a bare "}" stop
+    # halted the provider at the FIRST closing brace of any nested object, so a
+    # nested response_format answer came back truncated. Armed or off, the
+    # provider payload is never given interceptor stops; JSON now ends client-side
+    # via the verified-parse close only.
     armed_payload: dict[str, Any] = {"messages": []}
     armed_opt = {"has_response_format": True, "intent_class": "structured_output", "stream_interceptor": True}
     services._apply_interceptor_stop_sequences(armed_payload, armed_opt)
-    assert "}" in (armed_payload.get("stop") or []), "armed: the JSON root closer is injected"
+    assert "stop" not in armed_payload
 
     off_payload: dict[str, Any] = {"messages": []}
     off_opt = {"has_response_format": True, "intent_class": "structured_output", "stream_interceptor": False}
     services._apply_interceptor_stop_sequences(off_payload, off_opt)
-    # Old code only honored the platform stop_inject env here — the org toggle did not exist,
-    # so an opted-out org still had stop sequences injected into its provider payload.
     assert "stop" not in off_payload
 
 
-def _filler_stream() -> Any:
+def _json_tail_stream() -> Any:
+    # P2-1: the filler cut now needs a known budget + an end-of-budget match, so the
+    # toggle test exercises the one instant cut that remains: a VERIFIED-PARSE JSON
+    # close. The trailing junk after the closed root is what an armed interceptor cuts.
     from byte_api.native_adapters import ByteNativeDelta
 
     async def _gen(payload: dict[str, Any], timeout_seconds: float) -> Any:
-        yield ByteNativeDelta(delta=(
-            "The Byte gateway reconciles the savings ledger entries and the channel splits for every request "
-            "group in the workspace, and the signed totals match the per-request rows exactly across regions, "
-            "so the reconciliation report stays consistent for each billing period under review. "
-        ))
-        yield ByteNativeDelta(delta="I hope this helps! Let me know if you have any more questions. ")
-        yield ByteNativeDelta(delta="BYTE-TAIL-MARKER continuing prose an armed interceptor must cut. ")
+        yield ByteNativeDelta(delta=json.dumps({
+            "report": "The Byte gateway reconciles the savings ledger entries and the channel splits",
+            "regions": ["us", "eu", "in"],
+            "rows_checked": 4096,
+            "consistent": True,
+            "notes": "signed totals match the per-request rows exactly across every billing period",
+        }))
+        yield ByteNativeDelta(delta=" BYTE-TAIL-MARKER trailing junk an armed interceptor must cut. ")
         yield ByteNativeDelta(usage={"prompt_tokens": 12, "completion_tokens": 60}, finish_reason="stop", done=True)
 
     return _gen
 
 
 def test_stream_interceptor_org_toggle_disarms_stream(monkeypatch: Any) -> None:
-    monkeypatch.setattr(services, "native_stream", _filler_stream())
+    monkeypatch.setattr(services, "native_stream", _json_tail_stream())
     with TestClient(create_app()) as client:
         headers = _signup(client, "sistream")
         alias_name = f"byte-sistream-{uuid4().hex[:8]}"
@@ -670,11 +681,16 @@ def test_stream_interceptor_org_toggle_disarms_stream(monkeypatch: Any) -> None:
         assert client.patch("/api/v1/optimizations", headers=headers, json={"verified_reuse": False}).status_code == 200
 
         def body(phase: str) -> dict[str, Any]:
-            return {"model": alias_name, "messages": [{"role": "user", "content": f"Tell me about the {phase} ledger."}], "stream": True}
+            return {
+                "model": alias_name,
+                "messages": [{"role": "user", "content": f"Summarize the {phase} ledger as JSON."}],
+                "stream": True,
+                "response_format": {"type": "json_object"},
+            }
 
         armed = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body("primary"))
         assert armed.status_code == 200
-        assert "BYTE-TAIL-MARKER" not in armed.text, "armed: the filler tail is cut"
+        assert "BYTE-TAIL-MARKER" not in armed.text, "armed: the post-JSON junk tail is cut"
         detail = _latest_detail(client, headers)
         # Fix 7 latent gap: the card's seen predicate reads the persisted early_close_status
         # (the old predicate read a column that does not exist on ByteRequest).
@@ -687,3 +703,40 @@ def test_stream_interceptor_org_toggle_disarms_stream(monkeypatch: Any) -> None:
         assert "BYTE-TAIL-MARKER" in disarmed.text
         detail = _latest_detail(client, headers)
         assert detail["early_close_status"] == "completed"
+
+
+def test_output_contract_injection_respects_org_toggle(monkeypatch: Any) -> None:
+    """P2-2 (D4): the org's output_contract_compiler column gates the INJECTION, not
+    just the cap. Old code injected the [Output format] contract regardless of the
+    org's setting (env-gated only)."""
+    from byte_api.native_adapters import ByteNativeResult
+
+    captured: list[dict[str, Any]] = []
+
+    async def fake_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        captured.append(payload)
+        return ByteNativeResult(content="def fixed():\n    return 42", usage={"prompt_tokens": 9, "completion_tokens": 6}, finish_reason="stop")
+
+    monkeypatch.setattr(services, "native_complete", fake_complete)
+    with TestClient(create_app()) as client:
+        headers = _signup(client, "cgate")
+        alias_name = f"byte-cgate-{uuid4().hex[:8]}"
+        _create_alias(client, headers, alias_name)
+        key = _api_key(client, headers)
+        assert client.patch("/api/v1/optimizations", headers=headers, json={"verified_reuse": False}).status_code == 200
+
+        def body(phase: str) -> dict[str, Any]:
+            return {"model": alias_name, "messages": [{"role": "user", "content": f"Fix the bug in this {phase} function: def f(): return None"}]}
+
+        on = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body("primary"))
+        assert on.status_code == 200, on.text
+        blob_on = "\n".join(str(m.get("content") or "") for m in (captured[-1].get("messages") or []))
+        assert "[Output format]" in blob_on
+
+        assert client.patch("/api/v1/optimizations", headers=headers, json={"output_contract_compiler": False}).status_code == 200
+        captured.clear()
+        off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body("secondary"))
+        assert off.status_code == 200, off.text
+        assert captured, "disabled phase made no provider call"
+        blob_off = "\n".join(str(m.get("content") or "") for m in (captured[-1].get("messages") or []))
+        assert "[Output format]" not in blob_off

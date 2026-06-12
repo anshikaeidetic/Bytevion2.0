@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from byte_api.byte_utils import native_kv_tier
 
 from . import byte_attest, byte_bcu, byte_prove, byte_recorder, byte_run_diff, money
-from .attachments import register_attachment_routes
+from .attachments import AttachmentNotReady, register_attachment_routes
 from .auth import CurrentUser, optional_user, require_billing_role, require_user_or_dev
 from .byte_billing import billing_enabled
 from .config import get_settings
@@ -418,6 +418,14 @@ def _normalize_stop_reason_anthropic(metrics: dict[str, Any], tool_calls: list[A
     if tool_calls:
         return "tool_use"
     return "max_tokens" if _finish_reason_is_truncated(metrics) else "end_turn"
+
+
+async def _attachment_not_ready_error(request: Request, exc: Exception) -> Response:
+    """Map AttachmentNotReady (raised anywhere under a non-streaming chat path) to a 409
+    with the stable machine code BYTE_ATTACHMENT_NOT_READY. Routed through
+    _gateway_http_error so /v1/* callers get the OpenAI/Anthropic error envelope and
+    control-plane routes keep the plain {detail: ...} shape."""
+    return await _gateway_http_error(request, StarletteHTTPException(status_code=409, detail="BYTE_ATTACHMENT_NOT_READY"))
 
 
 async def _gateway_http_error(request: Request, exc: StarletteHTTPException) -> Response:
@@ -1141,6 +1149,7 @@ def create_app() -> FastAPI:
     configure_security(app, settings)
     app.add_exception_handler(StarletteHTTPException, _gateway_http_error)
     app.add_exception_handler(RequestValidationError, _gateway_validation_error)
+    app.add_exception_handler(AttachmentNotReady, _attachment_not_ready_error)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

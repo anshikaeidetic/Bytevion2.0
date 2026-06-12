@@ -135,6 +135,18 @@ def _latency_reduction_pct(latency_ms: int, latency_delta_ms: int) -> float:
     return _reduction_pct(float(baseline), float(latency_ms))
 
 
+def _reasoning_enforced(state: Any) -> bool:
+    """True only when the governor ENFORCED a reasoning control on the payload.
+
+    The governor stamps enforcement as ``mechanism:value`` (reasoning_effort:medium,
+    thinking_budget:1024, thinking_level:low, adaptive_effort:high). Advisory /
+    standard / none / error states carry no colon and must never claim attribution
+    (B10: the incident attributed a request on an advisory 2662-token candidate while
+    the governor enforced budget_tokens=0).
+    """
+    return ":" in str(state or "")
+
+
 def _active_attribution(values: Mapping[str, Any]) -> dict[str, bool]:
     response_reuse = _mapping(values.get("response_reuse"))
     prompt_module = _mapping(values.get("prompt_module"))
@@ -165,12 +177,56 @@ def _active_attribution(values: Mapping[str, Any]) -> dict[str, bool]:
         "tool_result_cache": _any(values.get("tool_result_cache_hit"), tool_result_cache.get("hit"), _as_int(values.get("tool_result_tokens_saved")) > 0),
         "step_reuse": _any(_as_int(values.get("step_tokens_saved")) > 0, _as_int(values.get("claims_reused")) > 0),
         "prediction_reuse": _any(_as_int(values.get("prediction_accepted_tokens")) > 0, _as_int(values.get("prediction_prepared_tokens")) > 0, _as_int(values.get("reused_output_tokens")) > 0),
-        "reasoning_budget": _any(_as_int(values.get("reasoning_budget_tokens")) > 0, values.get("reasoning_budget_state")),
+        "reasoning_budget": _reasoning_enforced(values.get("reasoning_budget_state")),
         "request_coalescing": _any(_as_int(values.get("coalesced_requests")) > 0, _as_int(values.get("stream_coalesced_subscribers")) > 0),
         "batch_scheduling": bool(values.get("batch_job_id")),
         "slo_scheduling": _any(values.get("slo_class"), _as_int(values.get("queue_wait_ms")) > 0),
         "draft_salvage": _status_in(optimizations.get("salvage_state"), {"accepted_valid", "accepted_patched", "rewrite_inline"}),
     }
+
+
+# Keys whose truthiness is a STATE marker, not measured work — they must never make a
+# family the PRIMARY attribution on their own (the incident branded a no-cache request
+# "Adaptive semantic cache admission" because the semantic_risk flag outranked layers
+# with real measured savings purely by dict order).
+_STATE_ONLY_KEYS = {
+    "semantic_risk",
+    "slo_scheduling",
+    "capability_route",
+    "batch_scheduling",
+    "early_close",
+    "reasoning_budget",
+    "provider_prefix_cache",
+    "typed_context",
+}
+
+
+def _key_magnitude(values: Mapping[str, Any], key: str) -> float:
+    """The MEASURED magnitude a key contributed (tokens; USD scaled to token-ish units)."""
+    prompt_module = _mapping(values.get("prompt_module"))
+    usd = 1_000_000.0
+    table: dict[str, float] = {
+        "cache_hit": _as_int(values.get("exact_hit_tokens")),
+        "semantic_reuse": _as_int(values.get("semantic_hit_tokens")),
+        "compression": _as_int(values.get("compression_tokens_saved")),
+        "prompt_distill": _as_int(values.get("context_tokens_saved")) + _as_int(prompt_module.get("tokens_saved")),
+        "session_memory": _as_int(values.get("session_memory_tokens_saved")),
+        "payload_compiler": _as_int(values.get("payload_tokens_avoided")),
+        "provider_prompt_cache": _as_int(values.get("cached_input_tokens")) + _as_int(values.get("provider_cached_tokens")),
+        "route_decision": (_as_float(values.get("cascade_savings_usd")) + _as_float(values.get("routing_savings_usd"))) * usd,
+        "quality_fallback": _as_int(values.get("repair_attempts")),
+        "verifier_receipt": _as_int(values.get("verifier_receipt_count")),
+        "verifier_repair": _as_int(values.get("repair_attempts")),
+        "output_cap": _as_int(values.get("output_tokens_avoided")),
+        "output_contract": _as_int(values.get("output_contract_tokens_saved")),
+        "rag_budget": _as_int(values.get("retrieval_tokens_saved")),
+        "tool_contract": _as_int(values.get("schema_tokens_avoided")),
+        "tool_result_cache": _as_int(values.get("tool_result_tokens_saved")),
+        "step_reuse": _as_int(values.get("step_tokens_saved")) + _as_int(values.get("claims_reused")),
+        "prediction_reuse": _as_int(values.get("prediction_accepted_tokens")) + _as_int(values.get("reused_output_tokens")),
+        "request_coalescing": _as_int(values.get("coalesced_requests")) + _as_int(values.get("stream_coalesced_subscribers")),
+    }
+    return max(0.0, float(table.get(key, 0.0)))
 
 
 def _families_for(active: Mapping[str, bool]) -> list[dict[str, str]]:
@@ -193,10 +249,35 @@ def _opportunity_state(active_keys: list[str], triad_state: str, quality_gate_st
     return "eligible"
 
 
+_FAMILY_KEYS_BY_ID: dict[str, tuple[str, ...]] = {
+    str(item["id"]): tuple(str(key) for key in item["attribution_keys"]) for item in METHOD_FAMILY_DEFS
+}
+
+
+def _rank_families(values: Mapping[str, Any], active: Mapping[str, bool], families: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Order families by their summed MEASURED contribution (B7).
+
+    A family with measured savings always outranks one that only has state flags lit;
+    among zero-magnitude families, those holding at least one enabled non-state key
+    outrank state-only ones; first-seen order breaks remaining ties (stable)."""
+    if len(families) <= 1:
+        return families
+
+    def family_score(family: Mapping[str, Any]) -> tuple[float, int]:
+        keys = [key for key in _FAMILY_KEYS_BY_ID.get(str(family.get("id") or ""), ()) if active.get(key)]
+        magnitude = sum(_key_magnitude(values, key) for key in keys)
+        substantive = sum(1 for key in keys if key not in _STATE_ONLY_KEYS)
+        return (magnitude, substantive)
+
+    scored = [(family_score(family), index, family) for index, family in enumerate(families)]
+    scored.sort(key=lambda entry: (-entry[0][0], -entry[0][1], entry[1]))
+    return [family for _, _, family in scored]
+
+
 def build_byte_method_trace(values: Mapping[str, Any]) -> dict[str, Any]:
     active_map = _active_attribution(values)
     active_keys = sorted(key for key, enabled in active_map.items() if enabled)
-    families = _families_for(active_map)
+    families = _rank_families(values, active_map, _families_for(active_map))
     method_ids = sorted({item["id"] for item in families})
     quality_gate_state = str(values.get("quality_gate_state") or values.get("quality_guard_state") or "not_measured")
     triad_state = str(values.get("triad_state") or "")

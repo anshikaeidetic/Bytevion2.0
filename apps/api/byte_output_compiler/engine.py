@@ -38,15 +38,19 @@ _HEDGING_PATTERNS: re.Pattern[str] = re.compile(
 _CODE_FENCE_RE: re.Pattern[str] = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 
 _INTENT_CONTRACTS: dict[str, str] = {
+    # P2-2 (D4): the code contracts no longer FORBID explanation — banning it outright
+    # produced the incident's degraded Java answer (code with its explanation cut).
+    # Code leads; a brief explanation after is allowed unless the user said code-only.
     "code_edit": (
-        "Output ONLY the changed code. No explanations before or after the code block. "
-        "No 'Here is the updated code' preamble. No summary of changes after the code. "
+        "Lead with the changed code. A brief explanation after the code block is fine "
+        "when it adds information the code does not show; never restate the code in prose. "
         "If showing a partial file, include only the modified function or block with "
         "enough context lines to locate it."
     ),
     "code_example": (
-        "Output the code directly. No preamble, no trailing explanation. "
-        "Minimal inline comments only where logic is non-obvious."
+        "Lead with the code. A brief explanation after the code block is fine unless "
+        "the request asked for code only. Minimal inline comments only where logic is "
+        "non-obvious."
     ),
     "short_answer": (
         "Answer in one sentence. No preamble, no caveats, no elaboration, "
@@ -143,16 +147,16 @@ def compile_output_contract(
     text_intent = "structured_output" if has_response_format else intent_class
     contract_text = _INTENT_CONTRACTS.get(text_intent, "")
 
-    if not contract_text and intent_class not in {"full_generation"}:
-        contract_text = (
-            "Be direct and concise. No preamble, no trailing summary, "
-            "no offers for further help."
-        )
+    # P2-2 (D4): an UNKNOWN intent gets NO contract. The old fallback injected
+    # "Be direct and concise. No preamble, no trailing summary..." on every request
+    # the classifier could not place — the incident's Java request classified
+    # "unknown" and was style-clamped into a degraded answer by a contract that was
+    # never meant for it. No classification, no shaping.
 
-    if json_compact and "structured" not in contract_text.lower():
+    if json_compact and contract_text and "structured" not in contract_text.lower():
         contract_text += " Minimize whitespace in JSON output."
 
-    if context_kind == "code" and intent_class not in {"code_edit", "code_example"}:
+    if contract_text and context_kind == "code" and intent_class not in {"code_edit", "code_example"}:
         contract_text += " For code output: omit unchanged code, show only modified sections."
 
     savings = _CONTRACT_SAVINGS_ESTIMATE.get(text_intent, 0.10)
@@ -262,16 +266,29 @@ def expand_compiled_output(
 
     original_len = len(content)
     expanded = content
+    # P2-2: style_mutations records what ACTUALLY changed (the legacy *_stripped
+    # booleans only echoed which transforms were enabled, so a reader could never
+    # tell whether the answer was touched).
+    mutations: list[str] = []
 
     if contract.strip_preamble:
-        expanded = _strip_preamble(expanded)
+        next_text = _strip_preamble(expanded)
+        if next_text != expanded:
+            mutations.append("preamble_stripped")
+        expanded = next_text
 
     if contract.strip_trailing:
-        expanded = _strip_trailing_summary(expanded)
+        next_text = _strip_trailing_summary(expanded)
+        if next_text != expanded:
+            mutations.append("trailing_summary_stripped")
+        expanded = next_text
 
     if contract.strip_hedging:
         code_blocks = list(_CODE_FENCE_RE.finditer(expanded))
-        expanded = _strip_hedging_outside_code(expanded, code_blocks) if code_blocks else _HEDGING_PATTERNS.sub("", expanded)
+        next_text = _strip_hedging_outside_code(expanded, code_blocks) if code_blocks else _HEDGING_PATTERNS.sub("", expanded)
+        if next_text != expanded:
+            mutations.append("hedging_stripped")
+        expanded = next_text
 
     expanded = _normalize_whitespace(expanded)
     chars_saved = max(0, original_len - len(expanded))
@@ -285,6 +302,7 @@ def expand_compiled_output(
         "preamble_stripped": contract.strip_preamble,
         "trailing_stripped": contract.strip_trailing,
         "hedging_stripped": contract.strip_hedging,
+        "style_mutations": mutations,
     }
 
 
@@ -530,12 +548,20 @@ def _strip_preamble(text: str) -> str:
     return text
 
 
+_SUBSTANTIVE_TAIL_RE = re.compile(r"\d|```|^[ \t]*(?:[-*#]|\d+\.)\s", re.MULTILINE)
+
+
 def _strip_trailing_summary(text: str) -> str:
+    # P2-2 (D19): only a SHORT tail (<15% of the answer) with no substantive content
+    # (numbers, code, lists, headings) is a removable sign-off. The old 40% window
+    # could amputate a real closing section that began "In summary, ...".
     match = _TRAILING_SUMMARY_PATTERNS.search(text)
-    if match and match.start() > len(text) * 0.6:
-        candidate = text[:match.start()].rstrip()
-        if len(candidate) > len(text) * 0.5:
-            return candidate
+    if match and match.start() >= len(text) * 0.85:
+        tail = text[match.start():]
+        if not _SUBSTANTIVE_TAIL_RE.search(tail):
+            candidate = text[:match.start()].rstrip()
+            if candidate:
+                return candidate
     return text
 
 

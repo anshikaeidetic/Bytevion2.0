@@ -120,14 +120,22 @@ def test_learned_model_and_decision_sink_thread_through_message_list() -> None:
         ex.append({"features": {"position_index": 0.9, "query_overlap": 0.0}, "label": 1, "weight": 1.0})
         ex.append({"features": {"position_index": 0.1, "query_overlap": 1.0}, "label": 0, "weight": 1.0})
     model = train_drop_model(ex, org_id=1, version=1)
-    msgs = [{"role": "user", "content": (
-        "The deployment pipeline builds the image and pushes it to the registry here. "
-        "Anyway that is roughly how things go around here on most ordinary days I think. "
-        "Honestly it was a lovely sunny day outside the office this afternoon for once. "
-        "The registry then triggers a rolling update of the running production service now."
-    )}]
+    # P2-3 (D9): the FINAL user message is never compressed, so the compressible
+    # history rides an EARLIER turn and the live question comes last.
+    msgs = [
+        {"role": "user", "content": (
+            "The deployment pipeline builds the image and pushes it to the registry here. "
+            "Anyway that is roughly how things go around here on most ordinary days I think. "
+            "Honestly it was a lovely sunny day outside the office this afternoon for once. "
+            "The registry then triggers a rolling update of the running production service now."
+        )},
+        {"role": "assistant", "content": "Noted - the pipeline flow is recorded."},
+        {"role": "user", "content": "Summarize the deployment flow."},
+    ]
     decisions: list[dict] = []
     out, metrics = compress_message_list(msgs, ByteCompressionConfig(target_rate=0.5), model=model, decisions=decisions)
     assert decisions and all(set(d) == {"features", "dropped"} for d in decisions)
     assert metrics["status"] in {"byte_fallback", "passthrough", "byte_model"}
-    assert len(out) == 1
+    assert len(out) == 3
+    # The live question is byte-identical (final_message_protected).
+    assert out[-1]["content"] == "Summarize the deployment flow."

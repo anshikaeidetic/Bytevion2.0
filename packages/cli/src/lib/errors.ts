@@ -54,6 +54,15 @@ export function byteErrorFromResponse(data: unknown, status: number, statusText:
     } else if (typeof body.detail === 'string' && body.detail) {
       code = body.detail
       message = body.detail
+    } else if (body.detail && typeof body.detail === 'object' && !Array.isArray(body.detail)) {
+      // Structured detail {code, detail} (e.g. the MCP test endpoint): lift the machine
+      // code for remediation and keep the server's reason as the display message. An
+      // array detail (FastAPI validation errors) stays on the statusText fallback.
+      const structured = body.detail as Record<string, any>
+      if (typeof structured.code === 'string' && structured.code) {
+        code = structured.code
+        message = typeof structured.detail === 'string' && structured.detail ? structured.detail : structured.code
+      }
     }
   } else if (typeof data === 'string' && data) {
     message = data

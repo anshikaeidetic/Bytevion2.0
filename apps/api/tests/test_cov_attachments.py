@@ -19,8 +19,10 @@ import types
 from uuid import uuid4
 
 import byte_api.attachments as attachments
+import pytest
 from byte_api.app import create_app
 from byte_api.attachments import (
+    AttachmentNotReady,
     _attachment_out,
     _dense_prefix_hash,
     _densify_background,
@@ -179,17 +181,26 @@ def test_dense_prefix_hash_is_deterministic_hex() -> None:
 
 
 def test_attachment_context_bundle_collects_digests_and_kinds() -> None:
+    from byte_attachments.densify import densify
+
     big = [_section(f"Topic {i}", "Detailed rollout narrative paragraph. " * 30) for i in range(6)]
     docs = [_doc("a.txt", "text", sections=big), _doc("b.png", "image")]
+    docs[0].dense = densify(docs[0])
     bundle = attachment_context_bundle(docs, "What is the rollout plan?")
     assert bundle["question"] == "What is the rollout plan?"
     assert bundle["kinds"] == ["text", "image"]
-    assert isinstance(bundle["doc_digest"], str)
+    # The bundle is a DIGEST handle: sha256 + token count, never the raw dense text
+    # (request metadata is logged/cached/replayed and must not leak document content).
+    assert "doc_digest" not in bundle
+    assert isinstance(bundle["doc_sha256"], str) and len(bundle["doc_sha256"]) == 64
+    assert bundle["doc_tokens"] > 0
+    assert "rollout narrative" not in json.dumps(bundle)
 
 
 def test_attachment_context_bundle_empty_docs() -> None:
     bundle = attachment_context_bundle([], "anything")
-    assert bundle["doc_digest"] == ""
+    assert bundle["doc_sha256"] == ""
+    assert bundle["doc_tokens"] == 0
     assert bundle["kinds"] == []
 
 
@@ -454,7 +465,9 @@ def test_densify_background_builds_dense_for_ready_record() -> None:
 # --------------------------------------------------------------------------- #
 # expand_request_attachments
 # --------------------------------------------------------------------------- #
-def test_expand_request_no_documents_returns_request_unchanged() -> None:
+def test_expand_request_missing_attachment_raises_not_ready() -> None:
+    # C1a contract change: a referenced-but-missing attachment is a LOUD error
+    # (the old code silently answered without the document).
     _ensure_db()
     request = ChatRequest(
         model="byte-auto",
@@ -466,11 +479,12 @@ def test_expand_request_no_documents_returns_request_unchanged() -> None:
         async with SessionLocal() as session:
             return await expand_request_attachments(session, request, org_id=1)
 
-    out = asyncio.run(_run())
-    assert out is request
+    with pytest.raises(AttachmentNotReady) as excinfo:
+        asyncio.run(_run())
+    assert excinfo.value.statuses == {"nope": "missing"}
 
 
-def test_expand_request_full_no_documents_returns_request_unchanged() -> None:
+def test_expand_request_full_missing_attachment_raises_not_ready() -> None:
     _ensure_db()
     request = ChatRequest(
         model="byte-auto",
@@ -482,7 +496,24 @@ def test_expand_request_full_no_documents_returns_request_unchanged() -> None:
         async with SessionLocal() as session:
             return await expand_request_attachments_full(session, request, org_id=1)
 
-    assert asyncio.run(_run()) is request
+    with pytest.raises(AttachmentNotReady):
+        asyncio.run(_run())
+
+
+def test_expand_request_no_attachment_ids_returns_request_unchanged() -> None:
+    _ensure_db()
+    request = ChatRequest(model="byte-auto", messages=[ByteMessage(role="user", content="hello")])
+
+    async def _run() -> tuple[ChatRequest, ChatRequest]:
+        async with SessionLocal() as session:
+            byte_out = await expand_request_attachments(session, request, org_id=1)
+        async with SessionLocal() as session:
+            full_out = await expand_request_attachments_full(session, request, org_id=1)
+        return byte_out, full_out
+
+    byte_out, full_out = asyncio.run(_run())
+    assert byte_out is request
+    assert full_out is request
 
 
 def test_expand_request_injects_dense_and_metrics() -> None:

@@ -1811,26 +1811,48 @@ def test_setup_optimization_helper_branches_direct(monkeypatch: Any) -> None:
 
 
 def test_compare_helpers_direct() -> None:
+    """The dead non-streaming compare lanes (_direct_chat/_byte_compare_chat) are
+    DELETED -- the production path is the streaming pair. Exercise the resolution
+    helpers plus both streaming lanes' happy paths directly, including the
+    alias_override branch the routed_auto deferral uses (previously uncovered)."""
     with _TwoModelServer() as base_url, TestClient(create_app()) as client:
         headers = _signup(client)
         current = _seed_org_with_pair(client, headers, base_url)
         request = CompareRequest(messages=[{"role": "user", "content": "Compare Byte directly"}], model="auto", context_kind="chat")
 
-        async def _run() -> tuple[str, tuple[str, dict[str, Any]], tuple[str, dict[str, Any]]]:
+        async def _run() -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
             async with SessionLocal() as session:
                 mode = await product._compare_mode(session, request, current.org_id)
                 alias, endpoint = await product._compare_alias(session, request, current.org_id)
                 first_alias = await product._first_alias(session, org_id=current.org_id)
                 assert alias is not None and endpoint is not None and first_alias[0] is not None
-                pair_id = str(uuid4())
-                direct = await product._direct_chat(session, request, pair_id, current.org_id)
-                byte = await product._byte_compare_chat(session, request, pair_id, current.org_id)
-                return mode, direct, byte
+            pair_id = str(uuid4())
+            async with SessionLocal() as direct_session, SessionLocal() as byte_session:
+                direct_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                byte_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                await product._byte_chat_stream_to_queue(byte_session, request, pair_id, current.org_id, byte_queue)
+                # alias_override: in routed_auto the direct lane starts AFTER the byte
+                # lane and resolves against the byte lane's selected alias.
+                await product._direct_chat_stream_to_queue(
+                    direct_session, request, pair_id, current.org_id, direct_queue, alias_override=alias.alias
+                )
+                direct_events, byte_events = [], []
+                while not direct_queue.empty():
+                    direct_events.append(direct_queue.get_nowait())
+                while not byte_queue.empty():
+                    byte_events.append(byte_queue.get_nowait())
+                return mode, direct_events, byte_events
 
-        mode, direct, byte = asyncio.run(_run())
+        mode, direct_events, byte_events = asyncio.run(_run())
         assert mode in {"routed_auto", "same_model_auto"}
-        assert direct[1]["request_id"] > 0
-        assert byte[1]["request_id"] > 0
+        direct_complete = next(event for event in direct_events if event.get("complete"))
+        byte_complete = next(event for event in byte_events if event.get("complete"))
+        assert int(direct_complete["metrics"]["request_id"]) > 0
+        assert int(byte_complete["metrics"]["request_id"]) > 0
+        # C1c lane proof fields ride the direct completion: the (empty) per-lane
+        # attachment set and the transient executed transcript for the finalizer.
+        assert direct_complete["metrics"]["attachments_used"] == []
+        assert direct_complete["metrics"]["_executed_messages"]
 
 
 def test_compare_stream_to_queue_helpers_direct() -> None:
@@ -2193,23 +2215,42 @@ def test_websocket_live_without_token() -> None:
 
 
 def test_compare_helpers_provider_error_direct() -> None:
+    """Error/retry coverage for the STREAMING lanes (the deleted non-streaming pair's
+    error branches live here now): the direct lane records an error completion with
+    the provider code, and the byte lane walks the routed_auto same-model RETRY
+    before completing with an error."""
     with _FailingModelServer() as base_url, TestClient(create_app()) as client:
         headers = _signup(client)
         current = _seed_org_with_pair(client, headers, base_url)
         request = CompareRequest(messages=[{"role": "user", "content": "Compare against a failing provider"}], model="auto", context_kind="chat")
 
-        async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
-            async with SessionLocal() as session:
-                pair_id = str(uuid4())
-                # _direct_chat catches the native error and records an error row.
-                _, direct_metrics = await product._direct_chat(session, request, pair_id, current.org_id)
-                # _byte_compare_chat goes through the routed_auto retry path on error.
-                _, byte_metrics = await product._byte_compare_chat(session, request, pair_id, current.org_id)
-                return direct_metrics, byte_metrics
+        async def _run() -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+            pair_id = str(uuid4())
+            async with SessionLocal() as direct_session, SessionLocal() as byte_session:
+                mode = await product._compare_mode(byte_session, request, current.org_id)
+                direct_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                byte_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                await product._direct_chat_stream_to_queue(direct_session, request, pair_id, current.org_id, direct_queue)
+                await product._byte_chat_stream_to_queue(byte_session, request, pair_id, current.org_id, byte_queue)
+                direct_events, byte_events = [], []
+                while not direct_queue.empty():
+                    direct_events.append(direct_queue.get_nowait())
+                while not byte_queue.empty():
+                    byte_events.append(byte_queue.get_nowait())
+                return mode, direct_events, byte_events
 
-        direct_metrics, byte_metrics = asyncio.run(_run())
-        assert direct_metrics["status"] in {"ok", "error"}
-        assert "request_id" in byte_metrics
+        mode, direct_events, byte_events = asyncio.run(_run())
+        # Direct lane: a loud error event + an error completion (still a recorded row).
+        assert any(event.get("error") for event in direct_events)
+        direct_complete = next(event for event in direct_events if event.get("complete"))
+        assert direct_complete["metrics"]["status"] == "error"
+        assert direct_complete["metrics"]["error_code"]
+        # Byte lane: error event + completion; on a routed pair the same-model retry ran.
+        assert any(event.get("error") for event in byte_events)
+        byte_complete = next(event for event in byte_events if event.get("complete"))
+        byte_metrics = byte_complete["metrics"]
+        if mode == "routed_auto" and byte_metrics:
+            assert byte_metrics.get("compare_retry") == "same_model"
 
 
 def test_compare_stream_helpers_provider_error_direct() -> None:
@@ -2547,3 +2588,131 @@ def test_provider_rotate_preserves_enabled_models() -> None:
         assert rotated.status_code == 200
         after = len(client.get("/api/v1/models?enabled=true", headers=headers).json()["models"])
         assert after == before
+
+
+# ---------------------------------------------------------------------------
+# C11: the usage timeseries honors the window/limit params the CLI has always
+# sent, and carries the per-bucket BCU + customer-bill columns it renders.
+# ---------------------------------------------------------------------------
+
+
+def _seed_usage_window_rows(org_id: int) -> None:
+    """Three billable days (June 1-3) plus one NON-billable row that must never bill."""
+    from datetime import datetime
+
+    from byte_api.models import ByteRequest
+
+    async def _run() -> None:
+        async with SessionLocal() as session:
+            for day, bcu_micro, bill_micro in (
+                (1, 2_500_000, 25_000),
+                (2, 1_000_000, 10_000),
+                (3, 4_000_000, 40_000),
+            ):
+                session.add(ByteRequest(
+                    org_id=org_id, surface="byte_chat", alias="byte-alpha", selected_alias="byte-alpha",
+                    status="ok", pricing_status="verified", usage_source="provider",
+                    cost_usd=0.01, raw_cost_usd=0.02, byte_cost_usd=0.01, savings_usd=0.01,
+                    tokens_in=100, tokens_out=40, latency_ms=120, is_comparison=False,
+                    bcu_total_micro=bcu_micro, customer_bill_micro_usd=bill_micro, billable=True,
+                    created_at=datetime(2026, 6, day, 10, 0, 0),
+                ))
+            # A compare-probe style non-billable row on day 1: its BCU figure must not bill.
+            session.add(ByteRequest(
+                org_id=org_id, surface="byte_chat", alias="byte-alpha", selected_alias="byte-alpha",
+                status="ok", pricing_status="verified", usage_source="provider",
+                cost_usd=0.01, raw_cost_usd=0.01, byte_cost_usd=0.01, savings_usd=0.0,
+                tokens_in=10, tokens_out=5, latency_ms=50, is_comparison=True,
+                bcu_total_micro=9_000_000, customer_bill_micro_usd=90_000, billable=False,
+                created_at=datetime(2026, 6, 1, 11, 0, 0),
+            ))
+            await session.commit()
+
+    asyncio.run(_run())
+
+
+def test_usage_timeseries_window_limit_and_billing_fields() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        me = client.get("/api/v1/auth/me", headers=headers).json()
+        org_id = int(me["org"]["id"])
+        _seed_usage_window_rows(org_id)
+
+        full = client.get("/api/v1/usage/timeseries", headers=headers).json()
+        stamps = [point["timestamp"] for point in full["series"]]
+        assert stamps == ["2026-06-01", "2026-06-02", "2026-06-03"]
+
+        # since is inclusive, until strictly before (the CLI's documented contract).
+        windowed = client.get(
+            "/api/v1/usage/timeseries?since=2026-06-02&until=2026-06-03", headers=headers
+        ).json()
+        assert [point["timestamp"] for point in windowed["series"]] == ["2026-06-02"]
+
+        # limit keeps the MOST RECENT buckets.
+        limited = client.get("/api/v1/usage/timeseries?limit=2", headers=headers).json()
+        assert [point["timestamp"] for point in limited["series"]] == ["2026-06-02", "2026-06-03"]
+
+        # Per-bucket billing fields come from the billing columns (micro -> unit), and the
+        # non-billable row's 9 BCU never leaks into June 1's bucket.
+        first = full["series"][0]
+        assert first["bcu_total"] == 2.5
+        assert first["customer_bill_usd"] == 0.025
+
+        # A malformed bound is a loud 400, never a silently unfiltered series.
+        bad = client.get("/api/v1/usage/timeseries?since=not-a-date", headers=headers)
+        assert bad.status_code == 400
+        assert "BYTE_USAGE_BAD_WINDOW" in bad.text
+
+
+# ---------------------------------------------------------------------------
+# B4/C15: compare lane provider labels resolve to the REAL channel (endpoint URL
+# + adapter via detect_provider_channel) — never the adapter-shape map that
+# branded a deepseek alias "openai_reasoning" — and failures read "unresolved".
+# ---------------------------------------------------------------------------
+
+
+def test_compare_lane_provider_resolves_real_channel_and_unresolved() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        me = client.get("/api/v1/auth/me", headers=headers).json()
+        org_id = int(me["org"]["id"])
+
+        async def _run() -> tuple[str, str, str]:
+            from byte_api.crypto import encrypt_text
+            from byte_api.models import ByteAlias, ByteEndpoint
+
+            async with SessionLocal() as session:
+                endpoint = ByteEndpoint(
+                    org_id=org_id, label=f"deepseek-{uuid4().hex[:6]}",
+                    endpoint_cipher=encrypt_text("https://api.deepseek.com/v1/chat/completions"),
+                    secret_cipher=encrypt_text("sk-test"), adapter_profile="byte_reasoning",
+                )
+                session.add(endpoint)
+                await session.flush()
+                session.add(ByteAlias(
+                    org_id=org_id, endpoint_id=endpoint.id, alias="byte-7-deepseek-v4-flash",
+                    model_cipher=encrypt_text("deepseek-chat"), enabled=True,
+                ))
+                anthropic = ByteEndpoint(
+                    org_id=org_id, label=f"anthropic-{uuid4().hex[:6]}",
+                    endpoint_cipher=encrypt_text("https://api.anthropic.com/v1/messages"),
+                    secret_cipher=encrypt_text("sk-test"), adapter_profile="byte_messages",
+                )
+                session.add(anthropic)
+                await session.flush()
+                session.add(ByteAlias(
+                    org_id=org_id, endpoint_id=anthropic.id, alias="byte-claude-lane",
+                    model_cipher=encrypt_text("claude-sonnet-4-6"), enabled=True,
+                ))
+                await session.commit()
+                deepseek_label = await product._compare_lane_provider(session, "byte-7-deepseek-v4-flash", org_id)
+                anthropic_label = await product._compare_lane_provider(session, "byte-claude-lane", org_id)
+                ghost_label = await product._compare_lane_provider(session, "byte-ghost-alias", org_id)
+                return deepseek_label, anthropic_label, ghost_label
+
+        deepseek_label, anthropic_label, ghost_label = asyncio.run(_run())
+        # The incident's exact dishonesty: a deepseek alias labelled "openai_reasoning".
+        assert deepseek_label == "deepseek_direct"
+        assert anthropic_label == "anthropic_direct"
+        # A lane that cannot be resolved says so instead of pretending "byte_native".
+        assert ghost_label == "unresolved"

@@ -69,8 +69,14 @@ def test_prompt_module_applies_byte_local_splitter_and_adaptive_shots() -> None:
         ]
     )
     text = f"{examples}\n\nTask: Fix invoice price handling without changing calculate_total.\n\n{noisy_code}"
+    # P2-3 (D12): the FINAL user message is never rewritten by the prompt module, so
+    # the noisy context rides an earlier turn and the live question comes last.
     result = compile_prompt_module(
-        [{"role": "user", "content": text}],
+        [
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": "Context recorded."},
+            {"role": "user", "content": "Fix invoice price handling without changing calculate_total."},
+        ],
         adapter_profile="byte_compatible",
         model_ref="gpt-5-mini",
         metadata={
@@ -243,7 +249,7 @@ def test_max_savings_single_model_uses_response_cache_without_routing(monkeypatc
         assert detail["same_model_savings_usd"] > 0
 
 
-def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) -> None:
+def test_same_session_repeated_prompt_does_not_replay_without_pinned_temperature(monkeypatch: Any) -> None:
     calls = 0
 
     async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
@@ -271,16 +277,14 @@ def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) ->
         second = client.post(f"/api/v1/chat/sessions/{chat_session.json()['id']}/send", headers=headers, json=body)
         assert first.status_code == 200
         assert second.status_code == 200
-        assert calls == 1
+        # P2-4 (D17): the console send carries NO temperature, so the provider samples
+        # at its default — a verbatim replay of turn one would misrepresent a fresh
+        # generation. Both sends therefore reach the provider (the old behavior
+        # replayed turn one and booked it as reuse). Only a deterministic request
+        # (temperature <= 0.35) may replay a same-session identical turn.
+        assert calls == 2
         metrics = second.json()["metrics"]
-        assert metrics["provider_call_skipped"] is True
-        assert metrics["response_cache_status"] == "hit"
-        assert metrics["decision_reason"] == "same-session exact turn replay"
-        # D3 honesty (landed in the cache-stack commit): the session-replay lane carries no
-        # per-answer reuse counter, so it cannot prove "first reuse" and takes NO avoided-cost
-        # credit (the old behavior booked the FULL avoided cost on every repeat). The replay
-        # itself still works: one provider call total, the turn served from the session.
-        assert metrics["same_model_savings_usd"] == 0.0
+        assert metrics.get("decision_reason") != "same-session exact turn replay"
 
 
 def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch: Any) -> None:
@@ -1244,7 +1248,9 @@ def test_retired_output_contract_override_does_not_count_token_savings(monkeypat
         )
         assert response.status_code == 200
         metrics = response.json()["metrics"]
-        assert metrics["output_contract_status"] in {"prepared", "shaped", "skipped"}
+        # P2-2 (D5): a cap-less request on a plain model now reads the honest
+        # "uncapped_passthrough" instead of being silently bounded.
+        assert metrics["output_contract_status"] in {"prepared", "shaped", "skipped", "uncapped_passthrough"}
         assert metrics["output_tokens_avoided"] == 0
 
         overview = client.get("/api/v1/optimizations", headers=headers).json()

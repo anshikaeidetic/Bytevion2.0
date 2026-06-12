@@ -317,6 +317,7 @@ def test_signals_have_all_keys() -> None:
         "lexical_jaccard",
         "determinant_delta",
         "polarity_flip",
+        "attribute_flip",
         "entity_delta",
         "number_delta",
         "token_delta",
@@ -730,3 +731,24 @@ def test_should_reuse_default_explore_is_stochastic_but_safe() -> None:
     cal = calib.cold_start_calibrator(cold_threshold=0.85)
     for _ in range(50):
         assert cal.should_reuse(0.10, delta=0.05) is False
+
+
+def test_attribute_flips_are_critical_changes() -> None:
+    # P2-4 (D16): audience/tone/format/language/unit/temporal attribute changes demand
+    # a different answer even at near-perfect topical overlap.
+    from byte_answer_change.equivalence import critical_change, equivalence_signals
+
+    pairs = [
+        ("explain the cache layer for beginners", "explain the cache layer for experts"),
+        ("summarize the report as a table", "summarize the report as prose"),
+        ("describe the gateway in english", "describe the gateway in french"),
+        ("distance between the offices in km", "distance between the offices in miles"),
+        ("temperatures this week in celsius", "temperatures this week in fahrenheit"),
+        ("list the latest incidents", "list the incidents yesterday"),
+    ]
+    for new_prompt, cached_prompt in pairs:
+        signals = equivalence_signals(new_prompt, cached_prompt)
+        assert signals["attribute_flip"] is True, (new_prompt, cached_prompt)
+        assert critical_change(signals) is True, (new_prompt, cached_prompt)
+    same = equivalence_signals("explain the cache layer for beginners", "explain the cache layer for beginners")
+    assert same["attribute_flip"] is False

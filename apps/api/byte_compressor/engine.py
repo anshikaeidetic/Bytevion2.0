@@ -41,6 +41,9 @@ class ByteCompressionResult:
     compression_ratio: float
     saved_tokens: int
     latency_ms: int
+    # P2-3 (D9): anchors the SERVED compression lost within the guard's allowance —
+    # surfaced as content_risk so a lossy-but-passing compression is never invisible.
+    guard_missing: tuple[str, ...] = ()
 
     def model_dump(self) -> dict[str, Any]:
         return asdict(self)
@@ -95,14 +98,16 @@ def compress_text(
     if adapter is not None and config.backend_mode in {"auto", "byte_model"}:
         try:
             candidate = adapter.compress(text, config).strip()
-            if candidate and faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=lambda s: _count(s, config)).ok:
-                return _result(config.profile_slug, "byte_model", text, candidate, original_tokens, started, config)
+            if candidate:
+                verdict = faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=lambda s: _count(s, config))
+                if verdict.ok:
+                    return _result(config.profile_slug, "byte_model", text, candidate, original_tokens, started, config, guard_missing=tuple(verdict.missing))
         except Exception:
             pass
 
-    compressed = _structured_compress(text, config, query_terms, model=model, decision_sink=decision_sink, use_pruner=use_pruner)
+    compressed, guard_missing = _structured_compress(text, config, query_terms, model=model, decision_sink=decision_sink, use_pruner=use_pruner)
     status = "byte_fallback" if _count(compressed, config) < original_tokens else "passthrough"
-    return _result(config.profile_slug, status, text, compressed, original_tokens, started, config)
+    return _result(config.profile_slug, status, text, compressed, original_tokens, started, config, guard_missing=guard_missing)
 
 
 # Roles whose content is free-form context safe to compress (the structure-aware segmenter +
@@ -124,10 +129,21 @@ def compress_message_list(
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     results: list[ByteCompressionResult] = []
     compressed_messages: list[dict[str, str]] = []
-    for message in messages:
+    # P2-3 (D9): the FINAL user message IS the live question — it is never compressed.
+    # Every token of it is what the model is being asked right now; pruning it is how
+    # "Tell me about this in pointers" loses its referent.
+    last_user_index = -1
+    for index, message in enumerate(messages):
+        if str(message.get("role", "user")) == "user" and str(message.get("content", "")).strip():
+            last_user_index = index
+    for index, message in enumerate(messages):
         content = str(message.get("content", ""))
         role = str(message.get("role", "user"))
-        if role in _COMPRESSIBLE_ROLES and content.strip():
+        if index == last_user_index:
+            tokens = _count(content, config)
+            results.append(_result(config.profile_slug, "final_message_protected", content, content, tokens, time.perf_counter(), config))
+            compressed_messages.append(dict(message))
+        elif role in _COMPRESSIBLE_ROLES and content.strip():
             result = compress_text(content, config, adapter, query_terms=query_terms, model=model, decision_sink=decisions, use_pruner=use_pruner)
             results.append(result)
             compressed_messages.append({**message, "content": result.compressed_text})
@@ -139,6 +155,11 @@ def compress_message_list(
     compressed_tokens = sum(item.compressed_tokens for item in results)
     statuses = {item.status for item in results}
     status = "byte_model" if "byte_model" in statuses else "byte_fallback" if "byte_fallback" in statuses else "disabled" if "disabled" in statuses else "passthrough"
+    guard_missing_anchors: list[str] = []
+    for item in results:
+        for anchor in item.guard_missing:
+            if anchor not in guard_missing_anchors:
+                guard_missing_anchors.append(anchor)
     metrics = {
         "profile_slug": config.profile_slug,
         "status": status,
@@ -148,6 +169,9 @@ def compress_message_list(
         "saved_tokens": max(0, original_tokens - compressed_tokens),
         "latency_ms": sum(item.latency_ms for item in results),
         "prompt_hash": prompt_hash("\n".join(str(message.get("content", "")) for message in messages)),
+        # P2-3 (D9): anchors the served compression lost (within the guard allowance) —
+        # the caller persists these as content_risk so the loss is never silent.
+        "guard_missing_anchors": guard_missing_anchors[:16],
     }
     return compressed_messages, metrics
 
@@ -173,7 +197,7 @@ def _structured_compress(
     model: Any | None = None,
     decision_sink: list[dict[str, Any]] | None = None,
     use_pruner: bool = True,
-) -> str:
+) -> tuple[str, tuple[str, ...]]:
     """Compress only the natural-language spans (code/JSON/tables/URLs are protected by the
     segmenter and re-emitted verbatim in place), validating each attempt with the faithfulness
     guard and backing off until it holds. Falls back to the original if nothing clears.
@@ -212,11 +236,12 @@ def _structured_compress(
             return compress_prose(normalized, query_terms=query_terms, force_terms=force, target_keep=_keep, count_tokens=counter, score_fn=score_fn, decisions=_dec)
 
         candidate = recompose(spans, _compress_span)
-        if faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=counter).ok:
+        verdict = faithfulness(text, candidate, min_keep_ratio=_PROSE_KEEP_FLOOR, count_tokens=counter)
+        if verdict.ok:
             if decision_sink is not None and iter_decisions:
                 decision_sink.extend(iter_decisions)
-            return candidate
-    return text  # no faithful compression found — keep the original rather than risk meaning loss
+            return candidate, tuple(verdict.missing)
+    return text, ()  # no faithful compression found — keep the original rather than risk meaning loss
 
 
 def _clamp_rate(value: float) -> float:
@@ -229,7 +254,7 @@ def _ratio(original: int, compressed: int) -> float:
     return round(max(1.0, original / compressed), 5)
 
 
-def _result(profile_slug: str, status: str, original: str, compressed: str, original_tokens: int, started: float, config: ByteCompressionConfig) -> ByteCompressionResult:
+def _result(profile_slug: str, status: str, original: str, compressed: str, original_tokens: int, started: float, config: ByteCompressionConfig, *, guard_missing: tuple[str, ...] = ()) -> ByteCompressionResult:
     compressed_tokens = _count(compressed, config)
     return ByteCompressionResult(
         profile_slug=profile_slug,
@@ -241,4 +266,5 @@ def _result(profile_slug: str, status: str, original: str, compressed: str, orig
         compression_ratio=_ratio(original_tokens, compressed_tokens),
         saved_tokens=max(0, original_tokens - compressed_tokens),
         latency_ms=int((time.perf_counter() - started) * 1000),
+        guard_missing=guard_missing,
     )

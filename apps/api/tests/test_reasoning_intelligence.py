@@ -233,13 +233,15 @@ def test_security_patterns_high_difficulty() -> None:
 def test_reasoning_attribution_uses_emitted_governor_budget_when_no_measured_tokens() -> None:
     # With no measured reasoning tokens, attribution falls back to the governor's EMITTED thinking
     # budget — a parameter actually sent to the provider, unlike the advisory budget-gate figure.
+    # B10: the spend is emitted ONCE, on the reasoning_intelligence row; the budget-gate row is a
+    # calibration state, never a second copy of the same figure.
     deltas = build_layer_deltas(
         {
             "optimizations": {"reasoning_budget_tokens": 2048},
             "reasoning_governor": {"budget_tokens": 1500},
         }
     )
-    assert deltas["reasoning_budget_gate"] == 1500
+    assert deltas["reasoning_budget_gate"] == 0
     assert deltas["reasoning_intelligence"] == 1500
 
 
@@ -252,7 +254,7 @@ def test_reasoning_attribution_prefers_measured_tokens_from_usage() -> None:
             "usage": {"reasoning_tokens": 777},
         }
     )
-    assert deltas["reasoning_budget_gate"] == 777
+    assert deltas["reasoning_budget_gate"] == 0
     assert deltas["reasoning_intelligence"] == 777
 
 

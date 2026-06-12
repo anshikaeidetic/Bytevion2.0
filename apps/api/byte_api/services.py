@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -29,6 +30,7 @@ from byte_compressor import (
     ByteCompressionConfig,
     compress_message_list,
 )
+from byte_compressor.guard import faithfulness as compressor_faithfulness
 from byte_exchange import (
     ExchangePolicy,
     calibrate_bids,
@@ -180,6 +182,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_bcu, byte_confidence, byte_recorder, money
+from .attachments import AttachmentNotReady
 from .byte_action_router import ROUTED_ACTION_KEYS, apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
 from .byte_attest import sign_for_org as byte_attest_sign
@@ -275,6 +278,7 @@ from .models import (
     ByteExchangeOutcome,
     ByteFuturesLedger,
     ByteIdempotency,
+    ByteImmuneRule,
     ByteKVCacheChunk,
     ByteKVCacheEvent,
     ByteKVCachePolicy,
@@ -354,6 +358,12 @@ from .native_adapters import (
 )
 from .provider_capabilities import estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
 from .request_metrics import build_layer_deltas, build_optimization_layers
+from .round2 import (
+    load_antibody_rule,
+    round2_expand_answer,
+    round2_fold_outcome,
+    round2_prefill,
+)
 from .route_repair import attempt_verified_efficient_route_repair
 from .savings_runtime import (
     VERIFIED_ROUTE_SAVINGS_FLOOR,
@@ -742,10 +752,25 @@ async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: st
     certificates: dict[str, TriadCertificate] = {}
     for mode in ("section_delta", "context_distill", "output_bound"):
         scoped = scoped_by_mode.get(mode, [])
-        rows = (scoped if len(scoped) >= 3 else by_mode.get(mode, []))[:40]
+        scoped_enough = len(scoped) >= 3
+        rows = (scoped if scoped_enough else by_mode.get(mode, []))[:40]
+        # B14: a certificate built from the UNSCOPED (alias, surface) history may rest on
+        # entirely different content than this request (every NEW document starts with a
+        # thin scoped slice). The fallback is allowed only as supporting evidence: it can
+        # certify ONLY when at least one win exists INSIDE this work-class, and it always
+        # carries its scope label so consumers can decay confidence.
+        if scoped_enough:
+            scope = "scoped"
+        elif work_class_hash:
+            scope = "alias_fallback"
+        else:
+            scope = "unscoped"
+        scoped_wins = sum(1 for row in scoped if bool(row.triad_win))
         wins = [row for row in rows if bool(row.triad_win)]
         blocked = [row for row in rows if str(row.triad_state or "") in {"fallback", "blocked"}]
         certified = len(wins) >= 3 and not blocked[:3]
+        if scope == "alias_fallback" and scoped_wins < 1:
+            certified = False
         avg_cost = sum(float(row.actual_cost_delta_usd or 0.0) for row in wins) / len(wins) if wins else 0.0
         avg_latency = int(sum(int(row.actual_latency_delta_ms or 0) for row in wins) / len(wins)) if wins else 0
         avg_tokens = int(sum(int(row.actual_tokens_saved or 0) for row in wins) / len(wins)) if wins else 0
@@ -759,7 +784,14 @@ async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: st
             avg_cost_delta_usd=avg_cost,
             avg_latency_delta_ms=avg_latency,
             avg_tokens_saved=avg_tokens,
-            reason="certified from recent Byte wins" if certified else "needs calibration",
+            reason=(
+                "certified from recent Byte wins"
+                if certified and scope == "scoped"
+                else "certified from alias history with a same-work win"
+                if certified
+                else "needs calibration"
+            ),
+            certificate_scope=scope,
         )
     return certificates
 
@@ -1013,6 +1045,11 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "verifier_receipts_v2": bool(getattr(settings, "verifier_receipts_v2_enabled", True)),
         "streaming_coalescing": bool(getattr(settings, "streaming_coalescing_enabled", True)),
         "stream_interceptor": bool(getattr(settings, "stream_interceptor_enabled", True)),
+        "prompt_module": bool(getattr(settings, "prompt_module_enabled", True)),
+        "grounding_contract": bool(getattr(settings, "grounding_contract_enabled", True)),
+        "deterministic_coprocessor": bool(getattr(settings, "deterministic_coprocessor_enabled", True)),
+        "immune_memory": bool(getattr(settings, "immune_memory_enabled", True)),
+        "lexicon_macros": bool(getattr(settings, "lexicon_macros_enabled", True)),
         "tool_result_cache": bool(getattr(settings, "tool_result_cache_enabled", True)),
         "adaptive_calibration": bool(getattr(settings, "adaptive_calibration_enabled", True)),
         "capability_route_planner": bool(getattr(settings, "capability_route_planner_enabled", True)),
@@ -8007,15 +8044,17 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
     # optimization choice, so it is gated on the org toggle AND the env mode like every other
     # layer. ONLY the provider-max safety clamp stays unconditional: it removes a guaranteed
     # provider 4xx (a too-high caller value) and never expresses an opinion about quality.
+    # P2-4 (D18): "shadow" means LOG-ONLY — the band mutates the payload only in mode
+    # "active" (the old `!= "off"` left the band live under shadow).
     org_enabled = bool(optimizations.get("adaptive_temperature", True))
-    env_enabled = get_settings().adaptive_temperature_mode != "off"
+    env_enabled = get_settings().adaptive_temperature_mode == "active"
     if not (org_enabled and env_enabled):
         clamped = isinstance(caller, int | float) and float(caller) > provider_max
         if clamped:
             payload["temperature"] = float(provider_max)
         optimizations["adaptive_temperature_metrics"] = {
             "status": "observed",
-            "reason": "org_toggle_off" if not org_enabled else "env_off",
+            "reason": "org_toggle_off" if not org_enabled else f"env_{get_settings().adaptive_temperature_mode}",
             "caller_value": float(caller) if isinstance(caller, int | float) else -1.0,
             "provider_max": float(provider_max),
             "provider_clamped": bool(clamped),
@@ -8029,6 +8068,9 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
     payload["temperature"] = new_temp
     metrics["provider_max"] = float(provider_max)
     metrics["provider_clamped"] = bool(metrics.get("provider_clamped"))
+    # P2-6: the band's layer row reads this status ("caller" = honored as-sent, the
+    # others mean Byte changed the value).
+    metrics["status"] = f"band_{metrics.get('reason') or 'applied'}"
     optimizations["adaptive_temperature_metrics"] = metrics
 _WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
 
@@ -8513,6 +8555,15 @@ def _intent_class(request: ChatRequest) -> str:
     code_terms = ("java code", "python code", "javascript code", "typescript code", "html", "css", "function", "class", "program")
     if any(term in prompt for term in code_terms):
         return "code_example"
+    # P2-5 (D7): token-level LANGUAGE + VERB detection. "Write a Java app that prints
+    # two lines" carried none of the exact bigrams above and fell to "unknown" (the
+    # incident), where the old generic style contract degraded the answer.
+    prompt_words = set(re.findall(r"[a-z+#]+", prompt))
+    language_tokens = {"java", "python", "javascript", "typescript", "golang", "rust", "ruby", "php", "kotlin", "swift", "sql", "c++", "c#", "bash", "perl", "scala", "haskell"}
+    code_verbs = {"write", "create", "make", "show", "give", "build", "code", "implement", "generate", "print", "fix", "debug"}
+    if (prompt_words & language_tokens) and (prompt_words & code_verbs):
+        edit_terms = ("edit", "patch", "replace", "refactor", "fix", "update", "modify", "change")
+        return "code_edit" if any(term in prompt for term in edit_terms) else "code_example"
     structured_terms = ("json", "csv", "table", "schema", "yaml", "xml")
     if any(term in prompt for term in structured_terms):
         return "structured_output"
@@ -8524,6 +8575,11 @@ def _intent_class(request: ChatRequest) -> str:
     creative_terms = ("story", "poem", "copywrite", "ad copy", "creative")
     if any(term in prompt for term in creative_terms):
         return "creative"
+    # P2-5 (D7): a LONG pasted input with no keyword match is a digest/analysis ask in
+    # practice — classifying it gives the verifier and effort floors a real signal
+    # (and an honest contract) instead of "unknown".
+    if approx_tokens(prompt) > 1200:
+        return "analysis"
     return "unknown"
 
 def _protected_generation_intent(request: ChatRequest) -> bool:
@@ -8628,7 +8684,7 @@ def _distill_signature(value: str) -> str:
     normalized = re.sub(r"\s+", " ", normalized)
     return normalized.strip()
 
-def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict[str, Any]]:
+def _distill_user_content(content: str, *, intent_class: str, question: str = "") -> tuple[str, dict[str, Any]]:
     original_tokens = approx_tokens(content)
     if original_tokens < 512 or intent_class in {"full_generation", "code_example", "code_edit", "creative"}:
         return content, {"status": "skipped", "reason": "not eligible", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
@@ -8636,8 +8692,12 @@ def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict
     if len(units) < 10:
         return content, {"status": "skipped", "reason": "too little separable context", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
 
+    # P2-3 (D10): rank units against the USER'S QUESTION, not the content's own first
+    # eight units — self-ranking favored header-shaped lines over answer-bearing ones.
+    # The head window remains the fallback signal when no question is available.
     task_window = "\n".join(units[: min(8, len(units))])
-    task_terms = _distill_terms(task_window)
+    question_terms = _distill_terms(question) if question.strip() else set()
+    task_terms = question_terms or _distill_terms(task_window)
     selected: list[tuple[int, str, int]] = []
     seen: dict[str, int] = {}
     duplicate_counts: dict[int, int] = {}
@@ -8680,11 +8740,32 @@ def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict
         repeats = duplicate_counts.get(selected_index, 1)
         retained.append(f"{unit} (repeated {repeats}x)" if repeats > 1 else unit)
 
-    distilled = "\n".join(retained).strip()
+    # P2-3 (D10): an HONEST header — the model (and any reader of the transcript)
+    # can see the context was distilled and how much of it survived.
+    body = "\n".join(retained).strip()
+    distilled = f"[Byte distilled context: {len(retained)} of {len(units)} units retained]\n{body}"
     distilled_tokens = approx_tokens(distilled)
     saved = max(0, original_tokens - distilled_tokens)
     if saved < max(96, int(original_tokens * 0.18)):
         return content, {"status": "skipped", "reason": "below savings threshold", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
+    # P2-3 (D10): the compressor's faithfulness guard is the distiller's safety net.
+    # Dropping units is the distiller's PURPOSE, so the hard line is drawn at
+    # QUESTION-RELEVANT anchors: losing an anchor that carries a question term means
+    # the answer-bearing line was cut — serve the full content instead.
+    guard = compressor_faithfulness(content, distilled, min_keep_ratio=0.05, count_tokens=approx_tokens)
+    if not guard.ok and question_terms:
+        relevant_losses = [
+            anchor for anchor in guard.missing if question_terms & _distill_terms(anchor)
+        ]
+        if relevant_losses:
+            return content, {
+                "status": "skipped",
+                "reason": "faithfulness_guard:question_anchor_loss",
+                "original_tokens": original_tokens,
+                "distilled_tokens": original_tokens,
+                "tokens_saved": 0,
+                "guard_missing": relevant_losses[:8],
+            }
     return distilled, {
         "status": "optimized",
         "reason": "deterministic context proof",
@@ -8706,13 +8787,18 @@ def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest,
     units_seen = 0
     units_retained = 0
     distilled_messages: list[dict[str, Any]] = []
+    # P2-3 (D10): units are ranked against the user's real question; the
+    # question-anchor faithfulness guard inside _distill_user_content protects the
+    # answer-bearing lines (a single-message request's content IS distillable — the
+    # guard, not a blanket exemption, is the safety net here).
+    question = request_prompt(request)
     for message in messages:
         item = dict(message)
         if str(item.get("role") or "") != "user":
             distilled_messages.append(item)
             continue
         content = _message_text_for_core(item)
-        distilled, metrics = _distill_user_content(content, intent_class=intent_class)
+        distilled, metrics = _distill_user_content(content, intent_class=intent_class, question=question)
         total_original += int(metrics.get("original_tokens") or approx_tokens(content))
         total_distilled += int(metrics.get("distilled_tokens") or approx_tokens(distilled))
         total_saved += int(metrics.get("tokens_saved") or 0)
@@ -8984,6 +9070,9 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
         output_bound_enabled=bool(optimizations.get("output_bound", True)),
         compiler_enabled=bool(optimizations.get("output_contract_compiler", True)),
         has_response_format=isinstance(request.response_format, dict) and bool(request.response_format),
+        # D5: cap-less requests only ever receive a Byte-introduced ceiling on a
+        # reasoning-capable model (with headroom), stamped cap_injected.
+        capability=model_capability_profile(str(payload.get("adapter_profile") or ""), str(payload.get("model_ref") or "")),
     )
     governed_payload = dict(governed)
     payload.clear()
@@ -8997,7 +9086,21 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
         optimizations["output_budget_cap"] = int(metrics.get("cap") or 0)
     if int(metrics.get("tokens_saved") or 0) > 0:
         optimizations["output_tokens_avoided"] = max(0, int(metrics.get("tokens_saved") or 0))
-    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0)}
+    if metrics.get("cap_injected"):
+        # D5: a Byte-introduced ceiling is visible on the request card, always.
+        optimizations["cap_injected"] = True
+        optimizations.setdefault("style_mutations", []).append(
+            {"kind": "max_tokens_injected", "cap": int(metrics.get("cap") or 0)}
+        )
+    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0), "cap_injected": bool(metrics.get("cap_injected"))}
+
+def _record_injected_prompt(optimizations: dict[str, Any], kind: str, content: str) -> None:
+    """P2-6: every system prompt Byte ADDS to a transcript is recorded (kind + content
+    hash + size) so an operator can account for each injected instruction."""
+    optimizations.setdefault("injected_system_prompts", []).append(
+        {"kind": kind, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16], "chars": len(content)}
+    )
+
 
 def _passthrough_compression(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
     tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
@@ -9125,6 +9228,40 @@ def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest
         return False, "break_even_skipped"
     return True, "eligible"
 
+def _attachment_identity_seed(request: ChatRequest) -> str:
+    """A9: the attachment-set identity for cache/replay/coalesce keys.
+
+    Non-empty whenever the request references attachments -- the expansion stamp
+    (sha256 of the sorted content hashes) when present, else a deterministic hash
+    of the sorted ids -- so the same words over a DIFFERENT document can never
+    share a cache identity, even when expansion injected no text at all."""
+    ids = [str(item) for item in (getattr(request, "attachment_ids", None) or []) if str(item)]
+    if not ids:
+        return ""
+    stamped = str((request.metadata or {}).get("byte_attachment_identity") or "")
+    if stamped:
+        return stamped
+    return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8")).hexdigest()
+
+
+def _attachment_identity_term(request: ChatRequest) -> str:
+    """The attachment identity as a semantic TERM. The hyphenated shape survives
+    semantic_terms' <hash> collapse and never collides with user vocabulary."""
+    seed = _attachment_identity_seed(request)
+    return f"attachment-{seed[:24]}" if seed else ""
+
+
+def _semantic_terms_for_request(prompt_text: str, request: ChatRequest) -> list[str]:
+    """semantic_terms over the prompt, with the attachment-identity term GUARANTEED
+    a slot when the request carries attachments (the plain tokenizer's 64-term cap
+    could otherwise drop it on long document prompts)."""
+    terms = semantic_terms(prompt_text)
+    marker = _attachment_identity_term(request)
+    if marker and marker not in terms:
+        terms = [marker, *terms][:64]
+    return terms
+
+
 def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messages: list[dict[str, Any]], request: ChatRequest) -> str:
     generation = {
         "alias": alias,
@@ -9137,6 +9274,12 @@ def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messag
         "stop": request.stop,
         "response_format": request.response_format,
     }
+    # A9: the documents are part of the request identity. Without this, a request whose
+    # attachment expanded to NO text (or to an identical dense prefix) collides with the
+    # same words over a different -- or no -- document.
+    attachment_identity = _attachment_identity_seed(request)
+    if attachment_identity:
+        generation["attachment_identity"] = attachment_identity
     return hashlib.sha256(json.dumps(generation, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any], surface: str) -> tuple[bool, str]:
@@ -9289,12 +9432,12 @@ def evaluate_answer_quality(
     intent = intent_class or _intent_class(request)
     contract = output_contract or str((request.metadata or {}).get("output_contract") or "")
     if not content.strip():
-        return {"state": "failed_guard", "score": 0.0, "passed": False, "verified": False, "verifier_failed": False, "failures": []}
+        return {"state": "failed_guard", "score": 0.0, "passed": False, "verified": False, "verifier_failed": False, "failures": [], "claims": 0, "measured": False}
     try:
         claims = _work_claims_for_response(request=request, optimizations={}, output_content=content, intent_class=intent)
         results = _verify_work_claims(request=request, claims=claims, output_content=content, intent_class=intent, output_contract=contract)
     except Exception:
-        return {"state": "review", "score": 0.5, "passed": False, "verified": False, "verifier_failed": True, "failures": []}
+        return {"state": "review", "score": 0.5, "passed": False, "verified": False, "verifier_failed": True, "failures": [], "claims": 0, "measured": False}
     required_terms_preserved = _required_terms_preserved(request, content, intent)
     gate = byte_quality_gate_v2(
         request=request, content=content, intent_class=intent, status="ok", finish_reason="stop",
@@ -9305,10 +9448,18 @@ def evaluate_answer_quality(
     return {
         "state": state,
         "score": float(gate.get("score") or 0.0),
-        "passed": state == "quality_held",
+        # Every PASS state counts: quality_improved / passed_verification used to read as
+        # failures here, which silently skewed compare accuracy_lift against the lane that
+        # earned the STRONGER verdict.
+        "passed": state in QUALITY_GATE_PASS_STATES,
         "verified": bool(results),
         "verifier_failed": bool(failed),
         "failures": list(gate.get("verification_failures") or []),
+        # measured = the verifier had at least one verifiable claim to judge. A zero-claims
+        # answer is NOT evidence of quality; compare-lane accuracy must treat it as
+        # not_measured instead of letting unverifiable prose outscore verified work.
+        "claims": len(results or []),
+        "measured": bool(results),
     }
 
 
@@ -10460,6 +10611,11 @@ async def _lookup_response_reuse(
 ) -> dict[str, Any]:
     allowed, reason = _response_reuse_allowed(request, optimizations, surface)
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
+    # A9: mix the attachment-set identity into the semantic identity (terms, embedding,
+    # risk state) so the same words over a DIFFERENT document never look identical.
+    _aid_term = _attachment_identity_term(request)
+    if _aid_term:
+        prompt_text = f"{prompt_text}\n{_aid_term}"
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text or request_prompt(request), intent_class)
@@ -10547,7 +10703,7 @@ async def _lookup_response_reuse(
                         "draft_source": "speculative",
                         "semantic_veto": False,
                     }
-    shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens)
+    shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens, intent_class=str(optimizations.get("intent_class") or ""))
     if shortcut is not None:
         return {**base, **shortcut}
     if _protected_generation_intent(request):
@@ -10572,7 +10728,7 @@ async def _lookup_response_reuse(
         return {**base, "reason": "structured response exact miss", "semantic_risk_state": "structured_exact_only"}
     if not bool(optimizations.get("semantic_reuse", True)) or str(optimizations.get("cache_mode") or "hybrid") not in {"semantic", "hybrid"}:
         return base
-    terms = semantic_terms(prompt_text)
+    terms = _semantic_terms_for_request(prompt_text, request)
     # State-set asymmetry (intentional -- documented, not normalized): this SEMANTIC lane filters on
     # QUALITY_GATE_CACHE_STATES ({quality_held, quality_improved, passed_basic}), a strict subset of
     # the CACHE_PASS_STATES superset the exact/route lanes use (which adds "passed_verification").
@@ -10621,6 +10777,14 @@ async def _lookup_response_reuse(
             row_terms = json.loads(row.semantic_terms_json or "[]")
         except json.JSONDecodeError:
             row_terms = []
+        # A9 hard veto: a Jaccard/cosine similarity is NOT allowed to bridge two different
+        # attachment sets -- one differing term out of 64 barely moves the score, so without
+        # this check "same phrase + new document" replays the OLD document's answer. Rows
+        # stored before this fix carry no marker and are treated as a different (unknown)
+        # attachment set whenever the request carries one.
+        row_marker = next((str(item) for item in row_terms if str(item).startswith("attachment-")), "")
+        if row_marker != _aid_term:
+            continue
         lexical = term_similarity(terms, [str(item) for item in row_terms])
         token_delta = abs(int(row.prompt_tokens or 0) - prompt_tokens) / max(prompt_tokens, int(row.prompt_tokens or 0), 1)
         if token_delta > learned_delta_cap:
@@ -10679,11 +10843,19 @@ async def _lookup_response_reuse(
             # incumbent threshold) rather than a flat constant.
             _preview = (sem_hit.matched_prompt_preview or "") if sem_hit is not None else ""
             _inmem_lexical = term_similarity(terms, semantic_terms(_preview)) if sem_hit is not None else 0.0
+            # P2-4 (D16): the LAST USER TURN alone must also overlap strongly (>= 0.8).
+            # A long shared history dominates the whole-prompt Jaccard, so a brand-new
+            # final question could ride an old answer purely on history overlap.
+            _last_turn_lexical = (
+                term_similarity(semantic_terms(request_prompt(request), limit=96), semantic_terms(_preview))
+                if sem_hit is not None
+                else 0.0
+            )
             _lexical_ok = sem_hit is not None and _semantic_calibrator.should_reuse(
                 max(float(sem_hit.similarity), _inmem_lexical),
                 delta=_calibrator_delta(semantic_risk_state, learned_threshold),
                 explore=0.0,
-            ) and _inmem_lexical >= _SEMANTIC_INMEM_LEXICAL_FLOOR
+            ) and _inmem_lexical >= _SEMANTIC_INMEM_LEXICAL_FLOOR and _last_turn_lexical >= 0.8
             _semantic_veto = False
             _equiv_signals: dict[str, Any] | None = None
             if _lexical_ok:
@@ -10900,6 +11072,11 @@ async def _store_response_reuse(
             return
     cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
+    # A9: store the attachment-identity-mixed prompt identity (terms + vector + cipher)
+    # so the lookup-side veto can tell this row's document set apart.
+    _aid_term = _attachment_identity_term(request)
+    if _aid_term:
+        prompt_text = f"{prompt_text}\n{_aid_term}"
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     completion_tokens = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
     now = datetime.now(UTC)
@@ -10927,7 +11104,7 @@ async def _store_response_reuse(
             answer_cipher=encrypt_text(content),
             prompt_hash=_response_cache_key("", "", "", messages, request),
             prompt_cipher=encrypt_text(prompt_text) if prompt_text else "",
-            semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
+            semantic_terms_json=json.dumps(_semantic_terms_for_request(prompt_text, request), sort_keys=True),
             vector_json=_store_vector_json,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
@@ -10958,7 +11135,7 @@ async def _store_response_reuse(
         row.prompt_hash = _response_cache_key("", "", "", messages, request)
         if prompt_text:
             row.prompt_cipher = encrypt_text(prompt_text)
-        row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
+        row.semantic_terms_json = json.dumps(_semantic_terms_for_request(prompt_text, request), sort_keys=True)
         if _store_vector_json is not None:
             row.vector_json = _store_vector_json
         row.prompt_tokens = int(prompt_tokens or 0)
@@ -11057,6 +11234,38 @@ def _sensitive_text(value: str) -> bool:
     if any(term in lowered for term in SENSITIVE_MEMORY_TERMS):
         return True
     return bool(re.search(r"\b[A-Za-z0-9_\-]{28,}\b", value))
+
+# P2-3 (D12): user-authored constraint/imperative markers. Broader than
+# STABLE_MEMORY_HINTS on purpose — "Answer in French", "reply as JSON", "call me
+# Sam" carried none of the memory hints and were silently compacted away.
+_CONSTRAINT_HINTS = (
+    "always", "never", "must", "do not", "don't", "avoid", "only", "use ", "answer",
+    "respond", "reply", "format", "style", "output", "write", "keep", "prefer",
+    "json", "schema", "bullet", "table", "markdown", "call me", "my name", "address me",
+    "in english", "in french", "in spanish", "in german", "in hindi", "language",
+)
+
+
+def _constraint_keep_sentences(compacted_messages: list[dict[str, Any]], *, limit: int = 6) -> list[str]:
+    """User-authored imperative/constraint sentences from the messages being
+    compacted away (P2-3/D12). These ALWAYS survive compaction: an 8-char floor
+    (vs the fact extractor's 24) keeps short directives like "Answer in French.";
+    sensitive spans are still excluded."""
+    kept: list[str] = []
+    for item in compacted_messages:
+        if str(item.get("role") or "") != "user":
+            continue
+        for raw in re.split(r"[\n\r]+|(?<=[.!?])\s+", _message_text_for_core(item)):
+            sentence = re.sub(r"\s+", " ", raw.strip(" -\t"))
+            if not (8 <= len(sentence) <= 280) or _sensitive_text(sentence):
+                continue
+            lowered = sentence.lower()
+            if any(hint in lowered for hint in _CONSTRAINT_HINTS) and sentence not in kept:
+                kept.append(sentence)
+            if len(kept) >= limit:
+                return kept
+    return kept
+
 
 def _fact_candidates_from_text(value: str, *, limit: int = 12) -> list[str]:
     facts: list[str] = []
@@ -11172,14 +11381,22 @@ async def _apply_session_memory_context(
                 "forge": _detail,
             }
             return messages
+    compaction_dropped_messages = 0
+    constraints_kept: list[str] = []
     if manifest:
         memory_message = {"role": "system", "content": manifest}
         if original_tokens > 1200 and len(body_messages) > 8:
-            older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
+            dropped_region = body_messages[:-6]
+            older_text = "\n".join(_message_text_for_core(item) for item in dropped_region)
             compact_facts = _fact_candidates_from_text(older_text, limit=8)
+            # P2-3 (D12): user constraints from the compacted turns ALWAYS survive.
+            constraints_kept = _constraint_keep_sentences(dropped_region)
+            compaction_dropped_messages = len(dropped_region)
             compact_block = ""
+            if constraints_kept:
+                compact_block += "\n\nUser instructions (kept through compaction):\n" + "\n".join(f"- {item}" for item in constraints_kept)
             if compact_facts:
-                compact_block = "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
+                compact_block += "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
             next_messages = [*system_messages, {**memory_message, "content": manifest + compact_block}, *safe_tail_window(body_messages, 6)]
             status = "compacted"
         elif "session_memory" in explicit:
@@ -11188,13 +11405,20 @@ async def _apply_session_memory_context(
         else:
             status = "available_cost_guarded"
     elif original_tokens > 1600 and len(body_messages) > 10:
-        older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
+        dropped_region = body_messages[:-6]
+        older_text = "\n".join(_message_text_for_core(item) for item in dropped_region)
         compact_facts = _fact_candidates_from_text(older_text, limit=10)
-        if compact_facts:
-            compact_message = {
-                "role": "system",
-                "content": "Byte compacted session context:\n" + "\n".join(f"- {item}" for item in compact_facts),
-            }
+        constraints_kept = _constraint_keep_sentences(dropped_region)
+        if compact_facts or constraints_kept:
+            compaction_dropped_messages = len(dropped_region)
+            lines: list[str] = []
+            if constraints_kept:
+                lines.append("User instructions (kept through compaction):")
+                lines.extend(f"- {item}" for item in constraints_kept)
+            if compact_facts:
+                lines.append("Byte compacted session context:")
+                lines.extend(f"- {item}" for item in compact_facts)
+            compact_message = {"role": "system", "content": "\n".join(lines)}
             next_messages = [*system_messages, compact_message, *safe_tail_window(body_messages, 6)]
             status = "compacted"
     optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
@@ -11205,7 +11429,19 @@ async def _apply_session_memory_context(
         "tokens_saved": tokens_saved,
         "original_tokens": original_tokens,
         "optimized_tokens": optimized_tokens,
+        # P2-3 (D12): compaction is never silent — how many turns were folded away
+        # and which user directives were carried through.
+        "compaction_dropped_messages": compaction_dropped_messages,
+        "constraints_kept": len(constraints_kept),
     }
+    if compaction_dropped_messages:
+        optimizations.setdefault("content_risk", []).append(
+            {"kind": "session_compaction", "dropped_messages": compaction_dropped_messages, "constraints_kept": len(constraints_kept)}
+        )
+    if status in {"used", "compacted"}:
+        injected_memory = next((str(item.get("content") or "") for item in next_messages if str(item.get("role") or "") == "system" and str(item.get("content") or "").startswith(("Byte session memory", "Byte compacted", "User instructions"))), "")
+        if injected_memory:
+            _record_injected_prompt(optimizations, "session_memory", injected_memory)
     if tokens_saved:
         optimizations["projected_tokens_saved"] = max(int(optimizations.get("projected_tokens_saved") or 0), tokens_saved)
     return next_messages
@@ -12130,6 +12366,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     opt_settings = await ensure_optimization_settings(session, selected_org_id)
     optimizations = optimization_flags(opt_settings, request)
     optimizations["byte_vision_images"] = list((request.metadata or {}).get("byte_vision_images") or [])
+    # C1: surface which documents this request actually delivered (id + sha + token
+    # counts + level) so the recorded metrics -- and a compare pair's summary -- can
+    # prove the lane's document set instead of inferring it from token gaps.
+    _attachments_used = list((request.metadata or {}).get("byte_attachments_used") or [])
+    if _attachments_used:
+        optimizations["byte_attachments_used"] = _attachments_used
     # Within-request media dedup: a single multimodal turn often carries the SAME tile twice (a pasted
     # screenshot, a static-shot keyframe). Drop the provably-redundant tiles BEFORE the turn is built so
     # the provider re-prefills fewer tiles for an identical answer. Shadow (default OFF) measures only;
@@ -12416,6 +12658,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         contract_messages = [{"role": "system", "content": _conciseness}, *list(request_messages)] if _conciseness else request_messages
         if _conciseness:
             optimizations["conciseness_injection"] = True
+            optimizations.setdefault("style_mutations", []).append(
+                {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
+            )
+            _record_injected_prompt(optimizations, "conciseness", _conciseness)
         if get_settings().output_compiler_enabled:
             fast_contract = compile_output_contract(
                 messages=contract_messages,
@@ -12694,6 +12940,12 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if _conciseness:
         original_messages = [{"role": "system", "content": _conciseness}, *list(original_messages)]
         optimizations["conciseness_injection"] = True
+        # P2-2 (D6): the injection was surfaced NOWHERE — it now rides style_mutations
+        # so the request card shows every system prompt Byte added to the transcript.
+        optimizations.setdefault("style_mutations", []).append(
+            {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
+        )
+        _record_injected_prompt(optimizations, "conciseness", _conciseness)
     if get_settings().output_compiler_enabled:
         output_contract = compile_output_contract(
             messages=original_messages,
@@ -12702,9 +12954,29 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             has_response_format=bool(request.response_format) if hasattr(request, "response_format") else False,
             context_kind=context_kind,
         )
+        # P2-2 (D4): the org's output_contract_compiler toggle gates the INJECTION,
+        # not just the cap — an opted-out org's transcript is never style-shaped.
+        if not optimizations.get("output_contract_compiler", True):
+            output_contract = dataclasses.replace(output_contract, status="org_disabled", contract_text="")
         original_messages = inject_output_contract(original_messages, output_contract)
+        if output_contract.status == "compiled" and output_contract.contract_text:
+            optimizations.setdefault("style_mutations", []).append(
+                {"kind": "output_contract_injected", "intent_class": output_contract.intent_class}
+            )
+            _record_injected_prompt(optimizations, "output_contract", output_contract.contract_text)
         optimizations["output_compiler_contract"] = output_contract
         optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, {"status": "pending"})
+    # Pillar 3 round 2 (shadow-first): grounding contract / computed facts / vaccine /
+    # macro offer ride one suffix SYSTEM message (the compressor never compresses
+    # system role, so the suffix cannot be pruned away).
+    original_messages = await round2_prefill(
+        session,
+        question=request_prompt(request),
+        messages=original_messages,
+        optimizations=optimizations,
+        org_id=selected_org_id,
+        model_ref=model_ref,
+    )
     prompt_module_metadata = {
         **dict(request.metadata or {}),
         "preset": str(optimizations.get("preset") or "balanced"),
@@ -12712,27 +12984,34 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         "intent_class": intent_class,
         "query_text": request_prompt(request),
     }
-    prompt_module = compile_prompt_module(
-        original_messages,
-        adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
-        model_ref=model_ref,
-        metadata=prompt_module_metadata,
-    )
-    original_messages = prompt_module.messages
-    optimizations["prompt_module_metrics"] = dict(prompt_module.metrics)
-    optimizations["prompt_module_hints"] = dict(prompt_module.hints)
+    # P2-3 (migration 0105): the prompt module REWRITES the transcript, so the org
+    # toggle is a real kill-switch — previously this ran unconditionally.
+    if bool(optimizations.get("prompt_module", True)):
+        prompt_module = compile_prompt_module(
+            original_messages,
+            adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
+            model_ref=model_ref,
+            metadata=prompt_module_metadata,
+        )
+        original_messages = prompt_module.messages
+        prompt_module_metrics_body = dict(prompt_module.metrics)
+        prompt_module_hints_body = dict(prompt_module.hints)
+    else:
+        prompt_module_metrics_body = {"status": "org_disabled", "tokens_saved": 0}
+        prompt_module_hints_body = {}
+    optimizations["prompt_module_metrics"] = prompt_module_metrics_body
+    optimizations["prompt_module_hints"] = prompt_module_hints_body
     optimizations["deterministic_prework_metrics"] = {
-        "status": deterministic_prework_status(prompt_module.metrics),
-        "tokens_saved": int(prompt_module.metrics.get("tokens_saved") or 0),
-        "deduped_lines": int(prompt_module.metrics.get("deduped_lines") or 0),
-        "local_splitter_status": str(prompt_module.metrics.get("local_splitter_status") or "skipped"),
-        "local_splitter_tokens_saved": int(prompt_module.metrics.get("local_splitter_tokens_saved") or 0),
-        "adaptive_shots_status": str(prompt_module.metrics.get("adaptive_shots_status") or "skipped"),
-        "adaptive_shots_tokens_saved": int(prompt_module.metrics.get("adaptive_shots_tokens_saved") or 0), "prompt_distill_status": str(prompt_module.metrics.get("prompt_distill_status") or "skipped"), "prompt_distill_tokens_saved": int(prompt_module.metrics.get("prompt_distill_tokens_saved") or 0),
+        "status": deterministic_prework_status(prompt_module_metrics_body),
+        "tokens_saved": int(prompt_module_metrics_body.get("tokens_saved") or 0),
+        "deduped_lines": int(prompt_module_metrics_body.get("deduped_lines") or 0),
+        "local_splitter_status": str(prompt_module_metrics_body.get("local_splitter_status") or "skipped"),
+        "local_splitter_tokens_saved": int(prompt_module_metrics_body.get("local_splitter_tokens_saved") or 0), "adaptive_shots_status": str(prompt_module_metrics_body.get("adaptive_shots_status") or "skipped"),
+        "adaptive_shots_tokens_saved": int(prompt_module_metrics_body.get("adaptive_shots_tokens_saved") or 0), "prompt_distill_status": str(prompt_module_metrics_body.get("prompt_distill_status") or "skipped"), "prompt_distill_tokens_saved": int(prompt_module_metrics_body.get("prompt_distill_tokens_saved") or 0),
     }
     optimizations["single_model_governor"] = {
         "status": "active",
-        "prompt_module": dict(prompt_module.metrics),
+        "prompt_module": prompt_module_metrics_body,
         "capability": capability_profile,
     }
     should_compress, compression_reason = _compression_should_run(original_messages, request, optimizations)
@@ -12779,6 +13058,14 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["prefix_freeze_metrics"] = {"status": "frozen", "protected_prefix_count": protected_prefix_count, "frozen_tokens": frozen_tokens}
         if compressor_decisions:
             optimizations["compressor_decision_trace"] = compressor_decisions
+        # P2-3 (D9): anchors the served compression lost (within the guard's allowance)
+        # are CONTENT RISK — recorded on the request, never silent.
+        _guard_missing = list(compression.get("guard_missing_anchors") or [])
+        if _guard_missing:
+            optimizations["guard_missing_anchors"] = _guard_missing
+            optimizations.setdefault("content_risk", []).append(
+                {"kind": "compression_anchor_loss", "anchors": _guard_missing}
+            )
     else:
         compressed_messages = original_messages
         compression = _passthrough_compression(original_messages, compression_reason)
@@ -13368,14 +13655,13 @@ def _required_terms_preserved(request: ChatRequest, content: str, intent_class: 
         css_specific = "css" in prompt and not any(term in prompt for term in ("html", "website", "page", "app", "clone"))
         if css_specific and "{" not in output:
             return False
+    # Quoted-term extraction with non-letter boundaries on single quotes: split-on-"'"
+    # treated every APOSTROPHE as a quote delimiter, so a possessive ("the company's
+    # results, isn't it") fabricated required terms like "s results, isn" and false-failed
+    # correct answers — the likely direct-lane failed_verification in the incident.
     quoted_terms = []
-    for marker in ("`", '"', "'"):
-        parts = prompt.split(marker)
-        quoted_terms.extend(
-            part.strip()
-            for index, part in enumerate(parts)
-            if index % 2 == 1 and 2 <= len(part.strip()) <= 80 and "\n" not in part
-        )
+    for pattern in (r"`([^`\n]{2,80})`", r'"([^"\n]{2,80})"', r"(?<![a-z0-9])'([^'\n]{2,80})'(?![a-z0-9])"):
+        quoted_terms.extend(match.strip() for match in re.findall(pattern, prompt) if match.strip())
     return all(not (term and term not in output) for term in quoted_terms[:12])
 
 async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias, fallback: dict[str, Any] | None = None) -> ByteAlias:
@@ -13498,6 +13784,12 @@ def _slo_coalesce_key(*, org_id: int, alias: ByteAlias, payload: dict[str, Any],
         "top_p": request.top_p,
         "response_format": request.response_format,
     }
+    # A9: the documents are part of the coalesce identity UNCONDITIONALLY whenever the
+    # request references attachments -- two near-simultaneous "Tell me about this" sends
+    # over different documents must never share a leader stream.
+    _aid_seed = _attachment_identity_seed(request)
+    if _aid_seed:
+        identity["attachment_identity"] = _aid_seed
     # If the request carries attachments + a session id, expose that bundle
     # in the identity so duplicate questions on the same document coalesce.
     from byte_multimodal_coalesce import attachment_bundle_key, should_coalesce_attachments
@@ -15350,6 +15642,14 @@ async def _record_chat_metrics(
             **{k: v for k, v in dict(optimizations.get("salvage_metrics") or {}).items() if k in {"draft_source", "draft_tokens", "similarity", "verdict", "patch_ops", "tokens_in", "tokens_out", "salvage_ms", "ev_usd", "admission", "scope"}},
         },
         "output_contract": output_contract_compiler,
+        # P2-2: every answer-affecting style change Byte made (injected system
+        # prompts, introduced caps, post-gen strips) in one auditable list.
+        "style_mutations": list(optimizations.get("style_mutations") or []),
+        # P2-3: content the pipeline may have cost the answer (anchor loss within
+        # guard allowances, dropped compaction sentences) — never silent.
+        "content_risk": list(optimizations.get("content_risk") or []),
+        # P2-6: every system prompt Byte added to the transcript (kind + hash + size).
+        "injected_system_prompts": list(optimizations.get("injected_system_prompts") or []),
         "byte_method_controls": {
             "byte_step_policy": dict(optimizations.get("auto_route_policy") or {}),
             "byte_local_splitter": {
@@ -15933,6 +16233,8 @@ async def _record_chat_metrics(
         "created": int(record.created_at.timestamp()) if getattr(record, "created_at", None) else int(time.time()),
         "alias": requested_model,
         "selected_alias": alias.alias,
+        # C1: the documents this request actually delivered (id + sha + tokens + level).
+        "attachments_used": list(optimizations.get("byte_attachments_used") or []),
         "latency_ms": latency_ms,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
@@ -16283,11 +16585,8 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
             "escalate": bool(escalate),
             "decision_reason": reason,
         }
-        # Cost mode (escalation disallowed) accepts on confidence alone -- byte-for-byte
-        # today's probe. Accuracy mode additionally requires the free verifier to pass, since
-        # a verifier-fail there becomes an escalation rather than a silent accept.
         confident = conf >= policy.confidence_threshold
-        accept = (confident and quality_pass and not verifier_failed) if policy.escalate_allowed else confident
+        accept = cascade_accept_verdict(confident=confident, quality_pass=quality_pass, verifier_failed=verifier_failed)
         if accept:
             # Cheap answer is good enough: keep it and bank the strong-vs-cheap delta.
             tel = dict(result.usage)
@@ -16338,6 +16637,15 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
     except Exception:
         optimizations["cascade_state"] = "error"
         return None
+
+
+def cascade_accept_verdict(*, confident: bool, quality_pass: bool, verifier_failed: bool) -> bool:
+    """P2-4 (D13): a cheap cascade answer ships only when it is confident AND
+    quality-passing AND not verifier-failed — in EVERY mode. Cost mode used to
+    accept on confidence alone, shipping answers its own computed gate had just
+    failed; a cost-mode reject simply defers to the strong path (no escalation
+    spend is ever added by rejecting)."""
+    return confident and quality_pass and not verifier_failed
 
 
 async def _record_cascade_accept_savings(session: AsyncSession, *, org_id: int, pair: dict[str, Any], eff: ByteAlias, telemetry: dict[str, Any], optimizations: dict[str, Any]) -> None:
@@ -16504,7 +16812,9 @@ async def _speculative_attachment_cascade(
         return None
     metadata = request.metadata or {}
     bundle = metadata.get("byte_attachment_bundle") if isinstance(metadata, dict) else None
-    if not isinstance(bundle, dict) or not str(bundle.get("doc_digest") or "").strip():
+    # The bundle carries only a content DIGEST (sha256 + tokens), never raw text; the
+    # oracle re-derives the dense text from the encrypted rows at the point of use.
+    if not isinstance(bundle, dict) or not str(bundle.get("doc_sha256") or "").strip():
         return None
     interaction = metadata.get("byte_interaction") if isinstance(metadata, dict) else None
     if not isinstance(interaction, dict) or str(interaction.get("kind") or "") != "extraction":
@@ -16562,12 +16872,15 @@ async def _speculative_attachment_cascade(
         oracle_result = await native_complete(_direct_payload_for_alias(oracle_request, eff, endpoint), timeout)
         return oracle_result.content
 
+    from .attachments import attachment_dense_digest
+
     try:
+        doc_digest = await attachment_dense_digest(session, list(getattr(request, "attachment_ids", None) or []), org_id)
         verdict = await run_sufficiency_oracle(
             ask_fn=_ask,
             question=question,
             minimal_answer=result.content,
-            doc_digest=str(bundle.get("doc_digest") or ""),
+            doc_digest=doc_digest,
             intent_class=intent_class,
         )
     except Exception:
@@ -16585,6 +16898,100 @@ async def _speculative_attachment_cascade(
     await _update_minimal_budget(session, org_id, doc_type, "extraction", escalated=True)
     optimizations["spec_cascade_state"] = "rejected_oracle"
     return None
+
+
+async def _attempt_round2_free_rungs(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+    org_id: int,
+    model_ref: str,
+    content: str,
+    pre_claims: list[Any],
+    pre_results: list[Any],
+) -> tuple[str, list[Any], list[Any]]:
+    """Pillar-3 FREE repair rungs: groundwire restore (rung-0g) then immune antibody
+    replay (rung-0i). Pure string surgery, cost 0, each kept ONLY when the answer then
+    fully re-verifies. Best-effort: any failure returns the inputs unchanged."""
+    try:
+        from byte_groundwire.engine import GroundAnchor, GroundwirePolicy, audit_answer, restore_anchor_spans
+        from byte_immune.engine import ImmunePolicy, apply_antibody, failure_signature, fold_rule_outcome, immune_scope
+
+        settings_now = get_settings()
+        intent = str(optimizations.get("intent_class") or _intent_class(request))
+        contract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+
+        def reverify(candidate: str) -> tuple[list[Any], list[Any]]:
+            claims = _work_claims_for_response(request=request, optimizations=optimizations, output_content=candidate, intent_class=intent)
+            results = _verify_work_claims(request=request, claims=claims, output_content=candidate, intent_class=intent, output_contract=contract)
+            return claims, results
+
+        # Rung-0g: groundwire restore (the incident's "1.5 weeks" -> "1.5 units" class).
+        ground_policy = GroundwirePolicy(mode=settings_now.groundwire_mode, org_enabled=bool(optimizations.get("grounding_contract", True)))
+        anchor_bodies = optimizations.get("groundwire_anchors") or []
+        if ground_policy.engaged and anchor_bodies:
+            anchors = [
+                GroundAnchor(kind=str(body.get("kind") or ""), span=str(body.get("span") or ""), mantissa=str(body.get("mantissa") or ""))
+                for body in anchor_bodies
+                if isinstance(body, dict)
+            ]
+            violations = audit_answer(content, anchors)
+            if violations:
+                optimizations.setdefault("round2_metrics", {})["groundwire_audit"] = {
+                    "violations": len(violations),
+                    "kinds": sorted({violation.kind for violation in violations}),
+                }
+                if ground_policy.active:
+                    restored, n_restored = restore_anchor_spans(content, violations)
+                    if n_restored and restored != content and _required_terms_preserved(request, restored, intent):
+                        claims, results = reverify(restored)
+                        if results and all(bool(getattr(item, "passed", False)) for item in results):
+                            optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                            optimizations["repair_status"] = "repaired_grounding"
+                            optimizations["repair_cost_usd"] = 0.0
+                            optimizations.setdefault("round2_metrics", {})["groundwire_restore"] = {"restored": n_restored}
+                            content, pre_claims, pre_results = restored, claims, results
+
+        # Rung-0i: ARMED antibody replay (dormant/shadow rules replay for learning only).
+        immune_policy = ImmunePolicy(mode=settings_now.immune_mode, org_enabled=bool(optimizations.get("immune_memory", True)))
+        still_failing = any(not bool(getattr(item, "passed", False)) for item in pre_results)
+        if immune_policy.engaged and still_failing:
+            failures = [f for r in pre_results if not bool(getattr(r, "passed", False)) for f in (getattr(r, "failures", None) or [])]
+            signature = failure_signature(failures)
+            if signature:
+                scope = immune_scope(model_ref, str(optimizations.get("work_class_hash") or optimizations.get("intent_class") or ""))
+                rule_row = (
+                    await session.execute(
+                        select(ByteImmuneRule)
+                        .where(ByteImmuneRule.org_id == org_id, ByteImmuneRule.scope == scope, ByteImmuneRule.signature == signature)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                rule = load_antibody_rule(rule_row.rule_json) if rule_row else None
+                if rule is not None and not rule.retired:
+                    patched = apply_antibody(rule, content)
+                    if patched:
+                        claims, results = reverify(patched)
+                        kept = bool(results) and all(bool(getattr(item, "passed", False)) for item in results) and _required_terms_preserved(request, patched, intent)
+                        fold_rule_outcome(rule, kept=kept)
+                        if rule_row is not None:
+                            rule_row.rule_json = json.dumps(rule.model_dump(), sort_keys=True)
+                        if immune_policy.active and rule.armed and kept:
+                            optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                            optimizations["repair_status"] = "repaired_immune"
+                            optimizations["repair_cost_usd"] = 0.0
+                            optimizations.setdefault("round2_metrics", {})["immune_replay"] = {"status": "replayed", "kept": True}
+                            content, pre_claims, pre_results = patched, claims, results
+                        else:
+                            optimizations.setdefault("round2_metrics", {})["immune_replay"] = {
+                                "status": "learning_replay" if not (immune_policy.active and rule.armed) else "replayed",
+                                "kept": kept,
+                                "armed": rule.armed,
+                            }
+        return content, pre_claims, pre_results
+    except Exception:
+        return content, pre_claims, pre_results
 
 
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
@@ -16727,6 +17134,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             # B11: the verifier runs on its OWN toggle. Claims come from _work_claims_for_response
             # (output + section claims) and never need the work graph; the old work_graph
             # conjunction left deterministic_verifier-only orgs at "not_checked" forever.
+            # Pillar 3: lexicon macro expansion BEFORE verification/caching/billing —
+            # the verifier judges the FULL answer, never a marker.
+            content = round2_expand_answer(content, optimizations)
             if optimizations.get("deterministic_verifier") and content.strip():
                 try:
                     pre_claims = _work_claims_for_response(
@@ -16769,6 +17179,21 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                                     optimizations["repair_cost_usd"] = 0.0
                         except Exception:
                             pass  # repair is best-effort; a failure leaves the original verdict intact
+                    # Pillar-3 free rungs (rung-0g groundwire restore, rung-0i antibody
+                    # replay): cost 0, run BEFORE any PAID rung, kept only on full re-pass.
+                    if bool(optimizations.get("repair_not_retry", True)):
+                        content, pre_claims, pre_results = await _attempt_round2_free_rungs(
+                            session,
+                            request=request,
+                            optimizations=optimizations,
+                            org_id=int(org_id or alias.org_id),
+                            model_ref=str(payload.get("model_ref") or ""),
+                            content=content,
+                            pre_claims=pre_claims,
+                            pre_results=pre_results,
+                        )
+                        optimizations["pre_work_claims"] = pre_claims
+                        optimizations["pre_verification_results"] = pre_results
                     if (
                         any(not bool(getattr(item, "passed", False)) for item in pre_results)
                         and bool(optimizations.get("repair_not_retry", True))
@@ -16802,6 +17227,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                             _t3_in = int(usage_count(_t3_tel, "prompt_tokens", "input_tokens", "tokens_in") or 0)
                             _t3_out = int(usage_count(_t3_tel, "completion_tokens", "output_tokens", "tokens_out") or 0)
                             if _t3_results and all(bool(getattr(item, "passed", False)) for item in _t3_results):
+                                # Pillar 3: a successful PAID patch is antibody feedstock —
+                                # the (original, repaired) pair distills into a free rule.
+                                optimizations["_round2_salvage_pair"] = {"original": content, "repaired": _t3_content}
                                 content = _t3_content
                                 pre_claims = _t3_claims
                                 pre_results = _t3_results
@@ -16936,6 +17364,24 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                                 }
                             optimizations["claim_level_cascade_state"] = _cc_state
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
+                    # Pillar 3 folds: immune stats (+ antibody distill from the salvage
+                    # pair), lexicon mining of verified answers + compliance EWMAs.
+                    await round2_fold_outcome(
+                        session,
+                        optimizations=optimizations,
+                        org_id=int(org_id or alias.org_id),
+                        model_ref=str(payload.get("model_ref") or ""),
+                        content=content,
+                        verification_failures=[
+                            failure
+                            for result in pre_results
+                            if not bool(getattr(result, "passed", False))
+                            for failure in (getattr(result, "failures", None) or [])
+                        ],
+                        quality_passed=bool(pre_results) and all(bool(getattr(item, "passed", False)) for item in pre_results),
+                        salvage_original=str((optimizations.get("_round2_salvage_pair") or {}).get("original") or ""),
+                        salvage_repaired=str((optimizations.get("_round2_salvage_pair") or {}).get("repaired") or ""),
+                    )
                 except Exception:
                     optimizations["verification_status"] = "error"
             if decision is not None:
@@ -17030,6 +17476,8 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             )
             optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
             optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
+            for mutation in expansion_info.get("style_mutations") or []:
+                optimizations.setdefault("style_mutations", []).append({"kind": str(mutation)})
         except Exception:
             optimizations["output_contract_tokens_saved"] = 0
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -17117,7 +17565,7 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         return None
     manager = McpManager(_shared_mcp_client(), servers, org_id=org_id)
     try:
-        mcp_tools = await manager.aggregate_tools()
+        mcp_tools, mcp_tool_errors = await manager.aggregate_tools_detailed()
     except Exception:
         return None
     if not mcp_tools:
@@ -17270,6 +17718,12 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
     metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    if mcp_tool_errors:
+        # Per-server tools/list failures are no longer swallowed: a run that proceeded on a
+        # PARTIAL tool fleet says so on its optimizations payload, per server, with the code.
+        optimizations = dict(metrics.get("optimizations") or {})
+        optimizations["mcp_tool_errors"] = mcp_tool_errors
+        metrics["optimizations"] = optimizations
     metrics["run_bundle_id"] = recorder.bundle_id if recorder is not None else ""
     return result.content, metrics
 
@@ -17493,6 +17947,9 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             fallback["alias"] = current_fallback_alias
                         try:
                             _si_state = _create_stream_interceptor(optimizations)
+                            # P2-1: the filler cut only arms in the final ~15% of a KNOWN output
+                            # budget, so the interceptor needs the payload's real cap (0 = none).
+                            _si_state.expected_budget_tokens = int(current_payload.get("max_tokens") or 0)
                             # Fix 7: lookahead shaping and live redaction are interceptor effects
                             # too — an org that turned the layer off gets a pure pass-through
                             # (k=0, no masking), not just a suppressed early-close.
@@ -17687,6 +18144,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     "store_reason": "fallback provider changed",
                 }
         _stream_completed = True
+    except AttachmentNotReady as exc:
+        # A referenced attachment is missing/failed/still-extracting: fail LOUDLY with the
+        # machine code instead of streaming an answer that silently lacks the document.
+        status = "error"
+        error_code = exc.code
+        error_detail = str(exc)[:300]
+        error_status = 409
+        yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
     except LookupError as exc:
         status = "error"
         error_code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
@@ -17807,6 +18272,16 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     error_detail=error_detail,
                     error_status=error_status,
                 ))
+            if surface == "byte_compare":
+                # Transient: the EXECUTED transcript (post expansion/compression -- what the
+                # provider actually saw) for the compare finalizer's per-lane evaluation.
+                # The compare endpoint pops it before any SSE frame is emitted; scoped to
+                # the compare surface so chat persistence never stores full transcripts.
+                metrics["_executed_messages"] = [
+                    {"role": str(item.get("role") or ""), "content": _message_text_for_core(item)}
+                    for item in (payload.get("messages") or [])
+                    if isinstance(item, dict)
+                ]
         yield {"done": True, "content": "".join(content_parts), "metrics": metrics}
 
 async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surface: str = "byte_compatible", org_id: int | None = None) -> AsyncIterator[bytes]:

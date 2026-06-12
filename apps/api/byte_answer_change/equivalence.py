@@ -110,6 +110,29 @@ _POLARITY_GROUPS: tuple[tuple[str, ...], ...] = (
     ("first", "last"),
 )
 
+# P2-4 (D16) attribute groups: request ATTRIBUTES whose change rewrites the answer even
+# though the topic tokens are identical — audience, tone, output format, language, unit
+# system, temporal frame. Same group semantics as polarity: a group whose member set
+# differs between the prompts is a flip. A false flip only costs a regeneration.
+_ATTRIBUTE_GROUPS: tuple[tuple[str, ...], ...] = (
+    # audience
+    ("beginner", "beginners", "kids", "child", "children", "novice", "novices", "expert", "experts", "advanced"),
+    # tone
+    ("formal", "formally", "casual", "casually", "friendly", "playful", "serious"),
+    # output format
+    ("bullet", "bullets", "bulleted", "pointers", "table", "json", "yaml", "csv", "markdown", "prose", "paragraph", "paragraphs", "essay", "poem", "haiku", "tldr"),
+    # language
+    ("english", "french", "spanish", "german", "hindi", "japanese", "chinese", "portuguese", "italian", "korean", "arabic", "russian"),
+    # units
+    ("km", "kilometers", "kilometres", "miles", "mile"),
+    ("kg", "kilograms", "pounds", "lbs"),
+    ("celsius", "fahrenheit", "kelvin"),
+    ("usd", "dollars", "eur", "euros", "inr", "rupees", "gbp"),
+    # temporal frame
+    ("today", "yesterday", "tomorrow", "latest", "current", "currently"),
+    ("daily", "weekly", "monthly", "quarterly", "yearly", "annually"),
+)
+
 # Token regex for polarity scanning: words and contractions (apostrophes stripped first).
 _WORD_RE = re.compile(r"[a-z]+")
 
@@ -221,6 +244,25 @@ def _polarity_flip(words_new: list[str], words_cached: list[str]) -> bool:
         groups_new.get(gid, set()) != groups_cached.get(gid, set())
         for gid in set(groups_new) | set(groups_cached)
     )
+
+
+def _group_member_diff(words_new: list[str], words_cached: list[str], groups: tuple[tuple[str, ...], ...]) -> bool:
+    """True when any group's MEMBER SET differs between the two prompts."""
+    new_set = set(words_new)
+    cached_set = set(words_cached)
+    for group in groups:
+        members_new = {form for form in group if form in new_set}
+        members_cached = {form for form in group if form in cached_set}
+        if members_new != members_cached:
+            return True
+    return False
+
+
+def _attribute_flip(words_new: list[str], words_cached: list[str]) -> bool:
+    """P2-4 (D16): an audience/tone/format/language/unit/temporal attribute changed —
+    "explain X" vs "explain X in French" / "as a table" / "for beginners" shares all
+    its topic tokens yet demands a different answer."""
+    return _group_member_diff(words_new, words_cached, _ATTRIBUTE_GROUPS)
 
 
 def _entities(text: str) -> set[str]:
@@ -391,6 +433,7 @@ def equivalence_signals(
         entity_delta = len(new_ents.symmetric_difference(cached_ents))
 
         polarity_flip = _polarity_flip(new_words, cached_words)
+        attribute_flip = _attribute_flip(new_words, cached_words)
 
         len_new = len(new_words)
         len_cached = len(cached_words)
@@ -402,6 +445,7 @@ def equivalence_signals(
             "lexical_jaccard": round(lexical_jaccard, 6),
             "determinant_delta": determinant_delta,
             "polarity_flip": polarity_flip,
+            "attribute_flip": attribute_flip,
             "entity_delta": entity_delta,
             "number_delta": number_delta,
             "token_delta": round(token_delta, 6),
@@ -414,6 +458,7 @@ def equivalence_signals(
             "lexical_jaccard": 0.0,
             "determinant_delta": 1,
             "polarity_flip": True,
+            "attribute_flip": True,
             "entity_delta": 1,
             "number_delta": 1,
             "token_delta": 1.0,
@@ -432,6 +477,10 @@ def critical_change(signals: dict[str, Any]) -> bool:
     if not isinstance(signals, dict):
         return True
     if bool(signals.get("polarity_flip")):
+        return True
+    # P2-4 (D16): a changed audience/tone/format/language/unit/temporal attribute
+    # demands a different answer even at near-perfect topical overlap.
+    if bool(signals.get("attribute_flip")):
         return True
     if int(signals.get("entity_delta") or 0) > 0:
         return True

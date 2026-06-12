@@ -85,6 +85,7 @@ def test_feature_order_matches_equivalence_signals_keys() -> None:
         "entity_delta",
         "number_delta",
         "token_delta",
+        "attribute_flip",
     )
     assert len(FEATURE_ORDER) == len(set(FEATURE_ORDER))  # no duplicate names
     # Every FEATURE_ORDER key is a real key produced by equivalence_signals (no drift).

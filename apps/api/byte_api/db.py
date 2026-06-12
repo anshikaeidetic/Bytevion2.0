@@ -171,6 +171,11 @@ async def init_db() -> None:
                 "verifier_receipts_v2_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "streaming_coalescing_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "stream_interceptor_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "prompt_module_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "grounding_contract_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "deterministic_coprocessor_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "immune_memory_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "lexicon_macros_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "tool_result_cache_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "adaptive_calibration_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "capability_route_planner_enabled": "BOOLEAN NOT NULL DEFAULT 1",
@@ -213,6 +218,7 @@ async def init_db() -> None:
             await add_missing_columns("byte_chat_messages", {
                 "request_id": "INTEGER NOT NULL DEFAULT 0",
                 "byte_metrics_json": "TEXT NOT NULL DEFAULT '{}'",
+                "attachment_ids_json": "TEXT NOT NULL DEFAULT '[]'",
             })
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_byte_chat_messages_request_id ON byte_chat_messages (request_id)"))
             await add_missing_columns("byte_requests", {

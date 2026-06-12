@@ -258,6 +258,11 @@ class Settings:
         self.fast_exact_path_enabled = os.getenv("BYTE_FAST_EXACT_PATH", "1") == "1"
         # --- Byte Frontier layer modes (off|shadow|active; default shadow = decide + stamp, never
         # act). Each layer also honors its per-org opt-out column; activation needs both keys.
+        # Pillar 3 round-2 layers (shadow-first; "active" is the only mutating mode).
+        self.groundwire_mode = os.getenv("BYTE_GROUNDWIRE_MODE", "shadow").strip().lower() or "shadow"
+        self.coprocessor_mode = os.getenv("BYTE_COPROCESSOR_MODE", "shadow").strip().lower() or "shadow"
+        self.immune_mode = os.getenv("BYTE_IMMUNE_MODE", "shadow").strip().lower() or "shadow"
+        self.lexicon_mode = os.getenv("BYTE_LEXICON_MODE", "shadow").strip().lower() or "shadow"
         # Salvage Not Regenerate: verified draft transmutation for gray-zone cache hits, cascade
         # escalations, failed-verification micro-patches, and speculative drafts.
         self.salvage_mode = os.getenv("BYTE_SALVAGE_MODE", "shadow").strip().lower() or "shadow"
@@ -426,6 +431,10 @@ class Settings:
         # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
         # the kill switch defaults to off in any environment unless explicitly enabled.
         self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"
+        # How long a chat request waits (server-side, 0.25s polls) for a referenced attachment
+        # that is still extracting before failing LOUDLY with BYTE_ATTACHMENT_NOT_READY (409 /
+        # SSE error). Failed or missing attachments never wait -- they raise immediately.
+        self.attachment_ready_timeout_seconds = max(0.0, float(os.getenv("BYTE_ATTACHMENT_READY_TIMEOUT_SECONDS", "8.0")))
         # Deployment-wide media default. With the kill switch on, this makes an org that has not set a
         # per-org override run the pipeline by default (opt-out per-org). Default off (never-worse): media
         # stays feature-flag gated unless an operator turns this on for a media-focused deployment.

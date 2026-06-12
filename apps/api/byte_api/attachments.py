@@ -11,6 +11,8 @@ import asyncio
 import base64
 import json
 import logging
+import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -22,6 +24,8 @@ from byte_attachments.engine import (
     DENSE_VERSION,
     EXTRACTOR_VERSION,
     CanonicalDocument,
+    DocumentSection,
+    approx_tokens,
     canonical_from_dict,
     canonical_to_prompt,
     content_sha256,
@@ -41,13 +45,96 @@ from .auth import CurrentUser, require_user
 from .config import get_settings
 from .crypto import decrypt_text, encrypt_text
 from .db import SessionLocal, get_session
-from .models import ByteAttachment, ByteClientKey, ByteVoiceRouteDecision, Organization
+from .models import (
+    ByteAttachment,
+    ByteClientKey,
+    ByteVideoChapter,
+    ByteVoiceRouteDecision,
+    ByteVoiceTranscript,
+    Organization,
+)
 from .schemas import AttachmentOut, ByteMessage, ChatRequest
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_REQUEST_ATTACHMENTS = 12
 # Kinds whose extraction is too slow for the request path -- transcribed in the background.
 ASYNC_KINDS = frozenset({"audio", "video"})
+# Readiness poll cadence for await_attachments_ready (tests monkeypatch this down).
+_READY_POLL_SECONDS = 0.25
+# Statuses a poll can wait through; anything else (failed/unsupported/missing) is terminal.
+_TRANSIENT_STATUSES = frozenset({"extracting"})
+# Stub canonicals written by the org-routed media pipeline -- the real content lives in
+# the persisted voice/video transcript rows and is resolved at load time.
+_PIPELINE_STUB_SOURCES = frozenset({"byte_voice_pipeline", "byte_video_pipeline"})
+
+
+class AttachmentNotReady(Exception):
+    """A referenced attachment is missing, failed, or still extracting.
+
+    Raised LOUDLY instead of silently answering without the document. Maps to
+    HTTP 409 ``BYTE_ATTACHMENT_NOT_READY`` on non-streaming chat and to an SSE
+    error event on streaming chat.
+    """
+
+    code = "BYTE_ATTACHMENT_NOT_READY"
+
+    def __init__(self, ids: list[str], statuses: dict[str, str]):
+        self.ids = list(ids)
+        self.statuses = dict(statuses)
+        detail = ", ".join(f"{aid}={self.statuses.get(aid, 'unknown')}" for aid in self.ids)
+        super().__init__(f"{self.code}: {detail}")
+
+
+@dataclass
+class AttachmentReadiness:
+    """Outcome of a successful readiness await: the READY rows, request-ordered."""
+
+    rows: list[ByteAttachment] = field(default_factory=list)
+    waited_ms: int = 0
+
+
+async def await_attachments_ready(
+    session: AsyncSession,
+    attachment_ids: list[str] | None,
+    org_id: int,
+    *,
+    timeout_s: float | None = None,
+) -> AttachmentReadiness:
+    """Wait (bounded) for every referenced attachment to be READY.
+
+    Polls every ``_READY_POLL_SECONDS`` within ``timeout_s`` (default
+    ``settings.attachment_ready_timeout_seconds``). A missing id or a
+    terminally failed row raises :class:`AttachmentNotReady` immediately;
+    rows still extracting at the deadline raise too. ``populate_existing``
+    keeps re-polls honest against background commits from other sessions.
+    """
+    ids = list(dict.fromkeys(attachment_ids or []))[:MAX_REQUEST_ATTACHMENTS]
+    if not ids:
+        return AttachmentReadiness([], 0)
+    budget = get_settings().attachment_ready_timeout_seconds if timeout_s is None else float(timeout_s)
+    started = time.monotonic()
+    while True:
+        rows = (
+            await session.execute(
+                select(ByteAttachment)
+                .where(
+                    ByteAttachment.org_id == org_id,
+                    ByteAttachment.id.in_(ids),
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        by_id = {row.id: row for row in rows}
+        statuses = {aid: (by_id[aid].status or "unknown") if aid in by_id else "missing" for aid in ids}
+        terminal = [aid for aid, status in statuses.items() if status != "ready" and status not in _TRANSIENT_STATUSES]
+        if terminal:
+            raise AttachmentNotReady(terminal, {aid: statuses[aid] for aid in terminal})
+        pending = [aid for aid, status in statuses.items() if status != "ready"]
+        if not pending:
+            return AttachmentReadiness([by_id[aid] for aid in ids], int((time.monotonic() - started) * 1000))
+        if time.monotonic() - started >= budget:
+            raise AttachmentNotReady(pending, {aid: statuses[aid] for aid in pending})
+        await asyncio.sleep(_READY_POLL_SECONDS)
 
 # Strong refs so fire-and-forget background tasks aren't garbage-collected mid-run.
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
@@ -204,6 +291,11 @@ async def _transcribe_background(attachment_id: str, filename: str, data: bytes)
             record.canonical_cipher = encrypt_text(json.dumps(document.to_dict()))
             record.token_estimate = document.token_estimate
             record.section_count = len(document.sections)
+            # The fresh canonical is the new truth: stamp the pipeline version and reset
+            # the dense view so the copy-on-write refresh path re-densifies the new text.
+            record.extractor_version = EXTRACTOR_VERSION
+            record.dense_status = "pending"
+            record.dense_version = ""
         else:
             record.status = "failed"
             record.error_code = document.error_code if document is not None else "BYTE_ATTACHMENT_EXTRACT_FAILED"
@@ -304,21 +396,30 @@ async def _store_async_attachment(
     digest: str,
     data: bytes,
 ) -> ByteAttachment:
-    """Record an audio/video upload as extracting and start background transcription."""
+    """Record an audio/video upload as extracting and start background transcription.
+
+    Copy-on-write refresh: when the existing row is already READY with a usable
+    canonical, its status and canonical are NOT zeroed up front -- the row keeps
+    serving the old content while the background run re-transcribes, and the
+    fresh canonical (or a failed status) lands only on completion. Only a row
+    with nothing servable is flipped to ``extracting`` immediately.
+    """
     record = existing or ByteAttachment(id=str(uuid4()), org_id=org_id, content_sha256=digest)
+    refresh_in_place = existing is not None and existing.status == "ready" and bool(existing.canonical_cipher)
     record.user_id = user_id
     record.filename = filename[:260]
     record.mime_type = mime_type[:160]
     record.file_kind = detect_file_kind(filename, mime_type)
     record.size_bytes = len(data)
-    record.status = "extracting"
-    record.error_code = ""
-    record.canonical_cipher = ""
-    record.token_estimate = 0
-    record.section_count = 0
-    record.extractor_version = EXTRACTOR_VERSION
-    record.dense_status = "pending"
-    record.dense_version = ""
+    if not refresh_in_place:
+        record.status = "extracting"
+        record.error_code = ""
+        record.canonical_cipher = ""
+        record.token_estimate = 0
+        record.section_count = 0
+        record.extractor_version = EXTRACTOR_VERSION
+        record.dense_status = "pending"
+        record.dense_version = ""
     if existing is None:
         session.add(record)
     await session.commit()
@@ -362,7 +463,10 @@ async def _store_attachment(
         return await _store_async_attachment(
             session, existing, org_id=org_id, user_id=user_id, filename=filename, mime_type=mime_type, digest=digest, data=data
         )
-    document = extract(filename, data, mime_type)
+    # extract() is CPU-bound (PDF/docx/OCR parsing) -- run it off the event loop so a
+    # large upload never stalls every other in-flight request on this worker.
+    loop = asyncio.get_running_loop()
+    document = await loop.run_in_executor(None, extract, filename, data, mime_type)
     canonical_cipher = encrypt_text(json.dumps(document.to_dict())) if document.status == "ready" else ""
     if existing is not None:
         existing.filename = filename[:260]
@@ -410,17 +514,109 @@ async def _store_attachment(
 
 def attachment_context_bundle(documents: list[CanonicalDocument], question: str) -> dict[str, Any]:
     """A small, serializable handle on the loaded attachments -- carried on
-    request metadata so a later cascade can verify with a digest of every
-    document without re-decrypting the DB rows."""
+    request metadata so a later cascade can detect document-grounded requests.
+
+    Carries a content DIGEST (sha256 + token count), never the raw document
+    text: request metadata is logged, cached, and replayed, and the dense text
+    must not leak through those channels. A consumer that needs the text
+    re-derives it from the encrypted rows via ``attachment_dense_digest``.
+    """
     digests = [digest for digest in (dense_to_prompt(document) for document in documents) if digest]
+    joined = "\n\n".join(digests).strip()
     return {
         "question": question,
-        "doc_digest": "\n\n".join(digests).strip(),
+        "doc_sha256": content_sha256(joined.encode("utf-8")) if joined else "",
+        "doc_tokens": approx_tokens(joined),
         "kinds": [document.file_kind for document in documents],
     }
 
 
-async def _load_documents(session: AsyncSession, attachment_ids: list[str] | None, org_id: int) -> list[CanonicalDocument]:
+async def attachment_dense_digest(session: AsyncSession, attachment_ids: list[str] | None, org_id: int) -> str:
+    """Re-derive the dense digest TEXT from the encrypted attachment rows.
+
+    The metadata bundle deliberately carries only ``doc_sha256``/``doc_tokens``;
+    a consumer that genuinely needs the text (the speculative-cascade oracle)
+    decrypts it at the point of use instead of riding it through metadata.
+    """
+    documents = await _load_documents(session, attachment_ids, org_id)
+    return "\n\n".join(digest for digest in (dense_to_prompt(document) for document in documents) if digest).strip()
+
+
+async def resolve_media_canonical(session: AsyncSession, record: ByteAttachment) -> CanonicalDocument | None:
+    """Resolve a media-pipeline STUB canonical into a real canonical document.
+
+    The org-routed voice/video pipeline persists ``{"source": "byte_voice_pipeline"}``
+    as the row's canonical and keeps the actual content in the transcript tables.
+    Build a canonical document from the newest persisted transcript (plus video
+    chapter summaries when present) so chat expansion sees the real words instead
+    of an empty document. Returns None when nothing is resolvable -- the caller
+    treats that as non-ready.
+    """
+    sections: list[DocumentSection] = []
+    transcript = (
+        await session.execute(
+            select(ByteVoiceTranscript)
+            .where(
+                ByteVoiceTranscript.org_id == record.org_id,
+                ByteVoiceTranscript.attachment_id == record.id,
+            )
+            .order_by(ByteVoiceTranscript.transcript_version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if transcript is not None and transcript.transcript_text_cipher:
+        try:
+            text = decrypt_text(transcript.transcript_text_cipher).strip()
+        except ValueError:
+            text = ""
+        if text:
+            sections.append(DocumentSection("s0", "transcript", "Transcript", text, approx_tokens(text)))
+    if record.file_kind == "video":
+        chapters = (
+            await session.execute(
+                select(ByteVideoChapter)
+                .where(ByteVideoChapter.attachment_id == record.id)
+                .order_by(ByteVideoChapter.ordinal)
+            )
+        ).scalars().all()
+        for chapter in chapters:
+            summary = ""
+            if chapter.summary_cipher:
+                try:
+                    summary = decrypt_text(chapter.summary_cipher).strip()
+                except ValueError:
+                    summary = ""
+            if summary:
+                title = chapter.title.strip() or f"Chapter {chapter.ordinal + 1}"
+                sections.append(
+                    DocumentSection(f"c{chapter.ordinal}", "chapter", title, summary, approx_tokens(summary))
+                )
+    if not sections:
+        return None
+    return CanonicalDocument(
+        file_kind=record.file_kind or "audio",
+        filename=record.filename or "media",
+        status="ready",
+        sections=sections,
+        token_estimate=sum(section.token_estimate for section in sections),
+        extractor="byte_media_pipeline",
+    )
+
+
+async def _load_document_rows(
+    session: AsyncSession,
+    attachment_ids: list[str] | None,
+    org_id: int,
+    *,
+    strict: bool = False,
+) -> list[tuple[ByteAttachment, CanonicalDocument]]:
+    """Load (row, canonical document) pairs for the referenced attachments.
+
+    Default mode silently skips rows that are missing, non-ready, or
+    undecryptable (the legacy behaviour). ``strict=True`` raises
+    :class:`AttachmentNotReady` instead, so a chat request can never quietly
+    answer without a document it referenced.
+    """
     ids = list(dict.fromkeys(attachment_ids or []))[:MAX_REQUEST_ATTACHMENTS]
     if not ids:
         return []
@@ -433,16 +629,45 @@ async def _load_documents(session: AsyncSession, attachment_ids: list[str] | Non
         )
     ).scalars().all()
     by_id = {row.id: row for row in rows}
-    documents: list[CanonicalDocument] = []
+    pairs: list[tuple[ByteAttachment, CanonicalDocument]] = []
     for attachment_id in ids:
         record = by_id.get(attachment_id)
         if record is None or record.status != "ready" or not record.canonical_cipher:
+            if strict:
+                if record is None:
+                    status = "missing"
+                elif record.status != "ready":
+                    status = record.status or "unknown"
+                else:
+                    status = "empty_canonical"
+                raise AttachmentNotReady([attachment_id], {attachment_id: status})
             continue
         try:
-            documents.append(canonical_from_dict(json.loads(decrypt_text(record.canonical_cipher))))
+            payload = json.loads(decrypt_text(record.canonical_cipher))
         except (ValueError, json.JSONDecodeError):
+            if strict:
+                raise AttachmentNotReady([attachment_id], {attachment_id: "undecryptable"})
             continue
-    return documents
+        if isinstance(payload, dict) and str(payload.get("source") or "") in _PIPELINE_STUB_SOURCES:
+            document = await resolve_media_canonical(session, record)
+            if document is None:
+                if strict:
+                    raise AttachmentNotReady([attachment_id], {attachment_id: "transcript_missing"})
+                continue
+        else:
+            document = canonical_from_dict(payload)
+        pairs.append((record, document))
+    return pairs
+
+
+async def _load_documents(
+    session: AsyncSession,
+    attachment_ids: list[str] | None,
+    org_id: int,
+    *,
+    strict: bool = False,
+) -> list[CanonicalDocument]:
+    return [document for _, document in await _load_document_rows(session, attachment_ids, org_id, strict=strict)]
 
 
 def _inject_context(request: ChatRequest, context: str, extra_metadata: dict[str, Any]) -> ChatRequest:
@@ -521,12 +746,43 @@ async def _voice_route_metrics(session: AsyncSession, attachment_ids: list[str])
     return {"voice_single_model_cost_delta_usd": total_delta}
 
 
+def _attachment_identity(rows: list[ByteAttachment]) -> str:
+    """Stable identity for the SET of documents on a request: the sha256 of the
+    sorted content hashes. Mixed into cache/replay keys so the same words with a
+    different document never collide -- even when expansion produced no text."""
+    return content_sha256("\n".join(sorted(row.content_sha256 or "" for row in rows)).encode("utf-8"))
+
+
+def _attachment_used_stamp(
+    record: ByteAttachment, document: CanonicalDocument, *, level: str, delivered_tokens: int
+) -> dict[str, Any]:
+    return {
+        "id": record.id,
+        "sha256": record.content_sha256,
+        "filename": record.filename,
+        "full_tokens": int(document.token_estimate),
+        "delivered_tokens": int(delivered_tokens),
+        "level": level,
+    }
+
+
 async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
     """Byte path: send each attachment's dense, cacheable representation as a
-    stable prefix, escalating to raw sections only where the question needs them."""
-    documents = await _load_documents(session, getattr(request, "attachment_ids", None), org_id)
-    if not documents:
+    stable prefix, escalating to raw sections only where the question needs them.
+
+    Loud by construction: referenced attachments are awaited to readiness and
+    loaded strictly (a missing/failed/extracting row raises AttachmentNotReady),
+    and the request is stamped with ``byte_attachments_used`` +
+    ``byte_attachment_identity`` even when expansion injected nothing.
+    """
+    attachment_ids = list(getattr(request, "attachment_ids", None) or [])
+    if not attachment_ids:
         return request
+    await await_attachments_ready(session, attachment_ids, org_id)
+    pairs = await _load_document_rows(session, attachment_ids, org_id, strict=True)
+    if not pairs:
+        return request
+    documents = [document for _, document in pairs]
     question = ""
     for message in reversed(request.messages):
         if message.role == "user":
@@ -536,9 +792,10 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
     suffix_blocks: list[str] = []
     prefix_hashes: list[str] = []
     levels: list[str] = []
+    attachments_used: list[dict[str, Any]] = []
     full_tokens = 0
     distilled_tokens = 0
-    for document in documents:
+    for record, document in pairs:
         plan = plan_dense(document, question)
         if plan.dense_prefix:
             dense_blocks.append(plan.dense_prefix)
@@ -548,6 +805,9 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             full_tokens += document.token_estimate
             distilled_tokens += plan.dense_tokens + plan.escalation_tokens
             levels.append(plan.level_used)
+            attachments_used.append(
+                _attachment_used_stamp(record, document, level=plan.level_used, delivered_tokens=plan.dense_tokens + plan.escalation_tokens)
+            )
         else:
             result = distill(document, question)
             if result.prompt_text:
@@ -555,8 +815,11 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
                 full_tokens += result.full_tokens
                 distilled_tokens += result.distilled_tokens
                 levels.append("distill")
-    if not dense_blocks and not suffix_blocks:
-        return request
+                attachments_used.append(
+                    _attachment_used_stamp(record, document, level="distill", delivered_tokens=result.distilled_tokens)
+                )
+            else:
+                attachments_used.append(_attachment_used_stamp(record, document, level="none", delivered_tokens=0))
     extra_metadata: dict[str, Any] = {
         "byte_attachments": {
             "count": len(documents),
@@ -564,6 +827,8 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
             "distilled_tokens": distilled_tokens,
             "levels": levels,
         },
+        "byte_attachments_used": attachments_used,
+        "byte_attachment_identity": _attachment_identity([record for record, _ in pairs]),
     }
     interaction = classify_interaction(question, documents)
     extra_metadata["byte_interaction"] = {
@@ -594,15 +859,38 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
 
 
 async def expand_request_attachments_full(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
-    """Direct compare lane: inject the complete attachment content, unoptimized."""
-    documents = await _load_documents(session, getattr(request, "attachment_ids", None), org_id)
-    if not documents:
+    """Direct compare lane: inject the complete attachment content, unoptimized.
+
+    Same readiness/strictness contract as the byte expander, and the same
+    ``byte_attachments_used`` / ``byte_attachment_identity`` stamps -- so a
+    compare pair can prove which documents each lane actually saw.
+    """
+    attachment_ids = list(getattr(request, "attachment_ids", None) or [])
+    if not attachment_ids:
         return request
-    blocks = [text for text in (canonical_to_prompt(document) for document in documents) if text]
-    if not blocks:
+    await await_attachments_ready(session, attachment_ids, org_id)
+    pairs = await _load_document_rows(session, attachment_ids, org_id, strict=True)
+    if not pairs:
         return request
+    documents = [document for _, document in pairs]
+    blocks: list[str] = []
+    attachments_used: list[dict[str, Any]] = []
+    for record, document in pairs:
+        text = canonical_to_prompt(document)
+        if text:
+            blocks.append(text)
+        attachments_used.append(
+            _attachment_used_stamp(record, document, level="full" if text else "none", delivered_tokens=approx_tokens(text))
+        )
     images = _vision_images(documents, question="", full=True)
-    extra_metadata: dict[str, Any] = {"byte_vision_images": images} if images else {}
+    extra_metadata: dict[str, Any] = {
+        "byte_attachments_used": attachments_used,
+        "byte_attachment_identity": _attachment_identity([record for record, _ in pairs]),
+    }
+    if images:
+        extra_metadata["byte_vision_images"] = images
+    if not blocks:
+        return request.model_copy(update={"metadata": {**dict(request.metadata or {}), **extra_metadata}})
     return _inject_context(request, "\n\n".join(blocks), extra_metadata)
 
 

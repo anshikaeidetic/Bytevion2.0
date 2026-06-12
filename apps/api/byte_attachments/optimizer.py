@@ -162,9 +162,23 @@ def _select_in_order(sections: list[DocumentSection], budget: int) -> list[Docum
     return chosen
 
 
-def _table_aggregates(header: str, body: list[str]) -> list[str]:
-    columns = [cell.strip() for cell in header.split(",")]
-    rows = [line.split(",") for line in body]
+def _sniff_delimiter(header: str) -> str:
+    """P2-3 (D15): tables in the wild are pipe/TSV as often as CSV — splitting a
+    pipe table on commas produced one garbage 'column' whose aggregates were noise."""
+    candidates = (("|", header.count("|")), ("\t", header.count("\t")), (",", header.count(",")))
+    best = max(candidates, key=lambda item: item[1])
+    return best[0] if best[1] > 0 else ","
+
+
+def _split_row(line: str, delimiter: str) -> list[str]:
+    if delimiter == "|":
+        return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    return [cell.strip() for cell in line.split(delimiter)]
+
+
+def _table_aggregates(header: str, body: list[str], delimiter: str) -> list[str]:
+    columns = _split_row(header, delimiter)
+    rows = [_split_row(line, delimiter) for line in body]
     summary: list[str] = []
     for position, name in enumerate(columns):
         values = [row[position].strip() for row in rows if position < len(row) and row[position].strip()]
@@ -191,29 +205,43 @@ def _table_aggregates(header: str, body: list[str]) -> list[str]:
     return summary
 
 
-def _distill_table(section: DocumentSection) -> str:
+def _distill_table(section: DocumentSection, query_terms: list[str]) -> str:
     lines = [line for line in section.text.split("\n") if line.strip()]
     if len(lines) <= TABLE_HEAD_ROWS + TABLE_TAIL_ROWS + 2:
         return section.text.strip()
     header, body = lines[0], lines[1:]
-    head = body[:TABLE_HEAD_ROWS]
-    tail = body[-TABLE_TAIL_ROWS:]
-    rendered = [header, *head, f"... {len(body) - len(head) - len(tail)} more rows ...", *tail]
-    aggregates = _table_aggregates(header, body)
+    delimiter = _sniff_delimiter(header)
+    # P2-3 (D15): rows MATCHING the question outrank blind head rows — the answer's
+    # row used to vanish whenever it sat in the middle of the table.
+    query_set = set(query_terms)
+    matched = [index for index, line in enumerate(body) if query_set and query_set & set(_terms(line))]
+    if matched:
+        kept = sorted(set(matched[:TABLE_HEAD_ROWS]) | set(range(min(4, len(body)))))[: TABLE_HEAD_ROWS + 4]
+        rendered = [header, *(body[index] for index in kept)]
+        omitted_count = len(body) - len(kept)
+        if omitted_count > 0:
+            rendered.append(f"... {omitted_count} more rows omitted (rows matching the question are shown) ...")
+    else:
+        head = body[:TABLE_HEAD_ROWS]
+        tail = body[-TABLE_TAIL_ROWS:]
+        rendered = [header, *head, f"... {len(body) - len(head) - len(tail)} more rows ...", *tail]
+    aggregates = _table_aggregates(header, body, delimiter)
     if aggregates:
         rendered.append("")
-        rendered.append("Column summary:")
+        # Marked as COMPUTED so the model cites the summary instead of fabricating
+        # specifics from rows it cannot see.
+        rendered.append("Column summary (computed from all rows; source rows omitted):")
         rendered.extend(aggregates)
     return "\n".join(rendered)
 
 
-def _section_body(section: DocumentSection) -> str:
+def _section_body(section: DocumentSection, query_terms: list[str]) -> str:
     if section.kind == "table" and section.token_estimate > TABLE_DISTILL_TOKENS:
-        return _distill_table(section)
+        return _distill_table(section, query_terms)
     return section.text.strip()
 
 
-def _render(doc: CanonicalDocument, selected: list[DocumentSection], mode: str) -> str:
+def _render(doc: CanonicalDocument, selected: list[DocumentSection], mode: str, query_terms: list[str]) -> str:
     selected_ids = {section.section_id for section in selected}
     omitted = [section.title.strip() or section.kind for section in doc.sections if section.section_id not in selected_ids]
     header = (
@@ -223,7 +251,7 @@ def _render(doc: CanonicalDocument, selected: list[DocumentSection], mode: str) 
     parts = [header]
     for section in selected:
         heading = section.title.strip() or section.kind
-        parts.append(f"\n### {heading}\n{_section_body(section)}")
+        parts.append(f"\n### {heading}\n{_section_body(section, query_terms)}")
     if omitted:
         shown = omitted[:MAX_OMITTED_TITLES]
         more = f" (+{len(omitted) - len(shown)} more)" if len(omitted) > len(shown) else ""
@@ -274,7 +302,7 @@ def distill_tier(doc: CanonicalDocument, question: str, tier: str, *, budget_rat
     else:
         selected = _select_in_order(doc.sections, max(MIN_BUDGET, int(full_tokens * BROAD_RATIO)))
         mode, tier_index = "broad", 1
-    prompt_text = _render(doc, selected, mode)
+    prompt_text = _render(doc, selected, mode, query_terms)
     return DistillResult(
         prompt_text=prompt_text,
         mode=mode,
@@ -288,6 +316,11 @@ def distill_tier(doc: CanonicalDocument, question: str, tier: str, *, budget_rat
     )
 
 
+# P2-3 (D15): the escalation threshold. Below this share of covered query terms the
+# answer-bearing section was probably dropped; 0.5 let half the question go dark.
+COVERAGE_FLOOR = 0.7
+
+
 def distill(doc: CanonicalDocument, question: str) -> DistillResult:
     """Question-conditioned distillation -- the default T1 tier.
 
@@ -296,7 +329,7 @@ def distill(doc: CanonicalDocument, question: str) -> DistillResult:
     questions). Escalate to the broader tier when that genuinely improves
     coverage, so compression never quietly costs accuracy vs a direct call."""
     result = distill_tier(doc, question, "T1_selected")
-    if result.coverage < 0.5 and result.tier_index < 2:
+    if result.coverage < COVERAGE_FLOOR and result.tier_index < 2:
         broader = distill_tier(doc, question, "T2_broad")
         if broader.coverage > result.coverage:
             return broader
@@ -304,8 +337,24 @@ def distill(doc: CanonicalDocument, question: str) -> DistillResult:
 
 
 def _budget_text(text: str, budget_tokens: int) -> str:
+    """Cut ``text`` to the token budget at a STRUCTURE boundary (P2-3/D15).
+
+    The old cut sliced mid-sentence at a flat char offset, shipping a dangling
+    half-sentence as "escalated context". Prefer a section break, then a paragraph,
+    then a sentence end, then a word edge — never the middle of a number."""
     limit = budget_tokens * 4
-    return text if len(text) <= limit else text[:limit].rstrip()
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    for boundary in ("\n### ", "\n\n"):
+        cut = window.rfind(boundary)
+        if cut > limit * 0.5:
+            return window[:cut].rstrip()
+    sentence_cut = max(window.rfind(". "), window.rfind(".\n"), window.rfind("! "), window.rfind("? "))
+    if sentence_cut > limit * 0.5:
+        return window[: sentence_cut + 1].rstrip()
+    space_cut = window.rfind(" ")
+    return (window[:space_cut] if space_cut > 0 else window).rstrip()
 
 
 def plan_dense(doc: CanonicalDocument, question: str) -> DensePlan:
@@ -330,14 +379,40 @@ def plan_dense(doc: CanonicalDocument, question: str) -> DensePlan:
         for digest in dense.section_digests
     ]
     scores = _score_sections(digest_sections, query_terms, phrases)
+    if not query_terms or not scores or max(scores) <= 0.0:
+        # UNANCHORED question (pronoun-only / stopword-only -- the incident's "Tell me
+        # about this in pointers."): the dense digest alone would starve the answer,
+        # and escalating nothing is the INVERSE of the safe behaviour. Return the
+        # empty plan with reason "unanchored" so the caller falls through to
+        # distill(), which widens to the BROAD tier and rides ADJACENT to the
+        # question instead of as a detached prefix.
+        return DensePlan("", "", [], "unanchored", 0, 0)
+    # P2-3 (D15): escalate by score until the escalated REAL sections cover enough of
+    # the question's terms (never a blind top-2 — a multi-part question needs every
+    # part's section), bounded by the selected-tier document budget.
     escalated_ids: list[str] = []
-    if scores and max(scores) > 0.0:
-        floor = max(scores) * RELEVANCE_FLOOR_RATIO
-        order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
-        for index in order[:2]:
-            if scores[index] > 0.0 and scores[index] >= floor:
-                escalated_ids.append(dense.section_digests[index].section_id)
-    escalation_text = _budget_text(section_text_to_prompt(doc, escalated_ids), MIN_BUDGET) if escalated_ids else ""
+    floor = max(scores) * RELEVANCE_FLOOR_RATIO
+    order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
+    full_tokens = doc.token_estimate or sum(section.token_estimate for section in doc.sections)
+    escalation_budget = max(MIN_BUDGET, int(full_tokens * SELECTED_RATIO))
+    sections_by_id = {section.section_id: section for section in doc.sections}
+    chosen_sections: list[DocumentSection] = []
+    used = 0
+    for index in order:
+        if scores[index] <= 0.0 or scores[index] < floor:
+            break
+        section_id = dense.section_digests[index].section_id
+        real_section = sections_by_id.get(section_id)
+        cost = real_section.token_estimate if real_section else dense.section_digests[index].token_estimate
+        if escalated_ids and used + cost > escalation_budget:
+            continue
+        escalated_ids.append(section_id)
+        used += cost
+        if real_section is not None:
+            chosen_sections.append(real_section)
+        if _coverage(chosen_sections, query_terms) >= COVERAGE_FLOOR:
+            break
+    escalation_text = _budget_text(section_text_to_prompt(doc, escalated_ids), escalation_budget) if escalated_ids else ""
     return DensePlan(
         dense_prefix=prefix,
         escalation_text=escalation_text,

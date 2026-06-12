@@ -148,8 +148,13 @@ def extract_claims(
         claim.determinants = _resolve_determinants(content, claims, reference_pattern)
         claims.append(claim)
 
-    for match in re.finditer(r"\d+\.\d+|\d{4}-\d{2}-\d{2}", combined):
-        content = match.group(0)
+    # Fact claims keep their currency symbol + magnitude suffix ("$4.2M", "€3bn") so the
+    # claim text round-trips through the verifier's quantity parser exactly like the
+    # answer text does. The old bare \d+\.\d+ stripped "$4.2M" down to "4.2", which the
+    # numeric verifier then parsed as a unitless 4.2 and failed against the answer's own
+    # 4.2e6 currency figure (value_absent on a CORRECT answer).
+    for match in re.finditer(r"[$€£¥₹]?\d[\d,]*\.\d+\s?(?:[KkMmBbTt][nN]?(?![A-Za-z]))?|\d{4}-\d{2}-\d{2}", combined):
+        content = match.group(0).strip()
         if _is_duplicate(content, "fact", claims):
             continue
         claim = build_claim(content, "fact", source_hashes, output_contract, now)

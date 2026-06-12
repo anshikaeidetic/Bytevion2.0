@@ -33,7 +33,12 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_prove, byte_receipts, services
-from .attachments import expand_request_attachments_full
+from .attachments import (
+    MAX_REQUEST_ATTACHMENTS,
+    AttachmentNotReady,
+    await_attachments_ready,
+    expand_request_attachments_full,
+)
 from .auth import (
     ASSIGNABLE_ROLES,
     CurrentUser,
@@ -66,8 +71,10 @@ from .auth import (
     verify_google_state,
 )
 from .byte_batch import poll_provider_batch, submit_provider_batch
-from .byte_mcp import McpClient, McpServer
+from .byte_mcp import McpClient, McpError, McpServer
+from .byte_method_trace import _opportunity_state as _trace_opportunity_state
 from .byte_method_trace import byte_method_summary
+from .byte_utils import cross_lane_equivalence
 from .config import get_settings
 from .crypto import (
     decrypt_text,
@@ -81,6 +88,7 @@ from .db import SessionLocal, get_session
 from .dominance_benchmark import run_dominance_optimization_benchmark
 from .models import (
     ByteAlias,
+    ByteAttachment,
     ByteBatchJob,
     ByteChatMessage,
     ByteChatSession,
@@ -113,9 +121,6 @@ from .native_adapters import (
     BYTE_VERTEX,
     ByteNativeError,
     normalize_adapter_profile,
-)
-from .native_adapters import (
-    complete as native_complete,
 )
 from .native_adapters import (
     default_base_url as native_default_base_url,
@@ -250,6 +255,13 @@ class ChatSend(BaseModel):
 
 class CompareRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
+    # D1 per-lane transcripts: compare turns are never persisted server-side, and the
+    # two panels accumulate DIFFERENT answers -- replaying one shared history poisons
+    # whichever lane didn't author it (the incident's wrong-document leg). A client
+    # that tracks both panels sends each lane its own history; absent, both lanes use
+    # ``messages`` (CLI/back-compat unchanged).
+    direct_messages: list[dict[str, str]] | None = None
+    byte_messages: list[dict[str, str]] | None = None
     session_id: str | None = None
     model: str = "auto"
     context_kind: str = Field(default="chat", pattern=r"^(chat|code)$")
@@ -520,12 +532,13 @@ def _row_time(row: ByteRequest) -> datetime:
         return value.replace(tzinfo=UTC)
     return value
 
-def _parse_window_bound(value: str, field: str) -> datetime | None:
+def _parse_window_bound(value: str, field: str, *, code: str = "BYTE_RECEIPT_BAD_WINDOW") -> datetime | None:
     """Parse an optional ISO-8601 window bound from a query string.
 
     Empty -> None (the bound is omitted). A trailing ``Z`` is normalized to a UTC
-    offset so ``datetime.fromisoformat`` accepts it. A bad value is a 400 rather
-    than a silent no-op, so a malformed window never returns an unfiltered receipt.
+    offset so ``datetime.fromisoformat`` accepts it. A date-only bound parses as
+    that day's midnight. A bad value is a 400 rather than a silent no-op, so a
+    malformed window never returns an unfiltered receipt/series.
     """
     text = str(value or "").strip()
     if not text:
@@ -533,7 +546,7 @@ def _parse_window_bound(value: str, field: str) -> datetime | None:
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"BYTE_RECEIPT_BAD_WINDOW:{field}") from exc
+        raise HTTPException(status_code=400, detail=f"{code}:{field}") from exc
 
 def _p95(values: list[int]) -> int:
     if not values:
@@ -863,22 +876,246 @@ def _workspace_payload(payload: WorkspaceContextPayload | None, context_kind: st
     }
     return metadata, [context_message]
 
-def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]]) -> ChatRequest:
+def _chat_request_for_send(payload: ChatSend, history: list[dict[str, str]], *, attachment_ids: list[str] | None = None) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
     if payload.context_kind == "code":
         metadata["task"] = payload.content
     messages = [*context_messages, *_messages_from_dicts(history)]
-    return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
+    return ChatRequest(
+        model=payload.model,
+        messages=messages,
+        metadata=metadata,
+        optimization_overrides=payload.optimization_overrides,
+        attachment_ids=list(attachment_ids) if attachment_ids is not None else payload.attachment_ids,
+    )
+
+
+async def _session_attachment_ids(session: AsyncSession, rows: list[ByteChatMessage], current_ids: list[str]) -> list[str]:
+    """A4 carry: union the session's persisted per-message attachment ids into the
+    outgoing request -- newest first, deduped, capped at MAX_REQUEST_ATTACHMENTS.
+
+    The CURRENT send's ids always ride (the strict readiness gate protects them);
+    HISTORICAL ids are filtered to rows that still exist and are READY, so a
+    later-deleted or failed document can never brick the whole session with a
+    perpetual 409."""
+    ordered: list[str] = [str(item) for item in current_ids if str(item)]
+    historical: list[str] = []
+    for item in reversed(rows):  # newest turn first
+        try:
+            ids = json.loads(item.attachment_ids_json or "[]")
+        except json.JSONDecodeError:
+            ids = []
+        if isinstance(ids, list):
+            historical.extend(str(value) for value in ids if value)
+    historical = [aid for aid in dict.fromkeys(historical) if aid not in set(ordered)]
+    if historical:
+        ready_rows = (
+            await session.execute(
+                select(ByteAttachment.id).where(
+                    ByteAttachment.id.in_(historical),
+                    ByteAttachment.status == "ready",
+                )
+            )
+        ).scalars().all()
+        ready = set(ready_rows)
+        historical = [aid for aid in historical if aid in ready]
+    return list(dict.fromkeys([*ordered, *historical]))[:MAX_REQUEST_ATTACHMENTS]
 
 def _chat_request_for_compare(payload: CompareRequest, *, byte_side: bool = True) -> ChatRequest:
     metadata, context_messages = _workspace_payload(payload.workspace_context, payload.context_kind)
     if payload.session_id:
         metadata["session_id"] = payload.session_id
+    # D1: byte_side is REAL -- each lane gets its own transcript when the client
+    # supplies one (the byte lane's prior answers must never become the direct
+    # lane's history, and vice versa). Absent per-lane histories, both lanes use
+    # the shared ``messages`` exactly as before.
+    lane_messages = (payload.byte_messages if byte_side else payload.direct_messages) or payload.messages
     if payload.context_kind == "code":
-        latest_user = next((str(item.get("content") or "") for item in reversed(payload.messages) if item.get("role") == "user"), "")
+        latest_user = next((str(item.get("content") or "") for item in reversed(lane_messages) if item.get("role") == "user"), "")
         metadata["task"] = latest_user
-    messages = [*context_messages, *_messages_from_dicts(payload.messages)]
+    messages = [*context_messages, *_messages_from_dicts(lane_messages)]
     return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
+
+def _compare_divergence(
+    *,
+    byte_attachments: list[Any],
+    direct_attachments: list[Any],
+    content_equivalence: dict[str, Any],
+) -> dict[str, Any]:
+    """The content-divergence fingerprint for a compare pair (B12).
+
+    The incident booked the MISSING term sheet (5,240 tokens absent from the byte
+    lane) as ``compare_tokens_avoided`` — optimization credit for content loss. A
+    pair diverges when the direct lane delivered a document the byte lane did not,
+    or the answers share almost no stable anchors while the byte lane delivered a
+    fraction of the direct lane's document tokens. Divergent pairs keep their raw
+    measurements as INFORMATIONAL fields; they earn no savings credit."""
+    byte_by_id = {str(item.get("id")): item for item in byte_attachments if isinstance(item, dict)}
+    direct_rows = [item for item in direct_attachments if isinstance(item, dict)]
+    direct_delivered = sum(int(item.get("delivered_tokens") or 0) for item in direct_rows)
+    byte_delivered = sum(int(item.get("delivered_tokens") or 0) for item in byte_by_id.values())
+    content_reduced = sum(
+        max(0, int(item.get("full_tokens") or 0) - int(item.get("delivered_tokens") or 0))
+        for item in byte_by_id.values()
+    )
+    missing_doc = any(
+        str(item.get("id")) not in byte_by_id
+        or int((byte_by_id.get(str(item.get("id"))) or {}).get("delivered_tokens") or 0) <= 0
+        for item in direct_rows
+        if int(item.get("delivered_tokens") or 0) > 0
+    )
+    overlap = float(content_equivalence.get("anchor_overlap") or 0.0)
+    total_anchors = int(content_equivalence.get("total") or 0)
+    attachments_present = bool(direct_rows or byte_by_id)
+    risk = bool(
+        attachments_present
+        and (
+            missing_doc
+            or (total_anchors > 0 and overlap < 0.35 and byte_delivered < 0.6 * max(1, direct_delivered))
+        )
+    )
+    return {
+        "content_divergence_risk": risk,
+        "content_reduced_tokens": content_reduced,
+        "byte_delivered_tokens": byte_delivered,
+        "direct_delivered_tokens": direct_delivered,
+    }
+
+
+def _reconcile_compare_pair(
+    *,
+    byte_metrics: dict[str, Any],
+    compare_summary: dict[str, Any],
+    direct_cost_usd: float,
+    direct_latency_ms: int,
+    byte_savings: float,
+    latency_saved: int,
+    dominance_status: str,
+    byte_gate_state: str,
+    compare_failed: bool,
+    divergence_blocked: bool = False,
+) -> dict[str, Any]:
+    """ONE basis for every derived field after a compare pair (kills the two-clocks bug).
+
+    ``_record_chat_metrics`` froze the derived fields (reduction pcts, opportunity,
+    eligibility, ledger state, triad evidence actuals) at REQUEST time against the
+    billing baseline; the finalizer then re-judged the pair against the DIRECT lane
+    but never refreshed them — the incident shipped ``cost_reduction_pct: -4.61``
+    beside ``savings_pct: 67.22`` and a triad "won" on a layer that never ran.
+    Request-time values are preserved under ``self_baseline_*`` (basis-labelled),
+    the pair values overwrite the canonical names in the panel, the summary, AND
+    the persisted row (returned as row updates)."""
+    pair_cost_pct = round((byte_savings / direct_cost_usd) * 100.0, 2) if direct_cost_usd > 0 else 0.0
+    pair_latency_pct = round((float(latency_saved) / float(direct_latency_ms)) * 100.0, 2) if direct_latency_ms > 0 else 0.0
+    for stale_key in ("cost_reduction_pct", "latency_reduction_pct", "opportunity_state", "savings_ledger_state"):
+        if stale_key in byte_metrics:
+            byte_metrics[f"self_baseline_{stale_key}"] = byte_metrics[stale_key]
+    byte_metrics["cost_reduction_pct"] = pair_cost_pct
+    byte_metrics["latency_reduction_pct"] = pair_latency_pct
+    active_keys = sorted(str(key) for key in ((byte_metrics.get("attribution") or {}).get("active") or []))
+    opportunity = _trace_opportunity_state(
+        active_keys,
+        str(byte_metrics.get("triad_state") or ""),
+        byte_gate_state,
+        pair_cost_pct,
+        pair_latency_pct,
+    )
+    if compare_failed:
+        opportunity = "blocked"
+    byte_metrics["opportunity_state"] = opportunity
+    savings_eligible = (not compare_failed) and dominance_status in {"dominant", "partial"} and byte_savings > 0
+    byte_metrics["savings_eligible"] = savings_eligible
+    if compare_failed:
+        ledger_state = "failed"
+    elif divergence_blocked:
+        # B12: the lanes did not see the same content; the token gap is content loss,
+        # not optimization, so the ledger records the block instead of a win.
+        ledger_state = "divergence_blocked"
+    elif byte_savings > 0:
+        ledger_state = "signed_win"
+    elif byte_savings < 0:
+        ledger_state = "signed_negative"
+    else:
+        ledger_state = "measured"
+    byte_metrics["savings_ledger_state"] = ledger_state
+    # B5: a pair-dominance promotion must not re-badge a planned-but-never-executed
+    # layer as the winner. When the promoted win's named layer measured nothing, the
+    # honest mode is the promotion itself.
+    triad_mode = str(byte_metrics.get("triad_mode") or "")
+    if bool(byte_metrics.get("triad_win")) and dominance_status == "dominant" and triad_mode and triad_mode != "compare_dominance":
+        layer_saved = int(byte_metrics.get(f"{triad_mode}_tokens_saved") or 0)
+        layer_status = str((byte_metrics.get("optimization_layers") or {}).get(triad_mode) or "")
+        if layer_saved <= 0 and layer_status in {"", "skipped", "disabled", "needs_calibration"}:
+            byte_metrics["triad_mode"] = "compare_dominance"
+            byte_metrics["triad_reason"] = "pair dominance vs direct lane"
+    # B6: the triad evidence actuals were the request-time self-baseline deltas; refresh
+    # them to the PAIR deltas and keep the originals basis-labelled.
+    evidence = byte_metrics.get("triad_evidence")
+    if isinstance(evidence, dict):
+        for key in ("actual_cost_delta_usd", "actual_latency_delta_ms", "actual_tokens_saved"):
+            if key in evidence:
+                evidence[f"self_baseline_{key}"] = evidence[key]
+        evidence["actual_cost_delta_usd"] = float(byte_metrics.get("actual_cost_delta_usd") or 0.0)
+        evidence["actual_latency_delta_ms"] = int(byte_metrics.get("actual_latency_delta_ms") or 0)
+        evidence["actual_tokens_saved"] = int(byte_metrics.get("actual_tokens_saved") or 0)
+        evidence["basis"] = "pair"
+    # Fresh verdict outranks the stale request-time triad accuracy_state.
+    accuracy_state = "verified" if byte_gate_state in QUALITY_GATE_PASS_STATES else byte_gate_state
+    byte_metrics["accuracy_state"] = accuracy_state
+    compare_summary.update(
+        {
+            "cost_reduction_pct": pair_cost_pct,
+            "latency_reduction_pct": pair_latency_pct,
+            "savings_pct": pair_cost_pct,
+            "opportunity_state": opportunity,
+            "savings_eligible": savings_eligible,
+            "savings_ledger_state": ledger_state,
+            "triad_mode": byte_metrics.get("triad_mode"),
+            "triad_reason": byte_metrics.get("triad_reason") or "",
+            "accuracy_state": accuracy_state,
+            "basis": "pair",
+            # One visible-ref policy: the /requests surface scrubs raw model refs; the
+            # compare summary must not leak what that surface hides.
+            "direct_model_alias": _safe_visible_ref(str(compare_summary.get("direct_model_alias") or "")),
+            "byte_model_alias": _safe_visible_ref(str(compare_summary.get("byte_model_alias") or "")),
+        }
+    )
+    return {
+        "cost_reduction_pct": pair_cost_pct,
+        "latency_reduction_pct": pair_latency_pct,
+        "opportunity_state": opportunity,
+        "savings_ledger_state": ledger_state,
+        "triad_mode": byte_metrics.get("triad_mode"),
+        "triad_reason": byte_metrics.get("triad_reason") or "",
+        "accuracy_state": accuracy_state,
+        "triad_evidence": evidence if isinstance(evidence, dict) else None,
+    }
+
+
+def _evaluation_request(payload: CompareRequest, *, byte_side: bool, executed_messages: Any = None) -> ChatRequest:
+    """The per-lane request the verifier judges a lane's answer against.
+
+    Prefers the EXECUTED transcript the lane's provider call actually saw (attachment
+    text expanded, per-lane history) so claims/required-terms/citations are grounded in
+    what the model was given — judging against the raw client payload hid wrong-document
+    answers from the verifier entirely. Falls back to the lane's client transcript when
+    a lane carried no executed snapshot (e.g. an errored lane)."""
+    base = _chat_request_for_compare(payload, byte_side=byte_side)
+    if isinstance(executed_messages, list) and executed_messages:
+        cleaned = [
+            {"role": str(item.get("role") or "user"), "content": str(item.get("content") or "")}
+            for item in executed_messages
+            if isinstance(item, dict) and str(item.get("content") or "").strip()
+        ]
+        if cleaned:
+            return ChatRequest(
+                model=payload.model,
+                messages=_messages_from_dicts(cleaned),
+                metadata=base.metadata,
+                optimization_overrides=payload.optimization_overrides,
+            )
+    return base
+
 
 def _compare_optimization_overrides(overrides: OptimizationOverrides | None, *, routed: bool) -> OptimizationOverrides:
     base: dict[str, Any] = {}
@@ -898,39 +1135,34 @@ def _apply_compare_path(chat: ChatRequest, model: str, *, routed: bool) -> ChatR
     chat.optimization_overrides = _compare_optimization_overrides(chat.optimization_overrides, routed=routed)
     return chat
 
-# Native-provider family for each adapter profile. The adapter profile IS Byte's
-# native-provider attribution -- byte_compatible drives the OpenAI-compatible API,
-# byte_messages the Anthropic Messages API, byte_generative the Gemini generateContent
-# API, etc. -- so a compare win can be read as proven against THAT native provider.
-_COMPARE_PROVIDER_BY_ADAPTER: dict[str, str] = {
-    BYTE_COMPATIBLE: "openai_compatible",
-    BYTE_REASONING: "openai_reasoning",
-    BYTE_MESSAGES: "anthropic_messages",
-    BYTE_GENERATIVE: "google_generative",
-    BYTE_PRIVATE: "byte_private",
-    BYTE_AZURE: "azure_openai",
-    BYTE_COHERE: "cohere_chat",
-    BYTE_VERTEX: "google_vertex",
-    BYTE_BEDROCK: "aws_bedrock",
-    BYTE_AUTO: "byte_auto",
-}
-
-def _compare_provider_for_adapter(adapter_profile: str | None) -> str:
-    return _COMPARE_PROVIDER_BY_ADAPTER.get(normalize_adapter_profile(adapter_profile), "byte_native")
-
 async def _compare_lane_provider(session: AsyncSession, alias_name: str, org_id: int) -> str:
-    """Resolve a lane's model alias to its native-provider family.
+    """Resolve a lane's model alias to its REAL provider channel (B4/C15).
 
-    Defensive: a lane whose alias cannot be resolved (mid-compare race, dropped
-    connection) attributes to ``byte_native`` rather than failing the compare.
+    The old adapter-shape map labelled a reasoning-profile alias "openai_reasoning"
+    regardless of who actually served it (the incident showed it on a non-OpenAI
+    model), and a failed/unresolvable lane silently read "byte_native". The channel
+    detector that best-execution arbitrage already trusts resolves the endpoint URL
+    + adapter to the honest channel; an unresolvable lane is labelled exactly that.
     """
     if not alias_name:
-        return "byte_native"
+        return "unresolved"
     try:
         _alias, endpoint = await resolve_alias(session, alias_name, org_id=org_id)
     except (LookupError, ValueError):
-        return "byte_native"
-    return _compare_provider_for_adapter(endpoint.adapter_profile)
+        return "unresolved"
+    try:
+        endpoint_url = decrypt_text(endpoint.endpoint_cipher) if endpoint.endpoint_cipher else ""
+    except Exception:
+        endpoint_url = ""
+    try:
+        from byte_provider_arbitrage.engine import detect_provider_channel
+
+        channel = detect_provider_channel(endpoint_url, str(endpoint.adapter_profile or ""))
+        if channel:
+            return channel
+    except Exception:
+        pass
+    return "unresolved"
 
 def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class: str = "", output_contract: str = "") -> dict[str, Any]:
     """Run Byte's REAL verifier + deterministic quality gate over a single lane's answer.
@@ -954,6 +1186,8 @@ def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class
         result.setdefault("verified", result["state"] == "passed_verification")
         result.setdefault("verifier_failed", result["state"] == "failed_verification")
         result.setdefault("failures", [])
+        result.setdefault("claims", 0)
+        result.setdefault("measured", bool(result.get("verified")))
         return result
     resolved_intent = intent_class or _intent_class(request)
     contract = output_contract or str((request.metadata or {}).get("output_contract") or "")
@@ -998,6 +1232,10 @@ def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class
         "verified": bool(verification_results) and not failed_results,
         "verifier_failed": state == "failed_verification",
         "failures": [dict(f) for item in failed_results for f in (getattr(item, "failures", None) or []) if isinstance(f, dict)],
+        # measured = at least one verifiable claim existed; zero-claims answers must read
+        # as not_measured in compare accuracy instead of outscoring verified work.
+        "claims": len(verification_results),
+        "measured": bool(verification_results),
     }
 
 def _usage_count(source: dict[str, Any] | None, *keys: str) -> int | None:
@@ -1217,7 +1455,11 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     ledger_no_opportunity = lambda row: str(getattr(row, "savings_ledger_state", "") or "") == "no_opportunity" or str(getattr(row, "triad_state", "") or "") == "no_opportunity"
     slo_seen = lambda row: bool(getattr(row, "slo_class", "") or "") or int(getattr(row, "queue_wait_ms", 0) or 0) > 0 or int(getattr(row, "coalesced_requests", 0) or 0) > 0
     batch_seen = lambda row: bool(getattr(row, "batch_job_id", "") or "") or str(getattr(row, "surface", "") or "") == "byte_batch"
-    reasoning_seen = lambda row: int(getattr(row, "reasoning_budget_tokens", 0) or 0) > 0
+    # B10: ``reasoning_budget_tokens`` is an ADVISORY candidate (the incident persisted 2662 while the
+    # governor enforced budget_tokens=0). The honest "applied" signal is the governor's enforcement
+    # stamp in ``reasoning_budget_state`` (``mechanism:value``, e.g. reasoning_effort:medium /
+    # thinking_budget:1024); advisory/standard/none/error states never light the card.
+    reasoning_seen = lambda row: ":" in str(getattr(row, "reasoning_budget_state", "") or "")
     prediction_seen = lambda row: int(getattr(row, "prediction_prepared_tokens", 0) or 0) > 0 or code_delta_reported(row)
     payload_compiler_seen = lambda row: str(getattr(row, "provider_payload_compiler_status", "") or "") == "compiled"
     session_memory_seen = lambda row: str(getattr(row, "session_memory_status", "") or "") in {"used", "compacted"} or int(getattr(row, "memory_facts_used", 0) or 0) > 0
@@ -2121,143 +2363,6 @@ async def _compare_alias(session: AsyncSession, request: CompareRequest, org_id:
     await assert_compare_priced(session, alias)
     return alias, endpoint
 
-async def _direct_chat(session: AsyncSession, request: CompareRequest, pair_id: str, org_id: int) -> tuple[str, dict[str, Any]]:
-    alias, endpoint = await _compare_alias(session, request, org_id)
-    endpoint_url = decrypt_text(endpoint.endpoint_cipher)
-    secret_key = decrypt_text(endpoint.secret_cipher)
-    model_ref = decrypt_text(alias.model_cipher)
-    direct_chat = _chat_request_for_compare(request, byte_side=False)
-    direct_messages = [message.model_dump() if hasattr(message, "model_dump") else dict(message) for message in direct_chat.messages]
-    payload: dict[str, Any] = {
-        "endpoint_url": endpoint_url,
-        "secret_key": secret_key,
-        "model_ref": model_ref,
-        "messages": direct_messages,
-        "adapter_profile": normalize_adapter_profile(endpoint.adapter_profile),
-    }
-    started = datetime.now(UTC)
-    content = ""
-    status = "ok"
-    error_code = ""
-    usage: dict[str, Any] = {}
-    try:
-        result = await native_complete(payload, get_settings().request_timeout_seconds)
-        content = result.content
-        usage = dict(result.usage)
-    except ByteNativeError as exc:
-        status = "error"
-        error_code = exc.code
-    except Exception:
-        status = "error"
-        error_code = "BYTE_NATIVE_UNAVAILABLE"
-    latency_ms = max(0, int((datetime.now(UTC) - started).total_seconds() * 1000))
-    tokens_in = _usage_count(usage, "prompt_tokens", "input_tokens", "tokens_in") or sum(approx_tokens(str(item.get("content") or "")) for item in direct_messages)
-    tokens_out = _usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if content else 0)
-    billing = await billing_quote_for_alias(session, tokens_in, tokens_out, alias)
-    usage_source = "provider" if usage else str(billing["usage_source"])
-    cost = float(billing["cost_usd"])
-    # Wave 2: the direct side of a compare is an is_comparison PROBE - billable=False, 0 BCU, 0
-    # customer_bill (memo invariant). byte_supplier_cost is still recorded (the probe cost provider tokens).
-    _plan = await _org_plan_slug(session, org_id)
-    _rate_card = await _resolve_bcu_rate_card(session, org_id, _plan)
-    _record_fields = build_byte_request_record(
-        rate_card=_rate_card, plan=_plan, route_class="none",
-        byte_supplier_cost_usd=cost, request_type="comparison_probe", billable=False,
-    )
-    record = ByteRequest(
-        org_id=org_id,
-        surface="byte_compare_direct",
-        alias=request.model,
-        status=status,
-        latency_ms=latency_ms,
-        tokens_in=tokens_in,
-        tokens_out=tokens_out,
-        cost_usd=cost,
-        raw_cost_usd=cost,
-        byte_cost_usd=cost,
-        savings_usd=0.0,
-        price_snapshot_id=str(billing["price_snapshot_id"]),
-        pricing_status=str(billing["pricing_status"]),
-        usage_source=usage_source,
-        input_price_per_million=float(billing["input_price_per_million"]),
-        output_price_per_million=float(billing["output_price_per_million"]),
-        billing_currency=str(billing["billing_currency"]),
-        selected_alias=alias.alias,
-        compression_status="direct",
-        original_tokens=tokens_in,
-        compressed_tokens=tokens_in,
-        compression_ratio=1.0,
-        cache_layer="miss",
-        is_comparison=True,
-        compare_pair_id=pair_id,
-        compare_side="direct",
-        error_code=error_code,
-        **_record_fields_for_columns(_record_fields),
-    )
-    session.add(record)
-    await session.commit()
-    return content, {
-        "request_id": record.id,
-        "latency_ms": latency_ms,
-        "tokens_in": tokens_in,
-        "tokens_out": tokens_out,
-        "cost_usd": cost,
-        "usage_source": usage_source,
-        "selected_alias": alias.alias,
-        "direct_model_alias": alias.alias,
-        "status": status,
-        "error_code": error_code,
-    }
-
-async def _byte_compare_chat(session: AsyncSession, request: CompareRequest, pair_id: str, org_id: int) -> tuple[str, dict[str, Any]]:
-    alias, _ = await _compare_alias(session, request, org_id)
-    mode = await _compare_mode(session, request, org_id)
-    model = AUTO_ROUTER_SELECTOR if mode == "routed_auto" else alias.alias
-    chat = _chat_request_for_compare(request, byte_side=True)
-    _apply_compare_path(chat, model, routed=mode == "routed_auto")
-    content, metrics = await execute_chat(session, chat, "byte_compare", org_id=org_id)
-    if mode == "routed_auto" and not content.strip() and str(metrics.get("status") or "") == "error":
-        retry_chat = _chat_request_for_compare(request, byte_side=True)
-        _apply_compare_path(retry_chat, alias.alias, routed=False)
-        content, metrics = await execute_chat(session, retry_chat, "byte_compare", org_id=org_id)
-    request_id = metrics.get("request_id")
-    record = await session.get(ByteRequest, int(request_id)) if request_id else None
-    if record:
-        direct_result = await session.execute(
-            select(ByteRequest)
-            .where(ByteRequest.org_id == org_id)
-            .where(ByteRequest.compare_pair_id == pair_id)
-            .where(ByteRequest.compare_side == "direct")
-            .order_by(ByteRequest.id.desc())
-            .limit(1)
-        )
-        direct_record = direct_result.scalar_one_or_none()
-        direct_cost = float(direct_record.cost_usd if direct_record else metrics.get("raw_cost_usd") or record.raw_cost_usd or record.cost_usd)
-        direct_latency = int(direct_record.latency_ms if direct_record else metrics.get("latency_ms") or 0)
-        savings = direct_cost - float(record.cost_usd or 0.0)
-        latency_saved = direct_latency - int(record.latency_ms or 0)
-        record.raw_cost_usd = direct_cost
-        record.byte_cost_usd = record.cost_usd
-        record.savings_usd = savings
-        if record.baseline_alias == record.byte_alias:
-            record.single_model_savings_usd = savings
-            record.multi_model_savings_usd = 0.0
-        else:
-            _c = float(record.compression_savings_usd or 0.0)
-            _k = float(record.cache_savings_usd or 0.0)
-            record.single_model_savings_usd = _c + _k
-            # SIGNED (Wave 1, Invariant #4): no max(0,...) clamp. single/multi is a DERIVED view of the
-            # signed total, so the multi residual preserves a negative (a comparison where Byte's route
-            # cost more is reported honestly, never floored to 0).
-            record.multi_model_savings_usd = savings - record.single_model_savings_usd
-        record.latency_saved_ms = latency_saved
-        record.is_comparison = True
-        record.compare_pair_id = pair_id
-        record.compare_side = "byte"
-        await session.commit()
-        metrics = {**metrics, "raw_cost_usd": record.raw_cost_usd, "byte_cost_usd": record.byte_cost_usd, "savings_usd": record.savings_usd, "single_model_savings_usd": record.single_model_savings_usd, "same_model_savings_usd": record.single_model_savings_usd, "multi_model_savings_usd": record.multi_model_savings_usd, "latency_saved_ms": latency_saved}
-    return content, metrics
-
 async def _consume_byte_compare_stream(
     session: AsyncSession,
     chat: ChatRequest,
@@ -2295,7 +2400,14 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
     direct_chat = _chat_request_for_compare(request, byte_side=False)
-    direct_chat = await expand_request_attachments_full(session, direct_chat, org_id)
+    try:
+        direct_chat = await expand_request_attachments_full(session, direct_chat, org_id)
+    except AttachmentNotReady as exc:
+        # The pair gate ran before the lanes, so this only fires on a mid-pair race
+        # (deletion / failed flip). Loud per-panel error, never a document-less answer.
+        await queue.put({"panel": "direct", "error": exc.code})
+        await queue.put({"panel": "direct", "complete": True, "content": "", "metrics": {"latency_ms": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "status": "error", "error_code": exc.code}})
+        return
     direct_messages = [message.model_dump() if hasattr(message, "model_dump") else dict(message) for message in direct_chat.messages]
     payload: dict[str, Any] = {
         "endpoint_url": endpoint_url,
@@ -2398,6 +2510,14 @@ async def _direct_chat_stream_to_queue(session: AsyncSession, request: CompareRe
             "direct_model_alias": alias.alias,
             "status": status,
             "error_code": error_code,
+            # C1 per-lane attachment proof + the transient executed transcript the
+            # finalizer evaluates against (popped before SSE emission).
+            "attachments_used": list((direct_chat.metadata or {}).get("byte_attachments_used") or []),
+            "_executed_messages": [
+                {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
+                for item in direct_messages
+                if isinstance(item, dict)
+            ],
         },
     })
 
@@ -3290,11 +3410,29 @@ def register_product_routes(app: FastAPI) -> None:
         current: CurrentUser = Depends(require_user),
         session: AsyncSession = Depends(get_session),
         granularity: str = Query(default="day"),
+        since: str = Query(default=""),
+        until: str = Query(default=""),
+        limit: int | None = Query(default=None, ge=1),
     ) -> dict[str, Any]:
+        # C11: the CLI has always SENT since/until/limit; the server silently ignored them, so
+        # "usage --since 2026-06-01 --limit 7" returned the full unfiltered history. The window is
+        # since-inclusive / until-exclusive (the CLI documents "at or after" / "strictly before"),
+        # and limit keeps the MOST RECENT buckets.
+        window_since = _parse_window_bound(since, "since", code="BYTE_USAGE_BAD_WINDOW")
+        window_until = _parse_window_bound(until, "until", code="BYTE_USAGE_BAD_WINDOW")
+        if window_since is not None and window_since.tzinfo is None:
+            window_since = window_since.replace(tzinfo=UTC)
+        if window_until is not None and window_until.tzinfo is None:
+            window_until = window_until.replace(tzinfo=UTC)
         rows = await _org_rows(session, current.org_id)
         buckets: dict[str, list[ByteRequest]] = {}
         for row in rows:
-            key = _row_time(row).strftime("%Y-%m-%d" if granularity != "hour" else "%Y-%m-%dT%H:00:00Z")
+            moment = _row_time(row)
+            if window_since is not None and moment < window_since:
+                continue
+            if window_until is not None and moment >= window_until:
+                continue
+            key = moment.strftime("%Y-%m-%d" if granularity != "hour" else "%Y-%m-%dT%H:00:00Z")
             buckets.setdefault(key, []).append(row)
         series = []
         for key in sorted(buckets):
@@ -3322,7 +3460,14 @@ def register_product_routes(app: FastAPI) -> None:
                 "pricing_pending": sum(1 for item in items if item.pricing_status in {"pending", "stale"}),
                 "avg_latency_ms": int(sum(item.latency_ms for item in items) / total) if total else 0,
                 "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,
+                # C11: the CLI usage table renders BCU + Bill columns per bucket; without these the
+                # columns read "0 BCU"/"$0.0000" forever. Money columns are integer micro-units on
+                # the row (billable rows only — free/dev/compare-probe rows are 0-BCU by contract).
+                "bcu_total": sum(int(getattr(item, "bcu_total_micro", 0) or 0) for item in items if getattr(item, "billable", True)) / 1_000_000.0,
+                "customer_bill_usd": sum(int(getattr(item, "customer_bill_micro_usd", 0) or 0) for item in items if getattr(item, "billable", True)) / 1_000_000.0,
             })
+        if limit is not None and len(series) > limit:
+            series = series[-limit:]
         return {"granularity": granularity, "series": series}
 
     @app.get("/api/v1/requests/{request_id}")
@@ -3738,8 +3883,14 @@ def register_product_routes(app: FastAPI) -> None:
                 headers = {}
         try:
             tools = await McpClient().list_tools_openai(McpServer(name=row.name, url=row.url, headers=headers), use_cache=False)
+        except McpError as exc:
+            # Loud, structured failure: 502 for a server we could not reach at all, 400 for a
+            # reachable server that failed the protocol — carrying the machine code AND the
+            # transport/server reason instead of flattening everything to one bare 400 code.
+            status = 502 if exc.code == "BYTE_MCP_UNREACHABLE" else 400
+            raise HTTPException(status_code=status, detail={"code": exc.code, "detail": str(exc.detail)[:300]})
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=getattr(exc, "code", "BYTE_MCP_TEST_FAILED"))
+            raise HTTPException(status_code=400, detail={"code": "BYTE_MCP_TEST_FAILED", "detail": str(exc)[:300]})
         return {"status": "ok", "tools": len(tools), "tool_names": [t["function"]["name"] for t in tools][:50]}
 
     @app.get("/api/v1/model-gateway/models")
@@ -4120,7 +4271,10 @@ def register_product_routes(app: FastAPI) -> None:
         try:
             await _compare_alias(session, payload, current.org_id)
             compare_mode = await _compare_mode(session, payload, current.org_id)
-            _chat_request_for_compare(payload)
+            # Validate BOTH lanes' transcripts up front (a per-lane history without a
+            # user turn is a 400, not a mid-stream surprise).
+            _chat_request_for_compare(payload, byte_side=True)
+            _chat_request_for_compare(payload, byte_side=False)
         except LookupError as exc:
             detail = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
             status_code = 400 if detail == "BYTE_AUTO_PAIR_INCOMPLETE" else 404
@@ -4129,6 +4283,31 @@ def register_product_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=400, detail=str(exc))
 
         async def generate() -> AsyncIterator[bytes]:
+            # C1 pair readiness gate: resolve the documents ONCE before either lane
+            # launches. The lanes previously expanded independently at different
+            # times (the byte lane could dispatch before extraction committed while
+            # the direct lane ran after -- maximal divergence); a non-ready pair now
+            # fails BOTH panels loudly instead of answering from different documents.
+            if payload.attachment_ids:
+                try:
+                    async with SessionLocal() as ready_session:
+                        await await_attachments_ready(ready_session, payload.attachment_ids, current.org_id)
+                except AttachmentNotReady as exc:
+                    error_code = exc.code
+                    error_metrics = {
+                        "latency_ms": 0,
+                        "tokens_in": 0,
+                        "tokens_out": 0,
+                        "cost_usd": 0.0,
+                        "status": "error",
+                        "error_code": error_code,
+                        "compare_pair_id": pair_id,
+                    }
+                    for panel in ("direct", "byte"):
+                        yield f"data: {json.dumps({'panel': panel, 'error': error_code, 'done': False})}\n\n".encode()
+                    for panel in ("direct", "byte"):
+                        yield f"data: {json.dumps({'panel': panel, 'done': True, 'metrics': error_metrics})}\n\n".encode()
+                    return
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             completed: dict[str, dict[str, Any]] = {}
 
@@ -4179,6 +4358,11 @@ def register_product_routes(app: FastAPI) -> None:
                             yield f"data: {json.dumps({'panel': panel, 'delta': item.get('delta') or '', 'done': False})}\n\n".encode()
                     direct_metrics = dict((completed.get("direct") or {}).get("metrics") or {})
                     byte_metrics = dict((completed.get("byte") or {}).get("metrics") or {})
+                    # Transient per-lane EXECUTED transcripts: captured for the finalizer's
+                    # per-lane evaluation below, then popped so the full message lists never
+                    # ride the SSE payload to the client.
+                    direct_executed = direct_metrics.pop("_executed_messages", None)
+                    byte_executed = byte_metrics.pop("_executed_messages", None)
                     direct_metrics["compare_pair_id"] = pair_id
                     byte_metrics["compare_pair_id"] = pair_id
                     byte_savings = float(direct_metrics.get("cost_usd") or 0.0) - float(byte_metrics.get("cost_usd") or 0.0)
@@ -4198,17 +4382,44 @@ def register_product_routes(app: FastAPI) -> None:
                     direct_provider = await _compare_lane_provider(byte_session, direct_alias, current.org_id)
                     byte_provider = await _compare_lane_provider(byte_session, byte_alias, current.org_id)
                     # Counterfactual accuracy: run Byte's REAL verifier+gate over BOTH
-                    # lanes' answers and measure accuracy_lift = P(byte passed) - P(direct
-                    # passed). The byte lane's authoritative quality state is the real
-                    # verifier verdict, so a verifier failure cannot be branded ``dominant``.
+                    # lanes' answers, each judged against the messages its provider call
+                    # ACTUALLY EXECUTED (attachment-expanded, per-lane history) — the old
+                    # un-expanded shared request hid wrong-document answers from the
+                    # verifier entirely. accuracy_lift is a measured comparison: it exists
+                    # only when BOTH lanes produced verifiable claims; unverifiable prose
+                    # must never outscore verified work by default.
                     direct_content = str((completed.get("direct") or {}).get("content") or "")
                     byte_content = str((completed.get("byte") or {}).get("content") or "")
-                    direct_quality = _evaluate_answer_quality(request=_chat_request_for_compare(payload, byte_side=False), content=direct_content)
-                    byte_quality = _evaluate_answer_quality(request=_chat_request_for_compare(payload, byte_side=True), content=byte_content)
-                    direct_quality_state = normalize_quality_gate_state(str(direct_quality["state"]))
-                    byte_quality_state = normalize_quality_gate_state(str(byte_quality["state"]))
-                    accuracy_lift = float(bool(byte_quality["passed"])) - float(bool(direct_quality["passed"]))
-                    dominance_status = byte_dominance_status(signed_cost_delta, signed_latency_delta, byte_quality_state, token_delta)
+                    direct_quality = _evaluate_answer_quality(
+                        request=_evaluation_request(payload, byte_side=False, executed_messages=direct_executed),
+                        content=direct_content,
+                    )
+                    byte_quality = _evaluate_answer_quality(
+                        request=_evaluation_request(payload, byte_side=True, executed_messages=byte_executed),
+                        content=byte_content,
+                    )
+                    direct_gate_state = normalize_quality_gate_state(str(direct_quality["state"]))
+                    byte_gate_state = normalize_quality_gate_state(str(byte_quality["state"]))
+                    direct_measured = bool(direct_quality.get("measured")) and bool(direct_content.strip())
+                    byte_measured = bool(byte_quality.get("measured")) and bool(byte_content.strip())
+                    # Comparison-axis states: an errored/empty or zero-claims lane is
+                    # NOT MEASURED for the accuracy comparison (its own gate state stays
+                    # visible as *_gate_state below).
+                    direct_quality_state = direct_gate_state if direct_measured else "not_measured"
+                    byte_quality_state = byte_gate_state if byte_measured else "not_measured"
+                    accuracy_lift = (
+                        float(bool(byte_quality["passed"])) - float(bool(direct_quality["passed"]))
+                        if (direct_measured and byte_measured)
+                        else None
+                    )
+                    content_equivalence = cross_lane_equivalence(byte_content, direct_content)
+                    dominance_status = byte_dominance_status(
+                        signed_cost_delta,
+                        signed_latency_delta,
+                        byte_gate_state,
+                        token_delta,
+                        direct_quality_state=direct_gate_state if direct_measured else None,
+                    )
                     compare_failed = (
                         str(direct_metrics.get("status") or "") == "error"
                         or bool(direct_metrics.get("error_code"))
@@ -4217,15 +4428,41 @@ def register_product_routes(app: FastAPI) -> None:
                     )
                     if compare_failed:
                         # A failed lane never produced a real result -- never count it as
-                        # savings, and a missing lane means no accuracy comparison happened.
+                        # savings, and a missing lane means no accuracy comparison happened
+                        # (states read not_measured, never a verdict computed over "").
                         byte_savings = 0.0
                         signed_cost_delta = 0.0
                         signed_latency_delta = 0
                         latency_saved = 0
                         token_delta = 0
                         compare_tokens_avoided = 0
-                        accuracy_lift = 0.0
+                        accuracy_lift = None
+                        direct_quality_state = "not_measured"
+                        byte_quality_state = "not_measured"
+                        direct_gate_state = "not_measured"
+                        byte_gate_state = "not_measured"
                         dominance_status = "failed"
+                    divergence = _compare_divergence(
+                        byte_attachments=list(byte_metrics.get("attachments_used") or []),
+                        direct_attachments=list(direct_metrics.get("attachments_used") or []),
+                        content_equivalence=content_equivalence,
+                    )
+                    tokens_in_gap = compare_tokens_avoided
+                    divergence_blocked = bool(divergence["content_divergence_risk"]) and not compare_failed
+                    if divergence_blocked:
+                        # Content the byte lane never saw is LOSS, not savings: withhold every
+                        # credit (the incident booked 9478ms "saved" by skipping the term sheet),
+                        # cap the verdict, and keep the raw gap visible as information (the
+                        # signed movement fields stay untouched for forensics). An accuracy
+                        # lift measured across NON-EQUIVALENT content is not a lift — the
+                        # incident's wrong-document answer "beating" the correct one stays out.
+                        byte_savings = 0.0
+                        compare_tokens_avoided = 0
+                        token_delta = 0
+                        latency_saved = 0
+                        accuracy_lift = None
+                        if dominance_status in {"dominant", "partial"}:
+                            dominance_status = "neutral"
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
                     byte_metrics["savings_usd"] = byte_savings
@@ -4255,12 +4492,20 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["compare_tokens_avoided"] = compare_tokens_avoided
                     byte_metrics["budget_reduced_tokens"] = compare_tokens_avoided
                     byte_metrics["token_delta"] = token_delta
-                    byte_metrics["quality_guard_state"] = byte_quality_state
-                    byte_metrics["quality_gate_state"] = byte_quality_state
+                    # The byte lane's OWN card keeps its real gate verdict; the comparison
+                    # axes carry not_measured when a lane had nothing verifiable to judge.
+                    byte_metrics["quality_guard_state"] = byte_gate_state
+                    byte_metrics["quality_gate_state"] = byte_gate_state
                     byte_metrics["dominance_status"] = dominance_status
                     byte_metrics["accuracy_lift"] = accuracy_lift
                     byte_metrics["direct_quality_state"] = direct_quality_state
                     byte_metrics["byte_quality_state"] = byte_quality_state
+                    byte_metrics["direct_gate_state"] = direct_gate_state
+                    byte_metrics["byte_gate_state"] = byte_gate_state
+                    byte_metrics["content_equivalence"] = content_equivalence
+                    byte_metrics["content_divergence_risk"] = divergence_blocked
+                    byte_metrics["content_reduced_tokens"] = int(divergence["content_reduced_tokens"])
+                    byte_metrics["tokens_in_gap"] = tokens_in_gap
                     byte_metrics["direct_provider"] = direct_provider
                     byte_metrics["byte_provider"] = byte_provider
                     byte_metrics["triad_win"] = not compare_failed and (bool(byte_metrics.get("triad_win")) or dominance_status == "dominant")
@@ -4292,11 +4537,20 @@ def register_product_routes(app: FastAPI) -> None:
                         "byte_tokens_total": byte_tokens_total,
                         "budget_reduced_tokens": compare_tokens_avoided,
                         "compare_tokens_avoided": compare_tokens_avoided,
-                        "verifier_state": byte_quality_state,
+                        "verifier_state": byte_gate_state,
                         "dominance_status": dominance_status,
                         "accuracy_lift": accuracy_lift,
+                        # Unit-named twin (C4): the fraction in [-1, 1] or null when either
+                        # lane had nothing verifiable to measure.
+                        "accuracy_lift_fraction": accuracy_lift,
                         "direct_quality_state": direct_quality_state,
                         "byte_quality_state": byte_quality_state,
+                        "direct_gate_state": direct_gate_state,
+                        "byte_gate_state": byte_gate_state,
+                        "content_equivalence": content_equivalence,
+                        "content_divergence_risk": divergence_blocked,
+                        "content_reduced_tokens": int(divergence["content_reduced_tokens"]),
+                        "tokens_in_gap": tokens_in_gap,
                         "direct_provider": direct_provider,
                         "byte_provider": byte_provider,
                         "triad_state": byte_metrics.get("triad_state"),
@@ -4318,8 +4572,24 @@ def register_product_routes(app: FastAPI) -> None:
                         "method_family": str(byte_metrics.get("method_family") or ""),
                         "opportunity_state": str(byte_metrics.get("opportunity_state") or ""),
                         "reasoning_budget_state": str(byte_metrics.get("reasoning_budget_state") or "standard"),
+                        # Per-lane attachment proof (C1): which documents each lane actually
+                        # delivered to its provider call -- id + content sha + token counts.
+                        "direct_attachments_used": list(direct_metrics.get("attachments_used") or []),
+                        "byte_attachments_used": list(byte_metrics.get("attachments_used") or []),
                     }
                     byte_metrics["compare_summary"] = compare_summary
+                    pair_row_updates = _reconcile_compare_pair(
+                        byte_metrics=byte_metrics,
+                        compare_summary=compare_summary,
+                        direct_cost_usd=float(direct_metrics.get("cost_usd") or 0.0),
+                        direct_latency_ms=int(direct_metrics.get("latency_ms") or 0),
+                        byte_savings=byte_savings,
+                        latency_saved=latency_saved,
+                        dominance_status=dominance_status,
+                        byte_gate_state=byte_gate_state,
+                        compare_failed=compare_failed,
+                        divergence_blocked=divergence_blocked,
+                    )
                     direct_metrics["compare_mode"] = compare_mode
                     direct_metrics["direct_model_alias"] = direct_alias
                     direct_metrics["byte_model_alias"] = byte_alias
@@ -4369,6 +4639,13 @@ def register_product_routes(app: FastAPI) -> None:
                             record.actual_cost_delta_usd = signed_cost_delta
                             record.actual_latency_delta_ms = signed_latency_delta
                             record.actual_tokens_saved = token_delta
+                            record.cost_reduction_pct = float(pair_row_updates["cost_reduction_pct"])
+                            record.latency_reduction_pct = float(pair_row_updates["latency_reduction_pct"])
+                            record.opportunity_state = str(pair_row_updates["opportunity_state"])
+                            record.savings_ledger_state = str(pair_row_updates["savings_ledger_state"])
+                            record.triad_reason = str(pair_row_updates["triad_reason"] or record.triad_reason)
+                            if pair_row_updates.get("triad_evidence") is not None:
+                                record.triad_evidence_json = json.dumps(pair_row_updates["triad_evidence"], default=str)
                             # Phase 3 dueling update: a compare pair observes both lanes, so it is
                             # the cleanest preference label for the online router policy. Gated off
                             # by default. Scope mirrors the decision-time keys (intent from the
@@ -4461,13 +4738,22 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
+        user_msg = ByteChatMessage(
+            id=str(uuid4()),
+            session_id=session_id,
+            role="user",
+            content=payload.content,
+            panel="byte",
+            attachment_ids_json=json.dumps([str(item) for item in payload.attachment_ids if str(item)]),
+        )
         session.add(user_msg)
         await session.commit()
         result = await session.execute(select(ByteChatMessage).where(ByteChatMessage.session_id == session_id).order_by(ByteChatMessage.created_at))
-        history = [{"role": item.role, "content": item.content} for item in result.scalars() if item.role in {"user", "assistant"}]
+        rows = [item for item in result.scalars() if item.role in {"user", "assistant"}]
+        history = [{"role": item.role, "content": item.content} for item in rows]
+        request_attachment_ids = await _session_attachment_ids(session, rows, payload.attachment_ids)
         try:
-            chat_request = _chat_request_for_send(payload, history)
+            chat_request = _chat_request_for_send(payload, history, attachment_ids=request_attachment_ids)
             chat_request.metadata.update({"session_id": session_id, "user_id": current.id, "workspace_id": str(current.org_id)})
             content, metrics = await execute_chat(session, chat_request, "byte_chat", org_id=current.org_id)
         except LookupError as exc:
@@ -4501,13 +4787,22 @@ def register_product_routes(app: FastAPI) -> None:
         chat_session = await session.get(ByteChatSession, session_id)
         if chat_session is None or chat_session.user_id != current.id:
             raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=payload.content, panel="byte")
+        user_msg = ByteChatMessage(
+            id=str(uuid4()),
+            session_id=session_id,
+            role="user",
+            content=payload.content,
+            panel="byte",
+            attachment_ids_json=json.dumps([str(item) for item in payload.attachment_ids if str(item)]),
+        )
         session.add(user_msg)
         await session.commit()
         result = await session.execute(select(ByteChatMessage).where(ByteChatMessage.session_id == session_id).order_by(ByteChatMessage.created_at))
-        history = [{"role": item.role, "content": item.content} for item in result.scalars() if item.role in {"user", "assistant"}]
+        rows = [item for item in result.scalars() if item.role in {"user", "assistant"}]
+        history = [{"role": item.role, "content": item.content} for item in rows]
+        request_attachment_ids = await _session_attachment_ids(session, rows, payload.attachment_ids)
         try:
-            chat_request = _chat_request_for_send(payload, history)
+            chat_request = _chat_request_for_send(payload, history, attachment_ids=request_attachment_ids)
             chat_request.metadata.update({"session_id": session_id, "user_id": current.id, "workspace_id": str(current.org_id)})
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
