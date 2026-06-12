@@ -2,7 +2,7 @@ import { Flags } from '@oclif/core'
 
 import { BaseCommand } from '../base'
 import { deviceLogin } from '../lib/auth'
-import { getByteKey, getToken, setByteKey } from '../lib/credentials'
+import { getByteKey, getProfileByteKey, getToken, setByteKey } from '../lib/credentials'
 import { detectTools } from '../lib/detect'
 import { findIntegration } from '../lib/integrations'
 import { ByteError } from '../lib/errors'
@@ -132,13 +132,22 @@ export default class Setup extends BaseCommand {
       initialValue: PRESET_CARDS.some((c) => c.value === flags.preset) ? flags.preset : 'maximum',
     })
 
-    // 4) Create a Byte key
-    let byteKey = getByteKey(profile)
+    // 4) Create a Byte key — a stored or env key only counts after it VERIFIES against the
+    // gateway (a stale env export from before a rotation/reset must trigger a fresh mint,
+    // not a checkmark over a dead credential).
+    let byteKey: string | undefined = getProfileByteKey(profile) ?? getByteKey(profile)
+    if (byteKey && !(await this.keyVerifies(api, byteKey))) {
+      await ui.log.warn('Your stored Byte key no longer verifies (rotated or reset server-side); minting a fresh one.')
+      byteKey = undefined
+    }
     if (!byteKey) {
       const name = await ui.text({ message: 'Name this Byte key', defaultValue: flags['key-name'] || 'cli' })
       const res: any = await api.keysCreate({ name: name || 'cli', preset })
       byteKey = String(res.key)
       setByteKey(profile, byteKey)
+      if (!(await this.keyVerifies(api, byteKey))) {
+        throw new ByteError('The freshly minted key did not verify against the gateway. Run `bytevion doctor`.', 'BYTE_KEY_VERIFY_FAILED', 4)
+      }
       await ui.revealSecret('Your Byte API key', byteKey)
     }
 
@@ -184,6 +193,15 @@ export default class Setup extends BaseCommand {
   // Run a best-effort setup step that should not abort the wizard, but whose failure the
   // user still deserves to see. Replaces silent `.catch(() => undefined)` swallowing: on
   // failure we fold the upstream "CODE: reason" into a single warning and carry on.
+  private async keyVerifies(api: ReturnType<BaseCommand['api']>, byteKey: string): Promise<boolean> {
+    try {
+      await api.models(byteKey)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private async warnStep(label: string, fn: () => Promise<unknown>): Promise<void> {
     try {
       await fn()
