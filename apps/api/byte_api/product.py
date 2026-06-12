@@ -607,8 +607,8 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "routed_model": _safe_visible_ref(row.selected_alias),
         "route_reason": row.router_kind or row.route_layer,
         "route_confidence": row.decision_score,
-        "cache_hit": row.cache_layer == "hit" or row.provider_call_skipped,
-        "cache_hit_type": "response" if row.provider_call_skipped else "semantic" if int(row.semantic_hit_tokens or 0) else "exact" if int(row.exact_hit_tokens or 0) else None,
+        "cache_hit": bool(row.provider_call_skipped),
+        "cache_hit_type": ("semantic" if int(row.semantic_hit_tokens or 0) else "exact" if int(row.exact_hit_tokens or 0) else "response") if row.provider_call_skipped else None,
         "cache_mode": row.cache_mode,
         "original_tokens": row.original_tokens or row.tokens_in,
         "compressed_tokens": row.compressed_tokens or row.tokens_in,
@@ -3350,7 +3350,9 @@ def register_product_routes(app: FastAPI) -> None:
         billable_rows = [row for row in rows if not row.is_comparison]
         total = len(billable_rows)
         comparison_requests = len(rows) - total
-        cached = sum(1 for row in billable_rows if row.cache_layer == "hit" or row.provider_call_skipped)
+        # provider_call_skipped is the serve truth on every row; pre-0107 cache_layer "hit"
+        # included KV plan overlap that never served.
+        cached = sum(1 for row in billable_rows if row.provider_call_skipped)
         errors = sum(1 for row in billable_rows if row.status == "error")
         tokens_in = sum(row.tokens_in for row in billable_rows)
         tokens_out = sum(row.tokens_out for row in billable_rows)
@@ -3387,6 +3389,7 @@ def register_product_routes(app: FastAPI) -> None:
             "total_requests_delta_pct": 0,
             "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,
             "cache_hit_rate_delta_pct": 0,
+            "served_from_cache": cached,
             "avg_latency_ms": avg_latency,
             "avg_latency_delta_pct": 0,
             "total_savings_usd": savings,
@@ -3439,11 +3442,12 @@ def register_product_routes(app: FastAPI) -> None:
             items = buckets[key]
             priced_items = _financial_rows(items)
             total = len(items)
-            cached = sum(1 for item in items if item.cache_layer == "hit" or item.provider_call_skipped)
+            cached = sum(1 for item in items if item.provider_call_skipped)
             series.append({
                 "timestamp": key,
                 "requests": total,
-                "cached": sum(1 for item in items if item.cache_layer == "hit" or item.provider_call_skipped),
+                "cached": cached,
+                "served_from_cache": cached,
                 "tokens_in": sum(item.tokens_in for item in items),
                 "tokens_out": sum(item.tokens_out for item in items),
                 "tokens_saved": sum(
@@ -3666,8 +3670,8 @@ def register_product_routes(app: FastAPI) -> None:
     async def cache_stats(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         rows = await _org_rows(session, current.org_id)
         total = len(rows)
-        hits = [row for row in rows if row.cache_layer == "hit" or row.provider_call_skipped]
-        misses = [row for row in rows if row.cache_layer != "hit" and not row.provider_call_skipped]
+        hits = [row for row in rows if row.provider_call_skipped]
+        misses = [row for row in rows if not row.provider_call_skipped]
         exact_hits = [row for row in rows if int(row.exact_hit_tokens or 0) > 0 or (row.provider_call_skipped and float(row.semantic_similarity or 0.0) <= 0.0)]
         semantic_hits = [row for row in rows if int(row.semantic_hit_tokens or 0) > 0]
         provider_hits = [row for row in rows if int(row.provider_cached_tokens or row.cached_input_tokens or 0) > 0]

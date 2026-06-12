@@ -2144,7 +2144,7 @@ def create_app() -> FastAPI:
             rows = [row for row in rows if row.status == expected]
         if cache_hit != "all":
             want_hit = cache_hit == "true"
-            rows = [row for row in rows if (row.cache_layer == "hit") == want_hit]
+            rows = [row for row in rows if bool(row.provider_call_skipped) == want_hit]
         if model != "all":
             rows = [row for row in rows if row.alias == model or row.selected_alias == model]
         if page is None:
@@ -2166,8 +2166,8 @@ def create_app() -> FastAPI:
                 "model": item.selected_alias or item.alias,
                 "route_reason": item.router_kind or item.route_layer,
                 "route_confidence": item.decision_score,
-                "cache_hit": item.cache_layer == "hit" or bool(item.provider_call_skipped),
-                "cache_hit_type": "response" if bool(item.provider_call_skipped) else "semantic" if int(item.semantic_hit_tokens or 0) else "exact" if int(item.exact_hit_tokens or 0) else None,
+                "cache_hit": bool(item.provider_call_skipped),
+                "cache_hit_type": ("semantic" if int(item.semantic_hit_tokens or 0) else "exact" if int(item.exact_hit_tokens or 0) else "response") if item.provider_call_skipped else None,
                 "savings_pct": (item.savings_usd / raw_cost * 100.0) if raw_cost else 0.0,
                 "signed_cost_delta_usd": item.actual_cost_delta_usd or item.cost_delta_usd,
                 "signed_latency_delta_ms": item.actual_latency_delta_ms or item.latency_delta_ms,
