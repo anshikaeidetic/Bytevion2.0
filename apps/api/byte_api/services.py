@@ -278,6 +278,7 @@ from .models import (
     ByteExchangeOutcome,
     ByteFuturesLedger,
     ByteIdempotency,
+    ByteImmuneRule,
     ByteKVCacheChunk,
     ByteKVCacheEvent,
     ByteKVCachePolicy,
@@ -357,6 +358,12 @@ from .native_adapters import (
 )
 from .provider_capabilities import estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
 from .request_metrics import build_layer_deltas, build_optimization_layers
+from .round2 import (
+    load_antibody_rule,
+    round2_expand_answer,
+    round2_fold_outcome,
+    round2_prefill,
+)
 from .route_repair import attempt_verified_efficient_route_repair
 from .savings_runtime import (
     VERIFIED_ROUTE_SAVINGS_FLOOR,
@@ -1039,6 +1046,10 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "streaming_coalescing": bool(getattr(settings, "streaming_coalescing_enabled", True)),
         "stream_interceptor": bool(getattr(settings, "stream_interceptor_enabled", True)),
         "prompt_module": bool(getattr(settings, "prompt_module_enabled", True)),
+        "grounding_contract": bool(getattr(settings, "grounding_contract_enabled", True)),
+        "deterministic_coprocessor": bool(getattr(settings, "deterministic_coprocessor_enabled", True)),
+        "immune_memory": bool(getattr(settings, "immune_memory_enabled", True)),
+        "lexicon_macros": bool(getattr(settings, "lexicon_macros_enabled", True)),
         "tool_result_cache": bool(getattr(settings, "tool_result_cache_enabled", True)),
         "adaptive_calibration": bool(getattr(settings, "adaptive_calibration_enabled", True)),
         "capability_route_planner": bool(getattr(settings, "capability_route_planner_enabled", True)),
@@ -12955,6 +12966,17 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             _record_injected_prompt(optimizations, "output_contract", output_contract.contract_text)
         optimizations["output_compiler_contract"] = output_contract
         optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, {"status": "pending"})
+    # Pillar 3 round 2 (shadow-first): grounding contract / computed facts / vaccine /
+    # macro offer ride one suffix SYSTEM message (the compressor never compresses
+    # system role, so the suffix cannot be pruned away).
+    original_messages = await round2_prefill(
+        session,
+        question=request_prompt(request),
+        messages=original_messages,
+        optimizations=optimizations,
+        org_id=selected_org_id,
+        model_ref=model_ref,
+    )
     prompt_module_metadata = {
         **dict(request.metadata or {}),
         "preset": str(optimizations.get("preset") or "balanced"),
@@ -16878,6 +16900,100 @@ async def _speculative_attachment_cascade(
     return None
 
 
+async def _attempt_round2_free_rungs(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    optimizations: dict[str, Any],
+    org_id: int,
+    model_ref: str,
+    content: str,
+    pre_claims: list[Any],
+    pre_results: list[Any],
+) -> tuple[str, list[Any], list[Any]]:
+    """Pillar-3 FREE repair rungs: groundwire restore (rung-0g) then immune antibody
+    replay (rung-0i). Pure string surgery, cost 0, each kept ONLY when the answer then
+    fully re-verifies. Best-effort: any failure returns the inputs unchanged."""
+    try:
+        from byte_groundwire.engine import GroundAnchor, GroundwirePolicy, audit_answer, restore_anchor_spans
+        from byte_immune.engine import ImmunePolicy, apply_antibody, failure_signature, fold_rule_outcome, immune_scope
+
+        settings_now = get_settings()
+        intent = str(optimizations.get("intent_class") or _intent_class(request))
+        contract = str(optimizations.get("work_output_contract") or (request.metadata or {}).get("output_contract") or "")
+
+        def reverify(candidate: str) -> tuple[list[Any], list[Any]]:
+            claims = _work_claims_for_response(request=request, optimizations=optimizations, output_content=candidate, intent_class=intent)
+            results = _verify_work_claims(request=request, claims=claims, output_content=candidate, intent_class=intent, output_contract=contract)
+            return claims, results
+
+        # Rung-0g: groundwire restore (the incident's "1.5 weeks" -> "1.5 units" class).
+        ground_policy = GroundwirePolicy(mode=settings_now.groundwire_mode, org_enabled=bool(optimizations.get("grounding_contract", True)))
+        anchor_bodies = optimizations.get("groundwire_anchors") or []
+        if ground_policy.engaged and anchor_bodies:
+            anchors = [
+                GroundAnchor(kind=str(body.get("kind") or ""), span=str(body.get("span") or ""), mantissa=str(body.get("mantissa") or ""))
+                for body in anchor_bodies
+                if isinstance(body, dict)
+            ]
+            violations = audit_answer(content, anchors)
+            if violations:
+                optimizations.setdefault("round2_metrics", {})["groundwire_audit"] = {
+                    "violations": len(violations),
+                    "kinds": sorted({violation.kind for violation in violations}),
+                }
+                if ground_policy.active:
+                    restored, n_restored = restore_anchor_spans(content, violations)
+                    if n_restored and restored != content and _required_terms_preserved(request, restored, intent):
+                        claims, results = reverify(restored)
+                        if results and all(bool(getattr(item, "passed", False)) for item in results):
+                            optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                            optimizations["repair_status"] = "repaired_grounding"
+                            optimizations["repair_cost_usd"] = 0.0
+                            optimizations.setdefault("round2_metrics", {})["groundwire_restore"] = {"restored": n_restored}
+                            content, pre_claims, pre_results = restored, claims, results
+
+        # Rung-0i: ARMED antibody replay (dormant/shadow rules replay for learning only).
+        immune_policy = ImmunePolicy(mode=settings_now.immune_mode, org_enabled=bool(optimizations.get("immune_memory", True)))
+        still_failing = any(not bool(getattr(item, "passed", False)) for item in pre_results)
+        if immune_policy.engaged and still_failing:
+            failures = [f for r in pre_results if not bool(getattr(r, "passed", False)) for f in (getattr(r, "failures", None) or [])]
+            signature = failure_signature(failures)
+            if signature:
+                scope = immune_scope(model_ref, str(optimizations.get("work_class_hash") or optimizations.get("intent_class") or ""))
+                rule_row = (
+                    await session.execute(
+                        select(ByteImmuneRule)
+                        .where(ByteImmuneRule.org_id == org_id, ByteImmuneRule.scope == scope, ByteImmuneRule.signature == signature)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                rule = load_antibody_rule(rule_row.rule_json) if rule_row else None
+                if rule is not None and not rule.retired:
+                    patched = apply_antibody(rule, content)
+                    if patched:
+                        claims, results = reverify(patched)
+                        kept = bool(results) and all(bool(getattr(item, "passed", False)) for item in results) and _required_terms_preserved(request, patched, intent)
+                        fold_rule_outcome(rule, kept=kept)
+                        if rule_row is not None:
+                            rule_row.rule_json = json.dumps(rule.model_dump(), sort_keys=True)
+                        if immune_policy.active and rule.armed and kept:
+                            optimizations["repair_attempts"] = int(optimizations.get("repair_attempts") or 0) + 1
+                            optimizations["repair_status"] = "repaired_immune"
+                            optimizations["repair_cost_usd"] = 0.0
+                            optimizations.setdefault("round2_metrics", {})["immune_replay"] = {"status": "replayed", "kept": True}
+                            content, pre_claims, pre_results = patched, claims, results
+                        else:
+                            optimizations.setdefault("round2_metrics", {})["immune_replay"] = {
+                                "status": "learning_replay" if not (immune_policy.active and rule.armed) else "replayed",
+                                "kept": kept,
+                                "armed": rule.armed,
+                            }
+        return content, pre_claims, pre_results
+    except Exception:
+        return content, pre_claims, pre_results
+
+
 async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str = "byte", org_id: int | None = None) -> tuple[str, dict[str, Any]]:
     core_started = time.perf_counter()
     decision, requested_model, alias, payload, compression, kv_cache, optimizations = await prepare_chat_payload(session, request, surface, org_id=org_id)
@@ -17018,6 +17134,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             # B11: the verifier runs on its OWN toggle. Claims come from _work_claims_for_response
             # (output + section claims) and never need the work graph; the old work_graph
             # conjunction left deterministic_verifier-only orgs at "not_checked" forever.
+            # Pillar 3: lexicon macro expansion BEFORE verification/caching/billing —
+            # the verifier judges the FULL answer, never a marker.
+            content = round2_expand_answer(content, optimizations)
             if optimizations.get("deterministic_verifier") and content.strip():
                 try:
                     pre_claims = _work_claims_for_response(
@@ -17060,6 +17179,21 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                                     optimizations["repair_cost_usd"] = 0.0
                         except Exception:
                             pass  # repair is best-effort; a failure leaves the original verdict intact
+                    # Pillar-3 free rungs (rung-0g groundwire restore, rung-0i antibody
+                    # replay): cost 0, run BEFORE any PAID rung, kept only on full re-pass.
+                    if bool(optimizations.get("repair_not_retry", True)):
+                        content, pre_claims, pre_results = await _attempt_round2_free_rungs(
+                            session,
+                            request=request,
+                            optimizations=optimizations,
+                            org_id=int(org_id or alias.org_id),
+                            model_ref=str(payload.get("model_ref") or ""),
+                            content=content,
+                            pre_claims=pre_claims,
+                            pre_results=pre_results,
+                        )
+                        optimizations["pre_work_claims"] = pre_claims
+                        optimizations["pre_verification_results"] = pre_results
                     if (
                         any(not bool(getattr(item, "passed", False)) for item in pre_results)
                         and bool(optimizations.get("repair_not_retry", True))
@@ -17093,6 +17227,9 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                             _t3_in = int(usage_count(_t3_tel, "prompt_tokens", "input_tokens", "tokens_in") or 0)
                             _t3_out = int(usage_count(_t3_tel, "completion_tokens", "output_tokens", "tokens_out") or 0)
                             if _t3_results and all(bool(getattr(item, "passed", False)) for item in _t3_results):
+                                # Pillar 3: a successful PAID patch is antibody feedstock —
+                                # the (original, repaired) pair distills into a free rule.
+                                optimizations["_round2_salvage_pair"] = {"original": content, "repaired": _t3_content}
                                 content = _t3_content
                                 pre_claims = _t3_claims
                                 pre_results = _t3_results
@@ -17227,6 +17364,24 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                                 }
                             optimizations["claim_level_cascade_state"] = _cc_state
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
+                    # Pillar 3 folds: immune stats (+ antibody distill from the salvage
+                    # pair), lexicon mining of verified answers + compliance EWMAs.
+                    await round2_fold_outcome(
+                        session,
+                        optimizations=optimizations,
+                        org_id=int(org_id or alias.org_id),
+                        model_ref=str(payload.get("model_ref") or ""),
+                        content=content,
+                        verification_failures=[
+                            failure
+                            for result in pre_results
+                            if not bool(getattr(result, "passed", False))
+                            for failure in (getattr(result, "failures", None) or [])
+                        ],
+                        quality_passed=bool(pre_results) and all(bool(getattr(item, "passed", False)) for item in pre_results),
+                        salvage_original=str((optimizations.get("_round2_salvage_pair") or {}).get("original") or ""),
+                        salvage_repaired=str((optimizations.get("_round2_salvage_pair") or {}).get("repaired") or ""),
+                    )
                 except Exception:
                     optimizations["verification_status"] = "error"
             if decision is not None:

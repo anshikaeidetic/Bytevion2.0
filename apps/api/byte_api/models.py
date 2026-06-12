@@ -181,6 +181,12 @@ class ByteOptimizationSettings(Base):
     # repetition rewrite) — per-org opt-OUT, default ON (P2-3, migration 0105). It rewrites the
     # transcript, so the org must be able to turn it off; previously it ran unconditionally.
     prompt_module_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Pillar 3 round-2 layers (migration 0106) — per-org opt-OUT toggles, default ON; the
+    # env MODE per layer is the operator ceiling and defaults to "shadow" (log-only).
+    grounding_contract_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    deterministic_coprocessor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    immune_memory_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    lexicon_macros_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_result_cache_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     adaptive_calibration_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     capability_route_planner_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -1226,6 +1232,54 @@ class ByteModelCapabilityObservation(Base):
     avg_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     error_rate: Mapped[float] = mapped_column(Float, default=0.0)
     last_reason: Mapped[str] = mapped_column(String(160), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteImmuneStat(Base):
+    """Per-(org, scope, signature) failure EWMAs for the immune vaccine EV gate. The scope is
+    ``byte_immune.engine.immune_scope`` (model hash : work-class); stats_json a
+    byte_immune.ImmuneStats serialization."""
+
+    __tablename__ = "byte_immune_stats"
+    __table_args__ = (UniqueConstraint("org_id", "scope", "signature", name="uq_byte_immune_stats_scope_sig"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    scope: Mapped[str] = mapped_column(String(80), default="")
+    signature: Mapped[str] = mapped_column(String(40), default="")
+    stats_json: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteImmuneRule(Base):
+    """One distilled antibody rule per (org, scope, signature) — byte_immune.AntibodyRule JSON.
+    The latest distillation wins the slot; arming/retirement state lives inside the JSON."""
+
+    __tablename__ = "byte_immune_rules"
+    __table_args__ = (UniqueConstraint("org_id", "scope", "signature", name="uq_byte_immune_rules_scope_sig"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    scope: Mapped[str] = mapped_column(String(80), default="")
+    signature: Mapped[str] = mapped_column(String(40), default="")
+    rule_json: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteLexiconMotif(Base):
+    """Per-(org, scope) verified-motif list for lexicon macro compression —
+    a byte_lexicon motif-list serialization (motifs_json)."""
+
+    __tablename__ = "byte_lexicon_motifs"
+    __table_args__ = (UniqueConstraint("org_id", "scope", name="uq_byte_lexicon_motifs_scope"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    scope: Mapped[str] = mapped_column(String(80), default="")
+    motifs_json: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

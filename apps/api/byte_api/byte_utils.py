@@ -49,6 +49,12 @@ OPTIMIZATION_FIELDS = {
     # previously ran UNCONDITIONALLY — it gets a real per-org opt-out like every
     # other content-affecting layer.
     "prompt_module": "prompt_module_enabled",
+    # Pillar 3 round-2 layers (migration 0106) — shadow-first; the env MODE is the
+    # operator ceiling, these are the per-org opt-outs.
+    "grounding_contract": "grounding_contract_enabled",
+    "deterministic_coprocessor": "deterministic_coprocessor_enabled",
+    "immune_memory": "immune_memory_enabled",
+    "lexicon_macros": "lexicon_macros_enabled",
     "tool_result_cache": "tool_result_cache_enabled",
     "adaptive_calibration": "adaptive_calibration_enabled",
     "capability_route_planner": "capability_route_planner_enabled",

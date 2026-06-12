@@ -258,6 +258,11 @@ class Settings:
         self.fast_exact_path_enabled = os.getenv("BYTE_FAST_EXACT_PATH", "1") == "1"
         # --- Byte Frontier layer modes (off|shadow|active; default shadow = decide + stamp, never
         # act). Each layer also honors its per-org opt-out column; activation needs both keys.
+        # Pillar 3 round-2 layers (shadow-first; "active" is the only mutating mode).
+        self.groundwire_mode = os.getenv("BYTE_GROUNDWIRE_MODE", "shadow").strip().lower() or "shadow"
+        self.coprocessor_mode = os.getenv("BYTE_COPROCESSOR_MODE", "shadow").strip().lower() or "shadow"
+        self.immune_mode = os.getenv("BYTE_IMMUNE_MODE", "shadow").strip().lower() or "shadow"
+        self.lexicon_mode = os.getenv("BYTE_LEXICON_MODE", "shadow").strip().lower() or "shadow"
         # Salvage Not Regenerate: verified draft transmutation for gray-zone cache hits, cascade
         # escalations, failed-verification micro-patches, and speculative drafts.
         self.salvage_mode = os.getenv("BYTE_SALVAGE_MODE", "shadow").strip().lower() or "shadow"
