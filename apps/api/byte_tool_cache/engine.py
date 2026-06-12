@@ -290,13 +290,17 @@ def lookup_tool_result(
     org_id: Any = 0,
     schema: dict[str, Any] | None = None,
     ttl_seconds: float = _DEFAULT_TTL_SECONDS,
+    cacheable: bool | None = None,
 ) -> ToolCacheHit | None:
     """Return a live cache hit for (org_id, tool, args) or None.
 
     `org_id` defaults to 0 so pre-existing single-tenant callers keep working;
     the value is folded into the key so tenants are isolated. `schema` (a tool's
-    inputSchema) enables default-drop / enum-fold canonicalization on lookup."""
-    if not is_deterministic_tool(tool):
+    inputSchema) enables default-drop / enum-fold canonicalization on lookup.
+    ``cacheable`` lets a caller that already resolved cacheability (MCP readOnlyHint,
+    an org ByteToolPolicy) bypass the static allowlist - without it those tools could
+    never hit this tier."""
+    if not (cacheable if cacheable is not None else is_deterministic_tool(tool)):
         return None
     key = _args_key(org_id, tool, args, schema=schema)
     with _LOCK:
@@ -317,12 +321,13 @@ def record_tool_result(
     *,
     org_id: Any = 0,
     schema: dict[str, Any] | None = None,
+    cacheable: bool | None = None,
 ) -> None:
     """Store a tool result under the org-scoped (org_id, tool, args) key.
 
     `org_id` defaults to 0 (single-tenant back-compat). No-op for tools that are
-    not on the deterministic allowlist."""
-    if not is_deterministic_tool(tool):
+    not on the deterministic allowlist unless the caller resolved ``cacheable``."""
+    if not (cacheable if cacheable is not None else is_deterministic_tool(tool)):
         return
     key = _args_key(org_id, tool, args, schema=schema)
     with _LOCK:
@@ -335,6 +340,7 @@ def record_tool_result(
 def reset_tool_cache() -> None:
     with _LOCK:
         _CACHE.clear()
+    with _COST_LOCK:
         _COST.clear()
 
 
@@ -376,6 +382,10 @@ def record_tool_cost(org_id: Any, tool: str, latency_ms: float, usd: float = 0.0
     with _COST_LOCK:
         cur = _COST.get(key)
         if cur is None:
+            # Bounded like _CACHE: evict an arbitrary entry past the cap so multi-tenant
+            # growth never runs unbounded.
+            if len(_COST) >= 8192:
+                _COST.pop(next(iter(_COST)), None)
             _COST[key] = _CostEwma(latency_ms=lat, usd=cost, samples=1)
             return
         cur.latency_ms = (1.0 - _EWMA_ALPHA) * cur.latency_ms + _EWMA_ALPHA * lat

@@ -238,7 +238,8 @@ def defer_catalog(
     tools = list(tools or [])
     total_tokens = _schema_tokens(tools)
     metrics: dict[str, Any] = {"tools_before": len(tools), "schema_tokens_before": total_tokens}
-    if not tools or (total_tokens <= budget_tokens and len(tools) <= max(keep_top, 1) * 3):
+    # In-budget catalogs pass through untouched - the token budget is the only gate.
+    if not tools or total_tokens <= budget_tokens:
         return tools, [], {**metrics, "status": "within_budget", "tools_inline": len(tools), "schema_tokens_after": total_tokens, "deferred": 0}
     pinned = {name for name in (pinned or set()) if name}
     ranks = usage_ranks or {}

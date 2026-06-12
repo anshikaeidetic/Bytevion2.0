@@ -17318,7 +17318,9 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         annotations = annotations_by_tool.get(name)
         if not _is_cacheable_tool(name, annotations, _agentic_tool_policy(name)):
             return None
-        hit = _lookup_tool_result(name, arguments, org_id=org_id)
+        # cacheable=True: annotation/policy-resolved tools bypass the static allowlist
+        # (without it, an MCP readOnlyHint tool could never hit this tier).
+        hit = _lookup_tool_result(name, arguments, org_id=org_id, cacheable=True)
         return hit.result if hit is not None else None
 
     def tool_cache_put(name: str, arguments: dict[str, Any], result: Any, latency_ms: float) -> None:
@@ -17327,7 +17329,7 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         annotations = annotations_by_tool.get(name)
         if not _is_cacheable_tool(name, annotations, _agentic_tool_policy(name)):
             return
-        _record_tool_result(name, arguments, result, org_id=org_id)
+        _record_tool_result(name, arguments, result, org_id=org_id, cacheable=True)
         _record_tool_cost(org_id, name, float(latency_ms or 0.0))
 
     def tool_policy(name: str) -> bool:

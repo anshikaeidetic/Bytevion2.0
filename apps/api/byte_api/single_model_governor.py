@@ -334,9 +334,12 @@ def govern_reasoning_payload(
         # so the heuristic level is untouched there -- never-worse. Clamp into the governor's band.
         level = max(1, min(10, int(effort_override)))
     # P2-5 (D8): a MULTI-PART ask (two+ questions, conjoined tasks) needs at least a
-    # medium budget — the classifier scores each part as simple and the answer to the
-    # second part went dark on minimal effort.
-    user_text = "\n".join(str(item.get("content") or "") for item in messages if str(item.get("role") or "user") == "user")
+    # medium budget. Scored on the LATEST user message only - scanning the whole
+    # conversation flooring level 6 made the savings tiers unreachable in any long chat.
+    user_text = next(
+        (str(item.get("content") or "") for item in reversed(messages) if str(item.get("role") or "user") == "user"),
+        "",
+    )
     multi_part = user_text.count("?") >= 2 or bool(
         re.search(r"\b(?:and (?:also|then)|then also|additionally|as well as)\b|;\s*(?:then|also)\b", user_text, re.IGNORECASE)
     )
