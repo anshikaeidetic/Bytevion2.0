@@ -1811,26 +1811,48 @@ def test_setup_optimization_helper_branches_direct(monkeypatch: Any) -> None:
 
 
 def test_compare_helpers_direct() -> None:
+    """The dead non-streaming compare lanes (_direct_chat/_byte_compare_chat) are
+    DELETED -- the production path is the streaming pair. Exercise the resolution
+    helpers plus both streaming lanes' happy paths directly, including the
+    alias_override branch the routed_auto deferral uses (previously uncovered)."""
     with _TwoModelServer() as base_url, TestClient(create_app()) as client:
         headers = _signup(client)
         current = _seed_org_with_pair(client, headers, base_url)
         request = CompareRequest(messages=[{"role": "user", "content": "Compare Byte directly"}], model="auto", context_kind="chat")
 
-        async def _run() -> tuple[str, tuple[str, dict[str, Any]], tuple[str, dict[str, Any]]]:
+        async def _run() -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
             async with SessionLocal() as session:
                 mode = await product._compare_mode(session, request, current.org_id)
                 alias, endpoint = await product._compare_alias(session, request, current.org_id)
                 first_alias = await product._first_alias(session, org_id=current.org_id)
                 assert alias is not None and endpoint is not None and first_alias[0] is not None
-                pair_id = str(uuid4())
-                direct = await product._direct_chat(session, request, pair_id, current.org_id)
-                byte = await product._byte_compare_chat(session, request, pair_id, current.org_id)
-                return mode, direct, byte
+            pair_id = str(uuid4())
+            async with SessionLocal() as direct_session, SessionLocal() as byte_session:
+                direct_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                byte_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                await product._byte_chat_stream_to_queue(byte_session, request, pair_id, current.org_id, byte_queue)
+                # alias_override: in routed_auto the direct lane starts AFTER the byte
+                # lane and resolves against the byte lane's selected alias.
+                await product._direct_chat_stream_to_queue(
+                    direct_session, request, pair_id, current.org_id, direct_queue, alias_override=alias.alias
+                )
+                direct_events, byte_events = [], []
+                while not direct_queue.empty():
+                    direct_events.append(direct_queue.get_nowait())
+                while not byte_queue.empty():
+                    byte_events.append(byte_queue.get_nowait())
+                return mode, direct_events, byte_events
 
-        mode, direct, byte = asyncio.run(_run())
+        mode, direct_events, byte_events = asyncio.run(_run())
         assert mode in {"routed_auto", "same_model_auto"}
-        assert direct[1]["request_id"] > 0
-        assert byte[1]["request_id"] > 0
+        direct_complete = next(event for event in direct_events if event.get("complete"))
+        byte_complete = next(event for event in byte_events if event.get("complete"))
+        assert int(direct_complete["metrics"]["request_id"]) > 0
+        assert int(byte_complete["metrics"]["request_id"]) > 0
+        # C1c lane proof fields ride the direct completion: the (empty) per-lane
+        # attachment set and the transient executed transcript for the finalizer.
+        assert direct_complete["metrics"]["attachments_used"] == []
+        assert direct_complete["metrics"]["_executed_messages"]
 
 
 def test_compare_stream_to_queue_helpers_direct() -> None:
@@ -2193,23 +2215,42 @@ def test_websocket_live_without_token() -> None:
 
 
 def test_compare_helpers_provider_error_direct() -> None:
+    """Error/retry coverage for the STREAMING lanes (the deleted non-streaming pair's
+    error branches live here now): the direct lane records an error completion with
+    the provider code, and the byte lane walks the routed_auto same-model RETRY
+    before completing with an error."""
     with _FailingModelServer() as base_url, TestClient(create_app()) as client:
         headers = _signup(client)
         current = _seed_org_with_pair(client, headers, base_url)
         request = CompareRequest(messages=[{"role": "user", "content": "Compare against a failing provider"}], model="auto", context_kind="chat")
 
-        async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
-            async with SessionLocal() as session:
-                pair_id = str(uuid4())
-                # _direct_chat catches the native error and records an error row.
-                _, direct_metrics = await product._direct_chat(session, request, pair_id, current.org_id)
-                # _byte_compare_chat goes through the routed_auto retry path on error.
-                _, byte_metrics = await product._byte_compare_chat(session, request, pair_id, current.org_id)
-                return direct_metrics, byte_metrics
+        async def _run() -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+            pair_id = str(uuid4())
+            async with SessionLocal() as direct_session, SessionLocal() as byte_session:
+                mode = await product._compare_mode(byte_session, request, current.org_id)
+                direct_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                byte_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                await product._direct_chat_stream_to_queue(direct_session, request, pair_id, current.org_id, direct_queue)
+                await product._byte_chat_stream_to_queue(byte_session, request, pair_id, current.org_id, byte_queue)
+                direct_events, byte_events = [], []
+                while not direct_queue.empty():
+                    direct_events.append(direct_queue.get_nowait())
+                while not byte_queue.empty():
+                    byte_events.append(byte_queue.get_nowait())
+                return mode, direct_events, byte_events
 
-        direct_metrics, byte_metrics = asyncio.run(_run())
-        assert direct_metrics["status"] in {"ok", "error"}
-        assert "request_id" in byte_metrics
+        mode, direct_events, byte_events = asyncio.run(_run())
+        # Direct lane: a loud error event + an error completion (still a recorded row).
+        assert any(event.get("error") for event in direct_events)
+        direct_complete = next(event for event in direct_events if event.get("complete"))
+        assert direct_complete["metrics"]["status"] == "error"
+        assert direct_complete["metrics"]["error_code"]
+        # Byte lane: error event + completion; on a routed pair the same-model retry ran.
+        assert any(event.get("error") for event in byte_events)
+        byte_complete = next(event for event in byte_events if event.get("complete"))
+        byte_metrics = byte_complete["metrics"]
+        if mode == "routed_auto" and byte_metrics:
+            assert byte_metrics.get("compare_retry") == "same_model"
 
 
 def test_compare_stream_helpers_provider_error_direct() -> None:
