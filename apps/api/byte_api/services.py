@@ -357,7 +357,7 @@ from .native_adapters import (
     stream as native_stream,
 )
 from .provider_capabilities import cached_input_price_ratio, estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
-from .request_metrics import build_layer_deltas, build_optimization_layers
+from .request_metrics import build_layer_attribution, build_layer_deltas, build_optimization_layers
 from .round2 import (
     load_antibody_rule,
     round2_expand_answer,
@@ -15984,6 +15984,76 @@ async def _record_chat_metrics(
             _record_fields["_meter"] = _meter
             _record_fields["value_share_micro_usd"] = int(_value_share_micro)
             _record_fields["customer_bill_micro_usd"] = int(_meter.customer_bill_micro_usd)
+    # Built BEFORE the row so the typed per-layer attribution + the forensics story persist
+    # with the request (previously they lived only in the in-memory response metrics).
+    request_metric_context = {
+        "adaptive_policy": adaptive_policy,
+        "batch_job_id": batch_job_id,
+        "billing_summary": billing_summary,
+        "calibration_policy_version": calibration_policy_version,
+        "capability_route_reason": capability_route_reason,
+        "capability_score": capability_score,
+        "code_delta_status": code_delta_status,
+        "context_tokens_saved": context_tokens_saved,
+        "cost_delta_usd": cost_delta_usd,
+        "decision": decision,
+        "evidence_sketch": evidence_sketch,
+        "native_outcome": native_outcome,
+        "optimizations": optimizations,
+        "output_contract_compiler": output_contract_compiler,
+        "output_contract_status": output_contract_status,
+        "output_contract_tokens_saved": output_contract_tokens_saved,
+        "output_governor": output_governor,
+        "output_tokens_avoided": output_tokens_avoided,
+        "prediction_prepared_tokens": prediction_prepared_tokens,
+        "prompt_module": prompt_module,
+        "provider_cached_tokens": provider_cached_tokens,
+        "provider_call_skipped": provider_call_skipped,
+        "provider_payload_compiler": provider_payload_compiler,
+        "quality_guard_state": quality_guard_state,
+        "queue_wait_ms": queue_wait_ms,
+        "rag_budget_status": rag_budget_status,
+        "reasoning_governor": reasoning_governor,
+        "reasoning_tokens": usage_count(usage, "reasoning_tokens", "thinking_tokens", "thoughtsTokenCount"),
+        "repair_attempts": repair_attempts,
+        "repair_status": repair_status,
+        "response_reuse": response_reuse,
+        "retrieval_tokens_saved": retrieval_tokens_saved,
+        "reused_output_tokens": reused_output_tokens,
+        "savings_ledger_state": savings_ledger_state,
+        "schema_tokens_avoided": schema_tokens_avoided,
+        "session_memory": session_memory,
+        "single_model_governor": single_model_governor,
+        "slo_metrics": slo_metrics,
+        "tool_contract_status": tool_contract_status,
+        "tool_result_cache": tool_result_cache,
+        "triad_mode": triad_mode,
+        "triad_win": triad_win,
+        "verifier_receipt_count": verifier_receipt_count,
+        "verifier_receipt_status": verifier_receipt_status,
+    }
+    request_forensics = {
+        "mutations": {
+            "style_mutations": list(optimizations.get("style_mutations") or []),
+            "injected_system_prompts": list(optimizations.get("injected_system_prompts") or []),
+            "content_risk": list(optimizations.get("content_risk") or []),
+        },
+        "round2_metrics": dict(optimizations.get("round2_metrics") or {}),
+        "cache": {
+            "served_from_cache": bool(provider_call_skipped),
+            "response_reuse_kind": str(response_reuse.get("kind") or ""),
+            "provider_cached_tokens": int(provider_cached_tokens or 0),
+            "provider_cached_discount_usd": float(provider_cached_discount_usd or 0.0),
+            "kv_plan_overlap_tokens": int(kv_cache.get("hit_tokens") or 0),
+            "kv_plan_overlap_rate": float(kv_cache.get("hit_rate") or 0.0),
+        },
+        "provider_channel": str(
+            (optimizations.get("provider_arbitrage_metrics") or {}).get("provider_channel")
+            or (optimizations.get("model_capability_profile") or {}).get("adapter_profile")
+            or ""
+        ),
+        "agentic_carveout": bool(optimizations.get("agentic_carveout")),
+    }
     record = ByteRequest(
         org_id=selected_org_id,
         surface=surface,
@@ -16028,6 +16098,8 @@ async def _record_chat_metrics(
         provider_cached_discount_usd=float(provider_cached_discount_usd or 0.0),
         context_trimmed_tokens=max(0, int(context_trimmed_tokens)),
         context_trim_source=context_trim_source[:40],
+        optimization_layers_json=json.dumps(build_layer_attribution(request_metric_context), sort_keys=True, default=str),
+        forensics_json=json.dumps(request_forensics, sort_keys=True, default=str),
         price_snapshot_id=str(billing["price_snapshot_id"]),
         pricing_status=str(billing["pricing_status"]),
         usage_source=usage_source,
@@ -16313,52 +16385,6 @@ async def _record_chat_metrics(
             optimizations=optimizations,
         )
     await session.commit()
-    request_metric_context = {
-        "adaptive_policy": adaptive_policy,
-        "batch_job_id": batch_job_id,
-        "billing_summary": billing_summary,
-        "calibration_policy_version": calibration_policy_version,
-        "capability_route_reason": capability_route_reason,
-        "capability_score": capability_score,
-        "code_delta_status": code_delta_status,
-        "context_tokens_saved": context_tokens_saved,
-        "cost_delta_usd": cost_delta_usd,
-        "decision": decision,
-        "evidence_sketch": evidence_sketch,
-        "native_outcome": native_outcome,
-        "optimizations": optimizations,
-        "output_contract_compiler": output_contract_compiler,
-        "output_contract_status": output_contract_status,
-        "output_contract_tokens_saved": output_contract_tokens_saved,
-        "output_governor": output_governor,
-        "output_tokens_avoided": output_tokens_avoided,
-        "prediction_prepared_tokens": prediction_prepared_tokens,
-        "prompt_module": prompt_module,
-        "provider_cached_tokens": provider_cached_tokens,
-        "provider_call_skipped": provider_call_skipped,
-        "provider_payload_compiler": provider_payload_compiler,
-        "quality_guard_state": quality_guard_state,
-        "queue_wait_ms": queue_wait_ms,
-        "rag_budget_status": rag_budget_status,
-        "reasoning_governor": reasoning_governor,
-        "reasoning_tokens": usage_count(usage, "reasoning_tokens", "thinking_tokens", "thoughtsTokenCount"),
-        "repair_attempts": repair_attempts,
-        "repair_status": repair_status,
-        "response_reuse": response_reuse,
-        "retrieval_tokens_saved": retrieval_tokens_saved,
-        "reused_output_tokens": reused_output_tokens,
-        "savings_ledger_state": savings_ledger_state,
-        "schema_tokens_avoided": schema_tokens_avoided,
-        "session_memory": session_memory,
-        "single_model_governor": single_model_governor,
-        "slo_metrics": slo_metrics,
-        "tool_contract_status": tool_contract_status,
-        "tool_result_cache": tool_result_cache,
-        "triad_mode": triad_mode,
-        "triad_win": triad_win,
-        "verifier_receipt_count": verifier_receipt_count,
-        "verifier_receipt_status": verifier_receipt_status,
-    }
     return {
         "request_id": record.id,
         # Unix seconds for the OpenAI/Anthropic `created` response field. Prefer the

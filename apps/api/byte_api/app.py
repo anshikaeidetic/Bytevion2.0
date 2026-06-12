@@ -2152,7 +2152,8 @@ def create_app() -> FastAPI:
         if model != "all":
             rows = [row for row in rows if row.alias == model or row.selected_alias == model]
         if page is None:
-            return [request_out(item) for item in rows[:100]]
+            # limit is honored without a page (the CLI always sends it); capped defensively.
+            return [request_out(item) for item in rows[: max(1, min(int(limit or 50), 500))]]
         start = max(0, (page - 1) * limit)
         selected = rows[start : start + limit]
 

@@ -3526,11 +3526,21 @@ def register_product_routes(app: FastAPI) -> None:
         detail["cost"] = {"raw_usd": round(raw_cost, 8), "byte_usd": round(byte_cost, 8), "savings_usd": round(savings, 8), "savings_pct": round((savings / raw_cost * 100.0) if raw_cost > 0 else 0.0, 4)}
         detail["tokens"] = {"in": tokens_in, "out": tokens_out, "total": tokens_in + tokens_out, "cached_in": int(row.cached_input_tokens or 0)}
         detail["latency"] = {"total_ms": int(row.latency_ms or 0), "ttft_ms": int(row.ttft_ms or 0), "saved_ms": int(row.latency_saved_ms or 0)}
-        detail["cache"] = {"layer": row.cache_layer or "miss", "kv_hit_rate": float(row.kv_hit_rate or 0.0)}
-        # Per-layer signed cost ledger (the `bytevion explain` forensic). Each row carries the
-        # contract fields the CLI reads (label/status/cost_delta_usd/latency_delta_ms/tokens_delta)
-        # plus the legacy layer/savings_usd aliases the web detail panel renders.
-        detail["layers"] = [
+        # Cache provenance triple: served (no provider call) / provider-discounted / plan overlap.
+        detail["cache"] = {
+            "layer": row.cache_layer or "miss",
+            "served_from_cache": bool(row.provider_call_skipped),
+            "response_reuse_kind": str(getattr(row, "response_cache_status", "") or ""),
+            "provider_cached_tokens": int(getattr(row, "provider_cached_tokens", 0) or 0),
+            "provider_cached_discount_usd": float(getattr(row, "provider_cached_discount_usd", 0.0) or 0.0),
+            "kv_plan_overlap_tokens": int(getattr(row, "kv_hit_tokens", 0) or 0),
+            "kv_plan_overlap_rate": float(row.kv_hit_rate or 0.0),
+            "kv_hit_rate": float(row.kv_hit_rate or 0.0),
+        }
+        # Typed per-layer attribution (persisted at record time, 0107). Pre-0107 rows fall back
+        # to the coarse channel buckets so the explain/inspect views always render something.
+        typed_layers = _json_list(getattr(row, "optimization_layers_json", "[]"))
+        detail["layers"] = typed_layers if typed_layers else [
             {
                 "label": name,
                 "status": "measured",
@@ -3543,6 +3553,7 @@ def register_product_routes(app: FastAPI) -> None:
             for name, value in layer_fields
             if float(value or 0.0) > 0.0
         ]
+        detail["forensics"] = _json_dict(getattr(row, "forensics_json", "{}"))
         # Honest attribution residual over the ADDITIVE cost split (routing/compression/cache/
         # runtime). The gap to the measured total is exposed as unattributed_usd; the math is never
         # forced to 100%. This equals row.unattributed_savings_usd by construction.
