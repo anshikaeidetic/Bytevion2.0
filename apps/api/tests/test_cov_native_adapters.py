@@ -202,10 +202,12 @@ def test_headers_compatible_bearer() -> None:
 
 def test_models_url_compatible_and_generative() -> None:
     assert na._models_url("https://host/v1", BYTE_COMPATIBLE, "k") == "https://host/v1/models"
+    # Generative/messages listings pin the provider's max page size so the catalog is complete.
     gen = na._models_url("https://host/v1beta", BYTE_GENERATIVE, "k")
-    assert gen == "https://host/v1beta/models?key=k"
+    assert gen == "https://host/v1beta/models?key=k&pageSize=1000"
     gen_q = na._models_url("https://host/v1beta?x=1", BYTE_GENERATIVE, "k")
-    assert gen_q == "https://host/v1beta?x=1/models&key=k" or "&key=k" in gen_q
+    assert "&key=k" in gen_q and "pageSize=1000" in gen_q
+    assert na._models_url("https://host/v1", BYTE_MESSAGES, "k") == "https://host/v1/models?limit=1000"
 
 
 def test_models_url_uses_default_when_blank() -> None:

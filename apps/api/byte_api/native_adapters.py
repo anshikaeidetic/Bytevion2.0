@@ -433,17 +433,60 @@ def _azure_api_version() -> str:
 
 
 def _models_url(base_url: str, adapter_profile: str, secret_key: str) -> str:
+    # Page sizes are pinned at each provider's maximum: the default pages (Anthropic 20,
+    # Google 50, Cohere 20) silently truncate the org's model list.
     root = (base_url or default_base_url(adapter_profile)).strip().rstrip("/")
     profile = normalize_adapter_profile(adapter_profile)
     if profile == BYTE_GENERATIVE:
         separator = "&" if "?" in root else "?"
-        return f"{root}/models{separator}key={secret_key}"
+        return f"{root}/models{separator}key={secret_key}&pageSize=1000"
     if profile == BYTE_AZURE:
         separator = "&" if "?" in root else "?"
         return f"{root}/models{separator}api-version={_azure_api_version()}"
     if profile == BYTE_COHERE:
-        return f"{root}/v1/models"
+        return f"{root}/v1/models?page_size=1000"
+    if profile == BYTE_MESSAGES:
+        return f"{root}/models?limit=1000"
     return f"{root}/models"
+
+
+def _next_models_page_url(url: str, payload: Any) -> str:
+    """The next page URL for a models listing, across provider pagination shapes:
+    Anthropic/OpenAI-style ``has_more``+``last_id`` cursors, Google ``nextPageToken``,
+    Cohere ``next_page_token``. Empty string when the listing is complete."""
+    if not isinstance(payload, dict):
+        return ""
+
+    def _with_param(key: str, value: str) -> str:
+        parts = urllib.parse.urlsplit(url)
+        query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+        query[key] = value
+        return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+    if payload.get("has_more"):
+        last_id = str(payload.get("last_id") or "")
+        data = payload.get("data")
+        if not last_id and isinstance(data, list) and data and isinstance(data[-1], dict):
+            last_id = str(data[-1].get("id") or "")
+        if last_id:
+            return _with_param("after_id", last_id)
+    if payload.get("nextPageToken"):
+        return _with_param("pageToken", str(payload["nextPageToken"]))
+    if payload.get("next_page_token"):
+        return _with_param("page_token", str(payload["next_page_token"]))
+    return ""
+
+
+def _merge_models_page(merged: dict[str, Any], page: Any) -> None:
+    if not isinstance(page, dict):
+        return
+    for key in ("data", "models"):
+        if isinstance(merged.get(key), list) and isinstance(page.get(key), list):
+            merged[key].extend(page[key])
+    merged["has_more"] = bool(page.get("has_more"))
+    merged["last_id"] = page.get("last_id")
+    merged["nextPageToken"] = page.get("nextPageToken")
+    merged["next_page_token"] = page.get("next_page_token")
 
 
 def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: str, *, stream: bool = False) -> str:
@@ -688,7 +731,21 @@ async def list_models(base_url: str, secret_key: str, adapter_profile: str, time
         raise ByteNativeError("BYTE_GATEWAY_PROFILE_URL_REQUIRED")
     url = _models_url(selected_base, profile, secret_key)
     payload = await _request_json("GET", url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds)
-    return ByteNativeListResult(url=url, payload=payload, base_url=selected_base, adapter_profile=profile)
+    # Follow pagination so the org sees its provider's COMPLETE catalog; a page failure
+    # keeps what was already fetched rather than failing the listing.
+    merged = payload
+    pages = 1
+    while pages < 12 and isinstance(merged, dict):
+        next_url = _next_models_page_url(url, merged)
+        if not next_url:
+            break
+        try:
+            page = await _request_json("GET", next_url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds)
+        except ByteNativeError:
+            break
+        _merge_models_page(merged, page)
+        pages += 1
+    return ByteNativeListResult(url=url, payload=merged, base_url=selected_base, adapter_profile=profile)
 
 
 def _generation(payload: dict[str, Any]) -> dict[str, Any]:
