@@ -170,6 +170,22 @@ export interface ChatMessage {
   attachments?: AttachmentRecord[];
 }
 
+export interface CompareTurnMessage {
+  role: ChatRole;
+  content: string;
+}
+
+// Compare-mode stream payload. `messages` stays the byte-flavored transcript that every
+// server understands; servers with per-lane transcript support read `direct_messages` /
+// `byte_messages` so each lane replays its OWN prior answers instead of one shared history.
+export interface CompareStreamRequest {
+  model: string;
+  messages: CompareTurnMessage[];
+  direct_messages?: CompareTurnMessage[];
+  byte_messages?: CompareTurnMessage[];
+  attachment_ids?: string[];
+}
+
 export interface RequestSummary {
   id: string;
   status: string;
