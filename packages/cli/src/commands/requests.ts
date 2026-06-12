@@ -37,7 +37,7 @@ export default class Requests extends BaseCommand {
     // one call serves both an interactive table and a machine-pipeable stream.
     this.log(
       renderTable(
-        ['ID', 'When', 'Model', 'Status', 'Latency', 'Tokens', 'Cost', 'Saved', 'Cache'],
+        ['ID', 'When', 'Model', 'Status', 'Latency', 'Tokens', 'Cost', 'Saved', 'Provenance'],
         list.map((r) => [
           idOf(r),
           fmtBucket(r.received_at ?? r.created_at),
@@ -89,7 +89,13 @@ function costOf(r: any): number {
   return num(r.byte_cost_usd ?? r.cost_byte_usd ?? r.cost_usd)
 }
 
-function cacheOf(r: any): string {
-  if (!r.cache_hit) return ''
-  return String(r.cache_hit_type ?? 'hit')
+// Provenance: served = answered without a provider call (the only honest "cached");
+// discounted = the provider billed cached input at its own reduced rate; trimmed rides
+// along when Byte deleted transcript content. Empty for a plain full-price request.
+export function cacheOf(r: any): string {
+  const parts: string[] = []
+  if (r.cache_hit) parts.push(`served:${String(r.cache_hit_type ?? 'response')}`)
+  if (num(r.provider_cached_tokens) > 0) parts.push('discounted')
+  if (num(r.context_trimmed_tokens) > 0) parts.push('trimmed')
+  return parts.join(' ')
 }
