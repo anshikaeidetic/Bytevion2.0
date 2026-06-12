@@ -233,24 +233,20 @@ def classify_message_stability(
         (i, m) for i, m in enumerate(messages) if str(m.get("role") or "") != "system"
     ]
 
+    non_system_total = len(user_assistant_messages)
+    position_in_conversation = 0
     for i, msg in enumerate(messages):
         role = str(msg.get("role") or "user")
         if role == "system":
             stable_indexes.append(i)
             continue
-
-        position_in_conversation = len([
-            j for j, m in enumerate(messages[:i])
-            if str(m.get("role") or "") != "system"
-        ])
-
-        non_system_total = len(user_assistant_messages)
         if non_system_total <= 2:
             volatile_indexes.append(i)
         elif position_in_conversation < non_system_total - turn_threshold:
             stable_indexes.append(i)
         else:
             volatile_indexes.append(i)
+        position_in_conversation += 1
 
     return stable_indexes, volatile_indexes
 
@@ -541,11 +537,14 @@ def apply_prefix_to_payload(
         # message list has been deduplicated or when system_count is 0
         # (producing max(0, -1) == 0 instead of the correct -1 sentinel).
         if "prompt_cache_boundary" not in payload:
-            system_count = sum(
-                1 for m in result.messages
-                if str(m.get("role") or "") == "system"
-            )
-            next_payload["prompt_cache_boundary"] = system_count - 1
+            # The boundary is the LAST system message's index - after the stable reorder
+            # system messages may interleave with stable history, so a bare count can
+            # land the breakpoint on a non-system message.
+            last_system = -1
+            for index, message in enumerate(result.messages):
+                if str(message.get("role") or "") == "system":
+                    last_system = index
+            next_payload["prompt_cache_boundary"] = last_system
 
     elif result.provider_hint == "prompt_cache_key":
         next_payload["prompt_cache_key"] = f"byte_pfx_{result.prefix_hash[:24]}"

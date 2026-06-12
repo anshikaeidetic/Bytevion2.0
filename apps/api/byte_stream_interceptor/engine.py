@@ -122,6 +122,10 @@ class InterceptorState:
     # straddle a token boundary in a streamed delta.
     in_string: bool = False
     string_escape: bool = False
+    # Consecutive-backtick run carried across token boundaries so fence parity flips
+    # INLINE - a whole ```json{...}``` block arriving in one delta must not arm the
+    # JSON terminator before the fence is seen.
+    backtick_streak: int = 0
 
 
 @dataclass(frozen=True)
@@ -425,6 +429,19 @@ def _track_structure(state: InterceptorState, token: str) -> None:
             if char == '"':
                 state.in_string = True
                 continue
+
+        # Fence parity flips inline (outside JSON strings), so structure chars later in
+        # the SAME delta already see in_code_block - a whole fenced JSON block arriving
+        # in one chunk can no longer arm the JSON terminator. The post-loop recount
+        # stays as exact reconciliation.
+        if char == "`":
+            state.backtick_streak += 1
+            if state.backtick_streak == 3:
+                state.in_code_block = not state.in_code_block
+                state.code_fence_count += 1
+                state.backtick_streak = 0
+            continue
+        state.backtick_streak = 0
 
         if char == "{" and not state.in_code_block:
             state.brace_depth += 1
