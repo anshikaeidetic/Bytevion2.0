@@ -9126,6 +9126,40 @@ def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest
         return False, "break_even_skipped"
     return True, "eligible"
 
+def _attachment_identity_seed(request: ChatRequest) -> str:
+    """A9: the attachment-set identity for cache/replay/coalesce keys.
+
+    Non-empty whenever the request references attachments -- the expansion stamp
+    (sha256 of the sorted content hashes) when present, else a deterministic hash
+    of the sorted ids -- so the same words over a DIFFERENT document can never
+    share a cache identity, even when expansion injected no text at all."""
+    ids = [str(item) for item in (getattr(request, "attachment_ids", None) or []) if str(item)]
+    if not ids:
+        return ""
+    stamped = str((request.metadata or {}).get("byte_attachment_identity") or "")
+    if stamped:
+        return stamped
+    return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8")).hexdigest()
+
+
+def _attachment_identity_term(request: ChatRequest) -> str:
+    """The attachment identity as a semantic TERM. The hyphenated shape survives
+    semantic_terms' <hash> collapse and never collides with user vocabulary."""
+    seed = _attachment_identity_seed(request)
+    return f"attachment-{seed[:24]}" if seed else ""
+
+
+def _semantic_terms_for_request(prompt_text: str, request: ChatRequest) -> list[str]:
+    """semantic_terms over the prompt, with the attachment-identity term GUARANTEED
+    a slot when the request carries attachments (the plain tokenizer's 64-term cap
+    could otherwise drop it on long document prompts)."""
+    terms = semantic_terms(prompt_text)
+    marker = _attachment_identity_term(request)
+    if marker and marker not in terms:
+        terms = [marker, *terms][:64]
+    return terms
+
+
 def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messages: list[dict[str, Any]], request: ChatRequest) -> str:
     generation = {
         "alias": alias,
@@ -9138,6 +9172,12 @@ def _response_cache_key(alias: str, model_ref: str, adapter_profile: str, messag
         "stop": request.stop,
         "response_format": request.response_format,
     }
+    # A9: the documents are part of the request identity. Without this, a request whose
+    # attachment expanded to NO text (or to an identical dense prefix) collides with the
+    # same words over a different -- or no -- document.
+    attachment_identity = _attachment_identity_seed(request)
+    if attachment_identity:
+        generation["attachment_identity"] = attachment_identity
     return hashlib.sha256(json.dumps(generation, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any], surface: str) -> tuple[bool, str]:
@@ -10469,6 +10509,11 @@ async def _lookup_response_reuse(
 ) -> dict[str, Any]:
     allowed, reason = _response_reuse_allowed(request, optimizations, surface)
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
+    # A9: mix the attachment-set identity into the semantic identity (terms, embedding,
+    # risk state) so the same words over a DIFFERENT document never look identical.
+    _aid_term = _attachment_identity_term(request)
+    if _aid_term:
+        prompt_text = f"{prompt_text}\n{_aid_term}"
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
     semantic_risk_state = _semantic_risk_state_for_prompt(prompt_text or request_prompt(request), intent_class)
@@ -10581,7 +10626,7 @@ async def _lookup_response_reuse(
         return {**base, "reason": "structured response exact miss", "semantic_risk_state": "structured_exact_only"}
     if not bool(optimizations.get("semantic_reuse", True)) or str(optimizations.get("cache_mode") or "hybrid") not in {"semantic", "hybrid"}:
         return base
-    terms = semantic_terms(prompt_text)
+    terms = _semantic_terms_for_request(prompt_text, request)
     # State-set asymmetry (intentional -- documented, not normalized): this SEMANTIC lane filters on
     # QUALITY_GATE_CACHE_STATES ({quality_held, quality_improved, passed_basic}), a strict subset of
     # the CACHE_PASS_STATES superset the exact/route lanes use (which adds "passed_verification").
@@ -10630,6 +10675,14 @@ async def _lookup_response_reuse(
             row_terms = json.loads(row.semantic_terms_json or "[]")
         except json.JSONDecodeError:
             row_terms = []
+        # A9 hard veto: a Jaccard/cosine similarity is NOT allowed to bridge two different
+        # attachment sets -- one differing term out of 64 barely moves the score, so without
+        # this check "same phrase + new document" replays the OLD document's answer. Rows
+        # stored before this fix carry no marker and are treated as a different (unknown)
+        # attachment set whenever the request carries one.
+        row_marker = next((str(item) for item in row_terms if str(item).startswith("attachment-")), "")
+        if row_marker != _aid_term:
+            continue
         lexical = term_similarity(terms, [str(item) for item in row_terms])
         token_delta = abs(int(row.prompt_tokens or 0) - prompt_tokens) / max(prompt_tokens, int(row.prompt_tokens or 0), 1)
         if token_delta > learned_delta_cap:
@@ -10909,6 +10962,11 @@ async def _store_response_reuse(
             return
     cache_key = _response_cache_key(alias.alias, model_ref, adapter_profile, messages, request)
     prompt_text = "\n".join(_message_text_for_core(item) for item in messages if str(item.get("role") or "") != "system") or request_prompt(request)
+    # A9: store the attachment-identity-mixed prompt identity (terms + vector + cipher)
+    # so the lookup-side veto can tell this row's document set apart.
+    _aid_term = _attachment_identity_term(request)
+    if _aid_term:
+        prompt_text = f"{prompt_text}\n{_aid_term}"
     prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
     completion_tokens = usage_count(usage, "completion_tokens", "output_tokens", "tokens_out") or approx_tokens(content)
     now = datetime.now(UTC)
@@ -10936,7 +10994,7 @@ async def _store_response_reuse(
             answer_cipher=encrypt_text(content),
             prompt_hash=_response_cache_key("", "", "", messages, request),
             prompt_cipher=encrypt_text(prompt_text) if prompt_text else "",
-            semantic_terms_json=json.dumps(semantic_terms(prompt_text), sort_keys=True),
+            semantic_terms_json=json.dumps(_semantic_terms_for_request(prompt_text, request), sort_keys=True),
             vector_json=_store_vector_json,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
@@ -10967,7 +11025,7 @@ async def _store_response_reuse(
         row.prompt_hash = _response_cache_key("", "", "", messages, request)
         if prompt_text:
             row.prompt_cipher = encrypt_text(prompt_text)
-        row.semantic_terms_json = json.dumps(semantic_terms(prompt_text), sort_keys=True)
+        row.semantic_terms_json = json.dumps(_semantic_terms_for_request(prompt_text, request), sort_keys=True)
         if _store_vector_json is not None:
             row.vector_json = _store_vector_json
         row.prompt_tokens = int(prompt_tokens or 0)
@@ -13506,6 +13564,12 @@ def _slo_coalesce_key(*, org_id: int, alias: ByteAlias, payload: dict[str, Any],
         "top_p": request.top_p,
         "response_format": request.response_format,
     }
+    # A9: the documents are part of the coalesce identity UNCONDITIONALLY whenever the
+    # request references attachments -- two near-simultaneous "Tell me about this" sends
+    # over different documents must never share a leader stream.
+    _aid_seed = _attachment_identity_seed(request)
+    if _aid_seed:
+        identity["attachment_identity"] = _aid_seed
     # If the request carries attachments + a session id, expose that bundle
     # in the identity so duplicate questions on the same document coalesce.
     from byte_multimodal_coalesce import attachment_bundle_key, should_coalesce_attachments

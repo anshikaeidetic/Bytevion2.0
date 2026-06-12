@@ -330,13 +330,20 @@ def plan_dense(doc: CanonicalDocument, question: str) -> DensePlan:
         for digest in dense.section_digests
     ]
     scores = _score_sections(digest_sections, query_terms, phrases)
+    if not query_terms or not scores or max(scores) <= 0.0:
+        # UNANCHORED question (pronoun-only / stopword-only -- the incident's "Tell me
+        # about this in pointers."): the dense digest alone would starve the answer,
+        # and escalating nothing is the INVERSE of the safe behaviour. Return the
+        # empty plan with reason "unanchored" so the caller falls through to
+        # distill(), which widens to the BROAD tier and rides ADJACENT to the
+        # question instead of as a detached prefix.
+        return DensePlan("", "", [], "unanchored", 0, 0)
     escalated_ids: list[str] = []
-    if scores and max(scores) > 0.0:
-        floor = max(scores) * RELEVANCE_FLOOR_RATIO
-        order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
-        for index in order[:2]:
-            if scores[index] > 0.0 and scores[index] >= floor:
-                escalated_ids.append(dense.section_digests[index].section_id)
+    floor = max(scores) * RELEVANCE_FLOOR_RATIO
+    order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
+    for index in order[:2]:
+        if scores[index] > 0.0 and scores[index] >= floor:
+            escalated_ids.append(dense.section_digests[index].section_id)
     escalation_text = _budget_text(section_text_to_prompt(doc, escalated_ids), MIN_BUDGET) if escalated_ids else ""
     return DensePlan(
         dense_prefix=prefix,

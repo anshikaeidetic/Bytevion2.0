@@ -63,3 +63,51 @@ def test_pure_prose_is_single_compressible_span() -> None:
     spans = segment("one sentence. two sentence. three sentence.")
     assert len(spans) == 1
     assert spans[0].kind == "nl" and not spans[0].protected
+
+
+# --------------------------------------------------------------------------- #
+# A7: gateway-injected attachment blocks are protected verbatim
+# --------------------------------------------------------------------------- #
+_ATTACHMENT_BLOCK = (
+    "[Attached file: term-sheet.md (markdown) - 2 of 8 sections shown, selected for this question]\n"
+    "\n### Valuation\nThe investment is $2.5M and the notice period is 1.5 weeks for departures.\n"
+    "\n### Economics\nHolders receive a participating preference share on exit outcomes.\n"
+    "[Other sections in term-sheet.md not shown: Background 0, Background 2 (+3 more)]"
+)
+
+
+def test_attachment_block_is_protected_and_partition_exact() -> None:
+    text = f"{_ATTACHMENT_BLOCK}\n\nTell me about this in pointers."
+    spans = segment(text)
+    assert "".join(span.text for span in spans) == text
+    attachment = [span for span in spans if span.kind == "attachment"]
+    assert len(attachment) == 1
+    assert attachment[0].protected is True
+    assert "1.5 weeks" in attachment[0].text
+    assert "[Other sections in term-sheet.md" in attachment[0].text
+    # The user's question after the trailer stays compressible prose.
+    assert "Tell me about this in pointers." in compressible_text(spans)
+
+
+def test_attachment_block_without_trailer_protects_to_end() -> None:
+    text = "[Attached file: notes.txt (text)]\n\n### Plan\nbody text with the answer inside.\n"
+    spans = segment(text)
+    assert "".join(span.text for span in spans) == text
+    assert all(span.protected for span in spans if "answer inside" in span.text)
+
+
+def test_two_attachment_blocks_are_separate_ranges() -> None:
+    block_two = "[Attached file: b.txt (text)]\n\n### B\nsecond document body."
+    text = f"{_ATTACHMENT_BLOCK}\n\n{block_two}"
+    spans = segment(text)
+    assert "".join(span.text for span in spans) == text
+    attachment = [span for span in spans if span.kind == "attachment"]
+    assert len(attachment) == 2
+    assert "second document body." in attachment[1].text
+
+
+def test_recompose_never_touches_attachment_block() -> None:
+    text = f"{_ATTACHMENT_BLOCK}\n\nplease summarize all of this filler prose right now"
+    out = recompose(segment(text), lambda s: s.upper())
+    assert _ATTACHMENT_BLOCK in out                      # byte-for-byte
+    assert "PLEASE SUMMARIZE ALL OF THIS FILLER PROSE RIGHT NOW" in out

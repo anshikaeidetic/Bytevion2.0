@@ -50,3 +50,30 @@ def test_anchorless_prose_held_when_ratio_ok() -> None:
     compressed = "we should rewrite this soon"
     v = faithfulness(original, compressed, min_keep_ratio=0.3, count_tokens=_tok)
     assert v.ok and v.state == "held"
+
+
+def test_unit_loss_is_flagged_even_when_the_number_survives() -> None:
+    """A6/A7 incident class: keeping "1.5" but dropping "weeks" passed the old guard
+    (anchors were bare numbers) and the model verbalized "one unit of time". The
+    number+unit pair is now ONE anchor, so unit loss fails the verdict."""
+    original = "Either party may exit with a notice period of 1.5 weeks under this clause."
+    compressed = "Either party may exit with a notice period of 1.5 under this clause."
+    v = faithfulness(original, compressed, min_keep_ratio=0.3, count_tokens=_tok)
+    assert not v.ok and v.state == "entity_loss"
+    assert "1.5 weeks" in v.missing
+
+
+def test_number_with_unit_kept_is_held() -> None:
+    original = "The notice period is 1.5 weeks and the budget is 4096 tokens."
+    compressed = "Notice period: 1.5 weeks; budget: 4096 tokens."
+    v = faithfulness(original, compressed, min_keep_ratio=0.3, count_tokens=_tok)
+    assert v.ok and v.state == "held"
+
+
+def test_number_followed_by_function_word_is_not_a_unit_anchor() -> None:
+    # "2 of" is not a unit; only the bare number anchors, so trimming "of the eight
+    # options" while keeping the figure stays faithful.
+    original = "We selected 2 of the eight options for review."
+    compressed = "We selected 2 options for review."
+    v = faithfulness(original, compressed, min_keep_ratio=0.3, count_tokens=_tok)
+    assert v.ok

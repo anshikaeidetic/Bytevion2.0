@@ -38,6 +38,20 @@ def _request_prompt(request: Any) -> str:
     return "\n".join(str(getattr(message, "content", "") or "") for message in getattr(request, "messages", []) if getattr(message, "role", "") == "user").strip()
 
 
+def _attachment_identity(request: Any) -> str:
+    """A9: the attachment-set identity riding on the request (expansion stamp, else a
+    deterministic hash of the sorted ids). Empty for attachment-less requests."""
+    ids = [str(item) for item in (getattr(request, "attachment_ids", None) or []) if str(item)]
+    if not ids:
+        return ""
+    stamped = str((getattr(request, "metadata", None) or {}).get("byte_attachment_identity") or "")
+    if stamped:
+        return stamped
+    import hashlib
+
+    return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8")).hexdigest()
+
+
 def _replay_content(messages: list[dict[str, Any]]) -> str:
     current_index = next((index for index in range(len(messages) - 1, -1, -1) if str(messages[index].get("role") or "") == "user"), -1)
     if current_index <= 1:
@@ -96,6 +110,13 @@ async def _lookup_session_turn_replay(
     prompt_tokens: int,
 ) -> dict[str, Any] | None:
     session_id = str((getattr(request, "metadata", None) or {}).get("session_id") or "").strip()
+    # A9: the replay key is effectively (canonical user text, attachment identity).
+    # Prior turns' attachment sets are not persisted, so an attachment-carrying request
+    # can never prove the earlier identical sentence was asked over the SAME document --
+    # replaying would serve the OLD document's answer ("Tell me about this in pointers."
+    # over the term sheet replayed the resume). No identity match -> no replay.
+    if _attachment_identity(request):
+        return None
     current_key = _canonical(_last_user_text(messages) or _request_prompt(request))
     content = _replay_content(messages)
     if not session_id or len(current_key) < 24 or not content:

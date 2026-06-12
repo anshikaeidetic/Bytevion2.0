@@ -29,6 +29,14 @@ _QUOTED_RE = re.compile(r"\"[^\"\n]{1,80}\"|'[^'\n]{1,80}'")
 _NUMBER_RE = re.compile(r"\d[\d,.]*\d|\d")
 # snake_case, CamelCase, or ALL-CAPS acronyms — the identifier shapes that carry meaning in prose.
 _IDENT_RE = re.compile(r"\b[a-z]+_[a-z0-9_]+\b|\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b|\b[A-Z]{2,}\b")
+# A figure WITH its trailing unit word is ONE anchor ("1.5 weeks", "4096 tokens", "99.9% uptime"):
+# compression that keeps the number but drops its unit produced the incident's unitless duration
+# ("in 1.5" → "one unit of time"). Function words after a number are not units and are filtered.
+_NUMBER_UNIT_RE = re.compile(r"\d[\d,.]*%?\s+[A-Za-z][A-Za-z/-]{0,11}\b")
+_UNIT_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "but", "by", "for", "from", "if", "in", "is", "it",
+    "more", "of", "off", "on", "or", "out", "over", "than", "the", "then", "to", "was", "were", "with",
+})
 
 
 @dataclass(slots=True)
@@ -41,8 +49,12 @@ class GuardVerdict:
 
 def _anchors(text: str) -> list[str]:
     found: list[str] = []
-    for rx in (_URL_RE, _QUOTED_RE, _NUMBER_RE, _IDENT_RE):
-        found.extend(m.group(0) for m in rx.finditer(text))
+    for rx in (_URL_RE, _QUOTED_RE, _NUMBER_UNIT_RE, _NUMBER_RE, _IDENT_RE):
+        for m in rx.finditer(text):
+            anchor = m.group(0)
+            if rx is _NUMBER_UNIT_RE and anchor.split()[-1].lower() in _UNIT_STOPWORDS:
+                continue
+            found.append(anchor)
     seen: set[str] = set()
     ordered: list[str] = []
     for a in found:
