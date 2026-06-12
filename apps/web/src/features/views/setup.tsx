@@ -1,13 +1,12 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useState } from "react";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, ModelConnection, ProviderModel } from "@/lib/types";
 import { Button, CommandBar, Field, InlineError, Panel, ReadinessStepper, SelectField, StatusPill, SuccessNote, TraceTable } from "@/components/ui/primitives";
 import { asText, compactNumber } from "@/lib/format";
 import { readString } from "../runtime-records";
-import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, valueOf } from "./shared";
-
+import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, useLoadEffect, valueOf } from "./shared";
 export function SetupView() {
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
@@ -42,34 +41,27 @@ export function SetupView() {
     if (firstEndpoint && !endpointId) setEndpointId(String(firstEndpoint.id ?? ""));
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const [connectionsResult, modelsResult, endpointsResult, aliasesResult] = await Promise.allSettled([
-          ByteAPI.modelConnections.list(),
-          ByteAPI.models.list(),
-          ByteAPI.endpoints.list(),
-          ByteAPI.aliases.list(),
-        ]);
-        if (cancelled) return;
-        const endpointItems = valueOf(endpointsResult, []);
-        setConnections(valueOf(connectionsResult, []));
-        setModels(valueOf(modelsResult, []));
-        setEndpoints(endpointItems);
-        setAliases(valueOf(aliasesResult, []));
-        const firstEndpoint = endpointItems[0];
-        if (firstEndpoint) setEndpointId((current) => current || String(firstEndpoint.id ?? ""));
-        if (!cancelled) setError(null);
-      } catch (err) {
-        if (!cancelled) setError(asText(err));
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  useLoadEffect(async (alive) => {
+    try {
+      const [connectionsResult, modelsResult, endpointsResult, aliasesResult] = await Promise.allSettled([
+        ByteAPI.modelConnections.list(),
+        ByteAPI.models.list(),
+        ByteAPI.endpoints.list(),
+        ByteAPI.aliases.list(),
+      ]);
+      if (!alive()) return;
+      const endpointItems = valueOf(endpointsResult, []);
+      setConnections(valueOf(connectionsResult, []));
+      setModels(valueOf(modelsResult, []));
+      setEndpoints(endpointItems);
+      setAliases(valueOf(aliasesResult, []));
+      const firstEndpoint = endpointItems[0];
+      if (firstEndpoint) setEndpointId((current) => current || String(firstEndpoint.id ?? ""));
+      setError(null);
+    } catch (err) {
+      if (alive()) setError(asText(err));
+    }
+  });
 
   const createConnection = async (event: FormEvent) => {
     event.preventDefault();

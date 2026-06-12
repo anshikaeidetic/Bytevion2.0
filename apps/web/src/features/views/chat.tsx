@@ -10,7 +10,6 @@ import { asText, compactNumber, currency } from "@/lib/format";
 import { ByteProofPanel, proofStatusLabel } from "../runtime-evidence-panel";
 import { isRecord, readNumber, readRecord, readString } from "../runtime-records";
 import { AnswerSource, AttachmentChips, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta, valueOf } from "./shared";
-
 export function ChatView() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [sessionId, setSessionId] = useState("");

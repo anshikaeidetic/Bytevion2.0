@@ -9,7 +9,6 @@ import { asText, compactNumber, currency, dateTime, ms } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, proofStatusLabel } from "../runtime-evidence-panel";
 import { displayState, readNumber, readString } from "../runtime-records";
 import { SectionGrid, TraceNav, pageTitle } from "./shared";
-
 export function RequestsView() {
   const [data, setData] = useState<RequestListResponse | null>(null);
   const [selected, setSelected] = useState<JsonRecord | null>(null);

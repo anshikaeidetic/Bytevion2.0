@@ -6,7 +6,6 @@ import type { ModelConnection, ProviderModel } from "@/lib/types";
 import { Button, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
 import { asText, compactNumber } from "@/lib/format";
 import { PagedTable, SectionGrid, nativeModelName, pageTitle, valueOf } from "./shared";
-
 export function ModelsView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [connections, setConnections] = useState<ModelConnection[]>([]);

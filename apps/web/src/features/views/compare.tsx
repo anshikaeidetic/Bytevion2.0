@@ -10,7 +10,6 @@ import { asText, runtimeStatus } from "@/lib/format";
 import { RequestMetricsSection } from "../runtime-evidence-panel";
 import { AttachmentChips, compareDiagnosticsValue, comparePanelKey, compareProofMetrics, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta } from "./shared";
 import type { CompareMetricState } from "./shared";
-
 export function CompareView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [model, setModel] = useState("byte-default");

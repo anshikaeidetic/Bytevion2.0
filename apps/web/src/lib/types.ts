@@ -108,6 +108,7 @@ export interface HealthResponse {
   engine?: string;
   sandbox?: string;
   kv_cache?: string;
+  signup_disabled?: boolean;
   [key: string]: unknown;
 }
 

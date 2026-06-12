@@ -1,15 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ByteAPI } from "@/lib/api";
 import type { BatchJob, HealthResponse, JsonRecord, OptimizationsResponse, RuntimeResponse } from "@/lib/types";
 import { Button, CommandBar, DataTable, EmptyState, Field, InlineError, Metric, Panel, SignalRow, StatusPill, TextareaField } from "@/components/ui/primitives";
 import { asText, compactNumber, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { readNumber, readString } from "../runtime-records";
-import { SectionGrid, StatusRows, layerDetail, layerStatusLabel, pageTitle, valueOf } from "./shared";
+import { SectionGrid, StatusRows, layerDetail, layerStatusLabel, pageTitle, useLoadEffect, valueOf } from "./shared";
 import type { OptimizationLayerState } from "./shared";
-
 export function OperationsView() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [runtime, setRuntime] = useState<RuntimeResponse | null>(null);
@@ -89,21 +88,14 @@ export function OperationsView() {
     setBatchJobs(valueOf(batchJobsResult, []));
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        await reload();
-        if (!cancelled) setError(null);
-      } catch (err) {
-        if (!cancelled) setError(asText(err));
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  useLoadEffect(async (alive) => {
+    try {
+      await reload();
+      if (alive()) setError(null);
+    } catch (err) {
+      if (alive()) setError(asText(err));
+    }
+  });
 
   const engineAction = async (action: "start" | "stop") => {
     setBusy(action);

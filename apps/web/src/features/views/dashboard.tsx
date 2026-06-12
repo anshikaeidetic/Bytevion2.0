@@ -10,7 +10,6 @@ import { asText, compactNumber, currency, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { displayState, readNumber, readRecord, readString } from "../runtime-records";
 import { MediaDominancePanel, RevenuePanel, SectionGrid, pageTitle, valueOf } from "./shared";
-
 export function DashboardView() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [metrics, setMetrics] = useState<MetricsSummary | null>(null);
@@ -62,6 +61,7 @@ export function DashboardView() {
     };
   }, []);
 
+  const trendData = trend.map((bucket) => ({ ...bucket, day: bucket.timestamp.slice(5, 10) }));
   const enabledModels = models.filter((model) => model.enabled).length;
   const activeKeys = keys.filter((key) => key.active).length;
   const activeLayers = optimizations?.layers.filter((layer) => layer.status === "active").length ?? 0;
@@ -139,7 +139,7 @@ export function DashboardView() {
                 {/* Byte cost + signed savings stack to exactly the would-have-paid line:
                     the per-bucket reconciliation invariant, drawn. */}
                 <TrendChart
-                  data={trend.map((bucket) => ({ ...bucket, day: bucket.timestamp.slice(5, 10) }))}
+                  data={trendData}
                   xKey="day"
                   valueFormatter={(value) => currency(value)}
                   series={[
@@ -151,7 +151,7 @@ export function DashboardView() {
               </ChartBlock>
               <ChartBlock title="Requests and cache serves">
                 <TrendChart
-                  data={trend.map((bucket) => ({ ...bucket, day: bucket.timestamp.slice(5, 10) }))}
+                  data={trendData}
                   xKey="day"
                   valueFormatter={(value) => compactNumber(value)}
                   series={[

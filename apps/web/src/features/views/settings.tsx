@@ -8,7 +8,6 @@ import { Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow, S
 import { asText, compactNumber } from "@/lib/format";
 import { displayState, isRecord, readNumber, readString } from "../runtime-records";
 import { InfoHint, OPTIMIZATION_PRESETS, SectionGrid, StatusRows, activePreset, layerDetail, layerEvidence, layerHelp, layerNeedsSetup, layerSetupAction, layerStatusLabel, layerToggleBlocked, makeOptimizationActions, pageTitle, valueOf } from "./shared";
-
 export function SettingsView() {
   const [account, setAccount] = useState<JsonRecord | null>(null);
   const [connections, setConnections] = useState<ModelConnection[]>([]);
