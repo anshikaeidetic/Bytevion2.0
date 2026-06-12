@@ -157,7 +157,7 @@ export function CompareView() {
               <div className="grid gap-2 text-sm">
                 <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">database</span><StatusPill status={runtimeStatus(compareHealth?.database)} /></div>
                 <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">gateway</span><StatusPill status={runtimeStatus(compareHealth?.gateway)} /></div>
-                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">execution</span><StatusPill status={runtimeStatus(compareHealth?.sandbox)} /></div>
+                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">execution</span><StatusPill status={runtimeStatus(compareHealth?.engine)} /></div>
                 <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">cache</span><StatusPill status={runtimeStatus(compareHealth?.kv_cache)} /></div>
               </div>
             </section>

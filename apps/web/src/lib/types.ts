@@ -105,9 +105,8 @@ export interface HealthResponse {
   status: string;
   database?: string;
   gateway?: string;
-  engine?: string;
-  sandbox?: string;
-  kv_cache?: string;
+  engine?: string | Record<string, unknown>;
+  kv_cache?: string | Record<string, unknown>;
   signup_disabled?: boolean;
   [key: string]: unknown;
 }

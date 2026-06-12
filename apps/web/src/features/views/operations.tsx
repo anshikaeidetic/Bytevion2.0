@@ -149,7 +149,7 @@ export function OperationsView() {
       setBusy(null);
     }
   };
-  const healthKeys = ["status", "database", "gateway", "engine_status", "sandbox_status", "kv_cache_status"];
+  const healthKeys = ["status", "database", "gateway", "engine_status", "kv_cache_status"];
   const engineState = readString(engine, "status", readString(health, "engine_status", "checking")), engineNeedsModel = engineState === "needs_model" || readString(engine, "last_error", "") === "BYTE_MODEL_ACCESS_REQUIRED";
   const healthIssues = healthKeys.filter((key) => {
     const value = readString(health ?? {}, key, "checking").toLowerCase();
@@ -203,8 +203,8 @@ export function OperationsView() {
         <SectionGrid>
           <Panel className="xl:col-span-4" title="System health" eyebrow="readiness">
             <StatusRows
-              rows={["status", "database", "gateway", "engine_status", "sandbox_status", "kv_cache_status"].map((key) => ({
-                label: key === "sandbox_status" ? "execution" : key.replace("_status", "").replace("_", " "),
+              rows={["status", "database", "gateway", "engine_status", "kv_cache_status"].map((key) => ({
+                label: key === "engine_status" ? "execution" : key.replace("_status", "").replace("_", " "),
                 status: readString(health ?? {}, key, "checking"),
               }))}
             />
