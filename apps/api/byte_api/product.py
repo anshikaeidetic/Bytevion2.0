@@ -72,7 +72,9 @@ from .auth import (
 )
 from .byte_batch import poll_provider_batch, submit_provider_batch
 from .byte_mcp import McpClient, McpError, McpServer
+from .byte_method_trace import _opportunity_state as _trace_opportunity_state
 from .byte_method_trace import byte_method_summary
+from .byte_utils import cross_lane_equivalence
 from .config import get_settings
 from .crypto import (
     decrypt_text,
@@ -932,6 +934,136 @@ def _chat_request_for_compare(payload: CompareRequest, *, byte_side: bool = True
         metadata["task"] = latest_user
     messages = [*context_messages, *_messages_from_dicts(lane_messages)]
     return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
+
+def _reconcile_compare_pair(
+    *,
+    byte_metrics: dict[str, Any],
+    compare_summary: dict[str, Any],
+    direct_cost_usd: float,
+    direct_latency_ms: int,
+    byte_savings: float,
+    latency_saved: int,
+    dominance_status: str,
+    byte_gate_state: str,
+    compare_failed: bool,
+) -> dict[str, Any]:
+    """ONE basis for every derived field after a compare pair (kills the two-clocks bug).
+
+    ``_record_chat_metrics`` froze the derived fields (reduction pcts, opportunity,
+    eligibility, ledger state, triad evidence actuals) at REQUEST time against the
+    billing baseline; the finalizer then re-judged the pair against the DIRECT lane
+    but never refreshed them — the incident shipped ``cost_reduction_pct: -4.61``
+    beside ``savings_pct: 67.22`` and a triad "won" on a layer that never ran.
+    Request-time values are preserved under ``self_baseline_*`` (basis-labelled),
+    the pair values overwrite the canonical names in the panel, the summary, AND
+    the persisted row (returned as row updates)."""
+    pair_cost_pct = round((byte_savings / direct_cost_usd) * 100.0, 2) if direct_cost_usd > 0 else 0.0
+    pair_latency_pct = round((float(latency_saved) / float(direct_latency_ms)) * 100.0, 2) if direct_latency_ms > 0 else 0.0
+    for stale_key in ("cost_reduction_pct", "latency_reduction_pct", "opportunity_state", "savings_ledger_state"):
+        if stale_key in byte_metrics:
+            byte_metrics[f"self_baseline_{stale_key}"] = byte_metrics[stale_key]
+    byte_metrics["cost_reduction_pct"] = pair_cost_pct
+    byte_metrics["latency_reduction_pct"] = pair_latency_pct
+    active_keys = sorted(str(key) for key in ((byte_metrics.get("attribution") or {}).get("active") or []))
+    opportunity = _trace_opportunity_state(
+        active_keys,
+        str(byte_metrics.get("triad_state") or ""),
+        byte_gate_state,
+        pair_cost_pct,
+        pair_latency_pct,
+    )
+    if compare_failed:
+        opportunity = "blocked"
+    byte_metrics["opportunity_state"] = opportunity
+    savings_eligible = (not compare_failed) and dominance_status in {"dominant", "partial"} and byte_savings > 0
+    byte_metrics["savings_eligible"] = savings_eligible
+    if compare_failed:
+        ledger_state = "failed"
+    elif byte_savings > 0:
+        ledger_state = "signed_win"
+    elif byte_savings < 0:
+        ledger_state = "signed_negative"
+    else:
+        ledger_state = "measured"
+    byte_metrics["savings_ledger_state"] = ledger_state
+    # B5: a pair-dominance promotion must not re-badge a planned-but-never-executed
+    # layer as the winner. When the promoted win's named layer measured nothing, the
+    # honest mode is the promotion itself.
+    triad_mode = str(byte_metrics.get("triad_mode") or "")
+    if bool(byte_metrics.get("triad_win")) and dominance_status == "dominant" and triad_mode and triad_mode != "compare_dominance":
+        layer_saved = int(byte_metrics.get(f"{triad_mode}_tokens_saved") or 0)
+        layer_status = str((byte_metrics.get("optimization_layers") or {}).get(triad_mode) or "")
+        if layer_saved <= 0 and layer_status in {"", "skipped", "disabled", "needs_calibration"}:
+            byte_metrics["triad_mode"] = "compare_dominance"
+            byte_metrics["triad_reason"] = "pair dominance vs direct lane"
+    # B6: the triad evidence actuals were the request-time self-baseline deltas; refresh
+    # them to the PAIR deltas and keep the originals basis-labelled.
+    evidence = byte_metrics.get("triad_evidence")
+    if isinstance(evidence, dict):
+        for key in ("actual_cost_delta_usd", "actual_latency_delta_ms", "actual_tokens_saved"):
+            if key in evidence:
+                evidence[f"self_baseline_{key}"] = evidence[key]
+        evidence["actual_cost_delta_usd"] = float(byte_metrics.get("actual_cost_delta_usd") or 0.0)
+        evidence["actual_latency_delta_ms"] = int(byte_metrics.get("actual_latency_delta_ms") or 0)
+        evidence["actual_tokens_saved"] = int(byte_metrics.get("actual_tokens_saved") or 0)
+        evidence["basis"] = "pair"
+    # Fresh verdict outranks the stale request-time triad accuracy_state.
+    accuracy_state = "verified" if byte_gate_state in QUALITY_GATE_PASS_STATES else byte_gate_state
+    byte_metrics["accuracy_state"] = accuracy_state
+    compare_summary.update(
+        {
+            "cost_reduction_pct": pair_cost_pct,
+            "latency_reduction_pct": pair_latency_pct,
+            "savings_pct": pair_cost_pct,
+            "opportunity_state": opportunity,
+            "savings_eligible": savings_eligible,
+            "savings_ledger_state": ledger_state,
+            "triad_mode": byte_metrics.get("triad_mode"),
+            "triad_reason": byte_metrics.get("triad_reason") or "",
+            "accuracy_state": accuracy_state,
+            "basis": "pair",
+            # One visible-ref policy: the /requests surface scrubs raw model refs; the
+            # compare summary must not leak what that surface hides.
+            "direct_model_alias": _safe_visible_ref(str(compare_summary.get("direct_model_alias") or "")),
+            "byte_model_alias": _safe_visible_ref(str(compare_summary.get("byte_model_alias") or "")),
+        }
+    )
+    return {
+        "cost_reduction_pct": pair_cost_pct,
+        "latency_reduction_pct": pair_latency_pct,
+        "opportunity_state": opportunity,
+        "savings_ledger_state": ledger_state,
+        "triad_mode": byte_metrics.get("triad_mode"),
+        "triad_reason": byte_metrics.get("triad_reason") or "",
+        "accuracy_state": accuracy_state,
+        "triad_evidence": evidence if isinstance(evidence, dict) else None,
+    }
+
+
+def _evaluation_request(payload: CompareRequest, *, byte_side: bool, executed_messages: Any = None) -> ChatRequest:
+    """The per-lane request the verifier judges a lane's answer against.
+
+    Prefers the EXECUTED transcript the lane's provider call actually saw (attachment
+    text expanded, per-lane history) so claims/required-terms/citations are grounded in
+    what the model was given — judging against the raw client payload hid wrong-document
+    answers from the verifier entirely. Falls back to the lane's client transcript when
+    a lane carried no executed snapshot (e.g. an errored lane)."""
+    base = _chat_request_for_compare(payload, byte_side=byte_side)
+    if isinstance(executed_messages, list) and executed_messages:
+        cleaned = [
+            {"role": str(item.get("role") or "user"), "content": str(item.get("content") or "")}
+            for item in executed_messages
+            if isinstance(item, dict) and str(item.get("content") or "").strip()
+        ]
+        if cleaned:
+            return ChatRequest(
+                model=payload.model,
+                messages=_messages_from_dicts(cleaned),
+                metadata=base.metadata,
+                optimization_overrides=payload.optimization_overrides,
+            )
+    return base
+
 
 def _compare_optimization_overrides(overrides: OptimizationOverrides | None, *, routed: bool) -> OptimizationOverrides:
     base: dict[str, Any] = {}
@@ -4150,11 +4282,11 @@ def register_product_routes(app: FastAPI) -> None:
                             yield f"data: {json.dumps({'panel': panel, 'delta': item.get('delta') or '', 'done': False})}\n\n".encode()
                     direct_metrics = dict((completed.get("direct") or {}).get("metrics") or {})
                     byte_metrics = dict((completed.get("byte") or {}).get("metrics") or {})
-                    # Transient per-lane EXECUTED transcripts: carried on lane metrics for
-                    # the finalizer's per-lane evaluation (C2a) and popped here so the full
-                    # message lists never ride the SSE payload to the client.
-                    direct_metrics.pop("_executed_messages", None)
-                    byte_metrics.pop("_executed_messages", None)
+                    # Transient per-lane EXECUTED transcripts: captured for the finalizer's
+                    # per-lane evaluation below, then popped so the full message lists never
+                    # ride the SSE payload to the client.
+                    direct_executed = direct_metrics.pop("_executed_messages", None)
+                    byte_executed = byte_metrics.pop("_executed_messages", None)
                     direct_metrics["compare_pair_id"] = pair_id
                     byte_metrics["compare_pair_id"] = pair_id
                     byte_savings = float(direct_metrics.get("cost_usd") or 0.0) - float(byte_metrics.get("cost_usd") or 0.0)
@@ -4174,17 +4306,44 @@ def register_product_routes(app: FastAPI) -> None:
                     direct_provider = await _compare_lane_provider(byte_session, direct_alias, current.org_id)
                     byte_provider = await _compare_lane_provider(byte_session, byte_alias, current.org_id)
                     # Counterfactual accuracy: run Byte's REAL verifier+gate over BOTH
-                    # lanes' answers and measure accuracy_lift = P(byte passed) - P(direct
-                    # passed). The byte lane's authoritative quality state is the real
-                    # verifier verdict, so a verifier failure cannot be branded ``dominant``.
+                    # lanes' answers, each judged against the messages its provider call
+                    # ACTUALLY EXECUTED (attachment-expanded, per-lane history) — the old
+                    # un-expanded shared request hid wrong-document answers from the
+                    # verifier entirely. accuracy_lift is a measured comparison: it exists
+                    # only when BOTH lanes produced verifiable claims; unverifiable prose
+                    # must never outscore verified work by default.
                     direct_content = str((completed.get("direct") or {}).get("content") or "")
                     byte_content = str((completed.get("byte") or {}).get("content") or "")
-                    direct_quality = _evaluate_answer_quality(request=_chat_request_for_compare(payload, byte_side=False), content=direct_content)
-                    byte_quality = _evaluate_answer_quality(request=_chat_request_for_compare(payload, byte_side=True), content=byte_content)
-                    direct_quality_state = normalize_quality_gate_state(str(direct_quality["state"]))
-                    byte_quality_state = normalize_quality_gate_state(str(byte_quality["state"]))
-                    accuracy_lift = float(bool(byte_quality["passed"])) - float(bool(direct_quality["passed"]))
-                    dominance_status = byte_dominance_status(signed_cost_delta, signed_latency_delta, byte_quality_state, token_delta)
+                    direct_quality = _evaluate_answer_quality(
+                        request=_evaluation_request(payload, byte_side=False, executed_messages=direct_executed),
+                        content=direct_content,
+                    )
+                    byte_quality = _evaluate_answer_quality(
+                        request=_evaluation_request(payload, byte_side=True, executed_messages=byte_executed),
+                        content=byte_content,
+                    )
+                    direct_gate_state = normalize_quality_gate_state(str(direct_quality["state"]))
+                    byte_gate_state = normalize_quality_gate_state(str(byte_quality["state"]))
+                    direct_measured = bool(direct_quality.get("measured")) and bool(direct_content.strip())
+                    byte_measured = bool(byte_quality.get("measured")) and bool(byte_content.strip())
+                    # Comparison-axis states: an errored/empty or zero-claims lane is
+                    # NOT MEASURED for the accuracy comparison (its own gate state stays
+                    # visible as *_gate_state below).
+                    direct_quality_state = direct_gate_state if direct_measured else "not_measured"
+                    byte_quality_state = byte_gate_state if byte_measured else "not_measured"
+                    accuracy_lift = (
+                        float(bool(byte_quality["passed"])) - float(bool(direct_quality["passed"]))
+                        if (direct_measured and byte_measured)
+                        else None
+                    )
+                    content_equivalence = cross_lane_equivalence(byte_content, direct_content)
+                    dominance_status = byte_dominance_status(
+                        signed_cost_delta,
+                        signed_latency_delta,
+                        byte_gate_state,
+                        token_delta,
+                        direct_quality_state=direct_gate_state if direct_measured else None,
+                    )
                     compare_failed = (
                         str(direct_metrics.get("status") or "") == "error"
                         or bool(direct_metrics.get("error_code"))
@@ -4193,14 +4352,19 @@ def register_product_routes(app: FastAPI) -> None:
                     )
                     if compare_failed:
                         # A failed lane never produced a real result -- never count it as
-                        # savings, and a missing lane means no accuracy comparison happened.
+                        # savings, and a missing lane means no accuracy comparison happened
+                        # (states read not_measured, never a verdict computed over "").
                         byte_savings = 0.0
                         signed_cost_delta = 0.0
                         signed_latency_delta = 0
                         latency_saved = 0
                         token_delta = 0
                         compare_tokens_avoided = 0
-                        accuracy_lift = 0.0
+                        accuracy_lift = None
+                        direct_quality_state = "not_measured"
+                        byte_quality_state = "not_measured"
+                        direct_gate_state = "not_measured"
+                        byte_gate_state = "not_measured"
                         dominance_status = "failed"
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
@@ -4231,12 +4395,17 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["compare_tokens_avoided"] = compare_tokens_avoided
                     byte_metrics["budget_reduced_tokens"] = compare_tokens_avoided
                     byte_metrics["token_delta"] = token_delta
-                    byte_metrics["quality_guard_state"] = byte_quality_state
-                    byte_metrics["quality_gate_state"] = byte_quality_state
+                    # The byte lane's OWN card keeps its real gate verdict; the comparison
+                    # axes carry not_measured when a lane had nothing verifiable to judge.
+                    byte_metrics["quality_guard_state"] = byte_gate_state
+                    byte_metrics["quality_gate_state"] = byte_gate_state
                     byte_metrics["dominance_status"] = dominance_status
                     byte_metrics["accuracy_lift"] = accuracy_lift
                     byte_metrics["direct_quality_state"] = direct_quality_state
                     byte_metrics["byte_quality_state"] = byte_quality_state
+                    byte_metrics["direct_gate_state"] = direct_gate_state
+                    byte_metrics["byte_gate_state"] = byte_gate_state
+                    byte_metrics["content_equivalence"] = content_equivalence
                     byte_metrics["direct_provider"] = direct_provider
                     byte_metrics["byte_provider"] = byte_provider
                     byte_metrics["triad_win"] = not compare_failed and (bool(byte_metrics.get("triad_win")) or dominance_status == "dominant")
@@ -4268,11 +4437,17 @@ def register_product_routes(app: FastAPI) -> None:
                         "byte_tokens_total": byte_tokens_total,
                         "budget_reduced_tokens": compare_tokens_avoided,
                         "compare_tokens_avoided": compare_tokens_avoided,
-                        "verifier_state": byte_quality_state,
+                        "verifier_state": byte_gate_state,
                         "dominance_status": dominance_status,
                         "accuracy_lift": accuracy_lift,
+                        # Unit-named twin (C4): the fraction in [-1, 1] or null when either
+                        # lane had nothing verifiable to measure.
+                        "accuracy_lift_fraction": accuracy_lift,
                         "direct_quality_state": direct_quality_state,
                         "byte_quality_state": byte_quality_state,
+                        "direct_gate_state": direct_gate_state,
+                        "byte_gate_state": byte_gate_state,
+                        "content_equivalence": content_equivalence,
                         "direct_provider": direct_provider,
                         "byte_provider": byte_provider,
                         "triad_state": byte_metrics.get("triad_state"),
@@ -4300,6 +4475,17 @@ def register_product_routes(app: FastAPI) -> None:
                         "byte_attachments_used": list(byte_metrics.get("attachments_used") or []),
                     }
                     byte_metrics["compare_summary"] = compare_summary
+                    pair_row_updates = _reconcile_compare_pair(
+                        byte_metrics=byte_metrics,
+                        compare_summary=compare_summary,
+                        direct_cost_usd=float(direct_metrics.get("cost_usd") or 0.0),
+                        direct_latency_ms=int(direct_metrics.get("latency_ms") or 0),
+                        byte_savings=byte_savings,
+                        latency_saved=latency_saved,
+                        dominance_status=dominance_status,
+                        byte_gate_state=byte_gate_state,
+                        compare_failed=compare_failed,
+                    )
                     direct_metrics["compare_mode"] = compare_mode
                     direct_metrics["direct_model_alias"] = direct_alias
                     direct_metrics["byte_model_alias"] = byte_alias
@@ -4349,6 +4535,13 @@ def register_product_routes(app: FastAPI) -> None:
                             record.actual_cost_delta_usd = signed_cost_delta
                             record.actual_latency_delta_ms = signed_latency_delta
                             record.actual_tokens_saved = token_delta
+                            record.cost_reduction_pct = float(pair_row_updates["cost_reduction_pct"])
+                            record.latency_reduction_pct = float(pair_row_updates["latency_reduction_pct"])
+                            record.opportunity_state = str(pair_row_updates["opportunity_state"])
+                            record.savings_ledger_state = str(pair_row_updates["savings_ledger_state"])
+                            record.triad_reason = str(pair_row_updates["triad_reason"] or record.triad_reason)
+                            if pair_row_updates.get("triad_evidence") is not None:
+                                record.triad_evidence_json = json.dumps(pair_row_updates["triad_evidence"], default=str)
                             # Phase 3 dueling update: a compare pair observes both lanes, so it is
                             # the cleanest preference label for the online router policy. Gated off
                             # by default. Scope mirrors the decision-time keys (intent from the

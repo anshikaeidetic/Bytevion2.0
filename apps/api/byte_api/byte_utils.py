@@ -358,7 +358,14 @@ def normalize_quality_gate_state(value: str | None) -> str:
     return "not_measured"
 
 
-def byte_dominance_status(cost_delta_usd: float, latency_delta_ms: int, quality_gate_state: str, token_delta: int = 0) -> str:
+def byte_dominance_status(
+    cost_delta_usd: float,
+    latency_delta_ms: int,
+    quality_gate_state: str,
+    token_delta: int = 0,
+    *,
+    direct_quality_state: str | None = None,
+) -> str:
     quality_state = normalize_quality_gate_state(quality_gate_state)
     quality_ok = quality_state in QUALITY_GATE_PASS_STATES
     # A hard guard failure (empty, malformed, or missing required structure) means the
@@ -376,16 +383,58 @@ def byte_dominance_status(cost_delta_usd: float, latency_delta_ms: int, quality_
     if quality_broken or (cost_worse and latency_worse):
         return "regressed"
     if quality_ok:
-        if cost_better and latency_better:
-            return "dominant"
-        if cost_better or latency_better or token_better:
-            return "partial"
-        return "neutral"
-    # Output is usable but quality was not certified: a cost or latency win is a partial
-    # win (never "dominant" -- parity was not proven), otherwise the result is neutral.
-    if cost_better or latency_better or token_better:
-        return "partial"
-    return "neutral"
+        status = "dominant" if (cost_better and latency_better) else ("partial" if (cost_better or latency_better or token_better) else "neutral")
+    else:
+        # Output is usable but quality was not certified: a cost or latency win is a partial
+        # win (never "dominant" -- parity was not proven), otherwise the result is neutral.
+        status = "partial" if (cost_better or latency_better or token_better) else "neutral"
+    # Compare-mode honesty (the wrong-document incident shipped as "dominant"): when the
+    # DIRECT lane's verdict is known, dominance additionally requires byte quality >= direct.
+    # Direct passed while Byte did not -> cap at "partial"; a Byte verification FAILURE
+    # against a passing direct lane is a quality regression no cost win can outrank.
+    if direct_quality_state is not None and not quality_ok:
+        direct_passed = normalize_quality_gate_state(direct_quality_state) in QUALITY_GATE_PASS_STATES
+        if direct_passed:
+            if quality_state in {"failed_guard", "failed_verification"}:
+                return "regressed"
+            if status == "dominant":
+                return "partial"
+    return status
+
+
+# Anchor extraction for cross-lane content equivalence: the stable, checkable tokens two
+# answers should SHARE when they answered the same question over the same material —
+# figures (with an optional unit word), URLs, quoted spans, and identifier-shaped tokens.
+_EQ_NUMBER_RE = re.compile(r"[$£€]?\d[\d,]*(?:\.\d+)?%?(?:\s[A-Za-z]{1,12})?")
+_EQ_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_EQ_QUOTED_RE = re.compile(r"[`\"]([^`\"\n]{3,60})[`\"]")
+_EQ_IDENT_RE = re.compile(r"\b(?:[A-Za-z]\w*(?:[._-]\w+)+|[A-Z][a-z]+[A-Z]\w*)\b")
+
+
+def _equivalence_anchors(text: str) -> set[str]:
+    anchors: set[str] = set()
+    body = text or ""
+    for pattern in (_EQ_NUMBER_RE, _EQ_URL_RE, _EQ_IDENT_RE):
+        # Sentence-final punctuation is not part of an anchor ("…/terms." == "…/terms").
+        anchors.update(match.group(0).strip().rstrip(".,;:)").lower() for match in pattern.finditer(body))
+    anchors.update(match.group(1).strip().lower() for match in _EQ_QUOTED_RE.finditer(body))
+    return {anchor for anchor in anchors if anchor}
+
+
+def cross_lane_equivalence(byte_content: str, direct_content: str) -> dict[str, Any]:
+    """Anchor-overlap signal between two lanes' answers (pure, deterministic).
+
+    Two answers to the SAME question over the SAME material share most of their stable
+    anchors (figures, URLs, quoted spans, identifiers). A near-zero overlap on anchor-rich
+    answers is the divergence fingerprint of the wrong-document incident: the lanes were
+    not answering from the same content, so their token difference is CONTENT LOSS and
+    must never be credited as optimization savings."""
+    byte_anchors = _equivalence_anchors(byte_content)
+    direct_anchors = _equivalence_anchors(direct_content)
+    union = byte_anchors | direct_anchors
+    shared = byte_anchors & direct_anchors
+    overlap = (len(shared) / len(union)) if union else 1.0
+    return {"anchor_overlap": round(overlap, 4), "shared": len(shared), "total": len(union)}
 
 
 def translate_legacy_flags(flags: dict[str, Any]) -> dict[str, Any]:
