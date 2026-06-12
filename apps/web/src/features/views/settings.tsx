@@ -1,0 +1,435 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { FileText, Key, ShieldCheck } from "@phosphor-icons/react";
+import { ByteAPI } from "@/lib/api";
+import type { ApiKeyRecord, HealthResponse, JsonRecord, MediaOptimizationsResponse, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
+import { Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
+import { asText, compactNumber } from "@/lib/format";
+import { displayState, isRecord, readNumber, readString } from "../runtime-records";
+import { InfoHint, OPTIMIZATION_PRESETS, SectionGrid, StatusRows, activePreset, layerDetail, layerEvidence, layerHelp, layerNeedsSetup, layerSetupAction, layerStatusLabel, layerToggleBlocked, makeOptimizationActions, pageTitle, valueOf } from "./shared";
+
+export function SettingsView() {
+  const [account, setAccount] = useState<JsonRecord | null>(null);
+  const [connections, setConnections] = useState<ModelConnection[]>([]);
+  const [models, setModels] = useState<ProviderModel[]>([]);
+  const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
+  const [overview, setOverview] = useState<OptimizationsResponse | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [mediaOptions, setMediaOptions] = useState<MediaOptimizationsResponse | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [members, setMembers] = useState<JsonRecord[]>([]);
+  const [sessions, setSessions] = useState<JsonRecord[]>([]);
+  const [mfa, setMfa] = useState<{ secret: string; otpauth_uri: string } | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [retention, setRetention] = useState("");
+
+  const reloadSecurity = async () => {
+    const [memberResult, sessionResult] = await Promise.allSettled([ByteAPI.users.list(), ByteAPI.security.sessions()]);
+    setMembers(valueOf(memberResult, []) as unknown as JsonRecord[]);
+    setSessions(valueOf(sessionResult, []) as unknown as JsonRecord[]);
+  };
+
+  const reload = async () => {
+    const [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult] = await Promise.allSettled([
+      ByteAPI.auth.me(),
+      ByteAPI.modelConnections.list(),
+      ByteAPI.models.list(),
+      ByteAPI.keys.list(),
+      ByteAPI.optimizations.overview(),
+      ByteAPI.health.check(),
+      ByteAPI.media.optimizations(),
+    ]);
+    setAccount(valueOf(accountResult, null) as unknown as JsonRecord | null);
+    setConnections(valueOf(connectionResult, []));
+    setModels(valueOf(modelResult, []));
+    setKeys(valueOf(keyResult, []));
+    setOverview(valueOf(optimizationResult, null));
+    setHealth(valueOf(healthResult, null));
+    setMediaOptions(valueOf(mediaResult, null) as unknown as MediaOptimizationsResponse | null);
+    const rejected = [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult].find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
+    setError(rejected ? asText(rejected.reason) : null);
+  };
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void reload();
+      void reloadSecurity();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const { applyPreset, updateLayer } = makeOptimizationActions({
+    update: ByteAPI.optimizations.update,
+    reload,
+    setBusy,
+    setError,
+  });
+
+  const clearChatHistory = async () => {
+    if (!window.confirm("Clear every chat session and stored chat evidence for this account?")) return;
+    setBusy("clear-chat-history");
+    setError(null);
+    try {
+      await ByteAPI.chat.clearHistory();
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const clearMemory = async () => {
+    if (!window.confirm("Clear persisted session memory for this account? Chat sessions and request history stay available.")) return;
+    setBusy("clear-session-memory");
+    setError(null);
+    try {
+      await ByteAPI.account.clearMemory();
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const resetWorkspace = async () => {
+    if (!window.confirm("Reset local workspace data for this account? Sign-in stays active, but requests, cache, keys, model setup, jobs, projects, and chat history are cleared.")) return;
+    setBusy("reset-workspace");
+    setError(null);
+    try {
+      await ByteAPI.account.reset();
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const updateMediaPipeline = async (enabled: boolean) => {
+    setBusy("media-pipeline");
+    setError(null);
+    try {
+      // Opt-out is sticky ("off"); opt-in returns to the default "unset" so
+      // the org follows whatever the global kill switch says (currently on).
+      const desired = enabled ? "unset" : "off";
+      await ByteAPI.media.updateOptimizations({ media_pipeline_override: desired });
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runSecurity = async (id: string, action: () => Promise<unknown>, refresh = true) => {
+    setBusy(id);
+    setError(null);
+    try {
+      await action();
+      if (refresh) await reloadSecurity();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeMemberRole = (memberId: string, role: string) =>
+    runSecurity(`role-${memberId}`, () => ByteAPI.users.setRole(memberId, role));
+
+  const revokeOneSession = (sessionId: string) =>
+    runSecurity(`session-${sessionId}`, () => ByteAPI.security.revokeSession(sessionId));
+
+  const enrollMfa = () =>
+    runSecurity("mfa-enroll", async () => setMfa(await ByteAPI.security.mfaEnroll()), false);
+
+  const verifyMfa = () =>
+    runSecurity("mfa-verify", async () => {
+      await ByteAPI.security.mfaVerify(mfaCode.trim());
+      setMfa(null);
+      setMfaCode("");
+    }, false);
+
+  const saveRetention = () =>
+    runSecurity("retention", () => ByteAPI.security.setRetention(Math.max(0, Number.parseInt(retention || "0", 10) || 0)), false);
+
+  const exportAccount = () =>
+    runSecurity("export", async () => {
+      const data = await ByteAPI.security.exportData();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "byte-account-export.json";
+      anchor.click();
+      URL.revokeObjectURL(url);
+    }, false);
+
+  const org = isRecord(account?.["org"]) ? account["org"] : null;
+  const user = isRecord(account?.["user"]) ? account["user"] : null;
+  const currentRole = readString(user, "role", "member");
+  const isOwner = currentRole === "owner";
+  const isManager = currentRole === "owner" || currentRole === "admin";
+  const roleOptions = isOwner ? ["owner", "admin", "member", "billing", "viewer"] : ["admin", "member", "billing", "viewer"];
+  const enabledModels = models.filter((item) => item.enabled).length;
+  const pricedModels = models.filter((item) => item.pricing_status === "verified").length;
+  const activeKeys = keys.filter((item) => item.active).length;
+  const settingsSummary = overview?.summary as JsonRecord | undefined;
+  const settingsPresetModeGates = (Array.isArray(overview?.preset_mode_gates)
+    ? overview?.preset_mode_gates
+    : Array.isArray(settingsSummary?.preset_mode_gates)
+      ? settingsSummary?.preset_mode_gates
+      : []) as JsonRecord[];
+
+  return (
+    <div>
+      {pageTitle("Settings", "Workspace, access, keys, controls.")}
+      <CommandBar label="Quick access">
+        <a href="/setup" className="text-xs font-medium text-foreground hover:text-accent">Setup access</a>
+        <a href="/models" className="text-xs font-medium text-foreground hover:text-accent">Manage models</a>
+        <a href="/operations" className="text-xs font-medium text-foreground hover:text-accent">Operations</a>
+      </CommandBar>
+      <SectionGrid>
+        <Panel className="xl:col-span-4" title="Workspace" eyebrow="account">
+          <SignalRow label="Workspace" value={readString(org, "name", "local workspace")} detail={readString(user, "email", "")} />
+          <SignalRow label="Plan" value={readString(org, "plan", "free")} />
+          <SignalRow label="API readiness" status={health?.status ?? "checking"} detail="Optional modules report their own status in Operations." />
+        </Panel>
+
+        <Panel className="xl:col-span-4" title="Model access" eyebrow="connections">
+          <SignalRow label="Connections" value={compactNumber(connections.length)} detail={connections.length ? "Provider access is configured." : "Add model access in Setup."} />
+          <SignalRow label="Enabled models" value={compactNumber(enabledModels)} detail={`${pricedModels} priced models available`} />
+          <SignalRow label="Compare mode" status={enabledModels > 1 && pricedModels > 1 ? "routed ready" : enabledModels > 0 ? "same-model ready" : "needs setup"} />
+          <div className="mt-4 flex flex-wrap gap-3">
+            <Button variant="outline" onClick={() => (window.location.href = "/setup")}>Setup access</Button>
+            <Button variant="quiet" onClick={() => (window.location.href = "/models")}>Manage models</Button>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-4" title="Byte key" eyebrow="client access">
+          <SignalRow label="Active keys" value={compactNumber(activeKeys)} detail={activeKeys ? "Client key is ready." : "Create a Byte key before external API calls."} />
+          <SignalRow label="Last key count" value={compactNumber(keys.length)} />
+          <Button className="mt-4" variant="outline" onClick={() => (window.location.href = "/keys")}>
+            <Key size={18} />
+            Open keys
+          </Button>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Data controls" eyebrow="local account">
+          <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-center">
+            <div className="min-w-0">
+              <SignalRow label="Local reset" value="available" detail="Clear chat history, session memory, or all workspace data without leaving Settings." />
+            </div>
+            <Button variant="outline" onClick={() => void clearChatHistory()} busy={busy === "clear-chat-history"}>
+              Clear chat history
+            </Button>
+            <Button variant="outline" onClick={() => void clearMemory()} busy={busy === "clear-session-memory"}>
+              Clear memory
+            </Button>
+            <Button variant="danger" onClick={() => void resetWorkspace()} busy={busy === "reset-workspace"}>
+              Reset workspace
+            </Button>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-6" title="Team" eyebrow="members & roles">
+          {members.length === 0 ? (
+            <EmptyState
+              title={isManager ? "Just you so far" : "Members are managed by an admin"}
+              body={isManager ? "Teammates who sign in appear here. Assign each a role." : "Ask an owner or admin to change roles."}
+            />
+          ) : (
+            <div className="grid gap-2">
+              {members.map((member) => {
+                const memberId = readString(member, "id", "");
+                const memberRole = readString(member, "role", "member");
+                return (
+                  <div key={memberId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border border-line bg-background/45 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-foreground">{readString(member, "email", memberId)}</p>
+                      <p className="text-xs text-muted">
+                        {Boolean(member["google_linked"]) ? "Google Â· " : ""}
+                        {Boolean(member["mfa_enabled"]) ? "MFA on" : "MFA off"}
+                      </p>
+                    </div>
+                    {isManager ? (
+                      <select
+                        aria-label={`Role for ${readString(member, "email", memberId)}`}
+                        value={memberRole}
+                        disabled={busy === `role-${memberId}`}
+                        onChange={(event) => void changeMemberRole(memberId, event.target.value)}
+                        className="focus-ring h-9 border border-line bg-background/72 px-2 text-xs text-foreground"
+                      >
+                        {roleOptions.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-xs font-medium text-muted">{memberRole}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Panel>
+
+        <Panel className="xl:col-span-6" title="Security" eyebrow="MFA & sessions">
+          <SignalRow label="Two-factor (TOTP)" value={mfa ? "enrolling" : "manage"} detail="Add an authenticator app for a second factor." />
+          {mfa ? (
+            <div className="mt-3 border border-accent/40 bg-accent-soft p-3">
+              <p className="text-xs text-muted">Add this secret to your authenticator, then enter the 6-digit code.</p>
+              <code className="mt-2 block break-all font-mono text-sm text-foreground">{mfa.secret}</code>
+              <div className="mt-3 flex flex-wrap items-end gap-2">
+                <Field label="Code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} placeholder="123456" inputMode="numeric" />
+                <Button onClick={() => void verifyMfa()} busy={busy === "mfa-verify"} disabled={mfaCode.trim().length < 6}>
+                  Verify
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button className="mt-3" variant="outline" onClick={() => void enrollMfa()} busy={busy === "mfa-enroll"}>
+              <ShieldCheck size={18} />
+              Set up two-factor
+            </Button>
+          )}
+          <div className="mt-5">
+            <SignalRow label="Active sessions" value={compactNumber(sessions.length)} detail="Sign-in sessions for this account." />
+            <div className="mt-2 grid gap-2">
+              {sessions.map((session) => {
+                const sessionId = readString(session, "id", "");
+                return (
+                  <div key={sessionId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border border-line bg-background/45 px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-xs text-foreground">{readString(session, "client_name", "") || readString(session, "user_agent", "session")}</p>
+                      <p className="truncate text-xs text-muted">{readString(session, "ip_address", "â€”")}</p>
+                    </div>
+                    <Button variant="quiet" onClick={() => void revokeOneSession(sessionId)} busy={busy === `session-${sessionId}`}>
+                      Revoke
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Data & privacy" eyebrow="GDPR">
+          <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto] lg:items-center">
+            <div className="min-w-0">
+              <SignalRow label="Export your data" value="JSON" detail="Download your profile, workspace, and chat history." />
+            </div>
+            {isManager ? (
+              <div className="flex items-end gap-2">
+                <Field label="Retention (days, 0 = keep)" value={retention} onChange={(event) => setRetention(event.target.value)} placeholder="0" inputMode="numeric" />
+                <Button variant="outline" onClick={() => void saveRetention()} busy={busy === "retention"}>
+                  Save
+                </Button>
+              </div>
+            ) : null}
+            <Button variant="outline" onClick={() => void exportAccount()} busy={busy === "export"}>
+              <FileText size={18} />
+              Export
+            </Button>
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Media pipeline" eyebrow="audio + video">
+          <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+            <div className="min-w-0">
+              <SignalRow
+                label="Audio + video routing"
+                status={mediaOptions ? (mediaOptions.media_pipeline_override === "off" ? "off" : "on") : "loading"}
+                detail="Byte routes audio and video through your wired native providers with silence-gating, fingerprint caching, scene segmentation, and dominance probes. Turn off to use the legacy local Whisper path for transcription."
+              />
+            </div>
+            <Switch
+              checked={mediaOptions ? mediaOptions.media_pipeline_override !== "off" : true}
+              disabled={busy === "media-pipeline" || mediaOptions === null}
+              label={mediaOptions && mediaOptions.media_pipeline_override !== "off" ? "on" : "off"}
+              onChange={(checked) => void updateMediaPipeline(checked)}
+            />
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Optimization preset" eyebrow="default behavior">
+          <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
+            {OPTIMIZATION_PRESETS.map((preset) => {
+              const selected = activePreset(overview?.settings) === preset.key;
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  onClick={() => void applyPreset(preset)}
+                  className={`focus-ring min-w-0 overflow-hidden border p-3 text-left transition duration-200 active:translate-y-px ${selected ? "border-accent bg-accent-soft text-accent" : "border-line bg-background/45 text-foreground hover:border-accent/50"}`}
+                >
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                    <h3 className="min-w-0 break-words text-sm font-semibold">{preset.title}</h3>
+                    <StatusPill status={busy === preset.key ? "saving" : selected ? "selected" : "available"} />
+                  </div>
+                  <p className="mt-3 min-w-0 break-words text-xs leading-5 text-muted">{preset.body}</p>
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-4">
+            {settingsPresetModeGates.length ? (
+              <StatusRows
+                rows={settingsPresetModeGates.map((gate) => ({
+                  label: `${displayState(readString(gate, "preset", "preset"))} / ${displayState(readString(gate, "execution_mode", "mode"))}`,
+                  status: displayState(readString(gate, "status", readString(gate, "passed") === "true" ? "passed" : "failed")),
+                  detail: `${readNumber(gate, "cost_reduction_pct").toFixed(1)}% cost, ${readNumber(gate, "latency_reduction_pct").toFixed(1)}% latency, ${readNumber(gate, "accuracy_lift_pct").toFixed(1)}% accuracy`,
+                }))}
+              />
+            ) : (
+              <EmptyState title="No preset gate yet" body="Run the optimization benchmark to show same-model and routed pass/fail here." />
+            )}
+          </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Advanced controls" eyebrow="runtime">
+          <details className="border border-line bg-background/45 p-3">
+            <summary className="cursor-pointer eyebrow">Show wired runtime controls</summary>
+            <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-2">
+              {(overview?.layers ?? []).map((layer) => {
+                const setupAction = layerSetupAction(layer);
+                return (
+                  <div key={layer.key} className="grid min-w-0 gap-3 border border-line bg-panel px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+                    <div className="min-w-0">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <h4 className="min-w-0 break-words text-sm font-semibold text-foreground">{layer.title}</h4>
+                        <StatusPill status={layerStatusLabel(layer.status)} />
+                        <InfoHint label={layerHelp(layer)} />
+                      </div>
+                      <p className="mt-1 text-xs leading-5 text-muted">{layerDetail(layer)}</p>
+                      {layerEvidence(layer) ? <p className="mt-1 text-xs leading-5 text-subtle">{layerEvidence(layer)}</p> : null}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-3">
+                      {layerNeedsSetup(layer) ? (
+                        <Button variant="outline" onClick={() => (window.location.href = setupAction.href)}>
+                          {setupAction.label}
+                        </Button>
+                      ) : null}
+                      {layer.managed_by === "platform" ? (
+                        <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-[11px] font-medium text-muted">Platform managed</span>
+                      ) : (
+                        <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+          <InlineError message={error} />
+        </Panel>
+      </SectionGrid>
+    </div>
+  );
+}
