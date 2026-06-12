@@ -2,7 +2,6 @@
 
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 import clsx from "clsx";
 import { ArrowRight, Eye, EyeSlash } from "@phosphor-icons/react";
 import { ByteAPI, setToken } from "@/lib/api";
@@ -33,6 +32,23 @@ export function AuthView() {
   const [error, setError] = useState<string | null>(null);
   const [googleEnabled, setGoogleEnabled] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [signupDisabled, setSignupDisabled] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    ByteAPI.health
+      .check()
+      .then((health) => {
+        if (!cancelled && health.signup_disabled) {
+          setSignupDisabled(true);
+          setMode("login");
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -95,7 +111,8 @@ export function AuthView() {
       const next = typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("next");
       router.push(next && next.startsWith("/") ? next : "/dashboard");
     } catch (err) {
-      setError(asText(err));
+      const text = asText(err);
+      setError(text.includes("BYTE_SIGNUP_DISABLED") ? "This workspace is invite-only right now. Ask your workspace owner for an account." : text);
     } finally {
       setBusy(false);
     }
@@ -133,28 +150,34 @@ export function AuthView() {
               {mode === "login" ? "Sign in" : "Create workspace"}
             </h2>
           </div>
-          <div className="mb-6 grid grid-cols-2 gap-1 rounded-md border border-line bg-panel-strong p-1">
-            <button
-              type="button"
-              onClick={() => setMode("login")}
-              className={clsx(
-                "rounded-md px-3 py-2 text-xs font-semibold transition duration-200",
-                mode === "login" ? "bg-foreground text-background" : "text-muted hover:text-foreground",
-              )}
-            >
-              Log in
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("signup")}
-              className={clsx(
-                "rounded-md px-3 py-2 text-xs font-semibold transition duration-200",
-                mode === "signup" ? "bg-foreground text-background" : "text-muted hover:text-foreground",
-              )}
-            >
-              Sign up
-            </button>
-          </div>
+          {signupDisabled ? (
+            <p className="mb-6 rounded-md border border-line bg-panel-strong px-3 py-2.5 text-xs leading-5 text-muted">
+              This workspace is invite-only right now. Sign in with an existing account.
+            </p>
+          ) : (
+            <div className="mb-6 grid grid-cols-2 gap-1 rounded-md border border-line bg-panel-strong p-1">
+              <button
+                type="button"
+                onClick={() => setMode("login")}
+                className={clsx(
+                  "rounded-md px-3 py-2 text-xs font-semibold transition duration-200",
+                  mode === "login" ? "bg-foreground text-background" : "text-muted hover:text-foreground",
+                )}
+              >
+                Log in
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("signup")}
+                className={clsx(
+                  "rounded-md px-3 py-2 text-xs font-semibold transition duration-200",
+                  mode === "signup" ? "bg-foreground text-background" : "text-muted hover:text-foreground",
+                )}
+              >
+                Sign up
+              </button>
+            </div>
+          )}
           <div className="grid gap-5">
             <Field
               label="Email"
@@ -176,17 +199,7 @@ export function AuthView() {
               />
             ) : null}
             <label className="grid gap-1.5">
-              <span className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-muted">Password</span>
-                {mode === "login" ? (
-                  <Link
-                    href={validEmail ? `/login/forgot?email=${encodeURIComponent(email)}` : "/login/forgot"}
-                    className="focus-ring rounded-sm text-xs font-medium text-muted transition duration-200 hover:text-accent"
-                  >
-                    Forgot password?
-                  </Link>
-                ) : null}
-              </span>
+              <span className="text-xs font-medium text-muted">Password</span>
               <span className="relative">
                 <input
                   type={showPassword ? "text" : "password"}

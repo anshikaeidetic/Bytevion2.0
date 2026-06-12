@@ -614,6 +614,9 @@ async def find_or_create_google_user(
             user.google_sub = sub
             await session.commit()
     if user is None:
+        # Existing accounts keep signing in; a closed workspace only refuses NEW ones.
+        if get_settings().signup_disabled:
+            raise ValueError("BYTE_SIGNUP_DISABLED")
         seed = name or normalized.split("@")[0]
         org = Organization(name=seed or "Byte Workspace", slug=org_slug(seed))
         session.add(org)

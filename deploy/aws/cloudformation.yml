@@ -308,6 +308,10 @@ Resources:
             # (counterfactual replay with pinned tool results). The tee never perturbs stream latency.
             - Name: BYTE_RUN_RECORDER
               Value: "1"
+            # Closed workspace: only provisioned accounts may sign in; every signup path
+            # (form + OAuth) returns BYTE_SIGNUP_DISABLED. Flip to "0" to reopen.
+            - Name: BYTE_SIGNUP_DISABLED
+              Value: "1"
             # Razorpay billing: the BCU invoice + value-share collection layer. INERT unless
             # BYTE_BILLING_ENABLED=1 AND both keys are present; the calc/proof/BCU-record ledgers stay
             # always-on regardless. Keys arrive as NoEcho stack params (never committed to git). For LIVE

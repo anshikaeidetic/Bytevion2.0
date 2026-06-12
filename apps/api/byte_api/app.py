@@ -1108,7 +1108,11 @@ def create_app() -> FastAPI:
         # minimal liveness summary (status + database reachability); the full breakdown is
         # returned only to an authenticated org member.
         if current is None:
-            return {"status": "ready" if db_status == "ready" else "degraded", "database": db_status}
+            return {
+                "status": "ready" if db_status == "ready" else "degraded",
+                "database": db_status,
+                "signup_disabled": get_settings().signup_disabled,
+            }
         async def _probe(awaitable: Any) -> Any:
             # A health probe must never crash the endpoint. Any sub-system error degrades that
             # component instead of bubbling a 500, which would flap the ALB target group.

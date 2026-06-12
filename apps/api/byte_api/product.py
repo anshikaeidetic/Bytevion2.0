@@ -2688,6 +2688,9 @@ async def _device_rate_limit(request: Request) -> None:
 def register_product_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/signup")
     async def auth_signup(payload: AuthCreate, request: Request, response: Response, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+        if get_settings().signup_disabled:
+            await audit(session, "byte.auth.signup", payload.email, request=request, status="failure", error_code="BYTE_SIGNUP_DISABLED")
+            raise HTTPException(status_code=403, detail="BYTE_SIGNUP_DISABLED")
         try:
             user, org = await signup_user(session, email=payload.email, password=payload.password, org_name=payload.org_name)
         except ValueError:
