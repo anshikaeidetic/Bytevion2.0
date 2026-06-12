@@ -235,15 +235,16 @@ def test_normalize_model_payload_uses_catalog() -> None:
 
 
 def test_pricing_catalog_windows_follow_tokenizer_authority() -> None:
-    # Regression: the catalog hardcoded a 1,000,000-token window for every row while
-    # the byte_tokenizer authority table says 64,000 for this provider family.
+    # Regression: the catalog hardcoded a 1,000,000-token window for every row. The
+    # byte_tokenizer authority table is the single source (131,072 for this family -
+    # the old 64,000 entry trimmed real transcripts at HALF the published window).
     from byte_api import byte_tokenizer as bt
 
     catalog = svc._model_pricing_catalog()
     assert catalog, "catalog must not be empty"
     for model_id, row in catalog.items():
         assert row["context_window"] == bt.model_window(model_id)
-        assert row["context_window"] == 64_000
+        assert row["context_window"] == 131_072
 
 
 def test_public_pricing_entries_and_lookup_keys() -> None:
@@ -853,9 +854,12 @@ def test_json_bytes_scope_metadata() -> None:
 
 
 def test_memory_scope_candidates_and_sensitive() -> None:
+    # Session-then-user only: the old org/workspace scopes leaked one session's facts
+    # into every other session in the org.
     req = _request(metadata={"user_id": "u", "session_id": "s", "workspace_id": "w"})
     scopes = svc._memory_scope_candidates(req, "alias")
-    assert len(scopes) == 4
+    assert len(scopes) == 2
+    assert svc._memory_scope_candidates(_request(metadata={}), "alias") == []
     assert svc._sensitive_text("here is my password value") is True
     assert svc._sensitive_text("plain words only") is False
     assert svc._sensitive_text("token abcdefghijklmnopqrstuvwxyzABCD1234") is True

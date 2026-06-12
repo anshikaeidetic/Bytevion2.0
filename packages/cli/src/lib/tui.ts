@@ -214,3 +214,79 @@ export async function renderDashIsland(props: DashIslandProps): Promise<DashResu
     return { status: 'fallback' }
   }
 }
+
+// --- full-screen dashboard (`bytevion ui`) — boundary mirror of src/tui/contract.ts ----
+export interface UiSummary {
+  requests: number
+  served: number
+  discounted: number
+  discountUsd: number
+  bill: number
+  savings: number
+  wouldHavePaid: number
+  tokensIn: number
+  tokensOut: number
+  contextTrimmed: number
+}
+
+export interface UiRequestRow {
+  id: string
+  when: string
+  model: string
+  status: string
+  latencyMs: number
+  tokens: number
+  costUsd: number
+  savedUsd: number
+  provenance: string
+}
+
+export interface UiProviderRow {
+  label: string
+  mode: string
+  models: number
+  status: string
+}
+
+export interface UiCheck {
+  name: string
+  ok: boolean
+  detail: string
+}
+
+export interface UiData {
+  email?: string
+  org?: string
+  gateway: 'healthy' | 'down' | 'unknown'
+  summary: UiSummary
+  savingsSeries: number[]
+  requests: UiRequestRow[]
+  providers: UiProviderRow[]
+  checks: UiCheck[]
+}
+
+export interface UiPorts {
+  refreshSummary(): Promise<{ summary: UiSummary; savingsSeries: number[]; gateway: 'healthy' | 'down' | 'unknown' }>
+  refreshRequests(): Promise<UiRequestRow[]>
+  detailLines(id: string): Promise<string[]>
+  runChecks(): Promise<UiCheck[]>
+}
+
+export interface UiIslandProps {
+  data: UiData
+  ports: UiPorts
+  plainColor: boolean
+  ascii: boolean
+  version: string
+}
+
+export type UiResult = { status: 'fallback' } | { status: 'exit' }
+
+export async function renderUiIsland(props: UiIslandProps): Promise<UiResult> {
+  try {
+    const mod = await importESM(islandUrl())
+    return (await mod.renderUi(props)) as UiResult
+  } catch {
+    return { status: 'fallback' }
+  }
+}
