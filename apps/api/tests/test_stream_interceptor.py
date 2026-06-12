@@ -45,25 +45,113 @@ def test_nested_json_waits_for_root_close() -> None:
     assert result.status == "terminated"
 
 
-def test_code_fence_complete_terminates() -> None:
+def test_code_fence_with_trailing_explanation_is_never_cut() -> None:
+    # P2-1/D1 (the Java incident): prose continuing after the closed fence means the
+    # answer is still going — the old code terminated AT the first closed fence and
+    # the explanation never arrived.
     state = create_interceptor(intent_class="code_edit")
-    text = "Here is the fix:\n```python\ndef fixed():\n    return 42\n```\n\nThis should resolve the issue."
-    text += " " * 200
+    text = (
+        "Here is the fix:\n```python\ndef fixed():\n    return 42\n```\n\n"
+        "This should resolve the issue because the loop now terminates and the sum prints "
+        "correctly on the second line, matching the expected output of the exercise. The "
+        "remaining methods are unchanged and the test suite passes with this version."
+    )
+    results = _feed_text(state, text)
+    assert not any(results)
+    result = interceptor_result(state)
+    assert result.status == "completed"
+    assert state.structural_cancelled is True
+
+
+def test_java_code_with_explanation_delivers_full_text() -> None:
+    # The incident shape verbatim: a Java block followed by "Explanation: ...".
+    state = create_interceptor(intent_class="code_edit")
+    text = (
+        "```java\npublic class Main {\n  public static void main(String[] args) {\n"
+        '    System.out.println("sum");\n    System.out.println(1 + 2);\n  }\n}\n```\n'
+        "Explanation: the first println prints the label and the second prints the sum, "
+        "so both lines appear on separate lines of output."
+    )
+    results = _feed_text(state, text)
+    assert not any(results)
+    assert interceptor_result(state).status == "completed"
+
+
+def test_code_fence_with_low_information_tail_terminates() -> None:
+    # With nothing but whitespace after the closed fence, the trailing lookahead
+    # confirms the structure really was the whole answer — terminate honestly.
+    state = create_interceptor(intent_class="code_edit")
+    text = "Here is the fix:\n```python\ndef fixed():\n    return 42\n```"
+    text += " " * 220
     _feed_text(state, text)
     result = interceptor_result(state)
-    assert result.status in ("terminated", "completed")
+    assert result.status == "terminated"
+    assert result.termination_reason == "code_structure_complete"
+
+
+def test_explanation_intent_never_structurally_terminated() -> None:
+    # Intent guard: explanation/code_example answers legitimately continue past any
+    # closed structure; they are never fence-terminated even with a silent tail.
+    state = create_interceptor(intent_class="explanation")
+    text = "Observe:\n```python\nprint(42)\n```"
+    text += " " * 260
+    _feed_text(state, text)
+    assert interceptor_result(state).status == "completed"
 
 
 def test_filler_detection_terminates() -> None:
-    state = create_interceptor(intent_class="explanation")
+    # D2: the filler cut needs a KNOWN budget, a match in the final ~15% of it, and
+    # a low-information trail after the match.
+    state = create_interceptor(intent_class="analysis", expected_budget_tokens=80)
     state.min_content_chars = 50
     text = "The answer is 42 because of the fundamental theorem of computation. " * 4
-    text += "Let me know if you have any more questions about this topic."
+    text += "Let me know if you have any more questions about this topic and thanks for reading."
     results = _feed_text(state, text)
     assert any(results)
     result = interceptor_result(state)
     assert result.status == "terminated"
     assert "filler_detected" in result.termination_reason
+
+
+def test_filler_without_known_budget_is_never_cut() -> None:
+    # No budget -> the phrasing could be mid-answer; the stream always runs out.
+    state = create_interceptor(intent_class="analysis")
+    state.min_content_chars = 50
+    text = "The answer is 42 because of the fundamental theorem of computation. " * 4
+    text += "Let me know if you have any more questions about this topic and thanks for reading."
+    results = _feed_text(state, text)
+    assert not any(results)
+    assert interceptor_result(state).status == "completed"
+
+
+def test_filler_before_budget_tail_is_never_cut() -> None:
+    # The match sits mid-stream (well before 85% of the budget): no candidate arms.
+    state = create_interceptor(intent_class="analysis", expected_budget_tokens=400)
+    state.min_content_chars = 50
+    text = "Setup done. It's worth noting, the cache stays warm across calls. "
+    text += "The remaining analysis covers throughput, latency and cost in detail. " * 6
+    results = _feed_text(state, text)
+    assert not any(results)
+
+
+def test_filler_with_substantive_trail_is_never_cut() -> None:
+    # "In conclusion, ..." heading a REAL closing section (numbers follow) is content.
+    state = create_interceptor(intent_class="analysis", expected_budget_tokens=24)
+    state.min_content_chars = 50
+    text = "Latency improved across every percentile measured in the byte gateway run today. "
+    text += "In conclusion, p50 fell 120ms, p95 fell 480ms, and cost per call fell 37 percent overall."
+    results = _feed_text(state, text)
+    assert not any(results)
+    assert state.filler_disabled is True
+
+
+def test_full_generation_never_filler_cut() -> None:
+    state = create_interceptor(intent_class="full_generation", expected_budget_tokens=20)
+    state.min_content_chars = 50
+    text = "Chapter one of the generated story establishes the setting and characters. "
+    text += "I hope this helps with your creative writing project and future drafts of it."
+    results = _feed_text(state, text)
+    assert not any(results)
 
 
 def test_filler_inside_code_block_ignored() -> None:
@@ -151,10 +239,10 @@ def test_already_terminated_stays_terminated() -> None:
 
 
 def test_in_summary_filler() -> None:
-    state = create_interceptor(intent_class="analysis")
+    state = create_interceptor(intent_class="analysis", expected_budget_tokens=60)
     state.min_content_chars = 50
     text = "Analysis of the data shows significant trends across multiple dimensions. " * 3
-    text += "In summary, the results confirm our hypothesis."
+    text += "In summary, the results confirm our working hypothesis about every cohort."
     results = _feed_text(state, text)
     assert any(results)
     result = interceptor_result(state)
@@ -162,10 +250,10 @@ def test_in_summary_filler() -> None:
 
 
 def test_hope_this_helps_filler() -> None:
-    state = create_interceptor(intent_class="conversation")
+    state = create_interceptor(intent_class="conversation", expected_budget_tokens=34)
     state.min_content_chars = 40
     text = "You can fix this by updating the config. " * 3
-    text += "I hope this helps with your setup!"
+    text += "I hope this helps with your setup and your future configuration changes too!"
     results = _feed_text(state, text)
     assert any(results)
 
@@ -372,7 +460,11 @@ def test_redact_is_bounded_on_large_input() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Structural stop sequences: interceptor_stop_sequences
+# Structural stop sequences: retired (P2-1/D3). A bare "}" provider stop halted
+# the FIRST closing brace anywhere — nested response_format JSON came back
+# truncated and unparseable — and a "```" stop swallowed the closing fence plus
+# any explanation after it. Structured output ends client-side only, via the
+# verified full-parse check (json_structure_complete).
 # ---------------------------------------------------------------------------
 
 
@@ -381,49 +473,45 @@ def test_stop_sequences_empty_for_prose() -> None:
     assert interceptor_stop_sequences(state) == []
 
 
-def test_stop_sequences_for_open_code_block() -> None:
-    state = create_interceptor(intent_class="code_edit")
-    state.in_code_block = True
-    seqs = interceptor_stop_sequences(state)
-    assert "```" in seqs
-    assert 0 < len(seqs) <= 4
+def test_stop_sequences_never_injected_for_any_state() -> None:
+    open_block = create_interceptor(intent_class="code_edit")
+    open_block.in_code_block = True
+    assert interceptor_stop_sequences(open_block) == []
+    json_object = create_interceptor(intent_class="short_answer", has_json_format=True)
+    json_object.brace_depth = 1
+    assert interceptor_stop_sequences(json_object) == []
+    json_array = create_interceptor(intent_class="short_answer", has_json_format=True)
+    json_array.bracket_depth = 1
+    assert interceptor_stop_sequences(json_array) == []
 
 
-def test_stop_sequences_for_json_object() -> None:
+def test_nested_response_format_json_survives_whole() -> None:
+    # The exact payload shape the old "}" stop destroyed: nested objects. The stream
+    # must run to the verified ROOT close and the accumulated text must parse.
     state = create_interceptor(intent_class="short_answer", has_json_format=True)
-    state.brace_depth = 1
-    seqs = interceptor_stop_sequences(state)
-    assert seqs == ["}"]
+    text = '{"report": {"sections": [{"title": "alpha", "rows": 3}, {"title": "beta", "rows": 5}], "totals": {"rows": 8}}, "ok": true}'
+    results = _feed_text(state, text)
+    assert any(results)
+    result = interceptor_result(state)
+    assert result.termination_reason == "json_structure_complete"
+    import json as _json
+
+    assert _json.loads("".join(state.tokens[: result.tokens_at_termination]) or "".join(state.tokens))
 
 
-def test_stop_sequences_for_json_array() -> None:
-    state = create_interceptor(intent_class="short_answer", has_json_format=True)
-    state.bracket_depth = 1
-    seqs = interceptor_stop_sequences(state)
-    assert seqs == ["]"]
-
-
-def test_stop_sequences_none_once_json_root_closed() -> None:
-    state = create_interceptor(has_json_format=True)
-    state.json_root_closed = True
-    assert interceptor_stop_sequences(state) == []
-
-
-def test_stop_sequences_bounded_and_unique() -> None:
-    state = create_interceptor(has_json_format=True)
-    state.in_code_block = True
-    state.brace_depth = 1
-    seqs = interceptor_stop_sequences(state)
-    assert len(seqs) <= 4
-    assert len(seqs) == len(set(seqs))
-
-
-def test_stop_sequences_real_code_stream() -> None:
+def test_non_json_cut_books_no_savings() -> None:
+    # P2-1: tokens cut on a structural heuristic are potential CONTENT, not surplus —
+    # only a verified-parse JSON close may book savings.
     state = create_interceptor(intent_class="code_edit")
-    # Feed an opening fence so in_code_block becomes true via the real tracker.
-    _feed_text(state, "Here is the fix:\n```python\ndef f():\n    return 1\n")
-    assert state.in_code_block
-    assert "```" in interceptor_stop_sequences(state)
+    text = "Here is the fix:\n```python\ndef fixed():\n    return 42\n```"
+    text += " " * 220
+    _feed_text(state, text)
+    result = interceptor_result(state, total_tokens_after=200)
+    assert result.status == "terminated"
+    assert result.termination_reason == "code_structure_complete"
+    assert result.estimated_tokens_saved == 0
+    metrics = interceptor_metrics(result)
+    assert metrics["confirmed_tokens_saved"] == 0
 
 
 # ---------------------------------------------------------------------------

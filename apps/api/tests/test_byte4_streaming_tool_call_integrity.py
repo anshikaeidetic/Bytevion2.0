@@ -184,11 +184,13 @@ def test_tools_request_has_no_structural_stop_terminator() -> None:
     assert interceptor_stop_sequences(state) == []
 
 
-def test_json_format_request_does_inject_brace_stop() -> None:
-    # Positive control: a genuine JSON-format response DOES get the brace terminator (the optimisation is
-    # intact for real JSON answers; only tool turns must opt out, which they do via has_json_format=False).
+def test_json_format_request_injects_no_brace_stop() -> None:
+    # P2-1/D3: even a genuine JSON-format response gets NO brace terminator — a bare
+    # "}" stop halts the provider at the FIRST closing brace of any nested object, so
+    # nested response_format JSON came back truncated. The verified-parse client-side
+    # close (json_structure_complete) is the only JSON terminator now.
     state = create_interceptor(intent_class="short_answer", has_json_format=True)
-    assert interceptor_stop_sequences(state) == ["}"]
+    assert interceptor_stop_sequences(state) == []
 
 
 def test_payload_stop_carveouts_skip_tool_turns() -> None:

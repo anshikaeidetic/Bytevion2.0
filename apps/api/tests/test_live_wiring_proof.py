@@ -100,12 +100,22 @@ def _drain_stream(request: ChatRequest, stub: _RecordingStream, org_id: int) -> 
 def test_stream_early_stop_cancels_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(svc.get_settings(), "stream_interceptor_cancel", True, raising=False)
     monkeypatch.setattr(svc.get_settings(), "stream_interceptor_lookahead_k", 0, raising=False)
-    # Enough prose to clear min_content_chars, then a filler phrase the interceptor terminates on
-    # (filler detection works regardless of provider tokenization). Once it terminates we break, and the
-    # enclosing contextlib.aclosing() closes the provider generator -- so the trailing tokens are never
-    # generated or billed. The stub records the GeneratorExit that the cancel throws into it.
-    body = "The capital city has a long history. " * 7  # ~260 chars, clears the floor
-    deltas = [body, " I hope this helps!", "TRAILING-SHOULD-NOT-APPEAR-1", "TRAILING-SHOULD-NOT-APPEAR-2"]
+    # P2-1: the verified-parse JSON close is the one remaining instant cut (filler now
+    # needs an end-of-budget match). A complete JSON root that parses terminates the
+    # stream; we break, and the enclosing contextlib.aclosing() closes the provider
+    # generator -- so the trailing tokens are never generated or billed. The stub
+    # records the GeneratorExit that the cancel throws into it.
+    import json as _json
+
+    body = _json.dumps({
+        "city": "The capital city has a long history spanning seven centuries of river trade",
+        "rivers": ["north", "south"],
+        "population": 815000,
+        "districts": 12,
+        "famous_for": "bridges, public archives and the winter market on the old square",
+    })
+    assert len(body) > 200  # clears every intent's min_content_chars floor
+    deltas = [body[:120], body[120:], "TRAILING-SHOULD-NOT-APPEAR-1", "TRAILING-SHOULD-NOT-APPEAR-2"]
     stub = _RecordingStream(deltas)
 
     async def _setup() -> int:

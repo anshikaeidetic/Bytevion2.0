@@ -18,6 +18,29 @@ _FILLER_PATTERNS: list[re.Pattern[str]] = [
 
 _REPETITION_WINDOW = 6
 
+# P2-1 (D1/D2) termination honesty. Intents whose contract legitimately continues
+# past a closed structure (the Java incident: explanation after the code block)
+# are never structurally terminated; long-form/creative/explanatory intents are
+# never cut on filler phrasing.
+_NO_STRUCTURAL_TERMINATION_INTENTS = frozenset({"explanation", "code_example"})
+_NO_FILLER_TERMINATION_INTENTS = frozenset({"full_generation", "creative", "explanation"})
+
+# A structural cut fires only after this much trailing LOW-INFORMATION lookahead
+# past the closed fence — never ON the fence itself. Substantive trailing prose
+# (>= _TRAIL_WORD_CHARS word characters) cancels the cut: the answer continues.
+_TRAIL_LOOKAHEAD_CHARS = 48
+_TRAIL_WORD_CHARS = 12
+# A filler cut fires only after this much trail with no substantive markers.
+_FILLER_TRAIL_CHARS = 32
+# Filler heuristics only apply in the final ~15% of a KNOWN output budget; with
+# no budget the phrasing could be mid-answer, so no cut is ever made.
+_FILLER_BUDGET_POSITION = 0.85
+
+# Content markers that make a trail SUBSTANTIVE (numbers, code, lists, headings,
+# structured data) — a candidate cut is cancelled when one appears.
+_SUBSTANTIVE_TRAIL_RE = re.compile(r"\d|```|[{[]|^[ \t]*(?:[-*#]|\d+\.)\s", re.MULTILINE)
+_WORD_CHAR_RE = re.compile(r"\w")
+
 # Fixed mask written in place of any matched secret/PII span. Constant width so
 # the redactor never leaks length information about the original token.
 _REDACTION_MASK = "[REDACTED]"
@@ -81,6 +104,17 @@ class InterceptorState:
     min_content_chars: int = 200
     terminated: bool = False
     termination_reason: str = ""
+    # P2-1 termination-candidate state. A closed fence / matched filler phrase is a
+    # CANDIDATE, not a cut: the cut happens only after a low-information trail, and
+    # substantive trailing content cancels it (the answer was still going).
+    intent_class: str = ""
+    expected_budget_tokens: int = 0
+    structural_candidate: bool = False
+    structural_trail: str = ""
+    structural_cancelled: bool = False
+    filler_candidate: bool = False
+    filler_trail: str = ""
+    filler_disabled: bool = False
     # String-awareness for the brace/bracket counter (BYTE-4 hardening). A JSON string value can
     # legitimately contain {, }, [, ] (e.g. code in a "newString" field), and counting those as
     # structure falsely closes the root early. We carry the "currently inside a double-quoted span"
@@ -118,8 +152,11 @@ def create_interceptor(
     preset: str = "balanced",
     has_code_context: bool = False,
     has_json_format: bool = False,
+    expected_budget_tokens: int = 0,
 ) -> InterceptorState:
     state = InterceptorState()
+    state.intent_class = intent_class
+    state.expected_budget_tokens = max(0, int(expected_budget_tokens or 0))
     if has_json_format:
         state.json_detected = True
     if intent_class in ("full_generation",):
@@ -147,6 +184,7 @@ def feed_token(state: InterceptorState, token: str) -> InterceptorSignal:
     _track_structure(state, token)
     _track_filler(state)
     _track_repetition(state)
+    _track_candidates(state, token)
 
     should_terminate = False
     reason = ""
@@ -162,13 +200,17 @@ def feed_token(state: InterceptorState, token: str) -> InterceptorSignal:
                 reason = "json_structure_complete"
             else:
                 state.json_root_closed = False  # let it heal
-        elif state.structural_complete and state.code_fence_count > 0 and state.code_fence_count % 2 == 0 and not state.in_code_block:
-            should_terminate = True
-            reason = "code_structure_complete"
-        elif state.filler_detected and not state.in_code_block:
-            should_terminate = True
-            reason = f"filler_detected:{state.filler_reason}"
-        elif state.repetition_detected and not state.in_code_block:
+        if not should_terminate:
+            verdict = _structural_verdict(state)
+            if verdict:
+                should_terminate = True
+                reason = verdict
+        if not should_terminate:
+            verdict = _filler_verdict(state)
+            if verdict:
+                should_terminate = True
+                reason = verdict
+        if not should_terminate and state.repetition_detected and not state.in_code_block:
             should_terminate = True
             reason = "content_repetition"
 
@@ -189,6 +231,12 @@ def interceptor_result(state: InterceptorState, total_tokens_after: int = 0) -> 
     tokens_at_term = len(state.tokens) if state.terminated else 0
     final_total = total_tokens_after if total_tokens_after else len(state.tokens)
     saved = max(0, final_total - tokens_at_term) if state.terminated else 0
+    # P2-1: only a VERIFIED-PARSE JSON close is provably surplus. Tokens cut on
+    # code-structure/filler/repetition heuristics are potential content, so they
+    # are never booked as savings (the cut itself stays visible via
+    # tokens_at_termination / termination_reason).
+    if state.termination_reason != "json_structure_complete":
+        saved = 0
     return InterceptorResult(
         status="terminated" if state.terminated else "completed",
         tokens_total=final_total,
@@ -319,33 +367,17 @@ def flush_pending(state: InterceptorState, *, redact: bool = False) -> list[str]
 
 
 def interceptor_stop_sequences(state: InterceptorState) -> list[str]:
-    """The interceptor's own predictable terminators for the current intent/format,
-    for the integrator to merge into the provider ``stop[]`` so generation halts
-    server-side instead of streaming tokens we would cut anyway.
+    """Provider-side stop sequences the interceptor wants injected: NONE (P2-1/D3).
 
-    Returns ``[]`` when nothing applies (e.g. plain prose). Bounded to <= 4 and
-    de-duplicated. Only emits a sequence once a format is actually in flight (an
-    open code fence, or detected JSON), so prose is never affected.
+    The old version emitted bare ``}`` / ``]`` for JSON formats and ``\\u0060\\u0060\\u0060``
+    inside code blocks. A bare ``}`` stop halts the provider at the FIRST closing
+    brace anywhere — a nested ``response_format`` object came back truncated and
+    unparseable; a fence stop swallowed the closing fence and any prose after it
+    (the incident's missing explanation). Structured output now ends client-side
+    only, via the verified full-parse check in :func:`feed_token`
+    (``json_structure_complete``), which sees the complete text before cutting.
     """
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def _add(seq: str) -> None:
-        if seq and seq not in seen and len(out) < 4:
-            seen.add(seq)
-            out.append(seq)
-
-    # Inside an open code block, the closing fence is the structural terminator.
-    if state.in_code_block:
-        _add("```")
-        _add("\n```")
-    # When the payload is (or is becoming) JSON, the root closers end the value.
-    if state.json_detected and not state.json_root_closed:
-        if state.bracket_depth > 0 and state.brace_depth == 0:
-            _add("]")
-        else:
-            _add("}")
-    return out[:4]
+    return []
 
 
 def _accumulated_json_parses(state: InterceptorState) -> bool:
@@ -365,7 +397,12 @@ def _accumulated_json_parses(state: InterceptorState) -> bool:
 
 
 def _track_structure(state: InterceptorState, token: str) -> None:
-    for char in token:
+    # The byte OFFSET of each char in the whole stream (total_chars already includes
+    # this token). JSON detection keys on where the "{" SITS, not on the running
+    # total — a provider whose first delta is a 120-char chunk still opens with "{".
+    token_start = state.total_chars - len(token)
+    for offset, char in enumerate(token):
+        char_position = token_start + offset
         state.content_chars += 1
 
         # String-aware brace/bracket counting (BYTE-4): a {, }, [ or ] inside a double-quoted JSON
@@ -391,19 +428,19 @@ def _track_structure(state: InterceptorState, token: str) -> None:
 
         if char == "{" and not state.in_code_block:
             state.brace_depth += 1
-            if not state.json_detected and state.brace_depth == 1 and state.total_chars < 40:
+            if not state.json_detected and state.brace_depth == 1 and char_position < 40:
                 state.json_detected = True
         elif char == "}" and not state.in_code_block:
             state.brace_depth = max(0, state.brace_depth - 1)
-            if state.json_detected and state.brace_depth == 0 and state.total_chars > 10:
+            if state.json_detected and state.brace_depth == 0 and char_position > 10:
                 state.json_root_closed = True
         elif char == "[" and not state.in_code_block:
             state.bracket_depth += 1
-            if not state.json_detected and state.bracket_depth == 1 and state.total_chars < 40:
+            if not state.json_detected and state.bracket_depth == 1 and char_position < 40:
                 state.json_detected = True
         elif char == "]" and not state.in_code_block:
             state.bracket_depth = max(0, state.bracket_depth - 1)
-            if state.json_detected and state.bracket_depth == 0 and state.brace_depth == 0 and state.total_chars > 10:
+            if state.json_detected and state.bracket_depth == 0 and state.brace_depth == 0 and char_position > 10:
                 state.json_root_closed = True
 
     # Fence parity can only change when a backtick arrives, so skip the O(n)
@@ -426,7 +463,7 @@ def _track_structure(state: InterceptorState, token: str) -> None:
 
 
 def _track_filler(state: InterceptorState) -> None:
-    if state.filler_detected or state.in_code_block:
+    if state.filler_candidate or state.filler_disabled or state.in_code_block:
         return
     window = "".join(state.tokens[-12:])
     for pattern in _FILLER_PATTERNS:
@@ -435,7 +472,80 @@ def _track_filler(state: InterceptorState) -> None:
             state.filler_detected = True
             state.filler_reason = match.group(0).strip().lower()[:40]
             state.filler_chars = len(window) - match.start()
+            # D2: a filler phrase is a cut CANDIDATE only in the final stretch of a
+            # KNOWN output budget — anywhere earlier it can head a legitimate closing
+            # section ("In conclusion, ..."), so no candidate is armed and the stream
+            # is rescanned if the phrasing recurs near the end. Position is measured
+            # in CHARS (~4 per token): a delta is an arbitrary chunk, never a token.
+            if (
+                state.expected_budget_tokens > 0
+                and state.total_chars >= _FILLER_BUDGET_POSITION * state.expected_budget_tokens * 4
+            ):
+                state.filler_candidate = True
+                state.filler_trail = window[match.end():]
             return
+
+
+def _track_candidates(state: InterceptorState, token: str) -> None:
+    """Maintain the structural-cut candidate + the trailing-lookahead buffers (P2-1).
+
+    A closed code fence ARMS a candidate; the cut itself is decided later by
+    :func:`_structural_verdict` over the trail that accumulates here. A re-opened
+    block voids the candidate (more content was coming). The filler trail mirrors
+    the same pattern for :func:`_filler_verdict`."""
+    if state.in_code_block:
+        state.structural_candidate = False
+        state.structural_trail = ""
+    elif (
+        not state.structural_cancelled
+        and state.code_fence_count > 0
+        and state.code_fence_count % 2 == 0
+    ):
+        if not state.structural_candidate:
+            state.structural_candidate = True
+            # The arming token may carry trailing text after the closing fence.
+            state.structural_trail = token.rsplit("```", 1)[1] if "```" in token else ""
+        else:
+            state.structural_trail = (state.structural_trail + token)[-256:]
+    if state.filler_candidate:
+        state.filler_trail = (state.filler_trail + token)[-256:]
+
+
+def _structural_verdict(state: InterceptorState) -> str:
+    """Fire/cancel the fence-close candidate. Never terminates ON the fence (D1):
+    the cut needs a low-information trail, and substantive trailing prose (the
+    incident's cut explanation) cancels structural termination for the stream."""
+    if state.structural_cancelled or not state.structural_candidate or state.in_code_block:
+        return ""
+    if state.intent_class in _NO_STRUCTURAL_TERMINATION_INTENTS:
+        return ""
+    if not (state.structural_complete and state.code_fence_count > 0 and state.code_fence_count % 2 == 0):
+        return ""
+    if len(_WORD_CHAR_RE.findall(state.structural_trail)) >= _TRAIL_WORD_CHARS:
+        state.structural_cancelled = True
+        state.structural_candidate = False
+        state.structural_trail = ""
+        return ""
+    if len(state.structural_trail) >= _TRAIL_LOOKAHEAD_CHARS:
+        return "code_structure_complete"
+    return ""
+
+
+def _filler_verdict(state: InterceptorState) -> str:
+    """Fire/cancel the filler candidate (D2): only near the end of a KNOWN budget,
+    never for long-form intents, and never with substantive content in the trail."""
+    if state.filler_disabled or not state.filler_candidate or state.in_code_block:
+        return ""
+    if state.intent_class in _NO_FILLER_TERMINATION_INTENTS:
+        return ""
+    if _SUBSTANTIVE_TRAIL_RE.search(state.filler_trail):
+        state.filler_disabled = True
+        state.filler_candidate = False
+        state.filler_trail = ""
+        return ""
+    if len(state.filler_trail) >= _FILLER_TRAIL_CHARS:
+        return f"filler_detected:{state.filler_reason}"
+    return ""
 
 
 def _track_repetition(state: InterceptorState) -> None:
