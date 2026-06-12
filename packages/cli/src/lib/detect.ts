@@ -47,6 +47,8 @@ const PROBES: Record<string, Probe> = {
   'kimi-cli': { bins: ['kimi'], configs: [] },
   roo: { bins: ['roo'], configs: [] },
   windsurf: { bins: ['windsurf'], configs: [] },
+  crush: { bins: ['crush'], configs: [xdgJoin('crush')] },
+  droid: { bins: ['droid'], configs: [home('.factory')] },
 
   // --- newly-added CLIs / agents ---
   plandex: { bins: ['plandex', 'pdx'], configs: [home('.plandex-home-v2'), home('.plandex')] },

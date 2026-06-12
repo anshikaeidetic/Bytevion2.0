@@ -1,5 +1,5 @@
 import { Args, Flags } from '@oclif/core'
-import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 import { BaseCommand } from '../base'
@@ -7,6 +7,7 @@ import { atomicWriteFile, type RegistryEntry } from './integrate'
 import { parseConfig, stringifyConfig, type SettingsFormat } from '../lib/config-formats'
 import { ByteError } from '../lib/errors'
 import { findIntegration } from '../lib/integrations'
+import { profilePathFor, stripManagedBlock, type Shell } from '../lib/shell'
 import { getWiring, removeWiredTool } from '../lib/wiring'
 
 export default class Disconnect extends BaseCommand {
@@ -65,6 +66,9 @@ export default class Disconnect extends BaseCommand {
     // `disconnect` could no longer manage.
     const cleaned = actionRemovedBlock(action.kind)
     const removed = cleaned ? removeWiredTool(profile, integ.key) : undefined
+    // When the LAST wired tool is gone, the managed env block in the shell profile is a
+    // stale key with no consumer - strip it from every known profile file (best-effort).
+    if (cleaned && getWiring(profile).tools.length === 0) this.stripManagedEnvBlocks()
 
     if (this.jsonEnabled()) {
       return {
@@ -83,6 +87,23 @@ export default class Disconnect extends BaseCommand {
     }
     this.log(`Kept the wiring entry for ${integ.title} (its config still appears wired). Resolve the above, then re-run \`${this.config.bin} disconnect ${integ.key}\`.`)
     return { status: 'kept_wired', tool: integ.key, path: path ?? null, action: action.kind }
+  }
+
+  // Strip the marker-fenced Byte env block from every known shell profile. Best-effort:
+  // a missing or unwritable profile never fails the disconnect.
+  private stripManagedEnvBlocks(): void {
+    const shells: Shell[] = ['bash', 'zsh', 'fish', 'powershell']
+    for (const shell of shells) {
+      const path = profilePathFor(shell)
+      if (!path || !existsSync(path)) continue
+      try {
+        const before = readFileSync(path, 'utf8')
+        const next = stripManagedBlock(before)
+        if (next !== before) writeFileSync(path, next)
+      } catch {
+        /* best-effort */
+      }
+    }
   }
 
   // Reverse the on-disk change for one tool: prefer restoring the newest `.byte-bak-*`; if no

@@ -140,13 +140,21 @@ test('contract fields verifyPath + endpointFrom resolve the wired endpoint', () 
   }
 })
 
-test('build() snapshot for opencode is stable', () => {
+test('build() snapshot for opencode writes the literal key into the 0600 config (zero-friction)', () => {
   const r = findIntegration('opencode')!.build(CTX)
-  assert.deepEqual(r.env, [['BYTE_API_KEY', 'byte_sk_live_TESTKEY']])
+  // No shell-export step: the key lands in the config file integrate writes at 0600.
+  assert.deepEqual(r.env, [])
   const cfg = r.settingsFile!.apply({})
   assert.equal(cfg.$schema, 'https://opencode.ai/config.json')
   assert.equal(cfg.model, 'byte/auto')
   assert.equal(cfg.provider.byte.options.baseURL, 'https://admin.bytevion.com/v1')
+  assert.equal(cfg.provider.byte.options.apiKey, 'byte_sk_live_TESTKEY')
+})
+
+test('opencode keeps the {env:...} form for dry/manual runs (placeholder key)', () => {
+  const r = findIntegration('opencode')!.build({ ...CTX, byteKey: 'byte' })
+  assert.deepEqual(r.env, [['BYTE_API_KEY', 'byte']])
+  const cfg = r.settingsFile!.apply({})
   assert.equal(cfg.provider.byte.options.apiKey, '{env:BYTE_API_KEY}')
 })
 

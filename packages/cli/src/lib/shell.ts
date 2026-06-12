@@ -74,3 +74,49 @@ export function formatEnv(shell: Shell, key: string, value: string): string {
 export function formatEnvBlock(shell: Shell, vars: Array<[string, string]>): string {
   return vars.map(([k, v]) => formatEnv(shell, k, v)).join('\n')
 }
+
+// --- managed profile block -------------------------------------------------------------
+// One marker-fenced block per profile file, owned by Byte: writes are idempotent (the block
+// is replaced in place), disconnect strips exactly the fenced region, and user content
+// outside the fence is never touched.
+
+export const MANAGED_BLOCK_BEGIN = '# >>> byte managed env >>>'
+export const MANAGED_BLOCK_END = '# <<< byte managed env <<<'
+
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+// The interactive-profile file the managed block lands in. cmd has no profile file; a
+// caller should fall back to printed instructions there.
+export function profilePathFor(shell: Shell): string | undefined {
+  switch (shell) {
+    case 'zsh':
+      return join(homedir(), '.zshrc')
+    case 'fish':
+      return join(homedir(), '.config', 'fish', 'config.fish')
+    case 'powershell':
+      return join(homedir(), 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1')
+    case 'cmd':
+      return undefined
+    default:
+      return join(homedir(), '.bashrc')
+  }
+}
+
+export function stripManagedBlock(contents: string): string {
+  const begin = contents.indexOf(MANAGED_BLOCK_BEGIN)
+  if (begin === -1) return contents
+  const end = contents.indexOf(MANAGED_BLOCK_END, begin)
+  if (end === -1) return contents
+  const after = end + MANAGED_BLOCK_END.length
+  const tail = contents.slice(after).replace(/^\r?\n/, '')
+  const head = contents.slice(0, begin).replace(/\r?\n$/, '')
+  return head && tail ? `${head}\n${tail}` : head + tail
+}
+
+export function upsertManagedBlock(contents: string, shell: Shell, vars: Array<[string, string]>): string {
+  const block = `${MANAGED_BLOCK_BEGIN}\n${formatEnvBlock(shell, vars)}\n${MANAGED_BLOCK_END}`
+  const without = stripManagedBlock(contents ?? '')
+  if (!without.trim()) return `${block}\n`
+  return `${without.replace(/\r?\n$/, '')}\n\n${block}\n`
+}

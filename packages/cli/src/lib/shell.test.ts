@@ -140,3 +140,39 @@ test('formatEnvBlock joins safe lines and propagates a reject from any value', (
     UnsafeEnvValueError,
   )
 })
+
+// ==========================================================================================
+// Managed profile block: idempotent upsert (one fenced region, replaced in place), exact
+// strip (user content outside the fence untouched), and a stable profile path per shell.
+// ==========================================================================================
+
+test('upsertManagedBlock appends one fenced block and is idempotent', async () => {
+  const { upsertManagedBlock, stripManagedBlock, MANAGED_BLOCK_BEGIN } = await import('./shell')
+  const base = '# my profile\nalias ll="ls -la"\n'
+  const once = upsertManagedBlock(base, 'bash', [['BYTE_API_KEY', 'byte_sk_live_X']])
+  assert.ok(once.includes(MANAGED_BLOCK_BEGIN))
+  assert.ok(once.includes(`export BYTE_API_KEY='byte_sk_live_X'`))
+  const twice = upsertManagedBlock(once, 'bash', [['BYTE_API_KEY', 'byte_sk_live_Y']])
+  assert.equal(twice.split(MANAGED_BLOCK_BEGIN).length, 2, 'exactly one fenced block after re-write')
+  assert.ok(twice.includes('byte_sk_live_Y') && !twice.includes('byte_sk_live_X'), 'replaced in place')
+  const stripped = stripManagedBlock(twice)
+  assert.ok(stripped.includes('alias ll'), 'user content survives')
+  assert.ok(!stripped.includes('BYTE_API_KEY'), 'byte block fully removed')
+})
+
+test('upsertManagedBlock on an empty profile yields just the block', async () => {
+  const { upsertManagedBlock, stripManagedBlock } = await import('./shell')
+  const only = upsertManagedBlock('', 'powershell', [['BYTE_API_KEY', 'k']])
+  assert.ok(only.startsWith('# >>> byte managed env >>>'))
+  assert.ok(only.includes(`$env:BYTE_API_KEY = 'k'`))
+  assert.equal(stripManagedBlock(only).trim(), '')
+})
+
+test('profilePathFor maps shells to their interactive profile (cmd has none)', async () => {
+  const { profilePathFor } = await import('./shell')
+  assert.ok(profilePathFor('bash')!.endsWith('.bashrc'))
+  assert.ok(profilePathFor('zsh')!.endsWith('.zshrc'))
+  assert.ok(profilePathFor('fish')!.endsWith('config.fish'))
+  assert.ok(profilePathFor('powershell')!.endsWith('Microsoft.PowerShell_profile.ps1'))
+  assert.equal(profilePathFor('cmd'), undefined)
+})

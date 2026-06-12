@@ -190,29 +190,113 @@ const INTEGRATIONS: Integration[] = [
     // top-level `model: "byte/..."` pointer when the file is kept for another provider, so
     // opencode does not try to resolve a model that points at the just-removed provider.
     strip: { modelPointers: [{ key: 'model', prefixes: ['byte/'] }] },
-    build: (ctx) => ({
-      env: [['BYTE_API_KEY', ctx.byteKey]],
-      instructions: [
-        `Wires the "byte" provider in ~/.config/opencode/opencode.json (model: byte/${ctx.modelAlias}).`,
-        'Export BYTE_API_KEY (above) so opencode can read {env:BYTE_API_KEY}.',
-      ],
-      settingsFile: {
-        path: join(homedir(), '.config', 'opencode', 'opencode.json'),
-        apply: (existing) => {
-          const cfg = existing && typeof existing === 'object' ? existing : {}
-          const provider = { ...(cfg.provider ?? {}) }
-          const byte = provider.byte ?? {}
-          provider.byte = {
-            npm: '@ai-sdk/openai-compatible',
-            name: 'Byte',
-            ...byte,
-            options: { ...(byte.options ?? {}), baseURL: `${ctx.baseUrl}/v1`, apiKey: '{env:BYTE_API_KEY}' },
-            models: { ...(byte.models ?? {}), [ctx.modelAlias]: { name: ctx.modelAlias } },
-          }
-          return { $schema: cfg.$schema ?? 'https://opencode.ai/config.json', ...cfg, provider, model: `byte/${ctx.modelAlias}` }
+    build: (ctx) => {
+      // Zero-friction: the literal key lands in the 0600 config so opencode works
+      // immediately - no shell export step. Dry/manual runs (placeholder key) keep the
+      // {env:...} form so a secret never lands in scrollback-able instructions.
+      const literalKey = ctx.byteKey && ctx.byteKey !== 'byte'
+      return {
+        env: literalKey ? [] : [['BYTE_API_KEY', ctx.byteKey]],
+        instructions: literalKey
+          ? [`Wires the "byte" provider in ~/.config/opencode/opencode.json (model: byte/${ctx.modelAlias}).`, 'Ready - run: opencode']
+          : [
+              `Wires the "byte" provider in ~/.config/opencode/opencode.json (model: byte/${ctx.modelAlias}).`,
+              'Export BYTE_API_KEY (above) so opencode can read {env:BYTE_API_KEY}.',
+            ],
+        settingsFile: {
+          path: join(homedir(), '.config', 'opencode', 'opencode.json'),
+          apply: (existing: any) => {
+            const cfg = existing && typeof existing === 'object' ? existing : {}
+            const provider = { ...(cfg.provider ?? {}) }
+            const byte = provider.byte ?? {}
+            provider.byte = {
+              npm: '@ai-sdk/openai-compatible',
+              name: 'Byte',
+              ...byte,
+              options: { ...(byte.options ?? {}), baseURL: `${ctx.baseUrl}/v1`, apiKey: literalKey ? ctx.byteKey : '{env:BYTE_API_KEY}' },
+              models: { ...(byte.models ?? {}), [ctx.modelAlias]: { name: ctx.modelAlias } },
+            }
+            return { $schema: cfg.$schema ?? 'https://opencode.ai/config.json', ...cfg, provider, model: `byte/${ctx.modelAlias}` }
+          },
         },
-      },
-    }),
+      }
+    },
+  },
+  {
+    key: 'crush',
+    aliases: [],
+    title: 'Crush',
+    compat: 'openai',
+    verifyPath: ['providers', 'byte', 'base_url'],
+    endpointFrom: (cfg) => cfg?.providers?.byte?.base_url,
+    build: (ctx) => {
+      const literalKey = ctx.byteKey && ctx.byteKey !== 'byte'
+      return {
+        env: literalKey ? [] : [['BYTE_API_KEY', ctx.byteKey]],
+        instructions: [
+          `Wires the "byte" provider in ~/.config/crush/crush.json (openai-compat, model ${ctx.modelAlias}).`,
+          'Ready - run: crush, then /model to pick Byte.',
+        ],
+        settingsFile: {
+          path: join(homedir(), '.config', 'crush', 'crush.json'),
+          apply: (existing: any) => {
+            const cfg = existing && typeof existing === 'object' ? existing : {}
+            const providers = { ...(cfg.providers ?? {}) }
+            const byte = providers.byte ?? {}
+            const models = Array.isArray(byte.models) ? byte.models.filter((m: any) => m?.id !== ctx.modelAlias) : []
+            providers.byte = {
+              ...byte,
+              type: 'openai-compat',
+              name: 'Byte',
+              base_url: `${ctx.baseUrl}/v1`,
+              api_key: literalKey ? ctx.byteKey : '$BYTE_API_KEY',
+              models: [...models, { id: ctx.modelAlias, name: ctx.modelAlias }],
+            }
+            return { $schema: cfg.$schema ?? 'https://charm.land/crush.json', ...cfg, providers }
+          },
+        },
+      }
+    },
+  },
+  {
+    key: 'droid',
+    aliases: ['factory'],
+    title: 'Factory Droid',
+    compat: 'openai',
+    verifyPath: ['customModels'],
+    endpointFrom: (cfg) => (Array.isArray(cfg?.customModels) ? cfg.customModels.find((m: any) => String(m?.displayName ?? '').startsWith('Byte'))?.baseUrl : undefined),
+    strip: { array: { arrayKey: 'customModels', identity: (entry: any) => String(entry?.displayName ?? '').startsWith('Byte') } },
+    build: (ctx) => {
+      const literalKey = ctx.byteKey && ctx.byteKey !== 'byte'
+      return {
+        env: literalKey ? [] : [['BYTE_API_KEY', ctx.byteKey]],
+        instructions: [
+          `Adds a Byte BYOK model to ~/.factory/settings.json (model ${ctx.modelAlias}); keys stay local to the CLI.`,
+          'Ready - run: droid, then /model to pick Byte.',
+        ],
+        settingsFile: {
+          path: join(homedir(), '.factory', 'settings.json'),
+          apply: (existing: any) => {
+            const cfg = existing && typeof existing === 'object' ? existing : {}
+            const models = Array.isArray(cfg.customModels) ? cfg.customModels.filter((m: any) => !String(m?.displayName ?? '').startsWith('Byte')) : []
+            return {
+              ...cfg,
+              customModels: [
+                ...models,
+                {
+                  model: ctx.modelAlias,
+                  displayName: `Byte ${ctx.modelAlias}`,
+                  baseUrl: `${ctx.baseUrl}/v1`,
+                  apiKey: literalKey ? ctx.byteKey : '${BYTE_API_KEY}',
+                  provider: 'generic-chat-completion-api',
+                  maxOutputTokens: 16384,
+                },
+              ],
+            }
+          },
+        },
+      }
+    },
   },
   {
     key: 'cursor',

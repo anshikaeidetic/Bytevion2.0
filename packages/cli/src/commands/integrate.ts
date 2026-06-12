@@ -11,7 +11,7 @@ import { detectTools } from '../lib/detect'
 import { findIntegration, listIntegrations, type Integration, type SettingsFile } from '../lib/integrations'
 import { classifyModel, type ModelModality } from '../lib/providers'
 import { deriveScope, type ScopeIdentity } from '../lib/scope'
-import { detectShell, formatEnvBlock } from '../lib/shell'
+import { detectShell, formatEnvBlock, profilePathFor, Shell, upsertManagedBlock } from '../lib/shell'
 import { interactive } from '../lib/tty'
 import * as ui from '../lib/ui'
 import { withTimeout } from '../lib/util'
@@ -222,6 +222,22 @@ export default class Integrate extends BaseCommand {
       }
     }
 
+    // Zero-friction env: tools that read their key from the environment (codex-style
+    // env_key wiring) get an idempotent managed block in the shell profile, so a fresh
+    // terminal works without a manual export. cmd has no profile file; the printed
+    // instructions stay the path there. Best-effort - a read-only profile never fails
+    // the integrate the user asked for.
+    if (flags.write && !dryRun && result.env.length) {
+      const profile = this.writeManagedEnvBlock(shell, result.env as Array<[string, string]>)
+      if (profile) {
+        jsonOut.profile = profile
+        if (!this.jsonEnabled()) {
+          this.log('')
+          this.log(`  Wrote the Byte env block to ${profile.path} (open a new shell, or source it now).`)
+        }
+      }
+    }
+
     // M: a fuller agentic round-trip through Byte's OpenAI-compatible endpoint. Streams a
     // completion with a tiny tool schema (tool_choice auto) and asserts the model returns a
     // tool_calls delta that reassembles to valid JSON and the stream reaches a terminal
@@ -244,6 +260,24 @@ export default class Integrate extends BaseCommand {
     }
 
     return jsonOut
+  }
+
+  // Upsert the marker-fenced Byte env block into the interactive shell profile. The user's
+  // own profile content (and its file mode) is preserved; only the fenced region is Byte's.
+  private writeManagedEnvBlock(shell: Shell, vars: Array<[string, string]>): { path: string } | undefined {
+    const path = profilePathFor(shell)
+    if (!path) return undefined
+    try {
+      const before = existsSync(path) ? readFileSync(path, 'utf8') : ''
+      const next = upsertManagedBlock(before, shell, vars)
+      if (next !== before) {
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, next)
+      }
+      return { path }
+    } catch {
+      return undefined
+    }
   }
 
   // Drive one streaming tool-call probe and render its verdict. The endpoint mirrors the
