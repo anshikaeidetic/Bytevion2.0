@@ -50,14 +50,43 @@ def test_prefix_linking_finds_the_parent_turn() -> None:
 
 
 def test_cycle_detection_fires_at_threshold() -> None:
+    # A cycle is the same call AND the same outcome: each turn replays the prior
+    # turn's call + identical tool result, then emits the call again.
     state = TrajectoryState(trajectory_id="t")
     policy = SentinelPolicy(mode="active", cycle_threshold=3)
-    for _ in range(3):
-        update_state(state, messages=[], emitted_tool_calls=[_call("run_tests", '{"k": "x"}')], tokens_spent=100)
+    prior_turn = [
+        {"role": "assistant", "content": "", "tool_calls": [_call("run_tests", '{"k": "x"}')]},
+        {"role": "tool", "tool_call_id": "c", "content": "FAILED test_x - exit code 1"},
+    ]
+    for turn in range(3):
+        update_state(
+            state,
+            messages=[] if turn == 0 else prior_turn,
+            emitted_tool_calls=[_call("run_tests", '{"k": "x"}')],
+            tokens_spent=100,
+        )
     findings = detect_findings(state, policy)
     assert any(f.kind == "tool_cycle" and f.count == 3 for f in findings)
     text = advisory_text(findings)
     assert text is not None and "run_tests" in text and text.startswith("Byte loop notice:")
+
+
+def test_cycle_requires_an_unchanged_result() -> None:
+    # Same call with improving results is healthy retry traffic, never a cycle.
+    state = TrajectoryState(trajectory_id="t")
+    policy = SentinelPolicy(mode="active", cycle_threshold=3)
+    for turn in range(3):
+        prior_turn = [
+            {"role": "assistant", "content": "", "tool_calls": [_call("run_tests", '{"k": "x"}')]},
+            {"role": "tool", "tool_call_id": "c", "content": f"progress {turn}"},
+        ]
+        update_state(
+            state,
+            messages=[] if turn == 0 else prior_turn,
+            emitted_tool_calls=[_call("run_tests", '{"k": "x"}')],
+            tokens_spent=100,
+        )
+    assert not any(f.kind == "tool_cycle" for f in detect_findings(state, policy))
 
 
 def test_error_streak_detection() -> None:
