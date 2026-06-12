@@ -1765,9 +1765,6 @@ def native_outcome_snapshot(
     hit_tokens = int(kv_cache.get("hit_tokens") or 0)
     hit_rate = float(kv_cache.get("hit_rate") or 0.0)
     cached_tokens = _provider_cached_tokens(usage)
-    saved_ttft = int(kv_cache.get("ttft_saved_ms") or 0)
-    if cached_tokens and not saved_ttft:
-        saved_ttft = min(1500, max(5, int(cached_tokens * 1.4)))
     context_reuse_state = "cold" if hit_tokens <= 0 else "high_reuse" if hit_rate >= 0.75 else "partial_reuse" if hit_rate >= 0.25 else "low_reuse"
     provider_cache_state = "not_reported" if cached_tokens <= 0 else "strong_cache_signal" if cached_tokens >= max(1, int(total_tokens * 0.75)) else "partial_cache_signal"
     return {
@@ -1779,7 +1776,11 @@ def native_outcome_snapshot(
         "provider_cache_state": provider_cache_state,
         "cached_input_tokens": cached_tokens,
         "ttft_ms": max(0, int(ttft_ms or 0)),
-        "latency_saved_ms": max(0, saved_ttft),
+        # Latency credits are measured only: the old cached_tokens*1.4 mint and the KV
+        # planner's simulated ttft never enter latency_saved_ms; the simulation rides
+        # its own key.
+        "latency_saved_ms": 0,
+        "simulated_ttft_estimate_ms": max(0, int(kv_cache.get("ttft_saved_ms") or 0)),
         "latency_ms": max(0, int(latency_ms or 0)),
         "error_code": "" if enabled else "BYTE_NATIVE_OUTCOMES_DISABLED",
     }
@@ -15439,7 +15440,8 @@ async def _record_chat_metrics(
         ),
     )
     cost_delta_usd = float(billing_summary["byte_cost_usd"]) - float(billing_summary["raw_cost_usd"])
-    latency_delta_ms = int(optimizations.get("latency_delta_ms") or -(int(native_outcome.get("latency_saved_ms") or 0)))
+    # Measured or zero - never seeded from a simulated ttft estimate.
+    latency_delta_ms = int(optimizations.get("latency_delta_ms") or 0)
     # D9: the payload compiler's "tokens_avoided" is a SYNTHETIC figure (the byte-size delta vs a
     # generic body that is never actually sent, divided by 4) — informational telemetry only. It is
     # deliberately EXCLUDED from token_delta: folding it in could flip the dominance verdict (and
@@ -15467,8 +15469,8 @@ async def _record_chat_metrics(
     dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, token_delta)
     dominant_savings_usd = -cost_delta_usd if dominance_status == "dominant" else 0.0
     if provider_call_skipped and savings_eligible:
-        projected_latency = int(optimizations.get("projected_latency_delta_ms") or 0)
-        latency_delta_ms = min(latency_delta_ms, projected_latency if projected_latency < 0 else -max(25, response_prompt_tokens + response_output_tokens))
+        # A serve-from-cache wins on cost and avoided tokens; latency stays measured-or-zero
+        # (the old floor minted -max(25, tokens) without a measurement).
         dominance_status = byte_dominance_status(cost_delta_usd, latency_delta_ms, quality_guard_state, max(token_delta, response_prompt_tokens + response_output_tokens))
         dominant_savings_usd = -cost_delta_usd if dominance_status == "dominant" else 0.0
     triad_state = str(optimizations.get("triad_state") or ("baseline" if "direct" in surface else "no_opportunity"))
@@ -16015,7 +16017,8 @@ async def _record_chat_metrics(
         quality_guard_score=quality_guard_score,
         kv_miss_tokens=int(kv_cache.get("miss_tokens") or 0),
         kv_hit_rate=float(kv_cache.get("hit_rate") or 0.0),
-        kv_saved_ttft_ms=int(kv_cache.get("ttft_saved_ms") or 0),
+        # The planner's ttft figure is a simulation; the persisted latency column stays 0.
+        kv_saved_ttft_ms=0,
         kv_transfer_ms=int(kv_cache.get("transfer_ms") or 0),
         compressor_profile=str(compression.get("profile_slug") or ""),
         compression_status=str(compression.get("status") or ""),
@@ -16545,7 +16548,8 @@ async def _record_chat_metrics(
         "semantic_similarity": float(response_reuse.get("similarity") or 0.0),
         "kv_miss_tokens": int(kv_cache.get("miss_tokens") or 0),
         "kv_hit_rate": float(kv_cache.get("hit_rate") or 0.0),
-        "kv_saved_ttft_ms": int(kv_cache.get("ttft_saved_ms") or 0),
+        "kv_saved_ttft_ms": 0,
+        "simulated_ttft_estimate_ms": int(kv_cache.get("ttft_saved_ms") or 0),
         "kv_transfer_ms": int(kv_cache.get("transfer_ms") or 0),
         "kv_compression_ratio": float(kv_cache.get("kv_compression_ratio") or 1.0), "kv_compression_method": str(kv_cache.get("kv_compression_method") or ""), "kv_quality_floor": str(kv_cache.get("kv_quality_floor") or ""),
         "kv_chunk_count": int(kv_cache.get("chunk_count") or 0),

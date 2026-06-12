@@ -75,7 +75,7 @@ def _fetch_row(alias: str) -> ByteRequest:
         await engine.dispose()
         async with SessionLocal() as session:
             result = await session.execute(select(ByteRequest).where(ByteRequest.alias == alias).order_by(ByteRequest.id.desc()))
-            return list(result.scalars())[0]
+            return next(iter(result.scalars()))
 
     return asyncio.run(_row())
 
