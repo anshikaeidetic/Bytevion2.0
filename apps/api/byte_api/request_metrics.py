@@ -12,6 +12,20 @@ _USD_DELTA_LAYERS = frozenset(
         "savings_ledger",
         "multi_model_routing",
         "claim_level_cascade",
+        # provider_arbitrage emits a PERCENT, not dollars -- routing it into the USD
+        # axis was a unit bug that polluted the explain reconciliation (B11).
+    }
+)
+# Layers whose delta is a percentage figure (informational; never summed into an axis).
+_PCT_DELTA_LAYERS = frozenset({"provider_arbitrage"})
+# Layers whose delta is a SIZE or SPEND figure (informational; not savings).
+_INFORMATIONAL_LAYERS = frozenset(
+    {
+        "provider_payload_compiler",  # synthetic bytes/4 vs a never-sent body
+        "prefix_immutability",        # stable-prefix SIZE, not savings
+        "single_model_governor",      # rollup of members that own their own rows
+        "reasoning_budget_gate",      # reasoning SPEND (tokens consumed, not saved)
+        "reasoning_intelligence",     # same spend, surfaced once
         "provider_arbitrage",
     }
 )
@@ -21,7 +35,14 @@ _LATENCY_DELTA_LAYERS = frozenset({"gateway_slo_scheduler"})
 # Statuses that mean the layer never fired / had no effect on this request. A
 # forensic view hides these by default so the explain shows only what acted.
 _INERT_LAYER_STATUSES = frozenset(
-    {"", "disabled", "skipped", "miss", "single_model", "not_reported", "observed", "standard"}
+    {
+        "", "disabled", "skipped", "miss", "single_model", "not_reported", "observed", "standard",
+        # Idle terminal states that previously read as "acted" (B11/B13): a compiled
+        # payload body, an advisory budget, a stream that simply ENDED, and prepared
+        # contracts are not actions on the answer.
+        "completed", "compiled", "advisory", "prepared", "injected", "no_early_close",
+        "needs_calibration", "ready", "none",
+    }
 )
 
 
@@ -234,7 +255,7 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "output_contract_compiler": _mapping_status(output_contract_compiler, "status", _text(values, "output_contract_status")),
         "provider_arbitrage": _mapping_status(provider_arbitrage_metrics, "status", "disabled"),
         "reasoning_intelligence": _mapping_status(reasoning_intelligence, "status", "disabled"),
-        "stream_interceptor": _mapping_status(_dict(optimizations, "stream_interceptor_metrics"), "status", "disabled"),
+        "stream_interceptor": _interceptor_status(_dict(optimizations, "stream_interceptor_metrics")),
         "prefix_immutability": _mapping_status(_dict(optimizations, "prefix_immutability_metrics"), "status", "disabled"),
         "token_economics": _mapping_status(_dict(optimizations, "token_economics_metrics"), "status", "disabled"),
         "byte_multimodal_coalesce": _mapping_status(_dict(optimizations, "media_coalesce_metrics"), "status", "disabled"),
@@ -270,7 +291,10 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         "evidence_sketch": int(evidence_sketch.get("tokens_saved") or 0),
         "output_governor": int(output_governor.get("tokens_saved") or 0),
         "multi_model_routing": float(billing_summary.get("routing_savings_usd") or 0.0),
-        "reasoning_budget_gate": _reasoning_attribution(values, reasoning_governor, optimizations),
+        # B10: reasoning spend is emitted ONCE, on the reasoning_intelligence row (the layer
+        # that allocated it). The budget-gate row is a calibration STATE, not a second copy
+        # of the same spend figure in the deltas map.
+        "reasoning_budget_gate": 0,
         "claim_level_cascade": float(optimizations.get("cascade_savings_usd") or 0.0),
         "prediction_prepared_tokens": _int(values, "prediction_prepared_tokens"),
         "verification": str(optimizations.get("verification_status") or ""),
@@ -299,6 +323,15 @@ def _coerce_number(value: Any) -> float:
     return 0.0
 
 
+def _interceptor_status(metrics: Mapping[str, Any]) -> str:
+    """B13: "completed" means the stream simply ENDED -- nothing was intercepted.
+
+    Surfacing it raw made the idle interceptor read as having acted on every
+    streamed request. Only a real termination is an action."""
+    status = str(metrics.get("status") or "disabled")
+    return "no_early_close" if status == "completed" else status
+
+
 def build_layer_attribution(values: Mapping[str, Any], *, include_inert: bool = False) -> list[dict[str, Any]]:
     """Per-layer forensic rows for the explain view.
 
@@ -321,18 +354,31 @@ def build_layer_attribution(values: Mapping[str, Any], *, include_inert: bool = 
     for label in sorted(set(statuses) | set(deltas)):
         delta = deltas.get(label)
         status = str(statuses.get(label, ""))
+        informational = label in _INFORMATIONAL_LAYERS
         cost_delta_usd = 0.0
         latency_delta_ms = 0
         tokens_delta = 0
+        pct_delta = 0.0
         if label in _USD_DELTA_LAYERS:
             cost_delta_usd = _coerce_number(delta)
+            unit = "usd"
         elif label in _LATENCY_DELTA_LAYERS:
             latency_delta_ms = int(_coerce_number(delta))
+            unit = "ms"
+        elif label in _PCT_DELTA_LAYERS:
+            pct_delta = _coerce_number(delta)
+            unit = "pct"
         elif isinstance(delta, bool):
-            tokens_delta = 0
+            unit = "state"
         elif isinstance(delta, int | float):
             tokens_delta = int(delta)
-        acted = bool(cost_delta_usd) or bool(latency_delta_ms) or bool(tokens_delta) or status not in _INERT_LAYER_STATUSES
+            unit = "size" if label == "prefix_immutability" else ("tokens_spend" if label in {"reasoning_budget_gate", "reasoning_intelligence"} else "tokens")
+        else:
+            unit = "state"
+        # An informational figure (synthetic size/spend/rollup) never counts as the
+        # layer having ACTED -- only a real measured delta or a non-inert status does.
+        measured = (bool(cost_delta_usd) or bool(latency_delta_ms) or bool(tokens_delta) or bool(pct_delta)) and not informational
+        acted = measured or status not in _INERT_LAYER_STATUSES
         if not include_inert and not acted:
             continue
         cost_delta_usd = round(cost_delta_usd, 10)
@@ -340,9 +386,12 @@ def build_layer_attribution(values: Mapping[str, Any], *, include_inert: bool = 
             {
                 "label": label,
                 "status": status,
+                "unit": unit,
+                "informational": informational,
                 "cost_delta_usd": cost_delta_usd,
                 "latency_delta_ms": latency_delta_ms,
                 "tokens_delta": tokens_delta,
+                "pct_delta": round(pct_delta, 4),
                 # Back-compat aliases for readers that predate the forensic shape.
                 "layer": label,
                 "savings_usd": cost_delta_usd,

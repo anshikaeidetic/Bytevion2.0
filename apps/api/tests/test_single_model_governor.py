@@ -278,3 +278,17 @@ def test_provider_temperature_max_anthropic_vs_openai_compatible() -> None:
     assert provider_temperature_max(model_capability_profile("byte_reasoning", "o3")) == 2.0
     # A missing/unknown profile defaults to the permissive 2.0 (only Anthropic is restrictive).
     assert provider_temperature_max({}) == 2.0
+
+
+def test_byte_method_stack_lists_only_methods_that_ran() -> None:
+    # B8 (incident): the stack rendered as ["Byte Prompt Cache Alignment", "", "", ""] —
+    # placeholder empties for methods that never ran. Only executed methods are listed.
+    compiled = compile_prompt_module(
+        [{"role": "user", "content": "Say hello."}],
+        adapter_profile="byte_compatible",
+        model_ref="gpt-5-mini",
+        metadata={"session_id": "s-stack"},
+    )
+    stack = compiled.metrics["byte_method_stack"]
+    assert stack[0] == "Byte Prompt Cache Alignment"
+    assert all(name for name in stack), f"empty placeholder leaked into the stack: {stack!r}"

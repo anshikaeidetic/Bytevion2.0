@@ -68,6 +68,48 @@ def test_build_layer_attribution_shapes_rows_and_filters_inert() -> None:
     assert "provider_arbitrage" in full
 
 
+def test_layer_attribution_types_units_and_informational_figures() -> None:
+    # B11/B13: the layer map mixed units and synthetic figures into one numeric axis.
+    # Typed rows fix that: arbitrage's percent rides the pct axis (never USD), spend/
+    # size/rollup figures are flagged informational (never "acted"), and an idle
+    # interceptor "completed" maps to no_early_close and stays inert.
+    context: dict[str, Any] = {
+        "optimizations": {
+            "provider_arbitrage_metrics": {"status": "arbitraged"},
+            "provider_arbitrage_savings_pct": 12.5,
+            "stream_interceptor_metrics": {"status": "completed"},
+            "prefix_immutability_metrics": {"status": "stable", "stable_tokens": 800},
+        },
+        "reasoning_governor": {"budget_tokens": 1500},
+        "provider_payload_compiler": {"status": "compiled", "tokens_avoided": 2045},
+    }
+    rows = build_layer_attribution(context)
+    by_label = {row["label"]: row for row in rows}
+    arbitrage = by_label["provider_arbitrage"]
+    assert arbitrage["unit"] == "pct"
+    assert arbitrage["pct_delta"] == 12.5
+    # The unit bug routed the percent into the USD axis; it must stay off it now.
+    assert arbitrage["cost_delta_usd"] == 0.0
+    assert arbitrage["informational"] is True
+    # An idle interceptor ENDED a stream; it did not act on the answer.
+    assert "stream_interceptor" not in by_label
+    full = {row["label"]: row for row in build_layer_attribution(context, include_inert=True)}
+    assert full["stream_interceptor"]["status"] == "no_early_close"
+    # Reasoning is SPEND surfaced once (intelligence row), informational, typed.
+    assert full["reasoning_intelligence"]["unit"] == "tokens_spend"
+    assert full["reasoning_intelligence"]["informational"] is True
+    assert full["reasoning_intelligence"]["tokens_delta"] == 1500
+    assert full["reasoning_budget_gate"]["tokens_delta"] == 0
+    # The payload compiler's bytes/4 figure and the governor rollup never read as acted.
+    assert full["provider_payload_compiler"]["informational"] is True
+    assert "provider_payload_compiler" not in by_label
+    assert full["single_model_governor"]["informational"] is True
+    # The stable-prefix figure is a SIZE, not savings.
+    prefix = by_label["prefix_immutability"]
+    assert prefix["unit"] == "size"
+    assert prefix["informational"] is True
+
+
 def _signup(client: TestClient) -> dict[str, str]:
     suffix = uuid4().hex[:8]
     response = client.post(

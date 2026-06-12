@@ -265,11 +265,17 @@ def compile_prompt_module(
             "dictionary_distill_entries": int(body_metrics.get("dictionary_distill_entries") or 0),
             "dictionary_distill_tokens_saved": int(body_metrics.get("dictionary_distill_tokens_saved") or 0),
             "cacheable_prefix_source": stable_source if cacheable else "",
+            # Only the methods that actually ran -- empty placeholder strings used to
+            # leak into UI arrays ("Byte Prompt Cache Alignment", "", "", "").
             "byte_method_stack": [
-                "Byte Prompt Cache Alignment",
-                "Byte Local Splitter" if body_metrics.get("local_splitter_status") == "optimized" else "",
-                "Byte Adaptive Shots" if body_metrics.get("adaptive_shots_status") == "optimized" else "",
-                "Byte Prompt Distill" if body_metrics.get("prompt_distill_status") == "optimized" else "",
+                name
+                for name, ran in (
+                    ("Byte Prompt Cache Alignment", True),
+                    ("Byte Local Splitter", body_metrics.get("local_splitter_status") == "optimized"),
+                    ("Byte Adaptive Shots", body_metrics.get("adaptive_shots_status") == "optimized"),
+                    ("Byte Prompt Distill", body_metrics.get("prompt_distill_status") == "optimized"),
+                )
+                if ran
             ],
         },
         hints=hints,

@@ -105,3 +105,55 @@ def test_trace_accepts_public_same_model_savings_field() -> None:
 def test_method_family_catalog_has_unique_ids() -> None:
     ids = [item["id"] for item in METHOD_FAMILY_DEFS]
     assert len(ids) == len(set(ids))
+
+
+def test_method_family_ranked_by_measured_magnitude_not_dict_order() -> None:
+    # B7 (incident): a no-cache request was branded "Adaptive semantic cache admission"
+    # because the semantic_risk STATE flag came first in dict order. A family with real
+    # measured savings must lead, whatever the iteration order says.
+    trace = build_byte_method_trace(
+        {
+            "latency_ms": 700,
+            "actual_latency_delta_ms": -100,
+            "raw_cost_usd": 0.01,
+            "byte_cost_usd": 0.006,
+            "quality_gate_state": "quality_held",
+            "semantic_risk_state": "admission_blocked",
+            "compression_tokens_saved": 500,
+            "compression_status": "optimized",
+        }
+    )
+    assert trace["method_family"] == "Budget-aware prompt and context planning"
+    # The state flag still appears in the family list — it just can't lead it.
+    assert "Adaptive semantic cache admission" in trace["attribution"]["method_families"]
+    assert trace["attribution"]["method_families"][0] == "Budget-aware prompt and context planning"
+
+
+def test_state_only_family_still_leads_when_nothing_was_measured() -> None:
+    # With ONLY a state flag lit, that family remains the honest (sole) attribution.
+    trace = build_byte_method_trace(
+        {
+            "raw_cost_usd": 0.01,
+            "byte_cost_usd": 0.01,
+            "quality_gate_state": "quality_held",
+            "semantic_risk_state": "admission_blocked",
+        }
+    )
+    assert trace["method_family"] == "Adaptive semantic cache admission"
+
+
+def test_reasoning_attribution_requires_governor_enforcement() -> None:
+    # B10 (incident): reasoning_budget_tokens=2662 was persisted while the governor
+    # enforced budget_tokens=0 — an advisory candidate must never claim attribution.
+    # Only the governor's enforcement stamp ("mechanism:value") does.
+    base = {"raw_cost_usd": 0.01, "byte_cost_usd": 0.008, "quality_gate_state": "quality_held"}
+    advisory = build_byte_method_trace(
+        {**base, "reasoning_budget_tokens": 2662, "reasoning_budget_state": "advisory"}
+    )
+    assert "reasoning_budget" not in advisory["attribution"]["active"]
+    standard = build_byte_method_trace({**base, "reasoning_budget_state": "standard"})
+    assert "reasoning_budget" not in standard["attribution"]["active"]
+    enforced = build_byte_method_trace({**base, "reasoning_budget_state": "thinking_budget:1024"})
+    assert "reasoning_budget" in enforced["attribution"]["active"]
+    effort = build_byte_method_trace({**base, "reasoning_budget_state": "reasoning_effort:medium"})
+    assert "reasoning_budget" in effort["attribution"]["active"]
