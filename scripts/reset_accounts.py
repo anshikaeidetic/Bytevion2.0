@@ -29,11 +29,10 @@ async def main() -> None:
     if os.getenv("BYTE_RESET_CONFIRM") != "YES":
         raise SystemExit("refusing: set BYTE_RESET_CONFIRM=YES to wipe all workspace data")
 
-    from sqlalchemy import delete, select
-
+    from byte_api.auth import signup_user
     from byte_api.db import SessionLocal, init_db
     from byte_api.models import Base, ByteUser, Organization
-    from byte_api.auth import signup_user
+    from sqlalchemy import delete, select
 
     await init_db()
 

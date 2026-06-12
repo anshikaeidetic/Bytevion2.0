@@ -235,7 +235,11 @@ def main() -> int:
 
     # ------------------------------------------------------------------ check 6: web + CLI static surfaces
     web_types = (ROOT / "apps" / "web" / "src" / "lib" / "types.ts").read_text(encoding="utf-8")
-    portal_src = (ROOT / "apps" / "web" / "src" / "features" / "portal-pages.tsx").read_text(encoding="utf-8")
+    # The portal is split across features/ (views/*, shared modules); audit the whole tree.
+    portal_src = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "apps" / "web" / "src" / "features").rglob("*.tsx"))
+    )
     if "OptimizationsResponse" not in web_types:
         gap("web", "OptimizationsResponse type missing from apps/web types")
     if "optimizations.update" not in portal_src:
