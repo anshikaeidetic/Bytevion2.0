@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { useTheme } from "next-themes";
 import clsx from "clsx";
 import {
   ChatCircleText,
@@ -14,14 +13,13 @@ import {
   Key,
   ListMagnifyingGlass,
   PlugsConnected,
-  Moon,
   SquaresFour,
-  Sun,
   Terminal,
 } from "@phosphor-icons/react";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
+import { ThemeToggle } from "@/components/theme-toggle";
 import type { HealthResponse, LiveStats, User, Organization } from "@/lib/types";
-import { Button, IconButton, StatusPill } from "@/components/ui/primitives";
+import { Button, StatusPill } from "@/components/ui/primitives";
 import { asText, ms, percent, runtimeStatus } from "@/lib/format";
 
 const navItems = [
@@ -49,7 +47,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [liveStats, setLiveStats] = useState<LiveStats | null>(null);
-  const { resolvedTheme, setTheme } = useTheme();
 
   useEffect(() => {
     let cancelled = false;
@@ -202,12 +199,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
         <div className="mt-auto grid gap-2 p-3">
-          <IconButton
-            label={resolvedTheme === "dark" ? "Use light theme" : "Use dark theme"}
-            onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
-          >
-            {resolvedTheme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-          </IconButton>
+          <ThemeToggle className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-muted hover:text-accent" />
         </div>
       </aside>
 
@@ -231,14 +223,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {org?.name ?? (user ? "Local workspace" : "Signed out")}
                 {user ? <span className="text-subtle"> · {user.email}</span> : null}
               </div>
-              <button
-                type="button"
-                className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted hover:text-accent lg:hidden"
-                aria-label={resolvedTheme === "dark" ? "Use light theme" : "Use dark theme"}
-                onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
-              >
-                {resolvedTheme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-              </button>
+              <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted hover:text-accent lg:hidden" />
               <Button variant="quiet" onClick={user ? logout : () => router.push("/login")}>
                 {user ? "Sign out" : "Sign in"}
               </Button>

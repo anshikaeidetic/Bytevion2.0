@@ -13,9 +13,28 @@
   --color-positive: var(--positive);
   --color-caution: var(--caution);
   --color-negative: var(--negative);
-  --font-sans: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace;
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
   --radius: 0.5rem;
+  /* Semantic surface/text ladders + chart ramp (C20). The legacy names above stay
+     mapped so existing views keep rendering while they migrate. */
+  --color-bg: var(--background);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-border: var(--line);
+  --color-text-1: var(--foreground);
+  --color-text-2: var(--muted);
+  --color-text-3: var(--subtle);
+  --color-positive-soft: var(--positive-soft);
+  --color-caution-soft: var(--caution-soft);
+  --color-negative-soft: var(--negative-soft);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
 }
 
 :root {
@@ -29,9 +48,22 @@
   --accent: #087ea4;
   --accent-soft: rgba(8, 126, 164, 0.12);
   --positive: #147a5b;
+  --positive-soft: rgba(20, 122, 91, 0.12);
   --caution: #9b6500;
+  --caution-soft: rgba(155, 101, 0, 0.12);
   --negative: #bd3d4a;
+  --negative-soft: rgba(189, 61, 74, 0.12);
   --shadow-hue: 205 34% 56%;
+  /* Surface ladder: page bg -> raised card -> strong card -> overlay. */
+  --surface-1: #fbfdff;
+  --surface-2: #edf3f8;
+  --surface-3: #e2ebf2;
+  --chart-1: #087ea4;
+  --chart-2: #147a5b;
+  --chart-3: #7c5cd6;
+  --chart-4: #9b6500;
+  --chart-5: #bd3d4a;
+  --chart-6: #4b7099;
 }
 
 .dark {
@@ -45,9 +77,21 @@
   --accent: #27b3d2;
   --accent-soft: rgba(39, 179, 210, 0.13);
   --positive: #5dd39e;
+  --positive-soft: rgba(93, 211, 158, 0.14);
   --caution: #d19a35;
+  --caution-soft: rgba(209, 154, 53, 0.14);
   --negative: #f06f7f;
+  --negative-soft: rgba(240, 111, 127, 0.14);
   --shadow-hue: 208 44% 5%;
+  --surface-1: #0e151d;
+  --surface-2: #14202b;
+  --surface-3: #1a2937;
+  --chart-1: #27b3d2;
+  --chart-2: #5dd39e;
+  --chart-3: #a78bfa;
+  --chart-4: #d19a35;
+  --chart-5: #f06f7f;
+  --chart-6: #7ea4c9;
 }
 
 * {

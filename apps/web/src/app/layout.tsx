@@ -1,5 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { headers } from "next/headers";
+import { GeistSans } from "geist/font/sans";
+import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 
@@ -32,7 +34,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // script so it survives a script-src that no longer allows 'unsafe-inline'.
   const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning className={`${GeistSans.variable} ${GeistMono.variable}`}>
       <body className="min-h-[100dvh] font-sans antialiased">
         <a href="#main-content" className="skip-link">
           Skip to content
