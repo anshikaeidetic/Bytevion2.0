@@ -635,6 +635,8 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
         "cached_input_tokens": row.cached_input_tokens,
         "provider_cached_tokens": row.provider_cached_tokens,
         "provider_cached_discount_usd": float(getattr(row, "provider_cached_discount_usd", 0.0) or 0.0),
+        "context_trimmed_tokens": int(getattr(row, "context_trimmed_tokens", 0) or 0),
+        "context_trim_source": str(getattr(row, "context_trim_source", "") or ""),
         "exact_hit_tokens": row.exact_hit_tokens,
         "semantic_hit_tokens": row.semantic_hit_tokens,
         "semantic_similarity": row.semantic_similarity,
@@ -3357,14 +3359,17 @@ def register_product_routes(app: FastAPI) -> None:
         errors = sum(1 for row in billable_rows if row.status == "error")
         tokens_in = sum(row.tokens_in for row in billable_rows)
         tokens_out = sum(row.tokens_out for row in billable_rows)
+        # prompt_tokens_saved is the guard-adjusted persisted column; the old original-minus-
+        # compressed recomputation counted deleted (trimmed) context as a win.
         tokens_saved = sum(
-            max(0, (row.original_tokens or row.tokens_in) - (row.compressed_tokens or row.tokens_in))
+            max(0, int(row.prompt_tokens_saved or 0))
             + max(0, int(row.input_tokens_removed or 0))
             + max(0, int(row.deep_context_tokens_saved or 0))
             + max(0, int(row.schema_tokens_avoided or 0))
             + max(0, int(row.output_tokens_avoided or 0))
             for row in billable_rows
         )
+        context_trimmed = sum(max(0, int(getattr(row, "context_trimmed_tokens", 0) or 0)) for row in billable_rows)
         raw_cost = sum(row.raw_cost_usd for row in priced_rows)
         byte_cost = sum(row.byte_cost_usd for row in priced_rows)
         savings = sum(row.savings_usd for row in priced_rows)
@@ -3408,6 +3413,7 @@ def register_product_routes(app: FastAPI) -> None:
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
             "tokens_saved": tokens_saved,
+            "context_trimmed_tokens": context_trimmed,
             "budget_used_pct": 0,
             "error_rate": round((errors / total) * 100, 2) if total else 0,
             "revenue": revenue,
@@ -3457,13 +3463,14 @@ def register_product_routes(app: FastAPI) -> None:
                 "tokens_in": sum(item.tokens_in for item in items),
                 "tokens_out": sum(item.tokens_out for item in items),
                 "tokens_saved": sum(
-                    max(0, (item.original_tokens or item.tokens_in) - (item.compressed_tokens or item.tokens_in))
+                    max(0, int(item.prompt_tokens_saved or 0))
                     + max(0, int(item.input_tokens_removed or 0))
                     + max(0, int(item.deep_context_tokens_saved or 0))
                     + max(0, int(item.schema_tokens_avoided or 0))
                     + max(0, int(item.output_tokens_avoided or 0))
                     for item in items
                 ),
+                "context_trimmed_tokens": sum(max(0, int(getattr(item, "context_trimmed_tokens", 0) or 0)) for item in items),
                 "cost_raw_usd": sum(item.raw_cost_usd for item in priced_items),
                 "cost_byte_usd": sum(item.byte_cost_usd for item in priced_items),
                 "savings_usd": sum(item.savings_usd for item in priced_items),

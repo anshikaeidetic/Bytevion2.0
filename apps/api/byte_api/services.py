@@ -8193,6 +8193,11 @@ def _enforce_window_budget(
     final_count = count_tokens(trimmed, model_ref=model_ref, adapter_profile=adapter_profile)
     metrics["status"] = "trimmed"
     metrics["trimmed_messages"] = len(messages) - len(trimmed)
+    metrics["trimmed_tokens"] = max(0, counted - final_count)
+    # Economics units: the billing basis is approx_tokens, so the deleted-token figure the
+    # ledger subtracts must be measured the same way (count_tokens drives the budget only).
+    _kept_ids = {id(m) for m in trimmed}
+    metrics["trimmed_tokens_approx"] = max(0, sum(approx_tokens(str(m.get("content") or "")) for m in messages if id(m) not in _kept_ids))
     metrics["tokens"] = final_count
     payload["messages"] = trimmed
     return trimmed
@@ -14987,6 +14992,7 @@ async def _record_chat_metrics(
     response_reuse = dict(optimizations.get("response_reuse") or {})
     provider_payload_compiler = dict(optimizations.get("provider_payload_compiler_metrics") or {})
     session_memory = dict(optimizations.get("session_memory_metrics") or {})
+    window_budget = dict(optimizations.get("window_budget_metrics") or {})
     tool_result_cache = dict(optimizations.get("tool_result_cache_metrics") or {})
     output_contract_compiler = dict(optimizations.get("output_contract_compiler_metrics") or {})
     adaptive_policy = dict(optimizations.get("adaptive_policy") or {})
@@ -15029,9 +15035,16 @@ async def _record_chat_metrics(
     with contextlib.suppress(TypeError, ValueError):
         cost += max(0.0, float((usage or {}).get("byte_extra_cost_usd") or 0.0))
     direct_baseline_tokens = max(0, int(optimizations.get("direct_baseline_prompt_tokens") or 0))
+    # Tokens DELETED from the transcript (session-memory compaction, window trim): surfaced as
+    # context_trimmed_tokens telemetry and EXCLUDED from the would-have-paid basis - destroyed
+    # context is never savings. Guard-failed distill joins after the quality gate runs.
+    _session_memory_deleted = max(0, int(session_memory.get("tokens_saved") or 0)) if str(session_memory.get("status") or "") == "compacted" else 0
+    _window_deleted = max(0, int(window_budget.get("trimmed_tokens_approx") or window_budget.get("trimmed_tokens") or 0)) if str(window_budget.get("status") or "") == "trimmed" else 0
+    context_trimmed_tokens = _session_memory_deleted + _window_deleted
     original_tokens = max(direct_baseline_tokens, response_prompt_tokens)
     if original_tokens <= 0:
         original_tokens = max(int(compression.get("original_tokens") or 0), tokens_in)
+    original_tokens = max(0, original_tokens - context_trimmed_tokens)
     if direct_baseline_tokens and tokens_in > direct_baseline_tokens:
         optimizations["byte_added_tokens"] = max(int(optimizations.get("byte_added_tokens") or 0), tokens_in - direct_baseline_tokens)
     compressed_tokens_for_summary = int(compression.get("compressed_tokens") or tokens_in)
@@ -15372,6 +15385,31 @@ async def _record_chat_metrics(
         quality_guard_state = normalize_quality_gate_state("review")
         quality_guard_score = min(quality_guard_score, 0.5)
         quality_reasons = [*quality_reasons, "verifier crashed; held for review"]
+    # Ground-truth channel gate: compression-family dollars need BOTH engagement and a quality-gate
+    # pass. On a failed gate the channel is rebooked to unattributed (decomposition still reconciles)
+    # and a distill delta counts as DELETED context, not compression.
+    _distill_deleted = 0
+    if quality_guard_state not in QUALITY_GATE_PASS_STATES and not provider_call_skipped:
+        if context_distill_tokens_saved:
+            _distill_deleted = context_distill_tokens_saved
+            context_trimmed_tokens += _distill_deleted
+            context_tokens_saved = max(0, context_tokens_saved - _distill_deleted)
+        _comp_channel = float(billing_summary["compression_savings_usd"])
+        if _comp_channel != 0.0:
+            billing_summary["unattributed_savings_usd"] = float(billing_summary["unattributed_savings_usd"]) + _comp_channel
+            billing_summary["compression_savings_usd"] = 0.0
+            single_model_savings = same_model_savings_value(
+                str(billing_summary["baseline_alias"]), alias.alias, routed_to_different_model,
+                float(billing_summary["savings_usd"]),
+                compression_savings_usd=0.0,
+                cache_savings_usd=float(billing_summary["cache_savings_usd"]),
+            )
+            if abs(_av_single_savings) > 1e-18:
+                single_model_savings = (single_model_savings or 0.0) + _av_single_savings
+    context_trim_source = ""
+    _trim_parts = [name for name, value in (("session_memory", _session_memory_deleted), ("window_budget", _window_deleted), ("context_distill", _distill_deleted)) if value > 0]
+    if _trim_parts:
+        context_trim_source = _trim_parts[0] if len(_trim_parts) == 1 else "multiple"
     verifier_v2_results = [item for item in (optimizations.get("verifier_v2_results") or []) if isinstance(item, dict)]
     if bool(optimizations.get("verifier_receipts_v2", True)):
         base_receipts = verifier_v2_results or _verifier_receipts_v2(request, output_content, intent_class, required_terms_preserved)
@@ -15417,7 +15455,8 @@ async def _record_chat_metrics(
         + input_tokens_removed
         + schema_tokens_avoided
         + output_tokens_avoided
-        + max(0, int(session_memory.get("tokens_saved") or 0))
+        # session-memory compaction DELETES content; deleted tokens are context_trimmed_tokens
+        # telemetry, never a token win.
         + max(0, int(tool_result_cache.get("tokens_saved") or 0))
         + output_contract_tokens_saved
         + max(0, int(prompt_module.get("tokens_saved") or 0))
@@ -15786,6 +15825,10 @@ async def _record_chat_metrics(
             + float(billing_summary.get("runtime_savings_usd") or 0.0)
         )
         billing_summary["savings_usd"] = _same_model_total
+        # The invariant byte_cost + savings == would-have-paid holds on every row: with no
+        # routing counterfactual the honest would-have-paid is the bill plus the provable
+        # same-model savings, not the unbacked mixture quote.
+        billing_summary["raw_cost_usd"] = float(billing_summary.get("byte_cost_usd") or 0.0) + _same_model_total
         single_model_savings = _same_model_total
     # Wave 2: the SKU-itemized BCU meter + the invoice-grade micro-USD revenue fields, computed by the ONE
     # shared helper so metering is uniform across every construction site. Integer micro-units only.
@@ -15937,6 +15980,8 @@ async def _record_chat_metrics(
         cached_input_tokens=cached_input_tokens,
         provider_cached_tokens=provider_cached_tokens,
         provider_cached_discount_usd=float(provider_cached_discount_usd or 0.0),
+        context_trimmed_tokens=max(0, int(context_trimmed_tokens)),
+        context_trim_source=context_trim_source[:40],
         price_snapshot_id=str(billing["price_snapshot_id"]),
         pricing_status=str(billing["pricing_status"]),
         usage_source=usage_source,
@@ -16468,6 +16513,8 @@ async def _record_chat_metrics(
         "context_distill_distilled_tokens": int(context_distill.get("distilled_tokens") or 0),
         "cache_savings_source": cache_savings_source,
         "provider_cached_discount_usd": float(provider_cached_discount_usd or 0.0),
+        "context_trimmed_tokens": max(0, int(context_trimmed_tokens)),
+        "context_trim_source": context_trim_source,
         "price_snapshot_id": str(billing["price_snapshot_id"]),
         "pricing_status": str(billing["pricing_status"]),
         "usage_source": usage_source,
