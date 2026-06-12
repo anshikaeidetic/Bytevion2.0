@@ -10168,6 +10168,14 @@ async def _resolve_virtual_tool_loop(
         telemetry["completion_tokens"] = total_out
         optimizations["toolspace_loop_trace"] = trace
         optimizations["toolspace_hops"] = hops
+        # Hop cap exhausted with VIRTUAL calls still pending: the harness never declared
+        # byte_recall/byte_tool_search, so leaking them breaks clients that hard-fail on
+        # unknown tools. Strip them from the outgoing response with a trace entry.
+        if hops >= max_hops and isinstance(telemetry.get("tool_calls"), list):
+            leftover_virtual, leftover_real = parse_virtual_calls(telemetry["tool_calls"])
+            if leftover_virtual and policy.active:
+                telemetry["tool_calls"] = leftover_real
+                trace.append({"hop": hops, "stripped_virtual": len(leftover_virtual)})
     return content, telemetry, error_code, fallback, selected_alias
 
 async def _lookup_response_reuse(
