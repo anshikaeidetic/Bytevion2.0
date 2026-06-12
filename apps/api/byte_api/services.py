@@ -14711,13 +14711,12 @@ async def _record_chat_metrics(
         ttft_ms=ttft_ms,
     )
     cached_input_tokens = int(native_outcome.get("cached_input_tokens") or 0)
-    # Provider cache-WRITE tokens (plan B / L3): the 1.25x-priced creation cost. Gated on the same
-    # provider_cache_signals opt-out as reads so the whole provider-cache accounting layer toggles
-    # together. 0 when the opt-out is off or the provider never reported a write (today's behaviour).
+    # Provider cache-WRITE tokens (plan B / L3): the 1.25x-priced creation cost.
     provider_cache_write_tokens = _provider_cache_creation_tokens(usage)
+    # The provider_cache_signals opt-out gates ACTIVE behavior (breakpoint planning, warmers,
+    # signal shaping) — never the ingestion of provider-REPORTED usage. Zeroing reported cached
+    # tokens fabricated an inflated bill and corrupted every raw/holdout comparison.
     if not bool(optimizations.get("provider_cache_signals", True)):
-        cached_input_tokens = 0
-        provider_cache_write_tokens = 0
         native_outcome["provider_cache_state"] = "disabled"
     cache_savings_source = "none"
     cache_savings_usd = 0.0

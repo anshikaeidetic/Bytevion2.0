@@ -138,3 +138,41 @@ def test_provider_discount_is_surfaced_not_saved(monkeypatch: Any) -> None:
     assert float(row.byte_cost_usd) < undiscounted_quote
     assert abs(float(row.raw_cost_usd) - float(row.byte_cost_usd)) < 1e-9
     assert float(row.savings_usd) == 0.0
+
+
+def test_provider_reported_cache_ingested_even_when_signals_opted_out(monkeypatch: Any) -> None:
+    async def discounted(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        return ByteNativeResult(
+            content="Answer over a provider-cached prefix with signals opted out.",
+            usage={"prompt_tokens": 4000, "completion_tokens": 20, "cached_tokens": 1000},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "native_complete", discounted)
+    alias = f"byte-optout-{uuid4().hex[:8]}"
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        _create_alias(client, headers, alias, "deepseek-chat")
+        patched = client.patch("/api/v1/optimizations", headers=headers, json={"provider_cache_signals": False})
+        assert patched.status_code == 200
+        key = client.post("/api/v1/keys", headers=headers, json={"name": "optout"}).json()["key"]
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": alias, "messages": [{"role": "user", "content": "Summarize the cached-prefix contract."}]},
+        )
+        assert response.status_code == 200, response.text
+
+    async def _row() -> ByteRequest:
+        await engine.dispose()
+        async with SessionLocal() as session:
+            result = await session.execute(select(ByteRequest).where(ByteRequest.alias == alias))
+            return result.scalars().one()
+
+    row = asyncio.run(_row())
+    # The opt-out gates ACTIVE cache planning, never the provider-REPORTED facts: the
+    # reported cached tokens and their discount still land on the row, so the bill is real.
+    assert int(row.provider_cached_tokens) == 1000
+    expected_discount = (1000 / 1_000_000) * 0.2 * (1.0 - 0.10)
+    assert abs(float(row.provider_cached_discount_usd) - expected_discount) < 1e-12
+    assert abs(float(row.byte_cost_usd) + float(row.savings_usd) - float(row.raw_cost_usd)) < 1e-9
