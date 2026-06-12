@@ -79,6 +79,28 @@ export interface MetricsSummary extends DashboardSummary {
   p99_latency_ms?: number;
 }
 
+export interface UsageBucket {
+  timestamp: string;
+  requests: number;
+  served_from_cache: number;
+  tokens_in: number;
+  tokens_out: number;
+  tokens_saved: number;
+  cost_raw_usd: number;
+  cost_byte_usd: number;
+  savings_usd: number;
+  would_have_paid_usd: number;
+  provider_cached_discount_usd: number;
+  avg_latency_ms: number;
+  cache_hit_rate: number;
+  customer_bill_usd: number;
+}
+
+export interface UsageTimeseries {
+  granularity: string;
+  series: UsageBucket[];
+}
+
 export interface HealthResponse {
   status: string;
   database?: string;

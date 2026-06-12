@@ -7,7 +7,6 @@
   ChatMessage,
   ChatRole,
   ChatSession,
-
   DashboardSummary,
   HealthResponse,
   JsonRecord,
@@ -20,8 +19,7 @@
   RequestListResponse,
   RequestSummary,
   RuntimeResponse,
-
-
+  UsageTimeseries,
   User,
 } from "./types";
 
@@ -415,6 +413,13 @@ export const ByteAPI = {
     summary: () => request<DashboardSummary>("/dashboard/summary"),
     routing: () => request<JsonRecord>("/routing/breakdown"),
     costs: () => request<JsonRecord>("/costs/breakdown"),
+  },
+  usage: {
+    timeseries: (options?: { granularity?: "day" | "hour"; limit?: number }) => {
+      const params = new URLSearchParams({ granularity: options?.granularity ?? "day" });
+      if (options?.limit) params.set("limit", String(options.limit));
+      return request<UsageTimeseries>(`/usage/timeseries?${params}`);
+    },
   },
   modelConnections: {
     list: async () => unwrapArray<ModelConnection>(await request<JsonRecord>("/model-connections"), "connections"),

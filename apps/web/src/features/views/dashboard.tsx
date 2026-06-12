@@ -3,8 +3,9 @@
 import { useEffect, useState } from "react";
 import { ArrowRight } from "@phosphor-icons/react";
 import { ByteAPI } from "@/lib/api";
-import type { ApiKeyRecord, DashboardSummary, HealthResponse, JsonRecord, MetricsSummary, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
+import type { ApiKeyRecord, DashboardSummary, HealthResponse, JsonRecord, MetricsSummary, ModelConnection, OptimizationsResponse, ProviderModel, UsageBucket } from "@/lib/types";
 import { Button, CommandBar, CommandPanel, InlineError, Metric, Panel, ReadinessStepper, SignalRow } from "@/components/ui/primitives";
+import { ChartBlock, TrendChart } from "@/components/ui/charts";
 import { asText, compactNumber, currency, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { displayState, readNumber, readRecord, readString } from "../runtime-records";
@@ -20,12 +21,13 @@ export function DashboardView() {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [optimizations, setOptimizations] = useState<OptimizationsResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [trend, setTrend] = useState<UsageBucket[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      const [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult] =
+      const [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult, trendResult] =
         await Promise.allSettled([
           ByteAPI.dashboard.summary(),
           ByteAPI.health.metrics(),
@@ -36,6 +38,7 @@ export function DashboardView() {
           ByteAPI.keys.list(),
           ByteAPI.optimizations.overview(),
           ByteAPI.health.check(),
+          ByteAPI.usage.timeseries({ granularity: "day", limit: 30 }),
         ]);
       if (cancelled) return;
       setSummary(valueOf(summaryResult, null));
@@ -47,7 +50,8 @@ export function DashboardView() {
       setKeys(valueOf(keysResult, []));
       setOptimizations(valueOf(optimizationsResult, null));
       setHealth(valueOf(healthResult, null));
-      const rejected = [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult].find(
+      setTrend(valueOf(trendResult, { granularity: "day", series: [] }).series);
+      const rejected = [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult, trendResult].find(
         (result) => result.status === "rejected",
       ) as PromiseRejectedResult | undefined;
       setError(rejected ? asText(rejected.reason) : null);
@@ -127,6 +131,38 @@ export function DashboardView() {
             <SignalRow label="Tokens avoided" value={compactNumber(readNumber(optimizations?.summary as JsonRecord | undefined, "triad_tokens_saved"))} detail="Measured work avoided." />
           </div>
         </Panel>
+
+        {trend.length >= 2 ? (
+          <Panel className="xl:col-span-12" title="Thirty-day movement" eyebrow="Measured per day">
+            <div className="grid gap-3 lg:grid-cols-2">
+              <ChartBlock title="Spend and signed savings">
+                {/* Byte cost + signed savings stack to exactly the would-have-paid line:
+                    the per-bucket reconciliation invariant, drawn. */}
+                <TrendChart
+                  data={trend.map((bucket) => ({ ...bucket, day: bucket.timestamp.slice(5, 10) }))}
+                  xKey="day"
+                  valueFormatter={(value) => currency(value)}
+                  series={[
+                    { key: "cost_byte_usd", name: "Byte cost", color: 1, kind: "area", stackId: "money" },
+                    { key: "savings_usd", name: "Signed savings", color: 2, kind: "area", stackId: "money" },
+                    { key: "would_have_paid_usd", name: "Would have paid", color: 6, kind: "line" },
+                  ]}
+                />
+              </ChartBlock>
+              <ChartBlock title="Requests and cache serves">
+                <TrendChart
+                  data={trend.map((bucket) => ({ ...bucket, day: bucket.timestamp.slice(5, 10) }))}
+                  xKey="day"
+                  valueFormatter={(value) => compactNumber(value)}
+                  series={[
+                    { key: "requests", name: "Requests", color: 6, kind: "bar" },
+                    { key: "served_from_cache", name: "Served from cache", color: 2, kind: "bar" },
+                  ]}
+                />
+              </ChartBlock>
+            </div>
+          </Panel>
+        ) : null}
 
         <Panel className="xl:col-span-12" title="Cost movement" eyebrow="Unit economics">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
