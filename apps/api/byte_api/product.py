@@ -22,7 +22,7 @@ from fastapi import (
 )
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, select, text
+from sqlalchemy import and_, case, delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_prove, byte_receipts, services
@@ -770,8 +770,16 @@ def _provider_model_out(item: ByteProviderModel, role: str = "", auto_pair_ready
         "updated_at": serialize_dt(item.updated_at),
     }
 
-async def _org_rows(session: AsyncSession, org_id: int) -> list[ByteRequest]:
-    result = await session.execute(select(ByteRequest).where(ByteRequest.org_id == org_id).order_by(ByteRequest.id.desc()))
+# Hard ceiling on per-call row materialization: the breakdown endpoints iterate rows in
+# Python, and an unbounded load scaled the whole request table into every dashboard call.
+# Lifetime-accurate totals (dashboard summary) use SQL aggregates instead of this helper.
+_ORG_ROWS_CAP = 20_000
+
+
+async def _org_rows(session: AsyncSession, org_id: int, *, limit: int = _ORG_ROWS_CAP) -> list[ByteRequest]:
+    result = await session.execute(
+        select(ByteRequest).where(ByteRequest.org_id == org_id).order_by(ByteRequest.id.desc()).limit(max(1, int(limit)))
+    )
     return list(result.scalars())
 
 def _messages_from_dicts(messages: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -3221,38 +3229,61 @@ def register_product_routes(app: FastAPI) -> None:
 
     @app.get("/api/v1/dashboard/summary")
     async def dashboard_summary(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        rows = await _org_rows(session, current.org_id)
-        priced_rows = _financial_rows(rows)
-        # Internal compare probes (is_comparison rows) are excluded from the headline request
-        # count so the dash mirrors what the customer actually sent. The probe count is reported
-        # separately under comparison_requests rather than hidden. Financial sums already drop
-        # them via _financial_rows; the remaining count/rate aggregates now follow the same guard.
-        billable_rows = [row for row in rows if not row.is_comparison]
-        total = len(billable_rows)
-        comparison_requests = len(rows) - total
-        # provider_call_skipped is the serve truth on every row; pre-0107 cache_layer "hit"
-        # included KV plan overlap that never served.
-        cached = sum(1 for row in billable_rows if row.provider_call_skipped)
-        errors = sum(1 for row in billable_rows if row.status == "error")
-        tokens_in = sum(row.tokens_in for row in billable_rows)
-        tokens_out = sum(row.tokens_out for row in billable_rows)
-        # prompt_tokens_saved is the guard-adjusted persisted column; the old original-minus-
-        # compressed recomputation counted deleted (trimmed) context as a win.
-        tokens_saved = sum(
-            max(0, int(row.prompt_tokens_saved or 0))
-            + max(0, int(row.input_tokens_removed or 0))
-            + max(0, int(row.deep_context_tokens_saved or 0))
-            + max(0, int(row.schema_tokens_avoided or 0))
-            + max(0, int(row.output_tokens_avoided or 0))
-            for row in billable_rows
-        )
-        context_trimmed = sum(max(0, int(getattr(row, "context_trimmed_tokens", 0) or 0)) for row in billable_rows)
-        raw_cost = sum(row.raw_cost_usd for row in priced_rows)
-        byte_cost = sum(row.byte_cost_usd for row in priced_rows)
-        savings = sum(row.savings_usd for row in priced_rows)
-        provider_discounted = sum(1 for row in billable_rows if int(row.provider_cached_tokens or row.cached_input_tokens or 0) > 0)
-        provider_discount_usd = sum(float(getattr(row, "provider_cached_discount_usd", 0.0) or 0.0) for row in priced_rows)
-        avg_latency = int(sum(row.latency_ms for row in billable_rows) / total) if total else 0
+        # One aggregate query - lifetime-accurate without materializing the request table.
+        # Internal compare probes (is_comparison) are excluded from the headline counts and
+        # the financial sums (which additionally require pricing_status verified).
+        _billable = case((ByteRequest.is_comparison.is_(False), 1), else_=0)
+        _priced = case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.pricing_status == "verified"), 1), else_=0)
+
+        def _bsum(column: Any) -> Any:
+            return func.coalesce(func.sum(case((ByteRequest.is_comparison.is_(False), column), else_=0)), 0)
+
+        def _psum(column: Any) -> Any:
+            return func.coalesce(func.sum(case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.pricing_status == "verified"), column), else_=0)), 0.0)
+
+        agg = (
+            await session.execute(
+                select(
+                    func.count(ByteRequest.id),
+                    func.coalesce(func.sum(_billable), 0),
+                    _bsum(case((ByteRequest.provider_call_skipped.is_(True), 1), else_=0)),
+                    _bsum(case((ByteRequest.status == "error", 1), else_=0)),
+                    _bsum(ByteRequest.tokens_in),
+                    _bsum(ByteRequest.tokens_out),
+                    # prompt_tokens_saved et al. are persisted non-negative by construction.
+                    _bsum(ByteRequest.prompt_tokens_saved),
+                    _bsum(ByteRequest.input_tokens_removed),
+                    _bsum(ByteRequest.deep_context_tokens_saved),
+                    _bsum(ByteRequest.schema_tokens_avoided),
+                    _bsum(ByteRequest.output_tokens_avoided),
+                    _bsum(ByteRequest.context_trimmed_tokens),
+                    _psum(ByteRequest.raw_cost_usd),
+                    _psum(ByteRequest.byte_cost_usd),
+                    _psum(ByteRequest.savings_usd),
+                    _bsum(case((func.coalesce(ByteRequest.provider_cached_tokens, 0) + func.coalesce(ByteRequest.cached_input_tokens, 0) > 0, 1), else_=0)),
+                    _psum(ByteRequest.provider_cached_discount_usd),
+                    _bsum(ByteRequest.latency_ms),
+                    func.coalesce(func.sum(case((ByteRequest.pricing_status == "verified", 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((ByteRequest.pricing_status.in_(["pending", "stale"]), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((ByteRequest.usage_source == "estimated", 1), else_=0)), 0),
+                ).where(ByteRequest.org_id == current.org_id)
+            )
+        ).one()
+        (
+            all_rows, total, cached, errors, tokens_in, tokens_out,
+            _prompt_saved, _input_removed, _deep_saved, _schema_avoided, _output_avoided,
+            context_trimmed, raw_cost, byte_cost, savings,
+            provider_discounted, provider_discount_usd, _latency_sum,
+            _verified_priced, _pricing_pending, _estimated_usage,
+        ) = agg
+        total = int(total)
+        comparison_requests = int(all_rows) - total
+        tokens_saved = int(_prompt_saved) + int(_input_removed) + int(_deep_saved) + int(_schema_avoided) + int(_output_avoided)
+        raw_cost = float(raw_cost)
+        byte_cost = float(byte_cost)
+        savings = float(savings)
+        provider_discount_usd = float(provider_discount_usd)
+        avg_latency = int(int(_latency_sum) / total) if total else 0
         # Provider/model counts so the dash's connections + enabled-model panel lights up instead
         # of reading 0. Reuses the same org-scoped connection/model query the model-connections
         # route uses; "models" counts only enabled (active) provider models.
@@ -3272,9 +3303,9 @@ def register_product_routes(app: FastAPI) -> None:
             "providers": len(connections),
             "models": len(enabled_models),
             "total_requests_delta_pct": 0,
-            "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,
+            "cache_hit_rate": round((int(cached) / total) * 100, 2) if total else 0,
             "cache_hit_rate_delta_pct": 0,
-            "served_from_cache": cached,
+            "served_from_cache": int(cached),
             "provider_discounted": provider_discounted,
             "provider_cached_discount_usd": provider_discount_usd,
             "would_have_paid_usd": raw_cost,
@@ -3292,9 +3323,11 @@ def register_product_routes(app: FastAPI) -> None:
             "tokens_saved": tokens_saved,
             "context_trimmed_tokens": context_trimmed,
             "budget_used_pct": 0,
-            "error_rate": round((errors / total) * 100, 2) if total else 0,
+            "error_rate": round((int(errors) / total) * 100, 2) if total else 0,
             "revenue": revenue,
-            **_pricing_counts(rows),
+            "verified_priced_requests": int(_verified_priced),
+            "pricing_pending_requests": int(_pricing_pending),
+            "estimated_usage_requests": int(_estimated_usage),
         }
 
     @app.get("/api/v1/usage/timeseries")

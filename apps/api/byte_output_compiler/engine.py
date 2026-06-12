@@ -243,7 +243,8 @@ def expand_compiled_output(
     contract: ByteOutputContract,
     allow_compaction: bool = True,
 ) -> tuple[str, dict[str, Any]]:
-    if contract.status in {"disabled_preset", "preserved_artifact", "skipped"} or not content:
+    # org_disabled: the org's toggle must leave the delivered answer byte-identical.
+    if contract.status in {"disabled_preset", "preserved_artifact", "skipped", "org_disabled"} or not content:
         return content, {"status": "skipped", "tokens_saved": 0}
 
     # Learned back-off (never-worse): when the parent's trained output-compiler model predicts this

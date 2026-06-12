@@ -8652,15 +8652,18 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
     optimizations["output_contract_state"] = legacy_state
     if metrics.get("cap") is not None:
         optimizations["output_budget_cap"] = int(metrics.get("cap") or 0)
+    # A lowered cap is a CAP DELTA, not a saving: the model may never have generated past
+    # it. The delta is staged here and credited post-generation only when the response
+    # actually hit the cap (finish_reason length), never summed twice.
     if int(metrics.get("tokens_saved") or 0) > 0:
-        optimizations["output_tokens_avoided"] = max(0, int(metrics.get("tokens_saved") or 0))
+        optimizations["output_budget_cap_delta"] = max(0, int(metrics.get("tokens_saved") or 0))
     if metrics.get("cap_injected"):
         # D5: a Byte-introduced ceiling is visible on the request card, always.
         optimizations["cap_injected"] = True
         optimizations.setdefault("style_mutations", []).append(
             {"kind": "max_tokens_injected", "cap": int(metrics.get("cap") or 0)}
         )
-    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0), "cap_injected": bool(metrics.get("cap_injected"))}
+    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": 0, "cap_delta": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0), "cap_injected": bool(metrics.get("cap_injected"))}
 
 def _record_injected_prompt(optimizations: dict[str, Any], kind: str, content: str) -> None:
     """P2-6: every system prompt Byte ADDS to a transcript is recorded (kind + content
@@ -9878,10 +9881,11 @@ def _toolspace_policy(optimizations: dict[str, Any]) -> ToolspacePolicy:
         max_hops=settings.toolspace_max_hops,
     )
 
-async def _store_toolspace_pages(session: AsyncSession, org_id: int, pages: list[dict[str, Any]]) -> int:
-    """Persist paged-out tool results (encrypted, TTL-bound). Best-effort; a failed write keeps
-    the original message un-paged (the caller only applies stubs for stored handles)."""
-    stored = 0
+async def _store_toolspace_pages(session: AsyncSession, org_id: int, pages: list[dict[str, Any]]) -> set[str]:
+    """Persist paged-out tool results (encrypted, TTL-bound). Returns the handles that
+    actually stored - the caller stubs EXACTLY those, so a failed write can never leave a
+    stub whose recall has no row."""
+    stored: set[str] = set()
     expires = datetime.now(UTC) + timedelta(hours=24)
     for page in pages:
         handle = str(page.get("handle") or "")
@@ -9908,7 +9912,7 @@ async def _store_toolspace_pages(session: AsyncSession, org_id: int, pages: list
                     await session.flush()
             else:
                 existing.expires_at = expires
-            stored += 1
+            stored.add(handle)
         except Exception:
             continue
     return stored
@@ -10017,8 +10021,7 @@ async def _apply_virtual_toolspace(
         )
         metrics["paging"] = {"candidates": len(candidates), "pageable_tokens": pageable_tokens, "cache_gate": reason, **detail}
         if allowed and policy.active:
-            stored = await _store_toolspace_pages(session, org_id, candidates)
-            stored_handles = {str(c["handle"]) for c in candidates[:stored]} if stored < len(candidates) else {str(c["handle"]) for c in candidates}
+            stored_handles = await _store_toolspace_pages(session, org_id, candidates)
             applied = [c for c in candidates if str(c["handle"]) in stored_handles]
             if applied:
                 payload["messages"] = apply_paging(messages, applied)
@@ -12247,6 +12250,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 has_response_format=bool(request.response_format) if hasattr(request, "response_format") else False,
                 context_kind=context_kind,
             )
+            # The org toggle gates the fast path too - "off" must never style-shape a serve.
+            if not optimizations.get("output_contract_compiler", True):
+                fast_contract = dataclasses.replace(fast_contract, status="org_disabled", contract_text="")
             optimizations["output_compiler_contract"] = fast_contract
             optimizations["output_compiler_metrics"] = output_compiler_metrics(fast_contract, {"status": "pending"})
         with contextlib.suppress(Exception):
@@ -13035,9 +13041,16 @@ def _apply_prefix_forge(
         try:
             result = compute_prefix_immutability(messages, adapter_profile=str(payload.get("adapter_profile") or ""), capability=capability)
             if result.status == "immutable":
-                payload.update(apply_prefix_to_payload(payload, result, capability))
-                messages = result.messages
-            optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
+                # Agentic verbatim: the stable-first reorder can hoist a mid-transcript
+                # system message above recent turns - hints only, no reorder, on tool turns.
+                if _is_agentic_tool_payload(payload) and result.messages != messages:
+                    optimizations["prefix_immutability_metrics"] = {**prefix_immutability_metrics(result), "status": "agentic_carve_out"}
+                else:
+                    payload.update(apply_prefix_to_payload(payload, result, capability))
+                    messages = result.messages
+                    optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
+            else:
+                optimizations["prefix_immutability_metrics"] = prefix_immutability_metrics(result)
         except Exception:
             optimizations["prefix_immutability_metrics"] = {"status": "error"}
     # Legacy behaviour 3 (provider_cache_signals opt-out): the provider cache plan, LAST writer.
@@ -13124,7 +13137,13 @@ async def _apply_token_economics(
                     messages, capability=capability, intent_class=intent_class,
                     model_ref=model_ref, adapter_profile=adapter_profile, active_content=active_content,
                 )
-                expected_acc = float(_expected_acceptance(model, features))
+                _scored_acc = float(_expected_acceptance(model, features))
+                # shadow mode scores for telemetry only; a non-promoted model never
+                # conditions the live spend plan.
+                if get_settings().token_economics_learned_mode == "active":
+                    expected_acc = _scored_acc
+                else:
+                    optimizations["token_economics_shadow_acceptance"] = round(_scored_acc, 6)
         except Exception:
             expected_acc = None
         result = plan_spend(
@@ -14628,6 +14647,11 @@ async def _record_chat_metrics(
     batch_job_id = str((request.metadata or {}).get("batch_job_id") or "")
     cached_response_output_tokens = response_output_tokens if provider_call_skipped else 0
     output_tokens_avoided = max(0, int(optimizations.get("output_tokens_avoided") or 0), cached_response_output_tokens)
+    # The governor's cap delta counts only when the response actually RAN INTO the cap -
+    # bounded by the caller's own requested ceiling, never a free win on short answers.
+    _cap_delta = max(0, int(optimizations.get("output_budget_cap_delta") or 0))
+    if _cap_delta and str((usage or {}).get("finish_reason") or "").lower() in {"length", "max_tokens", "max_output_tokens"}:
+        output_tokens_avoided = max(output_tokens_avoided, _cap_delta)
     output_contract_status = str(optimizations.get("output_contract_state") or optimizations.get("output_budget_state") or "skipped")
     output_contract_tokens_saved = max(0, int(output_contract_compiler.get("tokens_saved") or 0))
     intent_class = str(optimizations.get("intent_class") or _intent_class(request))
@@ -15007,11 +15031,11 @@ async def _record_chat_metrics(
         + input_tokens_removed
         + schema_tokens_avoided
         + output_tokens_avoided
-        # session-memory compaction DELETES content; deleted tokens are context_trimmed_tokens
-        # telemetry, never a token win.
-        + max(0, int(tool_result_cache.get("tokens_saved") or 0))
+        # Excluded by design: session-memory deletions (trim telemetry), tool-cache hits
+        # (the cached result is INSERTED into the billed prompt - the win is the avoided
+        # tool execution, tracked as its own ms/usd telemetry), and the prompt module
+        # (its delta is already folded into the compression originals above).
         + output_contract_tokens_saved
-        + max(0, int(prompt_module.get("tokens_saved") or 0))
     )
     # SIGNED (Wave 1, Invariant #4): no max(0,...) clamp. dominant_savings_usd is gated on the dominance
     # oracle (which already requires cost not-worse), so -cost_delta_usd is non-negative in the dominant

@@ -75,6 +75,9 @@ class TrajectoryState:
     advisories_sent: int = 0
     call_counts: dict[str, int] = field(default_factory=dict)
     call_result_digests: dict[str, str] = field(default_factory=dict)
+    # Last few result digests per call signature - a cycle requires the SAME outcome
+    # repeating, not merely the same call.
+    signature_results: dict[str, list[str]] = field(default_factory=dict)
     promoted_tools: list[str] = field(default_factory=list)
     last_finding_kinds: list[str] = field(default_factory=list)
 
@@ -114,7 +117,19 @@ def _result_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-_ERROR_MARKERS = ("traceback", "error", "failed", "exit code 1", "exit code 2", "non-zero exit", "exception")
+# Shapes that mean the TOOL ITSELF failed - a result that merely mentions the word
+# "error" (greps, logs, test listings) is healthy agent traffic, not a failing streak.
+_ERROR_MARKERS = (
+    "traceback (most recent call last)",
+    "exit code 1",
+    "exit code 2",
+    "non-zero exit",
+    "exception:",
+    "error:",
+    "fatal:",
+    "panic:",
+    "command failed",
+)
 
 
 def _looks_like_error(text: str) -> bool:
@@ -164,6 +179,17 @@ def update_state(
     request messages of the NEXT turn; emitted tool calls arrive in this turn's response."""
     state.turns += 1
     state.tokens_spent += max(0, int(tokens_spent))
+    # The transcript pairs every tool result with its declaring assistant call, so the
+    # id -> signature map comes from the request itself - a cycle requires the same call
+    # AND the same outcome, which this binding makes checkable.
+    id_to_signature: dict[str, str] = {}
+    for message in messages or []:
+        if isinstance(message, dict) and str(message.get("role") or "") == "assistant":
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    call_id = str(call.get("id") or "")
+                    if call_id:
+                        id_to_signature[call_id] = tool_call_signature(call)
     new_error_seen = False
     for message in reversed(messages or []):
         if not isinstance(message, dict):
@@ -175,24 +201,44 @@ def update_state(
             text = _text(message.get("content"))
             if _looks_like_error(text):
                 new_error_seen = True
-            # Bind the latest result digest to the most recent matching call signature so a
-            # repeated call with an UNCHANGED outcome is detectable as a true cycle.
             call_id = str(message.get("tool_call_id") or "")
             if call_id:
-                state.call_result_digests[call_id] = _result_digest(text)
+                digest = _result_digest(text)
+                state.call_result_digests[call_id] = digest
+                signature = id_to_signature.get(call_id, "")
+                if signature:
+                    history = state.signature_results.setdefault(signature, [])
+                    history.append(digest)
+                    del history[:-4]
     state.error_streak = state.error_streak + 1 if new_error_seen else 0
+    emitted_signatures: set[str] = set()
     for call in emitted_tool_calls or []:
         if isinstance(call, dict):
             signature = tool_call_signature(call)
+            emitted_signatures.add(signature)
             state.call_counts[signature] = int(state.call_counts.get(signature, 0)) + 1
+    # Windowed counts: a signature not repeated this turn decays, so routine re-use
+    # spread across a long episode never accumulates into a false cycle.
+    for signature in list(state.call_counts):
+        if signature not in emitted_signatures:
+            state.call_counts[signature] -= 1
+            if state.call_counts[signature] <= 0:
+                state.call_counts.pop(signature, None)
+                state.signature_results.pop(signature, None)
 
 
 def detect_findings(state: TrajectoryState, policy: SentinelPolicy) -> list[SentinelFinding]:
     findings: list[SentinelFinding] = []
     for signature, count in state.call_counts.items():
         if count >= max(2, policy.cycle_threshold):
+            # A true cycle repeats the same call AND keeps getting the same result. With
+            # fewer than two bound results (or improving ones) a healthy agent re-running
+            # `git status` after edits never trips this.
+            history = state.signature_results.get(signature) or []
+            if len(history) < 2 or len(set(history[-2:])) != 1:
+                continue
             name = signature.split(":", 1)[0]
-            findings.append(SentinelFinding(kind="tool_cycle", detail=f"`{name}` repeated {count}x with identical arguments", signature=signature, count=count))
+            findings.append(SentinelFinding(kind="tool_cycle", detail=f"`{name}` repeated {count}x with an unchanged result", signature=signature, count=count))
     if state.error_streak >= max(2, policy.error_streak_threshold):
         findings.append(SentinelFinding(kind="error_streak", detail=f"{state.error_streak} consecutive turns returned errors", count=state.error_streak))
     if policy.episode_budget_tokens > 0 and state.tokens_spent >= policy.episode_budget_tokens:
