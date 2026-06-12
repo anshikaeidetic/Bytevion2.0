@@ -14364,8 +14364,11 @@ async def _maybe_self_consistency(
             if choice is not None and 0 <= choice < len(usable):
                 arbiter_used = True
                 result.winning_content = usable[choice]
-                result.vote_count = 2  # arbiter-selected majority answer (clears the swap floor)
+                # One arbiter judgment, not two agreeing samples; vote_count=2 only clears
+                # the swap floor while method="arbiter" keeps the basis readable.
+                result.vote_count = 2
                 result.method = "arbiter"
+                telemetry["vote_basis"] = "arbiter_judgment"
         except Exception:
             arbiter_used = False
 
