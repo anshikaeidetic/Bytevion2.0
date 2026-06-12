@@ -5,6 +5,14 @@ import type { NextConfig } from "next";
 // can be dropped from script-src. The static headers below have no per-request
 // component and stay at the config layer.
 const nextConfig: NextConfig = {
+  // Production serves web and API from one origin (nginx routes /api to the API
+  // container); this dev-only rewrite gives `next dev` the same shape so the
+  // browser never needs CORS and auth cookies stay first-party.
+  async rewrites() {
+    if (process.env.NODE_ENV !== "development") return [];
+    const api = process.env.BYTE_DEV_API_ORIGIN || "http://127.0.0.1:8010";
+    return [{ source: "/api/:path*", destination: `${api}/api/:path*` }];
+  },
   async headers() {
     return [
       {
