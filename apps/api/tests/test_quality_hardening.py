@@ -253,3 +253,38 @@ def test_measured_impact_aggregates_selected_rows() -> None:
     assert result["cost_saved_usd"] == 0.5
     assert result["latency_saved_ms"] == 75
     assert result["tokens_saved"] == 15
+
+
+def test_distill_ranks_against_the_question_and_carries_an_honest_header() -> None:
+    # P2-3 (D10): units are ranked against the USER'S QUESTION (the old code ranked
+    # against the content's own first eight units — header-shaped noise won), and the
+    # distilled block says it was distilled.
+    noise = "\n".join(
+        f"Background note {index}: unrelated onboarding warehouse copy repeated for filler context lines." for index in range(60)
+    )
+    answer_line = "The escalation owner is byte_queue_ops and the agreed SLA window is 4 hours."
+    content = f"{noise}\n{answer_line}\n" + "\n".join(
+        f"Trailing remark {index}: more low-signal filler copy about nothing in particular today." for index in range(20)
+    )
+    distilled, metrics = services._distill_user_content(
+        content,
+        intent_class="analysis",
+        question="Who is the escalation owner and what is the SLA window?",
+    )
+    assert metrics["status"] == "optimized", metrics
+    assert "byte_queue_ops" in distilled
+    assert distilled.startswith("[Byte distilled context:")
+    assert metrics["tokens_saved"] > 0
+
+
+def test_compaction_constraint_sentences_survive() -> None:
+    # P2-3 (D12): short user directives ("Answer in French.") carried none of the
+    # memory hints and failed the 24-char floor — they must always survive compaction.
+    dropped_region = [
+        {"role": "user", "content": "Answer in French. Here is a very long background story about the project setup."},
+        {"role": "assistant", "content": "Compris."},
+        {"role": "user", "content": "Reply as JSON with keys name and total."},
+    ]
+    kept = services._constraint_keep_sentences(dropped_region)
+    assert "Answer in French." in kept
+    assert any("JSON" in item for item in kept)

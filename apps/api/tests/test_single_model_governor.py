@@ -127,8 +127,14 @@ def test_prompt_distillation_reduces_long_same_model_context_without_losing_key_
             for index in range(70)
         ]
     )
+    # P2-3 (D12): the FINAL user message is never distilled, so the long context
+    # rides an earlier turn and the live question comes last.
     result = compile_prompt_module(
-        [{"role": "user", "content": facts + "\nTask: summarize invoice latency cost accuracy facts with source IDs."}],
+        [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "Recorded the findings list."},
+            {"role": "user", "content": "Task: summarize invoice latency cost accuracy facts with source IDs."},
+        ],
         adapter_profile="byte_compatible",
         model_ref="gpt-5-mini",
         metadata={"preset": "max_savings", "query_text": "summarize invoice latency cost accuracy facts with source IDs"},
@@ -141,6 +147,19 @@ def test_prompt_distillation_reduces_long_same_model_context_without_losing_key_
     assert "src-19" in text
     assert "src-27" in text
     assert "Background 35" not in text
+    # The live question is byte-identical.
+    assert result.messages[-1]["content"] == "Task: summarize invoice latency cost accuracy facts with source IDs."
+
+
+def test_prompt_module_never_touches_the_final_user_message() -> None:
+    repeated_question = "List the deployment steps. " * 12  # repetition the rewriter would normally fold
+    result = compile_prompt_module(
+        [{"role": "user", "content": repeated_question}],
+        adapter_profile="byte_compatible",
+        model_ref="gpt-5-mini",
+        metadata={"preset": "max_savings"},
+    )
+    assert result.messages[-1]["content"] == repeated_question
 
 
 def test_governor_difficulty_delegates_to_canonical_estimator() -> None:
@@ -292,3 +311,72 @@ def test_byte_method_stack_lists_only_methods_that_ran() -> None:
     stack = compiled.metrics["byte_method_stack"]
     assert stack[0] == "Byte Prompt Cache Alignment"
     assert all(name for name in stack), f"empty placeholder leaked into the stack: {stack!r}"
+
+
+def test_output_governor_never_caps_a_capless_plain_model() -> None:
+    # P2-2 (D5): a request that sent NO max_tokens is never given an arbitrary
+    # ceiling on a non-reasoning model — the old injected cap truncated full
+    # answers (the resume-thinness mechanism).
+    payload, metrics = govern_output_payload(
+        {"model_ref": "gpt-4o-mini", "adapter_profile": "byte_compatible"},
+        prompt="Explain the resume in detail.",
+        intent_class="explanation",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability={},
+    )
+    assert "max_tokens" not in payload
+    assert metrics["status"] == "uncapped_passthrough"
+    assert metrics["cap_injected"] is False
+
+
+def test_output_governor_reasoning_cap_carries_headroom_and_is_stamped() -> None:
+    # A reasoning model's hidden pass spends from the same budget, so the ONLY
+    # Byte-introduced ceiling is reasoning-aware (intent cap x headroom) and the
+    # injection is stamped cap_injected for the request card.
+    capability = model_capability_profile("byte_compatible", "gpt-5-mini")
+    assert capability["supports_reasoning_effort"] is True
+    payload, metrics = govern_output_payload(
+        {"model_ref": "gpt-5-mini", "adapter_profile": "byte_compatible"},
+        prompt="Explain the resume in detail.",
+        intent_class="explanation",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability=capability,
+    )
+    assert metrics["status"] == "bounded"
+    assert metrics["cap_injected"] is True
+    assert payload["max_tokens"] == metrics["cap"]
+    baseline, _ = govern_output_payload(
+        {"model_ref": "gpt-4o-mini", "adapter_profile": "byte_compatible", "max_tokens": 10_000},
+        prompt="Explain the resume in detail.",
+        intent_class="explanation",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability={},
+    )
+    # The reasoning ceiling is a multiple of the plain intent cap (headroom).
+    assert payload["max_tokens"] == int(baseline["max_tokens"]) * 4
+
+
+def test_output_governor_still_lowers_an_oversized_caller_cap() -> None:
+    payload, metrics = govern_output_payload(
+        {"model_ref": "gpt-4o-mini", "adapter_profile": "byte_compatible", "max_tokens": 10_000},
+        prompt="What is the capital of France?",
+        intent_class="short_answer",
+        preset="balanced",
+        output_bound_enabled=True,
+        compiler_enabled=True,
+        has_response_format=False,
+        capability={},
+    )
+    assert metrics["status"] == "bounded"
+    assert metrics["cap_injected"] is False
+    assert metrics["tokens_saved"] > 0
+    assert payload["max_tokens"] < 10_000

@@ -69,8 +69,14 @@ def test_prompt_module_applies_byte_local_splitter_and_adaptive_shots() -> None:
         ]
     )
     text = f"{examples}\n\nTask: Fix invoice price handling without changing calculate_total.\n\n{noisy_code}"
+    # P2-3 (D12): the FINAL user message is never rewritten by the prompt module, so
+    # the noisy context rides an earlier turn and the live question comes last.
     result = compile_prompt_module(
-        [{"role": "user", "content": text}],
+        [
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": "Context recorded."},
+            {"role": "user", "content": "Fix invoice price handling without changing calculate_total."},
+        ],
         adapter_profile="byte_compatible",
         model_ref="gpt-5-mini",
         metadata={
@@ -1244,7 +1250,9 @@ def test_retired_output_contract_override_does_not_count_token_savings(monkeypat
         )
         assert response.status_code == 200
         metrics = response.json()["metrics"]
-        assert metrics["output_contract_status"] in {"prepared", "shaped", "skipped"}
+        # P2-2 (D5): a cap-less request on a plain model now reads the honest
+        # "uncapped_passthrough" instead of being silently bounded.
+        assert metrics["output_contract_status"] in {"prepared", "shaped", "skipped", "uncapped_passthrough"}
         assert metrics["output_tokens_avoided"] == 0
 
         overview = client.get("/api/v1/optimizations", headers=headers).json()

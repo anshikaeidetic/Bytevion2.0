@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -29,6 +30,7 @@ from byte_compressor import (
     ByteCompressionConfig,
     compress_message_list,
 )
+from byte_compressor.guard import faithfulness as compressor_faithfulness
 from byte_exchange import (
     ExchangePolicy,
     calibrate_bids,
@@ -1036,6 +1038,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "verifier_receipts_v2": bool(getattr(settings, "verifier_receipts_v2_enabled", True)),
         "streaming_coalescing": bool(getattr(settings, "streaming_coalescing_enabled", True)),
         "stream_interceptor": bool(getattr(settings, "stream_interceptor_enabled", True)),
+        "prompt_module": bool(getattr(settings, "prompt_module_enabled", True)),
         "tool_result_cache": bool(getattr(settings, "tool_result_cache_enabled", True)),
         "adaptive_calibration": bool(getattr(settings, "adaptive_calibration_enabled", True)),
         "capability_route_planner": bool(getattr(settings, "capability_route_planner_enabled", True)),
@@ -8651,7 +8654,7 @@ def _distill_signature(value: str) -> str:
     normalized = re.sub(r"\s+", " ", normalized)
     return normalized.strip()
 
-def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict[str, Any]]:
+def _distill_user_content(content: str, *, intent_class: str, question: str = "") -> tuple[str, dict[str, Any]]:
     original_tokens = approx_tokens(content)
     if original_tokens < 512 or intent_class in {"full_generation", "code_example", "code_edit", "creative"}:
         return content, {"status": "skipped", "reason": "not eligible", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
@@ -8659,8 +8662,12 @@ def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict
     if len(units) < 10:
         return content, {"status": "skipped", "reason": "too little separable context", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
 
+    # P2-3 (D10): rank units against the USER'S QUESTION, not the content's own first
+    # eight units — self-ranking favored header-shaped lines over answer-bearing ones.
+    # The head window remains the fallback signal when no question is available.
     task_window = "\n".join(units[: min(8, len(units))])
-    task_terms = _distill_terms(task_window)
+    question_terms = _distill_terms(question) if question.strip() else set()
+    task_terms = question_terms or _distill_terms(task_window)
     selected: list[tuple[int, str, int]] = []
     seen: dict[str, int] = {}
     duplicate_counts: dict[int, int] = {}
@@ -8703,11 +8710,32 @@ def _distill_user_content(content: str, *, intent_class: str) -> tuple[str, dict
         repeats = duplicate_counts.get(selected_index, 1)
         retained.append(f"{unit} (repeated {repeats}x)" if repeats > 1 else unit)
 
-    distilled = "\n".join(retained).strip()
+    # P2-3 (D10): an HONEST header — the model (and any reader of the transcript)
+    # can see the context was distilled and how much of it survived.
+    body = "\n".join(retained).strip()
+    distilled = f"[Byte distilled context: {len(retained)} of {len(units)} units retained]\n{body}"
     distilled_tokens = approx_tokens(distilled)
     saved = max(0, original_tokens - distilled_tokens)
     if saved < max(96, int(original_tokens * 0.18)):
         return content, {"status": "skipped", "reason": "below savings threshold", "original_tokens": original_tokens, "distilled_tokens": original_tokens, "tokens_saved": 0}
+    # P2-3 (D10): the compressor's faithfulness guard is the distiller's safety net.
+    # Dropping units is the distiller's PURPOSE, so the hard line is drawn at
+    # QUESTION-RELEVANT anchors: losing an anchor that carries a question term means
+    # the answer-bearing line was cut — serve the full content instead.
+    guard = compressor_faithfulness(content, distilled, min_keep_ratio=0.05, count_tokens=approx_tokens)
+    if not guard.ok and question_terms:
+        relevant_losses = [
+            anchor for anchor in guard.missing if question_terms & _distill_terms(anchor)
+        ]
+        if relevant_losses:
+            return content, {
+                "status": "skipped",
+                "reason": "faithfulness_guard:question_anchor_loss",
+                "original_tokens": original_tokens,
+                "distilled_tokens": original_tokens,
+                "tokens_saved": 0,
+                "guard_missing": relevant_losses[:8],
+            }
     return distilled, {
         "status": "optimized",
         "reason": "deterministic context proof",
@@ -8729,13 +8757,18 @@ def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest,
     units_seen = 0
     units_retained = 0
     distilled_messages: list[dict[str, Any]] = []
+    # P2-3 (D10): units are ranked against the user's real question; the
+    # question-anchor faithfulness guard inside _distill_user_content protects the
+    # answer-bearing lines (a single-message request's content IS distillable — the
+    # guard, not a blanket exemption, is the safety net here).
+    question = request_prompt(request)
     for message in messages:
         item = dict(message)
         if str(item.get("role") or "") != "user":
             distilled_messages.append(item)
             continue
         content = _message_text_for_core(item)
-        distilled, metrics = _distill_user_content(content, intent_class=intent_class)
+        distilled, metrics = _distill_user_content(content, intent_class=intent_class, question=question)
         total_original += int(metrics.get("original_tokens") or approx_tokens(content))
         total_distilled += int(metrics.get("distilled_tokens") or approx_tokens(distilled))
         total_saved += int(metrics.get("tokens_saved") or 0)
@@ -9007,6 +9040,9 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
         output_bound_enabled=bool(optimizations.get("output_bound", True)),
         compiler_enabled=bool(optimizations.get("output_contract_compiler", True)),
         has_response_format=isinstance(request.response_format, dict) and bool(request.response_format),
+        # D5: cap-less requests only ever receive a Byte-introduced ceiling on a
+        # reasoning-capable model (with headroom), stamped cap_injected.
+        capability=model_capability_profile(str(payload.get("adapter_profile") or ""), str(payload.get("model_ref") or "")),
     )
     governed_payload = dict(governed)
     payload.clear()
@@ -9020,7 +9056,13 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
         optimizations["output_budget_cap"] = int(metrics.get("cap") or 0)
     if int(metrics.get("tokens_saved") or 0) > 0:
         optimizations["output_tokens_avoided"] = max(0, int(metrics.get("tokens_saved") or 0))
-    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0)}
+    if metrics.get("cap_injected"):
+        # D5: a Byte-introduced ceiling is visible on the request card, always.
+        optimizations["cap_injected"] = True
+        optimizations.setdefault("style_mutations", []).append(
+            {"kind": "max_tokens_injected", "cap": int(metrics.get("cap") or 0)}
+        )
+    optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0), "cap_injected": bool(metrics.get("cap_injected"))}
 
 def _passthrough_compression(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
     tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
@@ -11147,6 +11189,38 @@ def _sensitive_text(value: str) -> bool:
         return True
     return bool(re.search(r"\b[A-Za-z0-9_\-]{28,}\b", value))
 
+# P2-3 (D12): user-authored constraint/imperative markers. Broader than
+# STABLE_MEMORY_HINTS on purpose — "Answer in French", "reply as JSON", "call me
+# Sam" carried none of the memory hints and were silently compacted away.
+_CONSTRAINT_HINTS = (
+    "always", "never", "must", "do not", "don't", "avoid", "only", "use ", "answer",
+    "respond", "reply", "format", "style", "output", "write", "keep", "prefer",
+    "json", "schema", "bullet", "table", "markdown", "call me", "my name", "address me",
+    "in english", "in french", "in spanish", "in german", "in hindi", "language",
+)
+
+
+def _constraint_keep_sentences(compacted_messages: list[dict[str, Any]], *, limit: int = 6) -> list[str]:
+    """User-authored imperative/constraint sentences from the messages being
+    compacted away (P2-3/D12). These ALWAYS survive compaction: an 8-char floor
+    (vs the fact extractor's 24) keeps short directives like "Answer in French.";
+    sensitive spans are still excluded."""
+    kept: list[str] = []
+    for item in compacted_messages:
+        if str(item.get("role") or "") != "user":
+            continue
+        for raw in re.split(r"[\n\r]+|(?<=[.!?])\s+", _message_text_for_core(item)):
+            sentence = re.sub(r"\s+", " ", raw.strip(" -\t"))
+            if not (8 <= len(sentence) <= 280) or _sensitive_text(sentence):
+                continue
+            lowered = sentence.lower()
+            if any(hint in lowered for hint in _CONSTRAINT_HINTS) and sentence not in kept:
+                kept.append(sentence)
+            if len(kept) >= limit:
+                return kept
+    return kept
+
+
 def _fact_candidates_from_text(value: str, *, limit: int = 12) -> list[str]:
     facts: list[str] = []
     for raw in re.split(r"[\n\r]+|(?<=[.!?])\s+", value or ""):
@@ -11261,14 +11335,22 @@ async def _apply_session_memory_context(
                 "forge": _detail,
             }
             return messages
+    compaction_dropped_messages = 0
+    constraints_kept: list[str] = []
     if manifest:
         memory_message = {"role": "system", "content": manifest}
         if original_tokens > 1200 and len(body_messages) > 8:
-            older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
+            dropped_region = body_messages[:-6]
+            older_text = "\n".join(_message_text_for_core(item) for item in dropped_region)
             compact_facts = _fact_candidates_from_text(older_text, limit=8)
+            # P2-3 (D12): user constraints from the compacted turns ALWAYS survive.
+            constraints_kept = _constraint_keep_sentences(dropped_region)
+            compaction_dropped_messages = len(dropped_region)
             compact_block = ""
+            if constraints_kept:
+                compact_block += "\n\nUser instructions (kept through compaction):\n" + "\n".join(f"- {item}" for item in constraints_kept)
             if compact_facts:
-                compact_block = "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
+                compact_block += "\n\nRecent compacted context:\n" + "\n".join(f"- {item}" for item in compact_facts)
             next_messages = [*system_messages, {**memory_message, "content": manifest + compact_block}, *safe_tail_window(body_messages, 6)]
             status = "compacted"
         elif "session_memory" in explicit:
@@ -11277,13 +11359,20 @@ async def _apply_session_memory_context(
         else:
             status = "available_cost_guarded"
     elif original_tokens > 1600 and len(body_messages) > 10:
-        older_text = "\n".join(_message_text_for_core(item) for item in body_messages[:-6])
+        dropped_region = body_messages[:-6]
+        older_text = "\n".join(_message_text_for_core(item) for item in dropped_region)
         compact_facts = _fact_candidates_from_text(older_text, limit=10)
-        if compact_facts:
-            compact_message = {
-                "role": "system",
-                "content": "Byte compacted session context:\n" + "\n".join(f"- {item}" for item in compact_facts),
-            }
+        constraints_kept = _constraint_keep_sentences(dropped_region)
+        if compact_facts or constraints_kept:
+            compaction_dropped_messages = len(dropped_region)
+            lines: list[str] = []
+            if constraints_kept:
+                lines.append("User instructions (kept through compaction):")
+                lines.extend(f"- {item}" for item in constraints_kept)
+            if compact_facts:
+                lines.append("Byte compacted session context:")
+                lines.extend(f"- {item}" for item in compact_facts)
+            compact_message = {"role": "system", "content": "\n".join(lines)}
             next_messages = [*system_messages, compact_message, *safe_tail_window(body_messages, 6)]
             status = "compacted"
     optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
@@ -11294,7 +11383,15 @@ async def _apply_session_memory_context(
         "tokens_saved": tokens_saved,
         "original_tokens": original_tokens,
         "optimized_tokens": optimized_tokens,
+        # P2-3 (D12): compaction is never silent — how many turns were folded away
+        # and which user directives were carried through.
+        "compaction_dropped_messages": compaction_dropped_messages,
+        "constraints_kept": len(constraints_kept),
     }
+    if compaction_dropped_messages:
+        optimizations.setdefault("content_risk", []).append(
+            {"kind": "session_compaction", "dropped_messages": compaction_dropped_messages, "constraints_kept": len(constraints_kept)}
+        )
     if tokens_saved:
         optimizations["projected_tokens_saved"] = max(int(optimizations.get("projected_tokens_saved") or 0), tokens_saved)
     return next_messages
@@ -12511,6 +12608,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         contract_messages = [{"role": "system", "content": _conciseness}, *list(request_messages)] if _conciseness else request_messages
         if _conciseness:
             optimizations["conciseness_injection"] = True
+            optimizations.setdefault("style_mutations", []).append(
+                {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
+            )
         if get_settings().output_compiler_enabled:
             fast_contract = compile_output_contract(
                 messages=contract_messages,
@@ -12789,6 +12889,11 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     if _conciseness:
         original_messages = [{"role": "system", "content": _conciseness}, *list(original_messages)]
         optimizations["conciseness_injection"] = True
+        # P2-2 (D6): the injection was surfaced NOWHERE — it now rides style_mutations
+        # so the request card shows every system prompt Byte added to the transcript.
+        optimizations.setdefault("style_mutations", []).append(
+            {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
+        )
     if get_settings().output_compiler_enabled:
         output_contract = compile_output_contract(
             messages=original_messages,
@@ -12797,7 +12902,15 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             has_response_format=bool(request.response_format) if hasattr(request, "response_format") else False,
             context_kind=context_kind,
         )
+        # P2-2 (D4): the org's output_contract_compiler toggle gates the INJECTION,
+        # not just the cap — an opted-out org's transcript is never style-shaped.
+        if not optimizations.get("output_contract_compiler", True):
+            output_contract = dataclasses.replace(output_contract, status="org_disabled", contract_text="")
         original_messages = inject_output_contract(original_messages, output_contract)
+        if output_contract.status == "compiled" and output_contract.contract_text:
+            optimizations.setdefault("style_mutations", []).append(
+                {"kind": "output_contract_injected", "intent_class": output_contract.intent_class}
+            )
         optimizations["output_compiler_contract"] = output_contract
         optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, {"status": "pending"})
     prompt_module_metadata = {
@@ -12807,27 +12920,34 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         "intent_class": intent_class,
         "query_text": request_prompt(request),
     }
-    prompt_module = compile_prompt_module(
-        original_messages,
-        adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
-        model_ref=model_ref,
-        metadata=prompt_module_metadata,
-    )
-    original_messages = prompt_module.messages
-    optimizations["prompt_module_metrics"] = dict(prompt_module.metrics)
-    optimizations["prompt_module_hints"] = dict(prompt_module.hints)
+    # P2-3 (migration 0105): the prompt module REWRITES the transcript, so the org
+    # toggle is a real kill-switch — previously this ran unconditionally.
+    if bool(optimizations.get("prompt_module", True)):
+        prompt_module = compile_prompt_module(
+            original_messages,
+            adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
+            model_ref=model_ref,
+            metadata=prompt_module_metadata,
+        )
+        original_messages = prompt_module.messages
+        prompt_module_metrics_body = dict(prompt_module.metrics)
+        prompt_module_hints_body = dict(prompt_module.hints)
+    else:
+        prompt_module_metrics_body = {"status": "org_disabled", "tokens_saved": 0}
+        prompt_module_hints_body = {}
+    optimizations["prompt_module_metrics"] = prompt_module_metrics_body
+    optimizations["prompt_module_hints"] = prompt_module_hints_body
     optimizations["deterministic_prework_metrics"] = {
-        "status": deterministic_prework_status(prompt_module.metrics),
-        "tokens_saved": int(prompt_module.metrics.get("tokens_saved") or 0),
-        "deduped_lines": int(prompt_module.metrics.get("deduped_lines") or 0),
-        "local_splitter_status": str(prompt_module.metrics.get("local_splitter_status") or "skipped"),
-        "local_splitter_tokens_saved": int(prompt_module.metrics.get("local_splitter_tokens_saved") or 0),
-        "adaptive_shots_status": str(prompt_module.metrics.get("adaptive_shots_status") or "skipped"),
-        "adaptive_shots_tokens_saved": int(prompt_module.metrics.get("adaptive_shots_tokens_saved") or 0), "prompt_distill_status": str(prompt_module.metrics.get("prompt_distill_status") or "skipped"), "prompt_distill_tokens_saved": int(prompt_module.metrics.get("prompt_distill_tokens_saved") or 0),
+        "status": deterministic_prework_status(prompt_module_metrics_body),
+        "tokens_saved": int(prompt_module_metrics_body.get("tokens_saved") or 0),
+        "deduped_lines": int(prompt_module_metrics_body.get("deduped_lines") or 0),
+        "local_splitter_status": str(prompt_module_metrics_body.get("local_splitter_status") or "skipped"),
+        "local_splitter_tokens_saved": int(prompt_module_metrics_body.get("local_splitter_tokens_saved") or 0), "adaptive_shots_status": str(prompt_module_metrics_body.get("adaptive_shots_status") or "skipped"),
+        "adaptive_shots_tokens_saved": int(prompt_module_metrics_body.get("adaptive_shots_tokens_saved") or 0), "prompt_distill_status": str(prompt_module_metrics_body.get("prompt_distill_status") or "skipped"), "prompt_distill_tokens_saved": int(prompt_module_metrics_body.get("prompt_distill_tokens_saved") or 0),
     }
     optimizations["single_model_governor"] = {
         "status": "active",
-        "prompt_module": dict(prompt_module.metrics),
+        "prompt_module": prompt_module_metrics_body,
         "capability": capability_profile,
     }
     should_compress, compression_reason = _compression_should_run(original_messages, request, optimizations)
@@ -12874,6 +12994,14 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["prefix_freeze_metrics"] = {"status": "frozen", "protected_prefix_count": protected_prefix_count, "frozen_tokens": frozen_tokens}
         if compressor_decisions:
             optimizations["compressor_decision_trace"] = compressor_decisions
+        # P2-3 (D9): anchors the served compression lost (within the guard's allowance)
+        # are CONTENT RISK — recorded on the request, never silent.
+        _guard_missing = list(compression.get("guard_missing_anchors") or [])
+        if _guard_missing:
+            optimizations["guard_missing_anchors"] = _guard_missing
+            optimizations.setdefault("content_risk", []).append(
+                {"kind": "compression_anchor_loss", "anchors": _guard_missing}
+            )
     else:
         compressed_messages = original_messages
         compression = _passthrough_compression(original_messages, compression_reason)
@@ -15450,6 +15578,12 @@ async def _record_chat_metrics(
             **{k: v for k, v in dict(optimizations.get("salvage_metrics") or {}).items() if k in {"draft_source", "draft_tokens", "similarity", "verdict", "patch_ops", "tokens_in", "tokens_out", "salvage_ms", "ev_usd", "admission", "scope"}},
         },
         "output_contract": output_contract_compiler,
+        # P2-2: every answer-affecting style change Byte made (injected system
+        # prompts, introduced caps, post-gen strips) in one auditable list.
+        "style_mutations": list(optimizations.get("style_mutations") or []),
+        # P2-3: content the pipeline may have cost the answer (anchor loss within
+        # guard allowances, dropped compaction sentences) — never silent.
+        "content_risk": list(optimizations.get("content_risk") or []),
         "byte_method_controls": {
             "byte_step_policy": dict(optimizations.get("auto_route_policy") or {}),
             "byte_local_splitter": {
@@ -17137,6 +17271,8 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             )
             optimizations["output_contract_tokens_saved"] = int(expansion_info.get("tokens_saved") or 0)
             optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, expansion_info)
+            for mutation in expansion_info.get("style_mutations") or []:
+                optimizations.setdefault("style_mutations", []).append({"kind": str(mutation)})
         except Exception:
             optimizations["output_contract_tokens_saved"] = 0
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -17606,6 +17742,9 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             fallback["alias"] = current_fallback_alias
                         try:
                             _si_state = _create_stream_interceptor(optimizations)
+                            # P2-1: the filler cut only arms in the final ~15% of a KNOWN output
+                            # budget, so the interceptor needs the payload's real cap (0 = none).
+                            _si_state.expected_budget_tokens = int(current_payload.get("max_tokens") or 0)
                             # Fix 7: lookahead shaping and live redaction are interceptor effects
                             # too — an org that turned the layer off gets a pure pass-through
                             # (k=0, no masking), not just a suppressed early-close.

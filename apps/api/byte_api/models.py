@@ -177,6 +177,10 @@ class ByteOptimizationSettings(Base):
     # ON. BYTE_STREAM_INTERCEPTOR_ENABLED stays the platform ceiling; the interceptor only ever
     # arms when BOTH agree (it is content-affecting, so the org must be able to turn it off).
     stream_interceptor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Prompt module (cache alignment / local splitter / adaptive shots / prompt distill /
+    # repetition rewrite) — per-org opt-OUT, default ON (P2-3, migration 0105). It rewrites the
+    # transcript, so the org must be able to turn it off; previously it ran unconditionally.
+    prompt_module_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     tool_result_cache_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     adaptive_calibration_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     capability_route_planner_enabled: Mapped[bool] = mapped_column(Boolean, default=True)

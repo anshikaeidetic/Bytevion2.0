@@ -32,6 +32,8 @@ _ATTACHMENT_TRAILER_RE = re.compile(r"^\[Other sections in [^\n]*\][ \t]*$", re.
 
 # A line is "structured" (protect it) when it looks like JSON, a markdown table row, an indented
 # code line, or a bare key:value — i.e. content where dropping or reflowing a line changes meaning.
+# P2-3 (D11) widened: numbered-list steps (dropping one breaks the sequence) and pipe-less
+# column-aligned table rows (two+ multi-space column gaps) are structure too.
 _STRUCTURED_LINE_RE = re.compile(
     r"""^\s*(
         [{}\[\]]                       # JSON / array braces
@@ -39,10 +41,14 @@ _STRUCTURED_LINE_RE = re.compile(
         | [-*+]\s+\S.*[:{\[]\s*$       # list item introducing a structure
         | "?[\w.\-]+"?\s*[:=]\s*\S     # key: value  /  key = value
         | (\#{1,6})\s                  # markdown heading
+        | \d+[.)]\s+\S                 # numbered list step
+        | \S.*\S[ ]{2,}\S.*\S[ ]{2,}\S # pipe-less column-aligned table row
     )""",
     re.VERBOSE,
 )
-_INDENT_CODE_RE = re.compile(r"^(\t| {4,})\S")
+# P2-3 (D11): 2-3 space indents are code/structure in the wild too (YAML nesting,
+# 2-space-indented snippets); the old 4-space floor reflowed them as prose.
+_INDENT_CODE_RE = re.compile(r"^(\t| {2,})\S")
 
 
 @dataclass(slots=True)

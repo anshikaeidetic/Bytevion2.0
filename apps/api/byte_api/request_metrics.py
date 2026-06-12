@@ -42,6 +42,8 @@ _INERT_LAYER_STATUSES = frozenset(
         # contracts are not actions on the answer.
         "completed", "compiled", "advisory", "prepared", "injected", "no_early_close",
         "needs_calibration", "ready", "none",
+        # D5: declining to cap a cap-less request is a non-action by definition.
+        "uncapped_passthrough",
     }
 )
 
@@ -256,6 +258,9 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "provider_arbitrage": _mapping_status(provider_arbitrage_metrics, "status", "disabled"),
         "reasoning_intelligence": _mapping_status(reasoning_intelligence, "status", "disabled"),
         "stream_interceptor": _interceptor_status(_dict(optimizations, "stream_interceptor_metrics")),
+        # P2-2 (D6): the conciseness system prompt was injected invisibly; it now has
+        # its own layer row whenever it shaped the transcript.
+        "conciseness_prompt": "conciseness_injected" if optimizations.get("conciseness_injection") else "",
         "prefix_immutability": _mapping_status(_dict(optimizations, "prefix_immutability_metrics"), "status", "disabled"),
         "token_economics": _mapping_status(_dict(optimizations, "token_economics_metrics"), "status", "disabled"),
         "byte_multimodal_coalesce": _mapping_status(_dict(optimizations, "media_coalesce_metrics"), "status", "disabled"),
@@ -327,9 +332,16 @@ def _interceptor_status(metrics: Mapping[str, Any]) -> str:
     """B13: "completed" means the stream simply ENDED -- nothing was intercepted.
 
     Surfacing it raw made the idle interceptor read as having acted on every
-    streamed request. Only a real termination is an action."""
+    streamed request. Only a real termination is an action -- and a real
+    termination carries its REASON on the card (P2-1: termination_reason was
+    computed but never persisted anywhere a reader could see)."""
     status = str(metrics.get("status") or "disabled")
-    return "no_early_close" if status == "completed" else status
+    if status == "completed":
+        return "no_early_close"
+    if status == "terminated":
+        reason = str(metrics.get("termination_reason") or "")
+        return f"terminated:{reason}"[:80] if reason else "terminated"
+    return status
 
 
 def build_layer_attribution(values: Mapping[str, Any], *, include_inert: bool = False) -> list[dict[str, Any]]:

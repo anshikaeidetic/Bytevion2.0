@@ -23,6 +23,9 @@ from dataclasses import dataclass, field
 
 # Fraction of original anchors that must survive for the compression to be judged faithful.
 _ENTITY_RETENTION_FLOOR = 0.9
+# P2-3 (D9): with this few anchors, every single one is load-bearing — the 10% loss
+# allowance only makes sense over a large anchor population.
+_STRICT_RETENTION_MAX_ANCHORS = 20
 
 _URL_RE = re.compile(r"https?://\S+")
 _QUOTED_RE = re.compile(r"\"[^\"\n]{1,80}\"|'[^'\n]{1,80}'")
@@ -37,6 +40,16 @@ _UNIT_STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "but", "by", "for", "from", "if", "in", "is", "it",
     "more", "of", "off", "on", "or", "out", "over", "than", "the", "then", "to", "was", "were", "with",
 })
+# P2-3 (D9): proper names ("Lakshay Sethi", "Kae Capital") — a capitalized run of two+
+# words mid-prose is somebody/something the answer will be about.
+_NAME_RE = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+# P2-3 (D9): a dropped negation FLIPS meaning ("do not deploy" -> "deploy"). The negation
+# is anchored WITH its target words so survival means the negated statement survived.
+_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no longer|without|unless|except|cannot|can't|don't|doesn't|won't|"
+    r"shouldn't|mustn't|must not|do not|does not)\s+\w+(?:\s+\w+)?",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -49,7 +62,7 @@ class GuardVerdict:
 
 def _anchors(text: str) -> list[str]:
     found: list[str] = []
-    for rx in (_URL_RE, _QUOTED_RE, _NUMBER_UNIT_RE, _NUMBER_RE, _IDENT_RE):
+    for rx in (_URL_RE, _QUOTED_RE, _NUMBER_UNIT_RE, _NUMBER_RE, _IDENT_RE, _NAME_RE, _NEGATION_RE):
         for m in rx.finditer(text):
             anchor = m.group(0)
             if rx is _NUMBER_UNIT_RE and anchor.split()[-1].lower() in _UNIT_STOPWORDS:
@@ -81,10 +94,13 @@ def faithfulness(
     anchors = _anchors(original)
     missing = [a for a in anchors if a not in compressed]
     retention = 1.0 - (len(missing) / len(anchors)) if anchors else 1.0
+    # P2-3 (D9): a sparse prompt (<= 20 anchors) keeps EVERY anchor — there is no
+    # crowd for the 10% loss allowance to hide in.
+    retention_floor = 1.0 if len(anchors) <= _STRICT_RETENTION_MAX_ANCHORS else _ENTITY_RETENTION_FLOOR
 
     if ratio < min_keep_ratio:
         return GuardVerdict(False, "ratio_floor", round(min(retention, ratio), 4), missing)
-    if retention < _ENTITY_RETENTION_FLOOR:
+    if retention < retention_floor:
         return GuardVerdict(False, "entity_loss", round(retention, 4), missing)
     return GuardVerdict(True, "held", round(retention, 4), missing)
 

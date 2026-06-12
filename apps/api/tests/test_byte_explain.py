@@ -95,6 +95,13 @@ def test_layer_attribution_types_units_and_informational_figures() -> None:
     assert "stream_interceptor" not in by_label
     full = {row["label"]: row for row in build_layer_attribution(context, include_inert=True)}
     assert full["stream_interceptor"]["status"] == "no_early_close"
+    # A real termination carries its reason on the card (P2-1).
+    terminated = build_layer_attribution(
+        {"optimizations": {"stream_interceptor_metrics": {"status": "terminated", "termination_reason": "json_structure_complete"}}},
+        include_inert=True,
+    )
+    interceptor_row = next(row for row in terminated if row["label"] == "stream_interceptor")
+    assert interceptor_row["status"] == "terminated:json_structure_complete"
     # Reasoning is SPEND surfaced once (intelligence row), informational, typed.
     assert full["reasoning_intelligence"]["unit"] == "tokens_spend"
     assert full["reasoning_intelligence"]["informational"] is True
