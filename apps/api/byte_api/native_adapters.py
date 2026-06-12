@@ -1133,7 +1133,7 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     raw_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     body: dict[str, Any] = {
         "model": model_ref,
-        "messages": normalize_tool_message_pairing(raw_messages),
+        "messages": _restore_reasoning_history(normalize_tool_message_pairing(raw_messages), model_ref, str(payload.get("endpoint_url") or "")),
     }
     body.update(generation)
     for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name", "response_schema", "response_mime_type"):
@@ -1160,6 +1160,21 @@ def _host_rejects_stream_options(base_url: str) -> bool:
     """True for hosts that reject OpenAI ``stream_options`` (currently the Cloudflare Workers host)."""
     host = urllib.parse.urlsplit(base_url or "").netloc.lower()
     return "cloudflare" in host or host.endswith(".workers.ai") or ".workers.ai" in host
+
+
+def _restore_reasoning_history(messages: list[dict[str, Any]], model_ref: str, endpoint_url: str) -> list[dict[str, Any]]:
+    # DeepSeek thinking models 400 unless every history assistant turn carries reasoning_content;
+    # OpenAI-shape harnesses never replay it, so the gateway restores the field (empty keeps
+    # thinking mode active and is accepted upstream).
+    target = f"{model_ref} {urllib.parse.urlsplit(endpoint_url or '').netloc}".lower()
+    if "deepseek" not in target:
+        return messages
+    repaired: list[dict[str, Any]] = []
+    for item in messages:
+        if isinstance(item, dict) and str(item.get("role") or "") == "assistant" and "reasoning_content" not in item:
+            item = {**item, "reasoning_content": ""}
+        repaired.append(item)
+    return repaired
 
 
 _VISION_MODEL_MARKERS = (

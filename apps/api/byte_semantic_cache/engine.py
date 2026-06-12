@@ -630,6 +630,17 @@ def _entry_key(prompt: str) -> str:
     return hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
 
 
+def _tail_agreement(stored: str, query: str) -> float:
+    # The live ask sits at the prompt tail; two prompts sharing a huge context prefix but
+    # asking DIFFERENT questions are near-identical by whole-prompt cosine, so the tail
+    # must independently agree before a stored answer may be served.
+    stored_tail = set(stored.lower().split()[-16:])
+    query_tail = set(query.lower().split()[-16:])
+    if not stored_tail or not query_tail:
+        return 1.0
+    return len(stored_tail & query_tail) / max(len(stored_tail | query_tail), 1)
+
+
 def _resolve_now(now: float | None) -> tuple[float, float]:
     """Return ``(wall_now, mono_now)``.
 
@@ -737,6 +748,8 @@ def lookup_semantic_response(
         best_entry = bucket.index.get(best_key)
         if best_entry is None or best_score < threshold:
             return None
+        if _tail_agreement(best_entry.prompt, prompt) < 0.5:
+            return None
         # Zero-completion guard (D5): an entry whose stored answer cost zero completion tokens is
         # a primer / non-answer (e.g. a pre-seeded prompt text), not something that can be SERVED
         # as a billed response. Writers are guarded too (record_semantic_response early-returns on
@@ -810,7 +823,7 @@ def record_semantic_response(
         return
     _wall_now, mono_now = _resolve_now(now)
     entry = _CachedEntry(
-        prompt=prompt[:512],
+        prompt=prompt if len(prompt) <= 512 else prompt[:256] + " … " + prompt[-256:],
         vector=vec,
         norm=norm,
         vector_kind=kind,
