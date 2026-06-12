@@ -8033,15 +8033,17 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
     # optimization choice, so it is gated on the org toggle AND the env mode like every other
     # layer. ONLY the provider-max safety clamp stays unconditional: it removes a guaranteed
     # provider 4xx (a too-high caller value) and never expresses an opinion about quality.
+    # P2-4 (D18): "shadow" means LOG-ONLY — the band mutates the payload only in mode
+    # "active" (the old `!= "off"` left the band live under shadow).
     org_enabled = bool(optimizations.get("adaptive_temperature", True))
-    env_enabled = get_settings().adaptive_temperature_mode != "off"
+    env_enabled = get_settings().adaptive_temperature_mode == "active"
     if not (org_enabled and env_enabled):
         clamped = isinstance(caller, int | float) and float(caller) > provider_max
         if clamped:
             payload["temperature"] = float(provider_max)
         optimizations["adaptive_temperature_metrics"] = {
             "status": "observed",
-            "reason": "org_toggle_off" if not org_enabled else "env_off",
+            "reason": "org_toggle_off" if not org_enabled else f"env_{get_settings().adaptive_temperature_mode}",
             "caller_value": float(caller) if isinstance(caller, int | float) else -1.0,
             "provider_max": float(provider_max),
             "provider_clamped": bool(clamped),
@@ -8055,6 +8057,9 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
     payload["temperature"] = new_temp
     metrics["provider_max"] = float(provider_max)
     metrics["provider_clamped"] = bool(metrics.get("provider_clamped"))
+    # P2-6: the band's layer row reads this status ("caller" = honored as-sent, the
+    # others mean Byte changed the value).
+    metrics["status"] = f"band_{metrics.get('reason') or 'applied'}"
     optimizations["adaptive_temperature_metrics"] = metrics
 _WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
 
@@ -8539,6 +8544,15 @@ def _intent_class(request: ChatRequest) -> str:
     code_terms = ("java code", "python code", "javascript code", "typescript code", "html", "css", "function", "class", "program")
     if any(term in prompt for term in code_terms):
         return "code_example"
+    # P2-5 (D7): token-level LANGUAGE + VERB detection. "Write a Java app that prints
+    # two lines" carried none of the exact bigrams above and fell to "unknown" (the
+    # incident), where the old generic style contract degraded the answer.
+    prompt_words = set(re.findall(r"[a-z+#]+", prompt))
+    language_tokens = {"java", "python", "javascript", "typescript", "golang", "rust", "ruby", "php", "kotlin", "swift", "sql", "c++", "c#", "bash", "perl", "scala", "haskell"}
+    code_verbs = {"write", "create", "make", "show", "give", "build", "code", "implement", "generate", "print", "fix", "debug"}
+    if (prompt_words & language_tokens) and (prompt_words & code_verbs):
+        edit_terms = ("edit", "patch", "replace", "refactor", "fix", "update", "modify", "change")
+        return "code_edit" if any(term in prompt for term in edit_terms) else "code_example"
     structured_terms = ("json", "csv", "table", "schema", "yaml", "xml")
     if any(term in prompt for term in structured_terms):
         return "structured_output"
@@ -8550,6 +8564,11 @@ def _intent_class(request: ChatRequest) -> str:
     creative_terms = ("story", "poem", "copywrite", "ad copy", "creative")
     if any(term in prompt for term in creative_terms):
         return "creative"
+    # P2-5 (D7): a LONG pasted input with no keyword match is a digest/analysis ask in
+    # practice — classifying it gives the verifier and effort floors a real signal
+    # (and an honest contract) instead of "unknown".
+    if approx_tokens(prompt) > 1200:
+        return "analysis"
     return "unknown"
 
 def _protected_generation_intent(request: ChatRequest) -> bool:
@@ -9063,6 +9082,14 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
             {"kind": "max_tokens_injected", "cap": int(metrics.get("cap") or 0)}
         )
     optimizations["output_contract_compiler_metrics"] = {"status": status, "tokens_saved": int(metrics.get("tokens_saved") or 0), "cap": int(metrics.get("cap") or 0), "cap_injected": bool(metrics.get("cap_injected"))}
+
+def _record_injected_prompt(optimizations: dict[str, Any], kind: str, content: str) -> None:
+    """P2-6: every system prompt Byte ADDS to a transcript is recorded (kind + content
+    hash + size) so an operator can account for each injected instruction."""
+    optimizations.setdefault("injected_system_prompts", []).append(
+        {"kind": kind, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16], "chars": len(content)}
+    )
+
 
 def _passthrough_compression(messages: list[dict[str, str]], status: str = "disabled") -> dict[str, Any]:
     tokens = sum(approx_tokens(str(item.get("content") or "")) for item in messages)
@@ -10665,7 +10692,7 @@ async def _lookup_response_reuse(
                         "draft_source": "speculative",
                         "semantic_veto": False,
                     }
-    shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens)
+    shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens, intent_class=str(optimizations.get("intent_class") or ""))
     if shortcut is not None:
         return {**base, **shortcut}
     if _protected_generation_intent(request):
@@ -10805,11 +10832,19 @@ async def _lookup_response_reuse(
             # incumbent threshold) rather than a flat constant.
             _preview = (sem_hit.matched_prompt_preview or "") if sem_hit is not None else ""
             _inmem_lexical = term_similarity(terms, semantic_terms(_preview)) if sem_hit is not None else 0.0
+            # P2-4 (D16): the LAST USER TURN alone must also overlap strongly (>= 0.8).
+            # A long shared history dominates the whole-prompt Jaccard, so a brand-new
+            # final question could ride an old answer purely on history overlap.
+            _last_turn_lexical = (
+                term_similarity(semantic_terms(request_prompt(request), limit=96), semantic_terms(_preview))
+                if sem_hit is not None
+                else 0.0
+            )
             _lexical_ok = sem_hit is not None and _semantic_calibrator.should_reuse(
                 max(float(sem_hit.similarity), _inmem_lexical),
                 delta=_calibrator_delta(semantic_risk_state, learned_threshold),
                 explore=0.0,
-            ) and _inmem_lexical >= _SEMANTIC_INMEM_LEXICAL_FLOOR
+            ) and _inmem_lexical >= _SEMANTIC_INMEM_LEXICAL_FLOOR and _last_turn_lexical >= 0.8
             _semantic_veto = False
             _equiv_signals: dict[str, Any] | None = None
             if _lexical_ok:
@@ -11392,6 +11427,10 @@ async def _apply_session_memory_context(
         optimizations.setdefault("content_risk", []).append(
             {"kind": "session_compaction", "dropped_messages": compaction_dropped_messages, "constraints_kept": len(constraints_kept)}
         )
+    if status in {"used", "compacted"}:
+        injected_memory = next((str(item.get("content") or "") for item in next_messages if str(item.get("role") or "") == "system" and str(item.get("content") or "").startswith(("Byte session memory", "Byte compacted", "User instructions"))), "")
+        if injected_memory:
+            _record_injected_prompt(optimizations, "session_memory", injected_memory)
     if tokens_saved:
         optimizations["projected_tokens_saved"] = max(int(optimizations.get("projected_tokens_saved") or 0), tokens_saved)
     return next_messages
@@ -12611,6 +12650,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations.setdefault("style_mutations", []).append(
                 {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
             )
+            _record_injected_prompt(optimizations, "conciseness", _conciseness)
         if get_settings().output_compiler_enabled:
             fast_contract = compile_output_contract(
                 messages=contract_messages,
@@ -12894,6 +12934,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         optimizations.setdefault("style_mutations", []).append(
             {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
         )
+        _record_injected_prompt(optimizations, "conciseness", _conciseness)
     if get_settings().output_compiler_enabled:
         output_contract = compile_output_contract(
             messages=original_messages,
@@ -12911,6 +12952,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations.setdefault("style_mutations", []).append(
                 {"kind": "output_contract_injected", "intent_class": output_contract.intent_class}
             )
+            _record_injected_prompt(optimizations, "output_contract", output_contract.contract_text)
         optimizations["output_compiler_contract"] = output_contract
         optimizations["output_compiler_metrics"] = output_compiler_metrics(output_contract, {"status": "pending"})
     prompt_module_metadata = {
@@ -15584,6 +15626,8 @@ async def _record_chat_metrics(
         # P2-3: content the pipeline may have cost the answer (anchor loss within
         # guard allowances, dropped compaction sentences) — never silent.
         "content_risk": list(optimizations.get("content_risk") or []),
+        # P2-6: every system prompt Byte added to the transcript (kind + hash + size).
+        "injected_system_prompts": list(optimizations.get("injected_system_prompts") or []),
         "byte_method_controls": {
             "byte_step_policy": dict(optimizations.get("auto_route_policy") or {}),
             "byte_local_splitter": {
@@ -16519,11 +16563,8 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
             "escalate": bool(escalate),
             "decision_reason": reason,
         }
-        # Cost mode (escalation disallowed) accepts on confidence alone -- byte-for-byte
-        # today's probe. Accuracy mode additionally requires the free verifier to pass, since
-        # a verifier-fail there becomes an escalation rather than a silent accept.
         confident = conf >= policy.confidence_threshold
-        accept = (confident and quality_pass and not verifier_failed) if policy.escalate_allowed else confident
+        accept = cascade_accept_verdict(confident=confident, quality_pass=quality_pass, verifier_failed=verifier_failed)
         if accept:
             # Cheap answer is good enough: keep it and bank the strong-vs-cheap delta.
             tel = dict(result.usage)
@@ -16574,6 +16615,15 @@ async def _cascade_probe(session: AsyncSession, *, request: ChatRequest, alias: 
     except Exception:
         optimizations["cascade_state"] = "error"
         return None
+
+
+def cascade_accept_verdict(*, confident: bool, quality_pass: bool, verifier_failed: bool) -> bool:
+    """P2-4 (D13): a cheap cascade answer ships only when it is confident AND
+    quality-passing AND not verifier-failed — in EVERY mode. Cost mode used to
+    accept on confidence alone, shipping answers its own computed gate had just
+    failed; a cost-mode reject simply defers to the strong path (no escalation
+    spend is ever added by rejecting)."""
+    return confident and quality_pass and not verifier_failed
 
 
 async def _record_cascade_accept_savings(session: AsyncSession, *, org_id: int, pair: dict[str, Any], eff: ByteAlias, telemetry: dict[str, Any], optimizations: dict[str, Any]) -> None:

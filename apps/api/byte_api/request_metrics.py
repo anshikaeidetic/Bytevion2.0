@@ -44,6 +44,9 @@ _INERT_LAYER_STATUSES = frozenset(
         "needs_calibration", "ready", "none",
         # D5: declining to cap a cap-less request is a non-action by definition.
         "uncapped_passthrough",
+        # P2-6: telemetry-only states for the temperature/window rows. "band_caller"
+        # means the caller's value was honored unchanged — not an action.
+        "within_budget", "band_caller",
     }
 )
 
@@ -261,6 +264,9 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         # P2-2 (D6): the conciseness system prompt was injected invisibly; it now has
         # its own layer row whenever it shaped the transcript.
         "conciseness_prompt": "conciseness_injected" if optimizations.get("conciseness_injection") else "",
+        # P2-6 (D20): the two payload mutators that had NO layer row at all.
+        "adaptive_temperature": _mapping_status(_dict(optimizations, "adaptive_temperature_metrics"), "status", ""),
+        "window_budget": _mapping_status(_dict(optimizations, "window_budget_metrics"), "status", ""),
         "prefix_immutability": _mapping_status(_dict(optimizations, "prefix_immutability_metrics"), "status", "disabled"),
         "token_economics": _mapping_status(_dict(optimizations, "token_economics_metrics"), "status", "disabled"),
         "byte_multimodal_coalesce": _mapping_status(_dict(optimizations, "media_coalesce_metrics"), "status", "disabled"),

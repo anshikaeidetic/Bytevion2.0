@@ -25,9 +25,12 @@ class FakeMessage:
 
 
 class FakeRequest:
-    def __init__(self, messages: list[FakeMessage], metadata: dict[str, Any] | None = None) -> None:
+    # P2-4 (D17): replay only fires for deterministic requests, so the fixture pins a
+    # low temperature by default (tests that exercise the sampling guard override it).
+    def __init__(self, messages: list[FakeMessage], metadata: dict[str, Any] | None = None, temperature: float | None = 0.0) -> None:
         self.messages = messages
         self.metadata = metadata
+        self.temperature = temperature
 
 
 def _replayable_messages(prompt: str = LONG_PROMPT, answer: str = ASSISTANT_ANSWER) -> list[dict[str, Any]]:
@@ -490,3 +493,42 @@ def test_lookup_response_shortcut_route_cache_hit_branch() -> None:
 
 def _to_fake(messages: list[dict[str, Any]]) -> list[FakeMessage]:
     return [FakeMessage(str(m.get("role")), str(m.get("content"))) for m in messages]
+
+
+def test_replay_guards_creative_temperature_and_retry() -> None:
+    # P2-4 (D17): replay never fires for creative intents, sampled requests
+    # (temperature unset or > 0.35), or an explicit "again/retry" ask. Each guard
+    # exits before any DB access, so session=None proves the early return.
+    import asyncio as _asyncio
+    from types import SimpleNamespace
+
+    from byte_api.session_replay import _lookup_session_turn_replay
+
+    long_text = "Summarize the ledger reconciliation steps for the byte workspace deployment in detail."
+    messages = [
+        {"role": "user", "content": long_text},
+        {"role": "assistant", "content": "The steps are recorded and reconciled across regions for every group."},
+        {"role": "user", "content": long_text},
+    ]
+
+    def request(temperature: float | None, text_suffix: str = "") -> SimpleNamespace:
+        msgs = [SimpleNamespace(role="user", content=long_text + text_suffix)]
+        return SimpleNamespace(metadata={"session_id": "s-replay"}, attachment_ids=[], temperature=temperature, messages=msgs)
+
+    async def run(req: SimpleNamespace, intent: str = "", msgs: list[dict] | None = None) -> dict | None:
+        return await _lookup_session_turn_replay(
+            None, org_id=1, alias_name="byte-a", request=req, messages=msgs or messages, prompt_tokens=64, intent_class=intent
+        )
+
+    # Unset temperature -> the provider samples at its default -> no replay.
+    assert _asyncio.run(run(request(None))) is None
+    # Set above the deterministic ceiling -> no replay.
+    assert _asyncio.run(run(request(0.9))) is None
+    # Creative intent -> never replayed.
+    assert _asyncio.run(run(request(0.0), intent="creative")) is None
+    # An explicit retry ask -> never replayed.
+    retry_messages = [
+        *messages[:-1],
+        {"role": "user", "content": long_text + " Try again with a different answer please."},
+    ]
+    assert _asyncio.run(run(request(0.0), msgs=retry_messages)) is None

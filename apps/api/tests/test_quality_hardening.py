@@ -288,3 +288,45 @@ def test_compaction_constraint_sentences_survive() -> None:
     kept = services._constraint_keep_sentences(dropped_region)
     assert "Answer in French." in kept
     assert any("JSON" in item for item in kept)
+
+
+def test_intent_classifier_detects_language_plus_verb() -> None:
+    # P2-5 (D7): "Write a Java method that prints two lines" carried no exact bigram
+    # and classified "unknown" (the incident class) — token-level language+verb
+    # detection fixes it. ("app"/"program"-style words ride their own buckets.)
+    assert services._intent_class(_request("Write a Java method that prints two lines")) == "code_example"
+    assert services._intent_class(_request("Make a python script that prints the date")) == "code_example"
+    assert services._intent_class(_request("fix the rust module so it compiles")) == "code_edit"
+    # No language token -> unchanged behavior.
+    assert services._intent_class(_request("Write a thank-you note for the team")) not in {"code_example", "code_edit"}
+
+
+def test_intent_classifier_long_input_defaults_to_analysis() -> None:
+    long_paste = "Quarterly ledger figures and reconciliation notes follow. " * 220
+    assert services._intent_class(_request(long_paste)) == "analysis"
+
+
+def test_adaptive_temperature_and_window_budget_have_layer_rows() -> None:
+    # P2-6 (D20): the two payload mutators that previously had NO layer row.
+    layers = build_optimization_layers(
+        {
+            "optimizations": {
+                "adaptive_temperature_metrics": {"status": "band_raised_to_floor", "applied": 0.7},
+                "window_budget_metrics": {"status": "trimmed", "trimmed_messages": 3},
+            }
+        }
+    )
+    assert layers["adaptive_temperature"] == "band_raised_to_floor"
+    assert layers["window_budget"] == "trimmed"
+    quiet = build_optimization_layers(
+        {
+            "optimizations": {
+                "adaptive_temperature_metrics": {"status": "band_caller"},
+                "window_budget_metrics": {"status": "within_budget"},
+            }
+        }
+    )
+    from byte_api.request_metrics import _INERT_LAYER_STATUSES
+
+    assert quiet["adaptive_temperature"] in _INERT_LAYER_STATUSES
+    assert quiet["window_budget"] in _INERT_LAYER_STATUSES

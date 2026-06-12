@@ -43,10 +43,11 @@ def test_single_model_governor_compiles_prompt_cache_and_minimal_reasoning() -> 
     assert compiled.metrics["cacheable_prefix_tokens"] >= 1024
     assert payload["prompt_cache_key"].startswith("byte_")
     assert payload["prompt_cache_retention"] == "24h"
-    # BYTE-2: gpt-5* rejects reasoning_effort="minimal"; the lowest tier is clamped to "low".
-    assert reasoning["applied"] == "reasoning_effort:low"
+    # P2-5 (D8): a normal-difficulty prompt never drops below the provider default —
+    # the savings preset used to push it to low and starve the answer.
+    assert reasoning["applied"] == "reasoning_effort:medium"
     assert body["prompt_cache_key"] == payload["prompt_cache_key"]
-    assert body["reasoning_effort"] == "low"
+    assert body["reasoning_effort"] == "medium"
 
 
 def test_gateway_native_payload_shapes_preserve_provider_specific_controls() -> None:
@@ -190,8 +191,9 @@ def test_govern_reasoning_payload_contract_unchanged_after_unification() -> None
         preset="max_savings",
     )
     assert reasoning["status"] == "applied"
-    # BYTE-2: gpt-5-mini's lowest tier clamps to "low" (its API rejects "minimal").
-    assert reasoning["applied"] == "reasoning_effort:low"
+    # P2-5 (D8): "Summarize the incident handoff." scores normal difficulty, so the
+    # savings preset can no longer push it below the provider default.
+    assert reasoning["applied"] == "reasoning_effort:medium"
     assert 1 <= reasoning["difficulty_level"] <= 10
 
 
@@ -380,3 +382,35 @@ def test_output_governor_still_lowers_an_oversized_caller_cap() -> None:
     assert metrics["cap_injected"] is False
     assert metrics["tokens_saved"] > 0
     assert payload["max_tokens"] < 10_000
+
+
+def test_reasoning_effort_floors_at_provider_default_unless_simple() -> None:
+    # P2-5 (D8): savings presets pushed normal-difficulty prompts to minimal/low and
+    # starved the answer; the floor is the provider default unless confidently simple.
+    capability = model_capability_profile("byte_compatible", "o3-mini")
+    messages = [{"role": "user", "content": "Compare the two reconciliation strategies for the ledger and recommend one with reasons."}]
+    _payload, reasoning = govern_reasoning_payload(
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=capability, messages=messages, intent_class="analysis", preset="max_savings",
+    )
+    applied = str(reasoning.get("applied") or "")
+    assert applied.startswith("reasoning_effort:")
+    assert applied.split(":", 1)[1] not in {"minimal", "low"}
+    # A confidently simple prompt may still ride the savings tier.
+    simple_messages = [{"role": "user", "content": "hi"}]
+    _p2, simple = govern_reasoning_payload(
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible", "messages": simple_messages},
+        capability=capability, messages=simple_messages, intent_class="short_answer", preset="max_savings",
+    )
+    assert str(simple.get("applied") or "").split(":", 1)[1] in {"minimal", "low"}
+
+
+def test_multi_part_questions_get_at_least_medium_effort() -> None:
+    capability = model_capability_profile("byte_compatible", "o3-mini")
+    messages = [{"role": "user", "content": "What is the SLA? And what is the refund policy? Also list the escalation owner."}]
+    _payload, reasoning = govern_reasoning_payload(
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible", "messages": messages},
+        capability=capability, messages=messages, intent_class="short_answer", preset="max_savings",
+    )
+    effort = str(reasoning.get("applied") or "").split(":", 1)[1]
+    assert effort in {"medium", "high"}

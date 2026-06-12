@@ -160,3 +160,14 @@ def test_for_escalation_still_disables_streaming_and_full_generation() -> None:
         selected_lane="efficiency", intent_class="conversation", mode="accuracy",
     )
     assert already_efficiency.enabled is False and already_efficiency.escalate_allowed is False
+
+
+def test_cascade_accept_requires_the_gate_in_every_mode() -> None:
+    # P2-4 (D13): cost mode used to accept on confidence alone — shipping answers its
+    # own computed quality gate had just failed. The verdict is mode-independent.
+    from byte_api.services import cascade_accept_verdict
+
+    assert cascade_accept_verdict(confident=True, quality_pass=True, verifier_failed=False) is True
+    assert cascade_accept_verdict(confident=True, quality_pass=False, verifier_failed=False) is False
+    assert cascade_accept_verdict(confident=True, quality_pass=True, verifier_failed=True) is False
+    assert cascade_accept_verdict(confident=False, quality_pass=True, verifier_failed=False) is False

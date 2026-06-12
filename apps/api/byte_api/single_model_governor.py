@@ -333,6 +333,15 @@ def govern_reasoning_payload(
         # caller passes None for a cold-start / untrained org (and whenever the phase is off or shadow),
         # so the heuristic level is untouched there -- never-worse. Clamp into the governor's band.
         level = max(1, min(10, int(effort_override)))
+    # P2-5 (D8): a MULTI-PART ask (two+ questions, conjoined tasks) needs at least a
+    # medium budget — the classifier scores each part as simple and the answer to the
+    # second part went dark on minimal effort.
+    user_text = "\n".join(str(item.get("content") or "") for item in messages if str(item.get("role") or "user") == "user")
+    multi_part = user_text.count("?") >= 2 or bool(
+        re.search(r"\b(?:and (?:also|then)|then also|additionally|as well as)\b|;\s*(?:then|also)\b", user_text, re.IGNORECASE)
+    )
+    if multi_part:
+        level = max(level, 6)
     difficulty = "simple" if level <= 3 else "hard" if level >= 8 else "normal"
     next_payload = dict(payload)
     applied = "none"
@@ -342,11 +351,17 @@ def govern_reasoning_payload(
                       6: "medium", 7: "medium", 8: "medium", 9: "high", 10: "high"}
         if preset in {"max_savings", "lowest_latency", "maximum"}:
             effort_map.update({3: "minimal", 4: "minimal", 5: "low", 6: "low", 7: "medium"})
+        effort = effort_map.get(level, "medium")
+        # P2-5 (D8): the effort never drops below the provider default ("medium")
+        # unless the prompt is CONFIDENTLY simple — savings presets used to push a
+        # normal-difficulty prompt to minimal/low and starve the answer.
+        if difficulty != "simple" and effort in {"minimal", "low"}:
+            effort = "medium"
         # Clamp the globally-chosen tier into the target family's accepted reasoning_effort
         # vocabulary: gpt-5* never emits "minimal" (its API 4xxes on it), the o-series keeps the
         # full set, and an unknown reasoning model drops to low|medium|high. The clamp only ever
         # rounds an unaccepted tier UP to the nearest accepted one, so it is never-worse on quality.
-        effort = _clamp_reasoning_effort_to_family(effort_map.get(level, "medium"), str(capability.get("model_ref") or ""))
+        effort = _clamp_reasoning_effort_to_family(effort, str(capability.get("model_ref") or ""))
         next_payload["reasoning_effort"] = effort
         applied = f"reasoning_effort:{effort}"
     elif capability.get("supports_thinking_budget"):

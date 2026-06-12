@@ -220,45 +220,49 @@ def test_reasoning_governor_toggle_gates_payload_mutation(monkeypatch: Any) -> N
 def test_adaptive_temperature_band_gated_safety_clamp_unconditional(monkeypatch: Any) -> None:
     captured: list[dict[str, Any]] = []
     monkeypatch.setattr(services, "native_complete", _capture_provider(captured))
-    with TestClient(create_app()) as client:
-        headers = _signup(client, "atemp")
-        alias_name = f"byte-atemp-{uuid4().hex[:8]}"
-        _create_alias(client, headers, alias_name)
-        key = _api_key(client, headers)
-        # Reuse lanes off: a semantic match would serve later phases from phase 1's answer and
-        # the captured provider payload would be stale.
-        assert client.patch("/api/v1/optimizations", headers=headers, json={"verified_reuse": False}).status_code == 200
+    # P2-4 (D18): the band mutates ONLY in env mode "active" — the default "shadow"
+    # is log-only now (it used to mutate under shadow).
+    monkeypatch.setenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "active")
+    services.get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as client:
+            headers = _signup(client, "atemp")
+            alias_name = f"byte-atemp-{uuid4().hex[:8]}"
+            _create_alias(client, headers, alias_name)
+            key = _api_key(client, headers)
+            # Reuse lanes off: a semantic match would serve later phases from phase 1's answer and
+            # the captured provider payload would be stale.
+            assert client.patch("/api/v1/optimizations", headers=headers, json={"verified_reuse": False}).status_code == 200
 
-        def creative(phase: str, temperature: float) -> dict[str, Any]:
-            return {"model": alias_name, "messages": [{"role": "user", "content": f"Compose a story for the ledger keeper of the old workspace, chapter {phase}."}], "temperature": temperature}
+            def creative(phase: str, temperature: float) -> dict[str, Any]:
+                return {"model": alias_name, "messages": [{"role": "user", "content": f"Compose a story for the ledger keeper of the old workspace, chapter {phase}."}], "temperature": temperature}
 
-        on = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("one", 0.2))
-        assert on.status_code == 200
-        assert captured[-1]["temperature"] == pytest.approx(0.7), "toggle on: the creative floor raises 0.2 (today's band)"
+            on = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("one", 0.2))
+            assert on.status_code == 200
+            assert captured[-1]["temperature"] == pytest.approx(0.7), "active mode: the creative floor raises 0.2 (the band)"
 
-        assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": False}).status_code == 200
-        off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("two", 0.2))
-        assert off.status_code == 200
-        # Old code ran the band unconditionally: a deliberate 0.2 on a creative prompt was
-        # floor-raised to 0.7 even with the toggle off.
-        assert captured[-1]["temperature"] == pytest.approx(0.2)
-
-        # The provider-max SAFETY clamp survives the gate (it removes a guaranteed 4xx).
-        clamped = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("three", 3.0))
-        assert clamped.status_code == 200
-        assert captured[-1]["temperature"] == pytest.approx(2.0)
-
-        # env off (org back on) kills the band the same way.
-        assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": True}).status_code == 200
-        monkeypatch.setenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "off")
-        services.get_settings.cache_clear()
-        try:
-            env_off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("four", 0.2))
-            assert env_off.status_code == 200
+            assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": False}).status_code == 200
+            off = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("two", 0.2))
+            assert off.status_code == 200
+            # Old code ran the band unconditionally: a deliberate 0.2 on a creative prompt was
+            # floor-raised to 0.7 even with the toggle off.
             assert captured[-1]["temperature"] == pytest.approx(0.2)
-        finally:
-            monkeypatch.delenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", raising=False)
+
+            # The provider-max SAFETY clamp survives the gate (it removes a guaranteed 4xx).
+            clamped = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("three", 3.0))
+            assert clamped.status_code == 200
+            assert captured[-1]["temperature"] == pytest.approx(2.0)
+
+            # SHADOW (org back on) is log-only: the deliberate 0.2 survives untouched.
+            assert client.patch("/api/v1/optimizations", headers=headers, json={"adaptive_temperature": True}).status_code == 200
+            monkeypatch.setenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", "shadow")
             services.get_settings.cache_clear()
+            shadow = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=creative("four", 0.2))
+            assert shadow.status_code == 200
+            assert captured[-1]["temperature"] == pytest.approx(0.2)
+    finally:
+        monkeypatch.delenv("BYTE_ADAPTIVE_TEMPERATURE_MODE", raising=False)
+        services.get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------

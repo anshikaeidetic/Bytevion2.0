@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from sqlalchemy import select
@@ -100,6 +101,18 @@ def _metrics_reusable(metrics: dict[str, Any], assistant: ByteChatMessage, alias
     return str(metrics.get("status") or "ok") != "error" and quality_state in QUALITY_CACHE_STATES and (not prior_alias or prior_alias == alias_name)
 
 
+# P2-4 (D17): asking the SAME thing again is often the point — the user wants a fresh
+# take. Any of these in the new turn forbids a verbatim replay of the old answer.
+_RETRY_RE = re.compile(
+    r"\b(?:again|retry|redo|regenerate|rephrase|another (?:one|version|take|answer)|one more|try (?:it )?again|different (?:answer|version|way))\b",
+    re.IGNORECASE,
+)
+# Sampling temperature at or below this is effectively deterministic intent; above it
+# (or unset — provider defaults are ~0.7-1.0) the caller expects fresh sampling, and a
+# verbatim replay would misrepresent a regeneration.
+_REPLAY_TEMPERATURE_CEILING = 0.35
+
+
 async def _lookup_session_turn_replay(
     session: AsyncSession,
     *,
@@ -108,6 +121,7 @@ async def _lookup_session_turn_replay(
     request: Any,
     messages: list[dict[str, Any]],
     prompt_tokens: int,
+    intent_class: str = "",
 ) -> dict[str, Any] | None:
     session_id = str((getattr(request, "metadata", None) or {}).get("session_id") or "").strip()
     # A9: the replay key is effectively (canonical user text, attachment identity).
@@ -117,7 +131,16 @@ async def _lookup_session_turn_replay(
     # over the term sheet replayed the resume). No identity match -> no replay.
     if _attachment_identity(request):
         return None
-    current_key = _canonical(_last_user_text(messages) or _request_prompt(request))
+    # P2-4 (D17): creative work is sampled, not looked up.
+    if intent_class == "creative":
+        return None
+    temperature = getattr(request, "temperature", None)
+    if temperature is None or float(temperature or 0.0) > _REPLAY_TEMPERATURE_CEILING:
+        return None
+    current_text = _last_user_text(messages) or _request_prompt(request)
+    if _RETRY_RE.search(current_text):
+        return None
+    current_key = _canonical(current_text)
     content = _replay_content(messages)
     if not session_id or len(current_key) < 24 or not content:
         return None
@@ -150,9 +173,10 @@ async def lookup_response_shortcut(
     request: Any,
     messages: list[dict[str, Any]],
     prompt_tokens: int,
+    intent_class: str = "",
 ) -> dict[str, Any] | None:
     route_hit = await lookup_route_response_cache(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=current_alias, requested_model=requested_model, routing_status=routing_status, multi_model=multi_model, default={})
     if route_hit.get("status") == "hit":
         return {**route_hit, "semantic_risk_state": "safe_route_exact"}
-    replay = await _lookup_session_turn_replay(session, org_id=org_id, alias_name=current_alias, request=request, messages=messages, prompt_tokens=prompt_tokens)
+    replay = await _lookup_session_turn_replay(session, org_id=org_id, alias_name=current_alias, request=request, messages=messages, prompt_tokens=prompt_tokens, intent_class=intent_class)
     return {**replay, "status": "hit"} if replay is not None else None

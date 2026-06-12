@@ -249,7 +249,7 @@ def test_max_savings_single_model_uses_response_cache_without_routing(monkeypatc
         assert detail["same_model_savings_usd"] > 0
 
 
-def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) -> None:
+def test_same_session_repeated_prompt_does_not_replay_without_pinned_temperature(monkeypatch: Any) -> None:
     calls = 0
 
     async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
@@ -277,16 +277,14 @@ def test_same_session_repeated_prompt_replays_verified_turn(monkeypatch: Any) ->
         second = client.post(f"/api/v1/chat/sessions/{chat_session.json()['id']}/send", headers=headers, json=body)
         assert first.status_code == 200
         assert second.status_code == 200
-        assert calls == 1
+        # P2-4 (D17): the console send carries NO temperature, so the provider samples
+        # at its default — a verbatim replay of turn one would misrepresent a fresh
+        # generation. Both sends therefore reach the provider (the old behavior
+        # replayed turn one and booked it as reuse). Only a deterministic request
+        # (temperature <= 0.35) may replay a same-session identical turn.
+        assert calls == 2
         metrics = second.json()["metrics"]
-        assert metrics["provider_call_skipped"] is True
-        assert metrics["response_cache_status"] == "hit"
-        assert metrics["decision_reason"] == "same-session exact turn replay"
-        # D3 honesty (landed in the cache-stack commit): the session-replay lane carries no
-        # per-answer reuse counter, so it cannot prove "first reuse" and takes NO avoided-cost
-        # credit (the old behavior booked the FULL avoided cost on every repeat). The replay
-        # itself still works: one provider call total, the turn served from the session.
-        assert metrics["same_model_savings_usd"] == 0.0
+        assert metrics.get("decision_reason") != "same-session exact turn replay"
 
 
 def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch: Any) -> None:
