@@ -426,6 +426,10 @@ class Settings:
         # Media pipeline (audio + video). All defaults are safe for an unchanged deploy:
         # the kill switch defaults to off in any environment unless explicitly enabled.
         self.media_pipeline_enabled = os.getenv("BYTE_MEDIA_PIPELINE_ENABLED", "0") == "1"
+        # How long a chat request waits (server-side, 0.25s polls) for a referenced attachment
+        # that is still extracting before failing LOUDLY with BYTE_ATTACHMENT_NOT_READY (409 /
+        # SSE error). Failed or missing attachments never wait -- they raise immediately.
+        self.attachment_ready_timeout_seconds = max(0.0, float(os.getenv("BYTE_ATTACHMENT_READY_TIMEOUT_SECONDS", "8.0")))
         # Deployment-wide media default. With the kill switch on, this makes an org that has not set a
         # per-org override run the pipeline by default (opt-out per-org). Default off (never-worse): media
         # stays feature-flag gated unless an operator turns this on for a media-focused deployment.

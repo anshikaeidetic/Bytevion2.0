@@ -180,6 +180,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import byte_bcu, byte_confidence, byte_recorder, money
+from .attachments import AttachmentNotReady
 from .byte_action_router import ROUTED_ACTION_KEYS, apply_action_router_plan, build_action_router_plan
 from .byte_agentic import run_agentic_loop
 from .byte_attest import sign_for_org as byte_attest_sign
@@ -16511,7 +16512,9 @@ async def _speculative_attachment_cascade(
         return None
     metadata = request.metadata or {}
     bundle = metadata.get("byte_attachment_bundle") if isinstance(metadata, dict) else None
-    if not isinstance(bundle, dict) or not str(bundle.get("doc_digest") or "").strip():
+    # The bundle carries only a content DIGEST (sha256 + tokens), never raw text; the
+    # oracle re-derives the dense text from the encrypted rows at the point of use.
+    if not isinstance(bundle, dict) or not str(bundle.get("doc_sha256") or "").strip():
         return None
     interaction = metadata.get("byte_interaction") if isinstance(metadata, dict) else None
     if not isinstance(interaction, dict) or str(interaction.get("kind") or "") != "extraction":
@@ -16569,12 +16572,15 @@ async def _speculative_attachment_cascade(
         oracle_result = await native_complete(_direct_payload_for_alias(oracle_request, eff, endpoint), timeout)
         return oracle_result.content
 
+    from .attachments import attachment_dense_digest
+
     try:
+        doc_digest = await attachment_dense_digest(session, list(getattr(request, "attachment_ids", None) or []), org_id)
         verdict = await run_sufficiency_oracle(
             ask_fn=_ask,
             question=question,
             minimal_answer=result.content,
-            doc_digest=str(bundle.get("doc_digest") or ""),
+            doc_digest=doc_digest,
             intent_class=intent_class,
         )
     except Exception:
@@ -17700,6 +17706,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     "store_reason": "fallback provider changed",
                 }
         _stream_completed = True
+    except AttachmentNotReady as exc:
+        # A referenced attachment is missing/failed/still-extracting: fail LOUDLY with the
+        # machine code instead of streaming an answer that silently lacks the document.
+        status = "error"
+        error_code = exc.code
+        error_detail = str(exc)[:300]
+        error_status = 409
+        yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
     except LookupError as exc:
         status = "error"
         error_code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
