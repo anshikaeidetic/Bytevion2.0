@@ -377,5 +377,4 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 
 Invoke-WebRequest -Uri "$serviceUrl/" -UseBasicParsing -TimeoutSec 20 | Select-Object -ExpandProperty StatusCode | ForEach-Object { Write-Host "Web status: $_" }
-Invoke-RestMethod -Uri "$serviceUrl/api/v1/sandbox/health" -TimeoutSec 20 | ConvertTo-Json -Depth 6 | Write-Host
 Write-Host "Byte AWS URL: $serviceUrl"
