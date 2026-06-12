@@ -199,7 +199,8 @@ def test_exact_response_reuse_skips_provider_on_repeated_single_model_prompt(mon
         assert metrics["triad_mode"] == "full_reuse"
         assert metrics["triad_win"] is True
         assert metrics["actual_cost_delta_usd"] < 0
-        assert metrics["actual_latency_delta_ms"] < 0
+        # Latency credits are measured only: a serve carries no invented latency win.
+        assert metrics["actual_latency_delta_ms"] == 0
 
         overview = client.get("/api/v1/optimizations", headers=headers).json()
         response_card = next(item for item in overview["cards"] if item["key"] == "verified_reuse")
@@ -319,12 +320,15 @@ def test_single_model_provider_cached_tokens_reduce_same_model_cost(monkeypatch:
         metrics = response.json()["byte"]["metrics"]
         assert metrics["provider_call_skipped"] is False
         assert metrics["cache_savings_source"] == "provider_cached_tokens"
-        assert metrics["cache_savings_usd"] > 0
-        assert metrics["single_model_savings_usd"] > 0
+        # The provider's own discount reduces the bill on its own surface; it is never
+        # booked as a Byte savings channel, and both counterfactual sides carry it.
+        assert metrics["provider_cached_discount_usd"] > 0
+        assert metrics["cache_savings_usd"] == 0.0
+        assert metrics["single_model_savings_usd"] == 0.0
         assert metrics["same_model_savings_usd"] == metrics["single_model_savings_usd"]
-        assert metrics["cache_savings_usd"] >= metrics["single_model_savings_usd"]
         assert abs(metrics["routing_savings_usd"]) < 1e-18
-        assert metrics["byte_cost_usd"] < metrics["raw_cost_usd"]
+        assert metrics["byte_cost_usd"] <= metrics["raw_cost_usd"]
+        assert abs(metrics["byte_cost_usd"] + metrics["savings_usd"] - metrics["raw_cost_usd"]) < 1e-9
         detail = client.get(f"/api/v1/requests/{metrics['request_id']}", headers=headers).json()
         assert detail["single_model_governor_status"] == "active"
         assert detail["model_capability_profile"]["status"] == "active"
@@ -372,8 +376,10 @@ def test_precision_route_decision_does_not_hide_same_model_savings(monkeypatch: 
         metrics = response.json()["byte"]["metrics"]
         assert metrics["baseline_alias"] == alias_name
         assert metrics["byte_alias"] == alias_name
-        assert metrics["cache_savings_usd"] > 0
-        assert metrics["single_model_savings_usd"] > 0
+        # The provider discount stays visible on its own surface even when a precision
+        # route decision fires; it never masquerades as a Byte same-model saving.
+        assert metrics["provider_cached_discount_usd"] > 0
+        assert metrics["cache_savings_usd"] == 0.0
         assert metrics["same_model_savings_usd"] == metrics["single_model_savings_usd"]
 
 
@@ -1598,10 +1604,12 @@ def test_rag_budget_tool_gate_and_slo_metrics_are_recorded(monkeypatch: Any) -> 
         assert response.status_code == 200
         request_id = _latest_request_ids(client, headers)[0]
         detail = client.get(f"/api/v1/requests/{request_id}", headers=headers).json()
-        assert detail["rag_budget_status"] in {"optimized", "guarded"}
+        # Agentic verbatim: a tool-bearing turn's retrieval is delivered as-is - the
+        # budget controller carves out instead of re-ranking the harness's evidence.
+        assert detail["rag_budget_status"] == "agentic_carve_out"
         assert detail["retrieval_chunks_before"] == 12
-        assert detail["retrieval_chunks_after"] <= 4
-        assert detail["retrieval_tokens_saved"] > 0
+        assert detail["retrieval_chunks_after"] == 12
+        assert detail["retrieval_tokens_saved"] == 0
         # Agentic carve-out: a request that sends its own tools with tool_choice auto
         # keeps every tool uncompressed (the gate no longer caps it), so opencode/Cursor/
         # Codex can act on edit/write/bash instead of losing them.

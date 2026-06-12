@@ -402,7 +402,8 @@ def _native_messages_version_header() -> str:
 
 class _NativeMessagesListHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
-        if self.path != "/v1/models":
+        # The listing pins limit=1000 (complete-catalog contract); accept query params.
+        if not self.path.startswith("/v1/models"):
             self.send_response(404)
             self.end_headers()
             return

@@ -8138,6 +8138,11 @@ def _enforce_window_budget(
     optimizations["window_budget_metrics"] = metrics
     if counted <= budget:
         return messages
+    if _is_agentic_tool_payload(payload):
+        # Agentic verbatim: never delete tool turns the harness manages itself. The overflow
+        # is observed (the provider may still reject it) - that is the harness's contract.
+        metrics["status"] = "over_budget_passthrough"
+        return messages
     # Trim oldest non-system, non-final-user turns until we fit (or only the
     # system + last user turn remain). Preserve order.
     keep: list[dict[str, Any]] = []
@@ -8820,6 +8825,9 @@ def _distill_user_content(content: str, *, intent_class: str, question: str = ""
     }
 
 def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any], intent_class: str) -> list[dict[str, Any]]:
+    if _is_agentic_tool_request(request):
+        optimizations["context_distill_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0}
+        return messages
     if str(optimizations.get("triad_mode") or "") != "context_distill" or not bool(optimizations.get("context_distill")):
         optimizations["context_distill_metrics"] = {"status": "skipped", "tokens_saved": 0}
         return messages
@@ -8920,6 +8928,19 @@ def _apply_rag_budget_controller(messages: list[dict[str, Any]], request: ChatRe
     chunks = _metadata_rag_chunks(metadata)
     before_chunks = len(chunks)
     before_tokens = sum(approx_tokens(item["text"]) for item in chunks)
+    if _is_agentic_tool_request(request):
+        # Agentic verbatim: retrieval the harness sent is delivered as-is, never re-budgeted.
+        optimizations["rag_budget_metrics"] = {
+            "status": "agentic_carve_out",
+            "chunks_before": before_chunks,
+            "chunks_after": before_chunks,
+            "tokens_before": before_tokens,
+            "tokens_after": before_tokens,
+            "tokens_saved": 0,
+        }
+        if chunks:
+            return [_verbatim_evidence_message(chunks), *messages]
+        return messages
     if not bool(optimizations.get("rag_budget_controller", True)):
         optimizations["rag_budget_metrics"] = {
             "status": "disabled",
@@ -9250,6 +9271,8 @@ def _stamp_retired_context_stages(optimizations: dict[str, Any]) -> None:
     }
 
 def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> tuple[bool, str]:
+    if _is_agentic_tool_request(request):
+        return False, "agentic_carve_out"
     if not bool(optimizations.get("compression", True)):
         return False, "disabled"
     original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
@@ -11261,14 +11284,13 @@ def _metadata_string(request: ChatRequest, key: str) -> str:
     return str(value or "").strip()
 
 def _memory_scope_candidates(request: ChatRequest, alias_name: str) -> list[str]:
+    # Session-then-user only. The old org/workspace scopes leaked one session's facts
+    # into every other session in the org.
     user_id = _metadata_string(request, "user_id")
     session_id = _metadata_string(request, "session_id")
-    workspace_id = _metadata_string(request, "workspace_id")
     scopes = [
-        _scope_hash("org", alias_name),
-        _scope_hash("workspace", workspace_id, alias_name) if workspace_id else "",
-        _scope_hash("user", user_id, alias_name) if user_id else "",
         _scope_hash("session", session_id, alias_name) if session_id else "",
+        _scope_hash("user", user_id, alias_name) if user_id else "",
     ]
     return [scope for scope in dict.fromkeys(scopes) if scope]
 
@@ -11390,6 +11412,11 @@ async def _apply_session_memory_context(
     surface: str,
 ) -> list[dict[str, Any]]:
     original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    if _is_agentic_tool_request(request):
+        # Agentic verbatim contract: a coding-harness transcript passes through untouched -
+        # compaction would delete tool context the model still needs.
+        optimizations["session_memory_metrics"] = {"status": "agentic_carve_out", "facts_used": 0, "tokens_saved": 0}
+        return messages
     if not bool(optimizations.get("session_memory", True)) or "direct" in surface:
         optimizations["session_memory_metrics"] = {"status": "disabled", "facts_used": 0, "tokens_saved": 0}
         return messages
@@ -11882,6 +11909,9 @@ async def _apply_tool_result_cache(
         "bound": len(placed_turns),
         "saved_usd": round(saved_usd, 8),
         "saved_ms": round(saved_ms, 3),
+        # Replacements are byte-identical stored results, so the layer stays active under
+        # the agentic verbatim contract.
+        "agentic_safe": _is_agentic_tool_request(request),
     }
     return messages
 
@@ -12975,11 +13005,17 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     optimizations["claim_level_cascade"] = False
         except Exception:
             optimizations["work_graph_status"] = "error"
-    if optimizations.get("typed_context") and context_kind == "code":
+    _agentic_verbatim = _is_agentic_tool_request(request)
+    if _agentic_verbatim:
+        # Agentic verbatim contract: no injected system prompts, no transcript rewrites.
+        optimizations["agentic_carveout"] = True
+    if _agentic_verbatim:
+        optimizations["typed_context_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0, "manifest_tokens": 0}
+    elif optimizations.get("typed_context") and context_kind == "code":
         original_messages = _apply_typed_context(original_messages, intent_class=intent_class, optimizations=optimizations)
     elif not optimizations.get("typed_context"):
         optimizations["typed_context_metrics"] = {"status": "disabled", "tokens_saved": 0, "manifest_tokens": 0}
-    _conciseness = conciseness_system_prompt(original_messages, intent_class, str(optimizations.get("preset") or "balanced")) if optimizations.get("reasoning_budget_gate") else None
+    _conciseness = conciseness_system_prompt(original_messages, intent_class, str(optimizations.get("preset") or "balanced")) if optimizations.get("reasoning_budget_gate") and not _agentic_verbatim else None
     if _conciseness:
         original_messages = [{"role": "system", "content": _conciseness}, *list(original_messages)]
         optimizations["conciseness_injection"] = True
@@ -12989,7 +13025,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             {"kind": "conciseness_system_prompt", "chars": len(_conciseness)}
         )
         _record_injected_prompt(optimizations, "conciseness", _conciseness)
-    if get_settings().output_compiler_enabled:
+    if _agentic_verbatim:
+        optimizations["output_compiler_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0, "cap": 0}
+    elif get_settings().output_compiler_enabled:
         output_contract = compile_output_contract(
             messages=original_messages,
             intent_class=intent_class,
@@ -13012,14 +13050,17 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     # Pillar 3 round 2 (shadow-first): grounding contract / computed facts / vaccine /
     # macro offer ride one suffix SYSTEM message (the compressor never compresses
     # system role, so the suffix cannot be pruned away).
-    original_messages = await round2_prefill(
-        session,
-        question=request_prompt(request),
-        messages=original_messages,
-        optimizations=optimizations,
-        org_id=selected_org_id,
-        model_ref=model_ref,
-    )
+    if _agentic_verbatim:
+        optimizations["round2_metrics"] = {"status": "agentic_carve_out"}
+    else:
+        original_messages = await round2_prefill(
+            session,
+            question=request_prompt(request),
+            messages=original_messages,
+            optimizations=optimizations,
+            org_id=selected_org_id,
+            model_ref=model_ref,
+        )
     prompt_module_metadata = {
         **dict(request.metadata or {}),
         "preset": str(optimizations.get("preset") or "balanced"),
@@ -13029,7 +13070,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     }
     # P2-3 (migration 0105): the prompt module REWRITES the transcript, so the org
     # toggle is a real kill-switch — previously this ran unconditionally.
-    if bool(optimizations.get("prompt_module", True)):
+    if _agentic_verbatim:
+        prompt_module_metrics_body = {"status": "agentic_carve_out", "tokens_saved": 0}
+        prompt_module_hints_body = {}
+    elif bool(optimizations.get("prompt_module", True)):
         prompt_module = compile_prompt_module(
             original_messages,
             adapter_profile=str(capability_profile.get("adapter_profile") or endpoint.adapter_profile),
@@ -16553,6 +16597,7 @@ async def _record_chat_metrics(
         "kv_transfer_ms": int(kv_cache.get("transfer_ms") or 0),
         "kv_compression_ratio": float(kv_cache.get("kv_compression_ratio") or 1.0), "kv_compression_method": str(kv_cache.get("kv_compression_method") or ""), "kv_quality_floor": str(kv_cache.get("kv_quality_floor") or ""),
         "kv_chunk_count": int(kv_cache.get("chunk_count") or 0),
+        "agentic_carveout": bool(optimizations.get("agentic_carveout")),
         "status": status,
         "error_code": error_code,
         "error_detail": str(error_detail or "")[:500],

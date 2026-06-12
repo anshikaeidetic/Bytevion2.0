@@ -100,8 +100,9 @@ def count_text_tokens(text: str, *, model_ref: str = "", adapter_profile: str = 
     if not text:
         return 0
     lowered = model_ref.lower()
-    profile = adapter_profile.lower()
-    if "gpt" in lowered or lowered.startswith(("o1", "o3", "o4")) or profile in {"byte_compatible", "byte_reasoning"}:
+    # cl100k counts only OpenAI families. The byte_compatible profile hosts deepseek/qwen/
+    # kimi/glm too, and cl100k inflates their counts - which used to trim transcripts early.
+    if "gpt" in lowered or lowered.startswith(("o1", "o3", "o4")):
         encoder = _tiktoken_for(model_ref or "gpt-4")
         if encoder is not None:
             try:
@@ -161,8 +162,27 @@ _MODEL_WINDOWS: dict[str, int] = {
     "llama-4": 128_000,
     "llama4": 128_000,
     "kimi-vl": 128_000,
+    "kimi-k2.5": 262_144,
+    "kimi-k2.6": 262_144,
+    "kimi-k2": 131_072,
     "moonshot": 200_000,
-    "deepseek": 64_000,
+    # DeepSeek v3.1+ runs a 128K window; the old 64_000 entry trimmed coding-harness
+    # transcripts at HALF the real window (windows verified 2026-06 against the live catalog).
+    "deepseek": 131_072,
+    "deepseek-chat": 131_072,
+    "deepseek-reasoner": 131_072,
+    "gemini-3": 1_000_000,
+    "grok-4": 256_000,
+    "glm-5": 200_000,
+    "glm-4.7": 200_000,
+    "glm": 128_000,
+    "minimax-m3": 512_000,
+    "minimax": 196_608,
+    "nova-2": 1_000_000,
+    "nova": 300_000,
+    "qwen3.7": 262_144,
+    "qwen3.5": 262_144,
+    "qwen": 131_072,
 }
 
 
