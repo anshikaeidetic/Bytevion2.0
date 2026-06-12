@@ -42,6 +42,9 @@ COPY deploy/aws/byte_optimizers/ /app/.byte_models/byte_optimizers/
 
 COPY apps/api /app/apps/api
 COPY engines/byte-gateway /app/engines/byte-gateway
+# Operator maintenance scripts (account reset, audits) run as one-off ECS tasks
+# with a command override, so the image must carry them.
+COPY scripts /app/scripts
 COPY --from=gateway-build /out/byte-gateway /app/engines/byte-gateway/byte-gateway
 
 RUN groupadd -r byteapp && useradd -r -g byteapp -d /app byteapp \
