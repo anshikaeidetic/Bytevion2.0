@@ -3,6 +3,8 @@ import { Flags } from '@oclif/core'
 import { BaseCommand } from '../base'
 import { deviceLogin } from '../lib/auth'
 import { getByteKey, getToken, setByteKey } from '../lib/credentials'
+import { detectTools } from '../lib/detect'
+import { findIntegration } from '../lib/integrations'
 import { ByteError } from '../lib/errors'
 import { maskKey } from '../lib/output'
 import { PRESET_CARDS } from '../lib/presets'
@@ -144,18 +146,21 @@ export default class Setup extends BaseCommand {
     await this.warnStep('Could not apply the optimization mode', () => api.optPatch({ default_mode: preset }))
     await ui.log.success(`Optimizations: ${preset} mode applied — every layer this mode enables now runs on each request.`)
 
-    // 6) Connect a tool
+    // 6) Connect a tool — installed harnesses (lib/detect) float to the top, marked and
+    // pre-selected, so the common path is a single enter. Auto-writable detections lead.
+    const detected = detectTools().filter((d) => d.installed)
+    const detectedKeys = new Set(detected.map((d) => d.key))
+    const curated = ['opencode', 'claude-code', 'codex', 'crush', 'droid', 'cursor', 'cline', 'aider']
+    const options = [
+      ...detected.filter((d) => d.canAutoWrite).slice(0, 6).map((d) => ({ value: d.key, label: `${d.title} (detected)` })),
+      ...detected.filter((d) => !d.canAutoWrite).slice(0, 3).map((d) => ({ value: d.key, label: `${d.title} (detected, manual steps)` })),
+      ...curated.filter((key) => !detectedKeys.has(key)).map((key) => ({ value: key, label: findIntegration(key)?.title ?? key })),
+      { value: 'skip', label: 'Skip for now' },
+    ]
     const connect = await ui.select<string>({
       message: 'Connect a coding tool now?',
-      options: [
-        { value: 'skip', label: 'Skip for now' },
-        { value: 'opencode', label: 'opencode' },
-        { value: 'claude-code', label: 'Claude Code' },
-        { value: 'codex', label: 'Codex CLI' },
-        { value: 'cursor', label: 'Cursor' },
-        { value: 'cline', label: 'Cline' },
-        { value: 'aider', label: 'Aider' },
-      ],
+      options,
+      initialValue: options[0]?.value,
     })
     if (connect !== 'skip') {
       const argv = [connect, '--write', '--yes', ...(provider.alias ? ['--model', provider.alias] : [])]
