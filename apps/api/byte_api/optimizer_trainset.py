@@ -32,7 +32,6 @@ from __future__ import annotations
 import json
 import os
 import random
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -337,25 +336,6 @@ def _noisy(sentence: str, rng: random.Random) -> str:
     return sentence[:i] + sentence[i + 1:] if rng.random() < 0.5 else sentence[:i] + sentence[i] + sentence[i:]
 
 
-def _span_examples_for_doc(labelled: list[tuple[str, int]], query: str) -> list[dict[str, Any]]:
-    """labelled = [(sentence, label)] with label 1 == safe to drop, 0 == keep. Computes the real
-    span features (byte_compressor.scorer._span_features) for each sentence in document context."""
-    from byte_compressor.scorer import _WORD_RE, _span_features
-
-    sentences = [s for s, _ in labelled]
-    sent_words = [[w.lower() for w in _WORD_RE.findall(s)] for s in sentences]
-    n = len(sentences)
-    doc_freq: Counter[str] = Counter()
-    for words in sent_words:
-        doc_freq.update(set(words))
-    q_set = _query_terms(query)
-    out: list[dict[str, Any]] = []
-    for i, (_s, label) in enumerate(labelled):
-        feats = _span_features(sentences[i], sent_words[i], index=i, n=n, doc_freq=doc_freq, q_set=q_set, token_count=len(sent_words[i]) or 1)
-        out.append({"features": feats, "label": int(label), "weight": 1.0})
-    return out
-
-
 def _external_examples(kind: str) -> list[dict[str, Any]]:
     """Optional offline enrichment: blend pre-featurized rows from
     $BYTE_OPTIMIZER_TRAINSET_DIR/<kind>.jsonl (one {"features": {...}, "label": 0|1, "weight": n}
@@ -382,28 +362,6 @@ def _external_examples(kind: str) -> list[dict[str, Any]]:
     except OSError:
         return []
     return rows
-
-
-def compressor_training_examples(*, seed: int = 20260601, max_examples: int = 4000) -> list[dict[str, Any]]:
-    """Ground-truth (span features, keep/drop) examples across all topics + edge cases. Each doc is a
-    shuffled mix of keepers (relevant + paraphrase + facts) and droppers (filler + lexical traps),
-    with noise, at varied positions/lengths — so the model learns keep == real content (idf / facts /
-    topicality / paraphrased answer), not literal query-word overlap (the traps). Blends optional
-    offline external rows when configured."""
-    rng = _seeded(seed)
-    examples: list[dict[str, Any]] = []
-    for topic in _TOPICS:
-        query = topic["query"]
-        keepers = [(s, 0) for s in topic.get("relevant", [])] + [(s, 0) for s in topic.get("paraphrase", [])] + [(s, 0) for s in topic.get("facts", [])]
-        for _ in range(16):  # many documents per topic with different droppers/orderings
-            droppers = [(rng.choice(_FILLER), 1) for _ in range(rng.randint(3, 6))]
-            droppers += [(_trap_sentence(query, rng), 1) for _ in range(rng.randint(1, 3))]
-            doc = [(_noisy(s, rng), label) for s, label in (keepers + droppers)]
-            rng.shuffle(doc)
-            examples.extend(_span_examples_for_doc(doc, query))
-    examples.extend(_external_examples("compressor"))
-    rng.shuffle(examples)
-    return examples[:max_examples]
 
 
 def reranker_training_examples(*, seed: int = 20260601, max_examples: int = 3000) -> list[dict[str, Any]]:

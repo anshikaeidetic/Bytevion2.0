@@ -940,7 +940,7 @@ def test_optimization_settings_defaults_patch_and_org_isolation() -> None:
 
         defaults = client.get("/api/v1/optimizations", headers=owner_a)
         assert defaults.status_code == 200
-        assert defaults.json()["settings"]["compression"] is True
+        assert defaults.json()["settings"]["compression"] is False
         assert defaults.json()["settings"]["context_reuse"] is True
         assert defaults.json()["settings"]["native_outcomes"] is True
         assert defaults.json()["settings"]["cache_mode"] == "hybrid"
@@ -979,7 +979,7 @@ def test_optimization_settings_defaults_patch_and_org_isolation() -> None:
 
         isolated = client.get("/api/v1/optimizations", headers=owner_b)
         assert isolated.status_code == 200
-        assert isolated.json()["settings"]["compression"] is True
+        assert isolated.json()["settings"]["context_reuse"] is True
         assert isolated.json()["settings"]["context_reuse"] is True
         assert isolated.json()["settings"]["code_context_optimizer"] is False
         assert isolated.json()["settings"]["section_reuse"] is True
@@ -1024,7 +1024,7 @@ def test_single_model_byte_auto_uses_non_routing_optimizations(monkeypatch: Any)
         assert metrics["cache_mode"] == "hybrid"
         assert "prompt_tokens_saved" in metrics
         assert "single_model_savings_usd" in metrics
-        assert metrics["compression_status"] != "disabled"
+        assert metrics["compression_status"] == "layer_removed"
         assert metrics["kv_policy"] == "default"
         assert metrics["native_outcome_status"] in {"planned", "measured", "disabled"}
         assert metrics["optimization_layers"]["multi_model_routing"] in {"single_model", "inactive"}
@@ -1157,7 +1157,7 @@ def test_optimization_overview_exposes_layers_and_truthful_skipped_compression(m
             },
         )
         assert response.status_code == 200
-        assert response.json()["metrics"]["compression_status"] in {"break_even_skipped", "direct", "protected", "disabled"}
+        assert response.json()["metrics"]["compression_status"] == "layer_removed"
 
         overview = client.get("/api/v1/optimizations", headers=headers).json()
         assert isinstance(overview["layers"], list)
@@ -1389,7 +1389,7 @@ def test_disabled_layers_do_not_run(monkeypatch: Any) -> None:
         )
         assert response.status_code == 200
         metrics = response.json()["metrics"]
-        assert metrics["compression_status"] == "disabled"
+        assert metrics["compression_status"] == "layer_removed"
         assert metrics["kv_policy"] == ""
         assert metrics["native_outcome_status"] == "disabled"
         assert metrics["provider_cache_state"] == "disabled"

@@ -150,7 +150,6 @@ from .services import (
     byte_dominance_status,
     byte_quality_gate_v2,
     clear_session_memory,
-    compressor_health,
     create_engine_profile,
     create_model_connection,
     delete_model_connection,
@@ -2112,7 +2111,6 @@ async def _connect_provider_from_setup(session: AsyncSession, current: CurrentUs
 async def _setup_optimization(session: AsyncSession, current: CurrentUser, payload: OptimizationSetupCreate) -> dict[str, Any]:
     key = payload.key
     local_keys = {
-        "compression",
         "context_reuse",
         "provider_cache_signals",
         "native_outcomes",
@@ -2156,8 +2154,6 @@ async def _setup_optimization(session: AsyncSession, current: CurrentUser, paylo
         await update_optimization_settings(session, current.org_id, {key: True})
         if key == "context_reuse":
             await kv_cache_health(session, current.org_id)
-        elif key == "compression":
-            await compressor_health(session)
         result["setup"] = "auto"
         return result
 

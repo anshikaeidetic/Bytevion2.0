@@ -114,6 +114,9 @@ RETIRED_OPTIMIZATION_KEYS = {
     "deep_context",
     "step_reuse",
     "code_context_optimizer",
+    "compression",
+    "compressor_learned",
+    "compressor_pruner",
 }
 
 PROOF_OPTIMIZATION_FIELDS = {

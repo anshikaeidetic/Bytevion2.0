@@ -630,12 +630,15 @@ def _entry_key(prompt: str) -> str:
     return hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
 
 
+_TAIL_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
 def _tail_agreement(stored: str, query: str) -> float:
     # The live ask sits at the prompt tail; two prompts sharing a huge context prefix but
     # asking DIFFERENT questions are near-identical by whole-prompt cosine, so the tail
     # must independently agree before a stored answer may be served.
-    stored_tail = set(stored.lower().split()[-16:])
-    query_tail = set(query.lower().split()[-16:])
+    stored_tail = set(_TAIL_WORD_RE.findall(stored.lower())[-16:])
+    query_tail = set(_TAIL_WORD_RE.findall(query.lower())[-16:])
     if not stored_tail or not query_tail:
         return 1.0
     return len(stored_tail & query_tail) / max(len(stored_tail | query_tail), 1)

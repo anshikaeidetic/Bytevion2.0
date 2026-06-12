@@ -25,7 +25,6 @@ from byte_api.db import SessionLocal, engine, init_db
 from byte_api.models import (
     ByteAlias,
     ByteAnswerMacro,
-    ByteCompressorProfile,
     ByteEngineProfile,
     ByteKVCachePolicy,
     ByteOptimizationSettings,
@@ -163,7 +162,7 @@ def test_optimization_flags_with_legacy_overrides() -> None:
     settings = _settings(default_mode="balanced")
     overrides = OptimizationOverrides(compression=True, routing=False, deep_context=True)
     flags = svc.optimization_flags(settings, _request(optimization_overrides=overrides))
-    assert flags["compression"] is True
+    assert flags["compression"] is False
 
 
 def test_proof_setting_enabled_helpers() -> None:
@@ -985,13 +984,6 @@ def test_force_tokens_helpers() -> None:
     assert svc._force_tokens('{"a": 1}') == ["\n", "?"]
 
 
-def test_compressor_config() -> None:
-    profile = ByteCompressorProfile(org_id=1, slug="default", label="L", enabled=True, target_rate=0.5, force_tokens_json='["\\n"]')
-    config = svc.compressor_config(profile)
-    assert config.profile_slug == "default"
-    assert config.target_rate == 0.5
-
-
 def test_kv_cache_config() -> None:
     policy = ByteKVCachePolicy(
         org_id=1, slug="default", label="L", enabled=True, chunk_tokens=256,
@@ -1424,7 +1416,7 @@ def test_mark_section_reuse() -> None:
     assert optimizations["claims_reused"] == 1
 
 
-def test_kv_plan_and_compression_and_health() -> None:
+def test_kv_plan_and_health() -> None:
     async def _run() -> dict[str, Any]:
         async with SessionLocal() as session:
             org = await svc.ensure_org(session)
@@ -1433,47 +1425,16 @@ def test_kv_plan_and_compression_and_health() -> None:
             plan = await svc.execute_kv_cache_plan(session, alias="byte-alias", messages=messages, surface="byte_dry_run", org_id=org.id)
             events = await svc.list_kv_cache_events(session, org.id)
             kv_health = await svc.kv_cache_health(session, org.id)
-            compressed, comp_metrics = await svc.compress_messages(session, messages, "byte_dry_run")
             comp_health = await svc.compressor_health(session)
-            run = await svc.record_compression_run(session, {"original_tokens": 100, "compressed_tokens": 60, "compression_ratio": 0.6, "latency_ms": 5, "profile_slug": "default", "status": "ok"}, "byte_dry_run")
             return {
                 "plan": "chunk_count" in plan,
                 "events": isinstance(events, list),
                 "kv_health": "status" in kv_health or "policies" in kv_health,
-                "compressed": isinstance(compressed, list),
-                "comp_metrics": "status" in comp_metrics,
                 "comp_health": isinstance(comp_health, dict),
-                "run": run.id is not None,
             }
 
     out = asyncio.run(_run())
-    assert out["plan"] and out["events"] and out["compressed"] and out["run"]
-
-
-def test_compression_run_books_the_caller_org_not_the_seed_org() -> None:
-    """B8 regression: record_compression_run used to ensure_org() (the FIRST org) for every run, so
-    each execute-path compression booked under org #1 — polluting org #1's compression telemetry
-    and zeroing every other org's summary. compress_messages now threads the caller's org_id."""
-    from byte_api.models import ByteCompressionRun, Organization
-    from sqlalchemy import select
-
-    async def _run() -> tuple[int, int, int]:
-        async with SessionLocal() as session:
-            seed_org = await svc.ensure_org(session)  # the org the legacy fallback would book
-            caller_org = Organization(name=f"cov-comp-org-{uuid4().hex[:8]}")
-            session.add(caller_org)
-            await session.commit()
-            await session.refresh(caller_org)
-            messages = [{"role": "user", "content": "Compress this background context paragraph. " * 30}]
-            _compressed, _metrics = await svc.compress_messages(session, messages, "byte_chat", org_id=caller_org.id)
-            row = (await session.execute(
-                select(ByteCompressionRun).order_by(ByteCompressionRun.id.desc()).limit(1)
-            )).scalars().one()
-            return int(seed_org.id), int(caller_org.id), int(row.org_id)
-
-    seed_org_id, caller_org_id, run_org_id = asyncio.run(_run())
-    assert run_org_id == caller_org_id, "the compression run must book the CALLER org"
-    assert run_org_id != seed_org_id
+    assert out["plan"] and out["events"] and out["kv_health"] and out["comp_health"]
 
 
 def test_router_decision_calibration_evaluation() -> None:

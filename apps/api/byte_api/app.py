@@ -95,7 +95,6 @@ from .services import (
     brand_scan_summary,
     build_workload_plan,
     collect_invoice_via_razorpay,
-    compress_messages,
     compressor_health,
     create_alias,
     create_client_key,
@@ -152,7 +151,6 @@ from .services import (
     stop_sidecar,
     submit_chat_as_batch,
     subscribe_org,
-    train_compressor_model,
     train_global_models,
     train_reranker_model,
     train_router_model,
@@ -1270,20 +1268,20 @@ def create_app() -> FastAPI:
         return [compressor_profile_out(item) for item in await list_compressor_profiles(session)]
 
     @app.post("/api/v1/compressor/preview", response_model=CompressorPreviewOut, dependencies=[Depends(require_user_or_dev)])
-    async def compressor_preview(payload: CompressorPreviewCreate, session: AsyncSession = Depends(get_session)) -> CompressorPreviewOut:
-        try:
-            compressed, metrics = await compress_messages(session, [message.model_dump() for message in payload.messages], "byte_preview", payload.profile_slug)
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_COMPRESSOR_PROFILE_NOT_FOUND")
+    async def compressor_preview(payload: CompressorPreviewCreate) -> CompressorPreviewOut:
+        # The sentence-level compression engine was removed after the value audit convicted it;
+        # the preview honestly reports an identity transform until byte_context_engine replaces it.
+        messages = [message.model_dump() for message in payload.messages]
+        tokens = sum(approx_tokens(str(message.get("content") or "")) for message in messages)
         return CompressorPreviewOut(
-            profile_slug=str(metrics.get("profile_slug") or payload.profile_slug),
-            status=str(metrics.get("status") or ""),
-            original_tokens=int(metrics.get("original_tokens") or 0),
-            compressed_tokens=int(metrics.get("compressed_tokens") or 0),
-            compression_ratio=float(metrics.get("compression_ratio") or 1.0),
-            saved_tokens=int(metrics.get("saved_tokens") or 0),
-            latency_ms=int(metrics.get("latency_ms") or 0),
-            messages=compressed,
+            profile_slug=payload.profile_slug,
+            status="layer_removed",
+            original_tokens=tokens,
+            compressed_tokens=tokens,
+            compression_ratio=1.0,
+            saved_tokens=0,
+            latency_ms=0,
+            messages=messages,
         )
 
     @app.get("/api/v1/kv-cache/health")
@@ -1636,31 +1634,6 @@ def create_app() -> FastAPI:
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         try:
             item = await train_router_model(session, int(org_id), kind)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "kind": item.kind,
-            "version": item.version,
-            "status": item.status,
-            "auc": item.auc,
-            "holdout_pgr": item.holdout_pgr,
-            "n_train": item.n_train,
-            "promoted": item.status == "active",
-        }
-
-    @app.post("/api/v1/compressor/train", response_model=None)
-    async def train_compressor(
-        payload: dict[str, Any] | None = None,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        """Train this org's learned compressor (C3) from recorded span-drop telemetry and promote
-        shadow->active when it beats the cold-start heuristic on a held-out split. Idempotent: each
-        call writes one new versioned model row and only flips it live if it clears the gate."""
-        kind = str((payload or {}).get("kind") or "byte_compress")
-        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
-        try:
-            item = await train_compressor_model(session, int(org_id), kind)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {

@@ -23,10 +23,6 @@ from uuid import uuid4
 
 import httpx
 from byte_answer_change.engine import detect_answer_changes
-from byte_compressor import (
-    ByteCompressionConfig,
-    compress_message_list,
-)
 from byte_compressor.guard import faithfulness as compressor_faithfulness
 from byte_exchange import (
     ExchangePolicy,
@@ -86,7 +82,6 @@ from byte_prefix_engine.engine import (
     compute_prefix_immutability,
     observed_prefix_hit_ratio,
     prefix_immutability_metrics,
-    resolve_prefix_boundary,
 )
 from byte_prefix_forge import (
     ForgePolicy,
@@ -952,11 +947,10 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "router_bandit": bool(getattr(settings, "router_bandit_enabled", True)),
         "router_nway": bool(getattr(settings, "router_nway_enabled", True)),
         "router_knn": bool(getattr(settings, "router_knn_enabled", True)),
-        "compression": bool(getattr(settings, "compression_enabled", True)),
-        # Byte Compressor / Reranker learned (C3/R3) + local-ONNX (C4/R4) layers — per-org opt-out.
-        "compressor_learned": bool(getattr(settings, "compressor_learned_enabled", True)),
+        "compression": False,
+        "compressor_learned": False,
+        "compressor_pruner": False,
         "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
-        "compressor_pruner": bool(getattr(settings, "compressor_pruner_enabled", True)),
         "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
         # Learned gate-phase per-org opt-outs (default on; the env mode is the operator ceiling).
         # Exposed here so the admin UI and the CLI can actually show + toggle them per org.
@@ -4585,61 +4579,6 @@ async def list_compressor_profiles(session: AsyncSession) -> list[ByteCompressor
     result = await session.execute(select(ByteCompressorProfile).order_by(ByteCompressorProfile.id.desc()))
     return list(result.scalars())
 
-def compressor_config(profile: ByteCompressorProfile, *, model_ref: str = "") -> ByteCompressionConfig:
-    settings = get_settings()
-    return ByteCompressionConfig(
-        profile_slug=profile.slug,
-        enabled=settings.compressor_enabled and profile.enabled,
-        target_rate=profile.target_rate,
-        force_tokens=tuple(_force_tokens(profile.force_tokens_json)),
-        backend_mode=settings.compressor_backend,
-        # The request's model_ref drives the real tokenizer (count_text_tokens) for accurate
-        # token budgeting; falls back to the configured default when the caller supplies none.
-        model_ref=model_ref or settings.compressor_model_ref,
-    )
-
-async def record_compression_run(session: AsyncSession, metrics: dict[str, Any], surface: str, org_id: int | None = None) -> ByteCompressionRun:
-    # Attribute the run to the CALLER's org. The ensure_org() fallback (first org) remains only
-    # for the legacy no-org preview path; booking every execute-path run under org #1 both
-    # polluted org #1's compression telemetry and zeroed every other org's summary.
-    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
-    item = ByteCompressionRun(
-        org_id=selected_org_id,
-        profile_slug=str(metrics.get("profile_slug") or "default"),
-        surface=surface,
-        status=str(metrics.get("status") or ""),
-        original_tokens=int(metrics.get("original_tokens") or 0),
-        compressed_tokens=int(metrics.get("compressed_tokens") or 0),
-        compression_ratio=float(metrics.get("compression_ratio") or 1.0),
-        saved_tokens=int(metrics.get("saved_tokens") or 0),
-        latency_ms=int(metrics.get("latency_ms") or 0),
-        prompt_hash=str(metrics.get("prompt_hash") or ""),
-    )
-    session.add(item)
-    await session.commit()
-    await session.refresh(item)
-    return item
-
-async def compress_messages(
-    session: AsyncSession,
-    messages: list[dict[str, str]],
-    surface: str,
-    profile_slug: str = "default",
-    *,
-    query_terms: tuple[str, ...] = (),
-    model_ref: str = "",
-    model: Any | None = None,
-    decisions: list[dict[str, Any]] | None = None,
-    use_pruner: bool = True,
-    org_id: int | None = None,
-) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    profile = await get_compressor_profile(session, profile_slug)
-    compressed, metrics = compress_message_list(
-        messages, compressor_config(profile, model_ref=model_ref), query_terms=query_terms, model=model, decisions=decisions, use_pruner=use_pruner
-    )
-    await record_compression_run(session, metrics, surface, org_id=org_id)
-    return compressed, metrics
-
 async def compressor_health(session: AsyncSession) -> dict[str, Any]:
     settings = get_settings()
     profiles = (await session.execute(select(func.count(ByteCompressorProfile.id)))).scalar_one()
@@ -5163,7 +5102,6 @@ _LEARNED_ROUTER_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _LEARNED_ROUTER_TTL = 60.0
 # C3/R3 learned-model caches (same TTL/contract as the router's): short-lived per-(org,kind) JSON
 # so the load stays off the hot path. Pop on retrain/promote.
-_COMPRESSOR_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 _RERANKER_MODEL_CACHE: dict[tuple[int, str], tuple[float, str]] = {}
 # Learned-phase loaders mirror the compressor/reranker contract: a short-TTL serialized-model cache
 # keyed by (org_id, kind) keeps the SHADOW consumers off the DB hot path. Reasoning (effort), verifier
@@ -5340,40 +5278,6 @@ async def _load_learned_router_model(session: AsyncSession, org_id: int, kind: s
     else:
         payload = ""
     _LEARNED_ROUTER_CACHE[key] = (now + _LEARNED_ROUTER_TTL, payload)
-    return payload
-
-
-async def _load_compressor_model(session: AsyncSession, org_id: int, kind: str = "byte_compress") -> str:
-    """Serialized learned-compressor model JSON for (org, kind), or '' to keep the C1 heuristic.
-    active: the promoted model (cold-start if none yet, so a new org is never worse than the
-    heuristic); shadow: the latest model for logging; '' if none."""
-    mode = get_settings().compressor_learned_mode
-    if mode == "off":
-        return ""
-    key = (int(org_id), kind)
-    now = time.monotonic()
-    cached = _COMPRESSOR_MODEL_CACHE.get(key)
-    if cached and cached[0] > now:
-        return cached[1]
-    statuses = ("active",) if mode == "active" else ("active", "shadow")
-    row = (await session.execute(
-        select(ByteCompressorModel)
-        .where(ByteCompressorModel.org_id == org_id, ByteCompressorModel.kind == kind, ByteCompressorModel.status.in_(statuses))
-        .order_by(ByteCompressorModel.version.desc())
-        .limit(1)
-    )).scalar_one_or_none()
-    if row is not None:
-        payload = str(row.model_json or "")
-    elif mode == "active":
-        # Fall back to the global-default model (trained on the realistic benchmark / all-traffic)
-        # so a new org inherits a proven model; only then the heuristic cold-start.
-        payload = await _load_global_model_json(session, ByteCompressorModel, kind)
-        if not payload:
-            from byte_compressor.learned import cold_start_model, serialize
-            payload = serialize(cold_start_model(org_id=int(org_id)))
-    else:
-        payload = ""
-    _COMPRESSOR_MODEL_CACHE[key] = (now + _LEARNED_AUX_TTL, payload)
     return payload
 
 
@@ -5984,39 +5888,6 @@ def _compressor_decision_telemetry(optimizations: dict[str, Any], answer_passed:
     return json.dumps(examples[:_TELEMETRY_MAX_SPANS], separators=(",", ":")) if examples else "[]"
 
 
-async def train_compressor_model(session: AsyncSession, org_id: int, kind: str = "byte_compress", *, min_train: int | None = None) -> ByteCompressorModel:
-    """Train a per-org learned compression keep/drop model from recorded span outcomes
-    (compressor_decision_json) and promote shadow->active when it beats the cold-start heuristic on
-    a held-out split. Raises BYTE_COMPRESSOR_INSUFFICIENT_TRAINING_DATA until enough telemetry."""
-    from byte_compressor.learned import _auc, cold_start_model, drop_probability, serialize, train_drop_model
-    rows = (await session.execute(
-        select(ByteRequest).where(ByteRequest.org_id == org_id).where(ByteRequest.compressor_decision_json.notin_(("{}", "[]", ""))).order_by(ByteRequest.id.desc()).limit(5000)
-    )).scalars().all()
-    examples: list[dict[str, Any]] = []
-    for row in rows:
-        examples.extend(_examples_from_trace(row.compressor_decision_json))
-    floor = get_settings().compressor_learned_min_train if min_train is None else int(min_train)
-    if len(examples) < floor:
-        raise ValueError("BYTE_COMPRESSOR_INSUFFICIENT_TRAINING_DATA")
-    last = (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == org_id, ByteCompressorModel.kind == kind).order_by(ByteCompressorModel.version.desc()).limit(1))).scalar_one_or_none()
-    version = int(getattr(last, "version", 0) or 0) + 1
-    n_test = max(1, len(examples) // 5)
-    holdout, train_ex = (examples[:n_test], examples[n_test:]) if len(examples) - n_test >= 2 else (examples, examples)
-    model = train_drop_model(train_ex, org_id=int(org_id), version=version)
-    h_labels = [int(ex["label"]) for ex in holdout]
-    model_auc = round(_auc(h_labels, [drop_probability(model, ex["features"]) for ex in holdout]), 5)
-    base_auc = round(_auc(h_labels, [drop_probability(cold_start_model(org_id=int(org_id)), ex["features"]) for ex in holdout]), 5)
-    promote = model_auc >= get_settings().compressor_learned_min_auc and model_auc > base_auc
-    if promote:
-        for prior in (await session.execute(select(ByteCompressorModel).where(ByteCompressorModel.org_id == org_id, ByteCompressorModel.kind == kind, ByteCompressorModel.status == "active"))).scalars().all():
-            prior.status = "retired"
-    item = ByteCompressorModel(org_id=org_id, kind=kind, version=version, status=("active" if promote else "shadow"), model_json=serialize(model), n_train=model.n_train, auc=model_auc, holdout_pgr=round(model_auc - base_auc, 5))
-    session.add(item)
-    await session.commit()
-    _COMPRESSOR_MODEL_CACHE.pop((int(org_id), kind), None)
-    return item
-
-
 async def train_reranker_model(session: AsyncSession, org_id: int, kind: str = "byte_rag_rerank", *, min_train: int | None = None) -> ByteRerankerModel:
     """Train a per-org learned reranker relevance model from recorded rerank-trace outcomes
     (reranker_trace_json) and promote shadow->active when it beats the cold-start lexical-fusion
@@ -6354,27 +6225,17 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
     Ensures the global org exists and clears the loader caches so a promoted default takes effect
     immediately for every org with no model of its own. Each model's training is best-effort: one
     failure cannot break the others."""
-    from byte_compressor.learned import _auc as c_auc
-    from byte_compressor.learned import cold_start_model as c_cold
-    from byte_compressor.learned import drop_probability as c_prob
-    from byte_compressor.learned import serialize as c_ser
-    from byte_compressor.learned import train_drop_model
     from byte_rag.learned import _auc as r_auc
     from byte_rag.learned import cold_start_model as r_cold
     from byte_rag.learned import relevance_probability as r_prob
     from byte_rag.learned import serialize as r_ser
     from byte_rag.learned import train_relevance_model
 
-    from byte_api.optimizer_trainset import compressor_training_examples, reranker_training_examples
+    from byte_api.optimizer_trainset import reranker_training_examples
 
     org = await ensure_global_models_org(session)
     settings = get_settings()
     out: dict[str, Any] = {"org_id": int(org.id)}
-    out["compressor"] = await _train_global_one(
-        session, int(org.id), "byte_compress", compressor_training_examples(),
-        model_cls=ByteCompressorModel, train_fn=train_drop_model, prob_fn=c_prob, cold_fn=c_cold,
-        serialize_fn=c_ser, auc_fn=c_auc, min_auc=settings.compressor_learned_min_auc,
-    )
     out["reranker"] = await _train_global_one(
         session, int(org.id), "byte_rag_rerank", reranker_training_examples(),
         model_cls=ByteRerankerModel, train_fn=train_relevance_model, prob_fn=r_prob, cold_fn=r_cold,
@@ -6401,7 +6262,6 @@ async def train_global_models(session: AsyncSession) -> dict[str, Any]:
                 await session.rollback()  # clear the failed flush so the next trainer starts clean
             out[name] = {"status": "error", "error": type(exc).__name__}
     _GLOBAL_MODELS_ORG_CACHE.pop(_GLOBAL_MODELS_SLUG, None)
-    _COMPRESSOR_MODEL_CACHE.clear()
     _RERANKER_MODEL_CACHE.clear()
     _REASONING_MODEL_CACHE.clear()
     _VERIFIER_CONF_MODEL_CACHE.clear()
@@ -6430,16 +6290,14 @@ async def retrain_learned_models(session: AsyncSession, *, max_orgs: int = 500) 
     from byte_triad.learned import TRIAD_VALUE_MODES
     summary: dict[str, Any] = {"global": await train_global_models(session), "orgs": []}
     gid = await _global_models_org_id(session)
-    comp_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.compressor_decision_json.notin_(("{}", "[]", ""))).distinct().limit(max_orgs))).scalars().all()
     rer_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.reranker_trace_json.notin_(("{}", "[]", ""))).distinct().limit(max_orgs))).scalars().all()
     router_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.is_comparison.is_(True)).where(ByteRequest.compare_side == "byte").distinct().limit(max_orgs))).scalars().all()
     triad_orgs = (await session.execute(select(ByteRequest.org_id).where(ByteRequest.triad_mode.in_(list(TRIAD_VALUE_MODES))).distinct().limit(max_orgs))).scalars().all()
     temp_orgs = (await session.execute(select(ByteCacheThreshold.org_id).where(ByteCacheThreshold.sample_count > 0).distinct().limit(max_orgs))).scalars().all()
-    org_ids = sorted({int(o) for o in (*comp_orgs, *rer_orgs, *router_orgs, *triad_orgs, *temp_orgs) if o is not None and int(o) != (gid or -1)})
+    org_ids = sorted({int(o) for o in (*rer_orgs, *router_orgs, *triad_orgs, *temp_orgs) if o is not None and int(o) != (gid or -1)})
     for oid in org_ids:
         entry: dict[str, Any] = {"org_id": oid}
         for name, fn in (
-            ("compressor", train_compressor_model),
             ("reranker", train_reranker_model),
             ("router", train_router_model),
             ("triad", train_triad_model_db),
@@ -8776,30 +8634,6 @@ def _stamp_retired_context_stages(optimizations: dict[str, Any]) -> None:
         "tokens_saved": 0,
         "latency_ms": 0,
     }
-
-def _compression_should_run(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any]) -> tuple[bool, str]:
-    if _is_agentic_tool_request(request):
-        return False, "agentic_carve_out"
-    if not bool(optimizations.get("compression", True)):
-        return False, "disabled"
-    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
-    intent_class = str(optimizations.get("intent_class") or _intent_class(request))
-    if intent_class == "full_generation" and original_tokens < 512:
-        return False, "protected"
-    if original_tokens < 128:
-        return False, "break_even_skipped"
-    repeated_terms = 0
-    seen: set[str] = set()
-    for item in messages:
-        for term in semantic_terms(_message_text_for_core(item), limit=256):
-            if term in seen:
-                repeated_terms += 1
-            seen.add(term)
-    predicted_saving = int(original_tokens * (0.18 if repeated_terms >= 12 else 0.08))
-    preprocessing_budget = max(24, int(original_tokens * 0.04))
-    if predicted_saving <= preprocessing_budget and original_tokens < 384:
-        return False, "break_even_skipped"
-    return True, "eligible"
 
 def _attachment_identity_seed(request: ChatRequest) -> str:
     """A9: the attachment-set identity for cache/replay/coalesce keys.
@@ -12627,61 +12461,11 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
         "prompt_module": prompt_module_metrics_body,
         "capability": capability_profile,
     }
-    should_compress, compression_reason = _compression_should_run(original_messages, request, optimizations)
-    if should_compress:
-        # C3: load this org's promoted learned keep/drop model (TRAINED only — a cold-start model is
-        # left None so the heuristic scorer runs unchanged until a model is promotion-gated in). The
-        # decision sink collects per-sentence features + keep/drop outcomes for training telemetry.
-        _compressor_model = None
-        if get_settings().compressor_learned_mode != "off" and optimizations.get("compressor_learned", True):
-            from byte_compressor.learned import deserialize as _deserialize_compressor
-            _candidate = _deserialize_compressor(await _load_compressor_model(session, selected_org_id))
-            if _candidate is not None and getattr(_candidate, "source", "") == "trained":
-                _compressor_model = _candidate
-        compressor_decisions: list[dict[str, Any]] = []
-        # FREEZE-then-compress (plan C / C1): pin the cacheable leading prefix region BEFORE compression
-        # so the bytes the provider keys on stay identical across calls, and compress only the volatile
-        # suffix. protected_prefix_count==0 (no cache surface / prefix engine off / nothing stable) means
-        # the whole list compresses exactly as today (never-worse).
-        protected_prefix_count = _freeze_prefix_region(original_messages, capability_profile)
-        frozen_prefix = original_messages[:protected_prefix_count]
-        volatile_suffix = original_messages[protected_prefix_count:]
-        compressed_suffix, compression = await compress_messages(
-            session, volatile_suffix, surface,
-            query_terms=tuple(semantic_terms(request_prompt(request), limit=96)),
-            model_ref=model_ref,
-            model=_compressor_model,
-            decisions=compressor_decisions,
-            use_pruner=bool(optimizations.get("compressor_pruner", True)),
-            # Attribute the run to the CALLER's org (the legacy default booked it under org #1).
-            org_id=selected_org_id,
-        )
-        # Re-prepend the byte-identical frozen prefix; it is NOT counted as compression saving (its
-        # tokens were never a candidate for compression), so the savings math stays honest.
-        compressed_messages = [*frozen_prefix, *compressed_suffix]
-        if protected_prefix_count:
-            frozen_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in frozen_prefix)
-            compression = {
-                **compression,
-                "original_tokens": int(compression.get("original_tokens") or 0) + frozen_tokens,
-                "compressed_tokens": int(compression.get("compressed_tokens") or 0) + frozen_tokens,
-                "prefix_frozen_messages": protected_prefix_count,
-                "prefix_frozen_tokens": frozen_tokens,
-            }
-            optimizations["prefix_freeze_metrics"] = {"status": "frozen", "protected_prefix_count": protected_prefix_count, "frozen_tokens": frozen_tokens}
-        if compressor_decisions:
-            optimizations["compressor_decision_trace"] = compressor_decisions
-        # P2-3 (D9): anchors the served compression lost (within the guard's allowance)
-        # are CONTENT RISK — recorded on the request, never silent.
-        _guard_missing = list(compression.get("guard_missing_anchors") or [])
-        if _guard_missing:
-            optimizations["guard_missing_anchors"] = _guard_missing
-            optimizations.setdefault("content_risk", []).append(
-                {"kind": "compression_anchor_loss", "anchors": _guard_missing}
-            )
-    else:
-        compressed_messages = original_messages
-        compression = _passthrough_compression(original_messages, compression_reason)
+    # Sentence-level transcript compression was removed after the value audit convicted it:
+    # measurable answer damage, and its mutations forfeited provider prefix-cache tokens
+    # one-for-one with the tokens it saved. byte_context_engine is the replacement.
+    compressed_messages = original_messages
+    compression = _passthrough_compression(original_messages, "layer_removed")
     prompt_module_metrics = dict(optimizations.get("prompt_module_metrics") or {})
     if int(prompt_module_metrics.get("original_tokens") or 0) > int(compression.get("original_tokens") or 0):
         compression["original_tokens"] = int(prompt_module_metrics.get("original_tokens") or 0)
@@ -12959,35 +12743,6 @@ def _create_stream_interceptor(optimizations: dict[str, Any]) -> InterceptorStat
     if not _stream_interceptor_org_enabled(optimizations):
         state.min_content_chars = 2**31
     return state
-
-def _freeze_prefix_region(messages: list[dict[str, Any]], capability: dict[str, Any]) -> int:
-    """Count of leading messages to FREEZE (pass through compression byte-identical) so the cacheable
-    prefix region the provider keys on stays stable across calls (plan C / C1 — the dominant loss fix).
-
-    Uses the prefix engine's single authoritative ``resolve_prefix_boundary`` to find the stable region,
-    then returns the length of the leading CONTIGUOUS stable run ([0..k) all stable). A contiguous
-    leading run guarantees a byte-identical *prefix* slice (the provider caches the prefix up to a
-    breakpoint, so only a contiguous head is cacheable). Returns 0 when the prefix engine is disabled,
-    the provider has no prefix-cache surface, or nothing is stable — i.e. compression runs over the
-    whole list exactly as today (never-worse). Never raises."""
-    if not get_settings().prefix_immutability_enabled:
-        return 0
-    if not (capability.get("supports_prompt_cache_control") or capability.get("supports_prompt_cache_key") or capability.get("supports_implicit_prefix_cache")):
-        return 0
-    try:
-        boundary = resolve_prefix_boundary(messages, capability=capability)
-        stable_set = set(int(i) for i in (boundary.get("indices") or []))
-    except Exception:
-        return 0
-    protected = 0
-    for index in range(len(messages)):
-        if index in stable_set:
-            protected += 1
-        else:
-            break
-    # Never freeze the entire list: the final (volatile) turn must remain compressible, and freezing
-    # everything would be a no-op that also disables compression. Cap at len-1.
-    return min(protected, max(0, len(messages) - 1))
 
 
 def _forge_policy(optimizations: dict[str, Any]) -> ForgePolicy:
