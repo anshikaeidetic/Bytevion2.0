@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { BYTE_TOML_LOSSY, BYTE_TOML_UNPATCHABLE, BYTE_YAML_LOSSY, parseConfig, patchCodexToml, stringifyConfig } from './config-formats'
+import { appendCodexToml, BYTE_TOML_LOSSY, BYTE_TOML_UNPATCHABLE, BYTE_YAML_LOSSY, parseConfig, patchCodexToml, stringifyConfig } from './config-formats'
 
 // The Codex config.toml writer must NEVER clobber a user's file. These exercise the
 // structure-preserving raw patcher (patchCodexToml) and the round-trip lossy guard in
@@ -141,6 +141,34 @@ test('codex: an existing [model_providers.byte] table has only its body replaced
 test('codex: a [model_providers] parent table is ambiguous → unpatchable sentinel (never clobbered)', () => {
   const raw = ['[model_providers]', 'byte = { name = "x" }', ''].join('\n')
   assert.equal(patchCodexToml(raw, INPUT), BYTE_TOML_UNPATCHABLE)
+})
+
+test('codex append fallback: a parent table no longer blocks wiring - root keys land in the root region, byte table appends at EOF', () => {
+  const raw = ['# user config', 'approval = "never"', '', '[model_providers]', '[model_providers.custom]', 'name = "mine"', ''].join('\n')
+  const res = appendCodexToml(raw, INPUT)
+  assert.notEqual(res, BYTE_TOML_UNPATCHABLE)
+  const out = (res as { text: string }).text
+  assert.ok(out.includes('# user config'))
+  assert.ok(out.includes('name = "mine"'))
+  const rootRegion = out.split('[')[0]
+  assert.match(rootRegion, /model_provider = "byte"/)
+  assert.match(rootRegion, /^model = /m)
+  assert.equal(out.match(/\[model_providers\.byte\]/g)?.length, 1)
+  assert.ok(out.indexOf('[model_providers.byte]') > out.indexOf('[model_providers.custom]'))
+})
+
+test('codex append fallback: replaces existing root keys instead of duplicating them', () => {
+  const raw = ['model = "o3"', 'model_provider = "openai"', '', '[model_providers]', ''].join('\n')
+  const res = appendCodexToml(raw, INPUT)
+  const out = (res as { text: string }).text
+  assert.equal(out.match(/^model = /gm)?.length, 1)
+  assert.equal(out.match(/^model_provider = /gm)?.length, 1)
+  assert.match(out, /model_provider = "byte"/)
+})
+
+test('codex append fallback: an existing byte table still refuses (duplicate would corrupt)', () => {
+  const raw = ['[model_providers.byte]', 'name = "Byte"', ''].join('\n')
+  assert.equal(appendCodexToml(raw, INPUT), BYTE_TOML_UNPATCHABLE)
 })
 
 test('codex: comments are preserved verbatim by the surgical writer', () => {

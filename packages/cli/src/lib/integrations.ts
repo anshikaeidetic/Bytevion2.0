@@ -1,7 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { BYTE_TOML_UNPATCHABLE, patchCodexToml } from './config-formats'
+import { appendCodexToml, BYTE_TOML_UNPATCHABLE, patchCodexToml } from './config-formats'
 import { codexConfigPath, zedSettingsPath } from './paths'
 
 export type Compat = 'openai' | 'anthropic'
@@ -162,11 +162,16 @@ const INTEGRATIONS: Integration[] = [
         path: codexConfigPath(),
         format: 'toml',
         // Structure-preserving writer: edit the raw config.toml in place so comments,
-        // ordering, arrays, and other tables survive byte-for-byte. Returns null when the
-        // file can't be patched unambiguously, so the caller prints manual steps.
+        // ordering, arrays, and other tables survive byte-for-byte. When in-place patching
+        // is ambiguous, the append writer takes over (root keys set in the root region, byte
+        // table appended at EOF - both always-valid TOML). Null only when even that is
+        // unsafe (an existing byte table), so the caller prints manual steps.
         applyRaw: (rawText) => {
-          const res = patchCodexToml(rawText, { baseUrl: ctx.baseUrl, alias: ctx.modelAlias })
-          return res === BYTE_TOML_UNPATCHABLE ? null : res
+          const input = { baseUrl: ctx.baseUrl, alias: ctx.modelAlias }
+          const res = patchCodexToml(rawText, input)
+          if (res !== BYTE_TOML_UNPATCHABLE) return res
+          const appended = appendCodexToml(rawText, input)
+          return appended === BYTE_TOML_UNPATCHABLE ? null : appended
         },
         // Retained for the registry contract tests and any non-raw caller. The raw writer
         // above is what `integrate --write`/--dry-run use for the on-disk file.

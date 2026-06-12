@@ -606,6 +606,37 @@ function makeParsed(input: CodexPatchInput, baseUrl: string): CodexPatchResult['
   }
 }
 
+// Second-chance writer for files the surgical patcher refuses (typically a [model_providers]
+// parent table making in-place insertion ambiguous). Appending the [model_providers.byte]
+// subtable at EOF and setting the two root keys in the root region (above the first section)
+// are both always-valid TOML, so the user's file survives byte-for-byte everywhere else.
+// Still refuses when a byte table already exists - duplicating it would corrupt the file.
+export function appendCodexToml(rawText: string, input: CodexPatchInput): CodexPatchResult | typeof BYTE_TOML_UNPATCHABLE {
+  const eol = rawText.includes('\r\n') ? '\r\n' : '\n'
+  const lines = rawText.length ? rawText.split(/\r?\n/) : []
+  for (const line of lines) {
+    const m = line.match(SECTION_RE)
+    if (m && m[1].split('.').map((p) => p.trim()).join('.') === 'model_providers.byte') return BYTE_TOML_UNPATCHABLE
+  }
+  const { lines: bodyLines, baseUrl } = byteTableBody(input)
+  let firstSectionIdx = lines.findIndex(isSectionHeader)
+  if (firstSectionIdx === -1) firstSectionIdx = lines.length
+  const head = lines.slice(0, firstSectionIdx)
+  const tail = lines.slice(firstSectionIdx)
+  const setRoot = (name: string, value: string) => {
+    const idx = head.findIndex((l) => l.match(ASSIGN_RE)?.[2] === name)
+    const line = `${name} = ${tomlString(value)}`
+    if (idx === -1) head.push(line)
+    else head[idx] = line
+  }
+  setRoot('model_provider', 'byte')
+  setRoot('model', input.alias)
+  const merged = [...head, ...tail]
+  while (merged.length && merged[merged.length - 1].trim() === '') merged.pop()
+  merged.push('', '[model_providers.byte]', ...bodyLines)
+  return { text: merged.join(eol) + eol, parsed: makeParsed(input, baseUrl) }
+}
+
 export function patchCodexToml(rawText: string, input: CodexPatchInput): CodexPatchResult | typeof BYTE_TOML_UNPATCHABLE {
   const eol = rawText.includes('\r\n') ? '\r\n' : '\n'
   const lines = rawText.length ? rawText.split(/\r?\n/) : []
