@@ -17173,6 +17173,8 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         optimizations["response_reuse"] = reuse
         if reuse.get("status") == "hit":
             content = str(reuse.get("content") or "")
+            # byte_cached_* is Byte-serve provenance; a serve makes NO provider call, so it
+            # never reports provider cached_tokens.
             telemetry = {
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
@@ -17181,7 +17183,6 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
                 "provider_call_skipped": True,
                 "byte_cached_prompt_tokens": int(reuse.get("prompt_tokens") or 0),
                 "byte_cached_output_tokens": int(reuse.get("completion_tokens") or approx_tokens(content)),
-                "cached_tokens": int(reuse.get("prompt_tokens") or 0),
                 "cache_savings_source": "response_cache",
             }
             optimizations["provider_call_skipped"] = True
@@ -17983,6 +17984,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             optimizations["stage_timings_ms"]["salvage_ms"] = int((time.perf_counter() - salvage_started) * 1000)
         if reuse.get("status") == "hit":
             cached_content = str(reuse.get("content") or "")
+            # byte_cached_* is Byte-serve provenance; a serve never reports provider cached_tokens.
             telemetry.update(
                 {
                     "prompt_tokens": 0,
@@ -17992,7 +17994,6 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     "provider_call_skipped": True,
                     "byte_cached_prompt_tokens": int(reuse.get("prompt_tokens") or 0),
                     "byte_cached_output_tokens": int(reuse.get("completion_tokens") or approx_tokens(cached_content)),
-                    "cached_tokens": int(reuse.get("prompt_tokens") or 0),
                     "cache_savings_source": "response_cache",
                 }
             )
