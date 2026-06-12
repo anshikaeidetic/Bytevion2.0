@@ -743,10 +743,25 @@ async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: st
     certificates: dict[str, TriadCertificate] = {}
     for mode in ("section_delta", "context_distill", "output_bound"):
         scoped = scoped_by_mode.get(mode, [])
-        rows = (scoped if len(scoped) >= 3 else by_mode.get(mode, []))[:40]
+        scoped_enough = len(scoped) >= 3
+        rows = (scoped if scoped_enough else by_mode.get(mode, []))[:40]
+        # B14: a certificate built from the UNSCOPED (alias, surface) history may rest on
+        # entirely different content than this request (every NEW document starts with a
+        # thin scoped slice). The fallback is allowed only as supporting evidence: it can
+        # certify ONLY when at least one win exists INSIDE this work-class, and it always
+        # carries its scope label so consumers can decay confidence.
+        if scoped_enough:
+            scope = "scoped"
+        elif work_class_hash:
+            scope = "alias_fallback"
+        else:
+            scope = "unscoped"
+        scoped_wins = sum(1 for row in scoped if bool(row.triad_win))
         wins = [row for row in rows if bool(row.triad_win)]
         blocked = [row for row in rows if str(row.triad_state or "") in {"fallback", "blocked"}]
         certified = len(wins) >= 3 and not blocked[:3]
+        if scope == "alias_fallback" and scoped_wins < 1:
+            certified = False
         avg_cost = sum(float(row.actual_cost_delta_usd or 0.0) for row in wins) / len(wins) if wins else 0.0
         avg_latency = int(sum(int(row.actual_latency_delta_ms or 0) for row in wins) / len(wins)) if wins else 0
         avg_tokens = int(sum(int(row.actual_tokens_saved or 0) for row in wins) / len(wins)) if wins else 0
@@ -760,7 +775,14 @@ async def _triad_certificates(session: AsyncSession, org_id: int, alias_name: st
             avg_cost_delta_usd=avg_cost,
             avg_latency_delta_ms=avg_latency,
             avg_tokens_saved=avg_tokens,
-            reason="certified from recent Byte wins" if certified else "needs calibration",
+            reason=(
+                "certified from recent Byte wins"
+                if certified and scope == "scoped"
+                else "certified from alias history with a same-work win"
+                if certified
+                else "needs calibration"
+            ),
+            certificate_scope=scope,
         )
     return certificates
 

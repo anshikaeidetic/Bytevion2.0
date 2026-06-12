@@ -250,3 +250,110 @@ def test_reconcile_failed_pair_is_inert() -> None:
     assert row["opportunity_state"] == "blocked"
     assert row["savings_ledger_state"] == "failed"
     assert panel["savings_eligible"] is False
+
+
+# ---------------------------------------------------------------------------
+# C2c — divergence guard + certificate scoping.
+# ---------------------------------------------------------------------------
+def test_divergence_flags_missing_document() -> None:
+    from byte_api.product import _compare_divergence
+
+    # The incident: the direct lane delivered the term sheet; the byte lane never did.
+    result = _compare_divergence(
+        byte_attachments=[{"id": "resume", "full_tokens": 2000, "delivered_tokens": 400}],
+        direct_attachments=[
+            {"id": "resume", "full_tokens": 2000, "delivered_tokens": 2000},
+            {"id": "term-sheet", "full_tokens": 4400, "delivered_tokens": 4400},
+        ],
+        content_equivalence={"anchor_overlap": 0.05, "shared": 1, "total": 20},
+    )
+    assert result["content_divergence_risk"] is True
+    assert result["content_reduced_tokens"] == 1600
+
+
+def test_divergence_flags_low_overlap_with_thin_delivery() -> None:
+    from byte_api.product import _compare_divergence
+
+    result = _compare_divergence(
+        byte_attachments=[{"id": "doc", "full_tokens": 5000, "delivered_tokens": 300}],
+        direct_attachments=[{"id": "doc", "full_tokens": 5000, "delivered_tokens": 5000}],
+        content_equivalence={"anchor_overlap": 0.1, "shared": 2, "total": 20},
+    )
+    assert result["content_divergence_risk"] is True
+
+
+def test_divergence_clear_for_equivalent_lanes() -> None:
+    from byte_api.product import _compare_divergence
+
+    # A legitimate optimization: byte delivered a distilled-but-sufficient version and
+    # the answers share their anchors -- token savings stay creditable.
+    result = _compare_divergence(
+        byte_attachments=[{"id": "doc", "full_tokens": 5000, "delivered_tokens": 3200}],
+        direct_attachments=[{"id": "doc", "full_tokens": 5000, "delivered_tokens": 5000}],
+        content_equivalence={"anchor_overlap": 0.9, "shared": 18, "total": 20},
+    )
+    assert result["content_divergence_risk"] is False
+
+
+def test_divergence_never_fires_without_attachments() -> None:
+    from byte_api.product import _compare_divergence
+
+    result = _compare_divergence(
+        byte_attachments=[],
+        direct_attachments=[],
+        content_equivalence={"anchor_overlap": 0.0, "shared": 0, "total": 12},
+    )
+    assert result["content_divergence_risk"] is False
+
+
+def test_reconcile_divergence_blocks_the_ledger() -> None:
+    panel, summary = _incident_panel(), _incident_summary()
+    row = _reconcile_incident(panel, summary, divergence_blocked=True, byte_savings=0.0, dominance_status="neutral")
+    assert row["savings_ledger_state"] == "divergence_blocked"
+    assert panel["savings_eligible"] is False
+
+
+def test_certificate_fallback_requires_a_scoped_win() -> None:
+    import asyncio
+    from uuid import uuid4
+
+    import byte_api.services as svc
+    from byte_api.db import SessionLocal, init_db
+    from byte_api.models import ByteTriadLedger, Organization
+
+    async def go() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = Organization(name=f"Cert {uuid4().hex[:8]}", slug=f"cert-{uuid4().hex[:8]}")
+            session.add(org)
+            await session.flush()
+            alias, surface = f"byte-cert-{uuid4().hex[:6]}", "byte"
+            # Five unscoped wins (older, DIFFERENT content) that previously certified
+            # context_distill for ANY new document via the thin-slice fallback (B14).
+            for _ in range(5):
+                session.add(ByteTriadLedger(
+                    org_id=org.id, alias=alias, surface=surface, triad_mode="context_distill",
+                    triad_state="won", triad_win=True, work_class_hash="other-work",
+                    actual_cost_delta_usd=-0.01, actual_latency_delta_ms=-50, actual_tokens_saved=120,
+                    accuracy_state="verified",
+                ))
+            await session.commit()
+            fresh = await svc._triad_certificates(session, org.id, alias, surface, work_class_hash="fresh-doc-hash")
+            cert = fresh["context_distill"]
+            # Cross-content certification dies: zero same-work wins -> not certified,
+            # and the evidence scope is labelled.
+            assert cert.certified is False
+            assert cert.certificate_scope == "alias_fallback"
+            # One win INSIDE the work class re-arms the fallback.
+            session.add(ByteTriadLedger(
+                org_id=org.id, alias=alias, surface=surface, triad_mode="context_distill",
+                triad_state="won", triad_win=True, work_class_hash="fresh-doc-hash",
+                actual_cost_delta_usd=-0.01, actual_latency_delta_ms=-50, actual_tokens_saved=120,
+                accuracy_state="verified",
+            ))
+            await session.commit()
+            rearmed = await svc._triad_certificates(session, org.id, alias, surface, work_class_hash="fresh-doc-hash")
+            assert rearmed["context_distill"].certified is True
+            assert rearmed["context_distill"].certificate_scope == "alias_fallback"
+
+    asyncio.run(go())

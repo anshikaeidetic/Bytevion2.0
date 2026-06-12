@@ -170,6 +170,9 @@ class ByteTriadEvidence:
     certificate_mode: str = ""
     certificate_samples: int = 0
     certificate_reason: str = ""
+    # Evidence-scope label (B14): "scoped" same-work-class history, "alias_fallback"
+    # thin-slice fallback (requires a same-work win to certify), "unscoped" no hash.
+    certificate_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -183,6 +186,13 @@ class TriadCertificate:
     avg_latency_delta_ms: int = 0
     avg_tokens_saved: int = 0
     reason: str = ""
+    # Evidence scope: "scoped" = same work-class history; "alias_fallback" = the
+    # (alias, surface) history because the scoped slice was too thin (the certificate
+    # may rest on DIFFERENT content than this request); "unscoped" = no work-class
+    # hash existed at all. Consumers decay confidence on non-scoped certificates.
+    certificate_scope: str = "scoped"
+    # Honest sample label: sample_count counts rows CONSIDERED, not wins.
+    sample_basis: str = "rows_considered"
 
 
 @dataclass(frozen=True)
@@ -266,6 +276,7 @@ def _decision(
             certificate_mode=str(certificate.mode if certificate else ""),
             certificate_samples=int(certificate.sample_count if certificate else 0),
             certificate_reason=str(certificate.reason if certificate else ""),
+            certificate_scope=str(getattr(certificate, "certificate_scope", "") if certificate else ""),
         ),
         layer_plan=dict(layer_plan or {}),
     )

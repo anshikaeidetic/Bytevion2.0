@@ -2588,3 +2588,131 @@ def test_provider_rotate_preserves_enabled_models() -> None:
         assert rotated.status_code == 200
         after = len(client.get("/api/v1/models?enabled=true", headers=headers).json()["models"])
         assert after == before
+
+
+# ---------------------------------------------------------------------------
+# C11: the usage timeseries honors the window/limit params the CLI has always
+# sent, and carries the per-bucket BCU + customer-bill columns it renders.
+# ---------------------------------------------------------------------------
+
+
+def _seed_usage_window_rows(org_id: int) -> None:
+    """Three billable days (June 1-3) plus one NON-billable row that must never bill."""
+    from datetime import datetime
+
+    from byte_api.models import ByteRequest
+
+    async def _run() -> None:
+        async with SessionLocal() as session:
+            for day, bcu_micro, bill_micro in (
+                (1, 2_500_000, 25_000),
+                (2, 1_000_000, 10_000),
+                (3, 4_000_000, 40_000),
+            ):
+                session.add(ByteRequest(
+                    org_id=org_id, surface="byte_chat", alias="byte-alpha", selected_alias="byte-alpha",
+                    status="ok", pricing_status="verified", usage_source="provider",
+                    cost_usd=0.01, raw_cost_usd=0.02, byte_cost_usd=0.01, savings_usd=0.01,
+                    tokens_in=100, tokens_out=40, latency_ms=120, is_comparison=False,
+                    bcu_total_micro=bcu_micro, customer_bill_micro_usd=bill_micro, billable=True,
+                    created_at=datetime(2026, 6, day, 10, 0, 0),
+                ))
+            # A compare-probe style non-billable row on day 1: its BCU figure must not bill.
+            session.add(ByteRequest(
+                org_id=org_id, surface="byte_chat", alias="byte-alpha", selected_alias="byte-alpha",
+                status="ok", pricing_status="verified", usage_source="provider",
+                cost_usd=0.01, raw_cost_usd=0.01, byte_cost_usd=0.01, savings_usd=0.0,
+                tokens_in=10, tokens_out=5, latency_ms=50, is_comparison=True,
+                bcu_total_micro=9_000_000, customer_bill_micro_usd=90_000, billable=False,
+                created_at=datetime(2026, 6, 1, 11, 0, 0),
+            ))
+            await session.commit()
+
+    asyncio.run(_run())
+
+
+def test_usage_timeseries_window_limit_and_billing_fields() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        me = client.get("/api/v1/auth/me", headers=headers).json()
+        org_id = int(me["org"]["id"])
+        _seed_usage_window_rows(org_id)
+
+        full = client.get("/api/v1/usage/timeseries", headers=headers).json()
+        stamps = [point["timestamp"] for point in full["series"]]
+        assert stamps == ["2026-06-01", "2026-06-02", "2026-06-03"]
+
+        # since is inclusive, until strictly before (the CLI's documented contract).
+        windowed = client.get(
+            "/api/v1/usage/timeseries?since=2026-06-02&until=2026-06-03", headers=headers
+        ).json()
+        assert [point["timestamp"] for point in windowed["series"]] == ["2026-06-02"]
+
+        # limit keeps the MOST RECENT buckets.
+        limited = client.get("/api/v1/usage/timeseries?limit=2", headers=headers).json()
+        assert [point["timestamp"] for point in limited["series"]] == ["2026-06-02", "2026-06-03"]
+
+        # Per-bucket billing fields come from the billing columns (micro -> unit), and the
+        # non-billable row's 9 BCU never leaks into June 1's bucket.
+        first = full["series"][0]
+        assert first["bcu_total"] == 2.5
+        assert first["customer_bill_usd"] == 0.025
+
+        # A malformed bound is a loud 400, never a silently unfiltered series.
+        bad = client.get("/api/v1/usage/timeseries?since=not-a-date", headers=headers)
+        assert bad.status_code == 400
+        assert "BYTE_USAGE_BAD_WINDOW" in bad.text
+
+
+# ---------------------------------------------------------------------------
+# B4/C15: compare lane provider labels resolve to the REAL channel (endpoint URL
+# + adapter via detect_provider_channel) — never the adapter-shape map that
+# branded a deepseek alias "openai_reasoning" — and failures read "unresolved".
+# ---------------------------------------------------------------------------
+
+
+def test_compare_lane_provider_resolves_real_channel_and_unresolved() -> None:
+    with TestClient(create_app()) as client:
+        headers = _signup(client)
+        me = client.get("/api/v1/auth/me", headers=headers).json()
+        org_id = int(me["org"]["id"])
+
+        async def _run() -> tuple[str, str, str]:
+            from byte_api.crypto import encrypt_text
+            from byte_api.models import ByteAlias, ByteEndpoint
+
+            async with SessionLocal() as session:
+                endpoint = ByteEndpoint(
+                    org_id=org_id, label=f"deepseek-{uuid4().hex[:6]}",
+                    endpoint_cipher=encrypt_text("https://api.deepseek.com/v1/chat/completions"),
+                    secret_cipher=encrypt_text("sk-test"), adapter_profile="byte_reasoning",
+                )
+                session.add(endpoint)
+                await session.flush()
+                session.add(ByteAlias(
+                    org_id=org_id, endpoint_id=endpoint.id, alias="byte-7-deepseek-v4-flash",
+                    model_cipher=encrypt_text("deepseek-chat"), enabled=True,
+                ))
+                anthropic = ByteEndpoint(
+                    org_id=org_id, label=f"anthropic-{uuid4().hex[:6]}",
+                    endpoint_cipher=encrypt_text("https://api.anthropic.com/v1/messages"),
+                    secret_cipher=encrypt_text("sk-test"), adapter_profile="byte_messages",
+                )
+                session.add(anthropic)
+                await session.flush()
+                session.add(ByteAlias(
+                    org_id=org_id, endpoint_id=anthropic.id, alias="byte-claude-lane",
+                    model_cipher=encrypt_text("claude-sonnet-4-6"), enabled=True,
+                ))
+                await session.commit()
+                deepseek_label = await product._compare_lane_provider(session, "byte-7-deepseek-v4-flash", org_id)
+                anthropic_label = await product._compare_lane_provider(session, "byte-claude-lane", org_id)
+                ghost_label = await product._compare_lane_provider(session, "byte-ghost-alias", org_id)
+                return deepseek_label, anthropic_label, ghost_label
+
+        deepseek_label, anthropic_label, ghost_label = asyncio.run(_run())
+        # The incident's exact dishonesty: a deepseek alias labelled "openai_reasoning".
+        assert deepseek_label == "deepseek_direct"
+        assert anthropic_label == "anthropic_direct"
+        # A lane that cannot be resolved says so instead of pretending "byte_native".
+        assert ghost_label == "unresolved"

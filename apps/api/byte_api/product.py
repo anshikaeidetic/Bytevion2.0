@@ -532,12 +532,13 @@ def _row_time(row: ByteRequest) -> datetime:
         return value.replace(tzinfo=UTC)
     return value
 
-def _parse_window_bound(value: str, field: str) -> datetime | None:
+def _parse_window_bound(value: str, field: str, *, code: str = "BYTE_RECEIPT_BAD_WINDOW") -> datetime | None:
     """Parse an optional ISO-8601 window bound from a query string.
 
     Empty -> None (the bound is omitted). A trailing ``Z`` is normalized to a UTC
-    offset so ``datetime.fromisoformat`` accepts it. A bad value is a 400 rather
-    than a silent no-op, so a malformed window never returns an unfiltered receipt.
+    offset so ``datetime.fromisoformat`` accepts it. A date-only bound parses as
+    that day's midnight. A bad value is a 400 rather than a silent no-op, so a
+    malformed window never returns an unfiltered receipt/series.
     """
     text = str(value or "").strip()
     if not text:
@@ -545,7 +546,7 @@ def _parse_window_bound(value: str, field: str) -> datetime | None:
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"BYTE_RECEIPT_BAD_WINDOW:{field}") from exc
+        raise HTTPException(status_code=400, detail=f"{code}:{field}") from exc
 
 def _p95(values: list[int]) -> int:
     if not values:
@@ -935,6 +936,52 @@ def _chat_request_for_compare(payload: CompareRequest, *, byte_side: bool = True
     messages = [*context_messages, *_messages_from_dicts(lane_messages)]
     return ChatRequest(model=payload.model, messages=messages, metadata=metadata, optimization_overrides=payload.optimization_overrides, attachment_ids=payload.attachment_ids)
 
+def _compare_divergence(
+    *,
+    byte_attachments: list[Any],
+    direct_attachments: list[Any],
+    content_equivalence: dict[str, Any],
+) -> dict[str, Any]:
+    """The content-divergence fingerprint for a compare pair (B12).
+
+    The incident booked the MISSING term sheet (5,240 tokens absent from the byte
+    lane) as ``compare_tokens_avoided`` — optimization credit for content loss. A
+    pair diverges when the direct lane delivered a document the byte lane did not,
+    or the answers share almost no stable anchors while the byte lane delivered a
+    fraction of the direct lane's document tokens. Divergent pairs keep their raw
+    measurements as INFORMATIONAL fields; they earn no savings credit."""
+    byte_by_id = {str(item.get("id")): item for item in byte_attachments if isinstance(item, dict)}
+    direct_rows = [item for item in direct_attachments if isinstance(item, dict)]
+    direct_delivered = sum(int(item.get("delivered_tokens") or 0) for item in direct_rows)
+    byte_delivered = sum(int(item.get("delivered_tokens") or 0) for item in byte_by_id.values())
+    content_reduced = sum(
+        max(0, int(item.get("full_tokens") or 0) - int(item.get("delivered_tokens") or 0))
+        for item in byte_by_id.values()
+    )
+    missing_doc = any(
+        str(item.get("id")) not in byte_by_id
+        or int((byte_by_id.get(str(item.get("id"))) or {}).get("delivered_tokens") or 0) <= 0
+        for item in direct_rows
+        if int(item.get("delivered_tokens") or 0) > 0
+    )
+    overlap = float(content_equivalence.get("anchor_overlap") or 0.0)
+    total_anchors = int(content_equivalence.get("total") or 0)
+    attachments_present = bool(direct_rows or byte_by_id)
+    risk = bool(
+        attachments_present
+        and (
+            missing_doc
+            or (total_anchors > 0 and overlap < 0.35 and byte_delivered < 0.6 * max(1, direct_delivered))
+        )
+    )
+    return {
+        "content_divergence_risk": risk,
+        "content_reduced_tokens": content_reduced,
+        "byte_delivered_tokens": byte_delivered,
+        "direct_delivered_tokens": direct_delivered,
+    }
+
+
 def _reconcile_compare_pair(
     *,
     byte_metrics: dict[str, Any],
@@ -946,6 +993,7 @@ def _reconcile_compare_pair(
     dominance_status: str,
     byte_gate_state: str,
     compare_failed: bool,
+    divergence_blocked: bool = False,
 ) -> dict[str, Any]:
     """ONE basis for every derived field after a compare pair (kills the two-clocks bug).
 
@@ -979,6 +1027,10 @@ def _reconcile_compare_pair(
     byte_metrics["savings_eligible"] = savings_eligible
     if compare_failed:
         ledger_state = "failed"
+    elif divergence_blocked:
+        # B12: the lanes did not see the same content; the token gap is content loss,
+        # not optimization, so the ledger records the block instead of a win.
+        ledger_state = "divergence_blocked"
     elif byte_savings > 0:
         ledger_state = "signed_win"
     elif byte_savings < 0:
@@ -1083,39 +1135,34 @@ def _apply_compare_path(chat: ChatRequest, model: str, *, routed: bool) -> ChatR
     chat.optimization_overrides = _compare_optimization_overrides(chat.optimization_overrides, routed=routed)
     return chat
 
-# Native-provider family for each adapter profile. The adapter profile IS Byte's
-# native-provider attribution -- byte_compatible drives the OpenAI-compatible API,
-# byte_messages the Anthropic Messages API, byte_generative the Gemini generateContent
-# API, etc. -- so a compare win can be read as proven against THAT native provider.
-_COMPARE_PROVIDER_BY_ADAPTER: dict[str, str] = {
-    BYTE_COMPATIBLE: "openai_compatible",
-    BYTE_REASONING: "openai_reasoning",
-    BYTE_MESSAGES: "anthropic_messages",
-    BYTE_GENERATIVE: "google_generative",
-    BYTE_PRIVATE: "byte_private",
-    BYTE_AZURE: "azure_openai",
-    BYTE_COHERE: "cohere_chat",
-    BYTE_VERTEX: "google_vertex",
-    BYTE_BEDROCK: "aws_bedrock",
-    BYTE_AUTO: "byte_auto",
-}
-
-def _compare_provider_for_adapter(adapter_profile: str | None) -> str:
-    return _COMPARE_PROVIDER_BY_ADAPTER.get(normalize_adapter_profile(adapter_profile), "byte_native")
-
 async def _compare_lane_provider(session: AsyncSession, alias_name: str, org_id: int) -> str:
-    """Resolve a lane's model alias to its native-provider family.
+    """Resolve a lane's model alias to its REAL provider channel (B4/C15).
 
-    Defensive: a lane whose alias cannot be resolved (mid-compare race, dropped
-    connection) attributes to ``byte_native`` rather than failing the compare.
+    The old adapter-shape map labelled a reasoning-profile alias "openai_reasoning"
+    regardless of who actually served it (the incident showed it on a non-OpenAI
+    model), and a failed/unresolvable lane silently read "byte_native". The channel
+    detector that best-execution arbitrage already trusts resolves the endpoint URL
+    + adapter to the honest channel; an unresolvable lane is labelled exactly that.
     """
     if not alias_name:
-        return "byte_native"
+        return "unresolved"
     try:
         _alias, endpoint = await resolve_alias(session, alias_name, org_id=org_id)
     except (LookupError, ValueError):
-        return "byte_native"
-    return _compare_provider_for_adapter(endpoint.adapter_profile)
+        return "unresolved"
+    try:
+        endpoint_url = decrypt_text(endpoint.endpoint_cipher) if endpoint.endpoint_cipher else ""
+    except Exception:
+        endpoint_url = ""
+    try:
+        from byte_provider_arbitrage.engine import detect_provider_channel
+
+        channel = detect_provider_channel(endpoint_url, str(endpoint.adapter_profile or ""))
+        if channel:
+            return channel
+    except Exception:
+        pass
+    return "unresolved"
 
 def _evaluate_answer_quality(*, request: ChatRequest, content: str, intent_class: str = "", output_contract: str = "") -> dict[str, Any]:
     """Run Byte's REAL verifier + deterministic quality gate over a single lane's answer.
@@ -1408,7 +1455,11 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     ledger_no_opportunity = lambda row: str(getattr(row, "savings_ledger_state", "") or "") == "no_opportunity" or str(getattr(row, "triad_state", "") or "") == "no_opportunity"
     slo_seen = lambda row: bool(getattr(row, "slo_class", "") or "") or int(getattr(row, "queue_wait_ms", 0) or 0) > 0 or int(getattr(row, "coalesced_requests", 0) or 0) > 0
     batch_seen = lambda row: bool(getattr(row, "batch_job_id", "") or "") or str(getattr(row, "surface", "") or "") == "byte_batch"
-    reasoning_seen = lambda row: int(getattr(row, "reasoning_budget_tokens", 0) or 0) > 0
+    # B10: ``reasoning_budget_tokens`` is an ADVISORY candidate (the incident persisted 2662 while the
+    # governor enforced budget_tokens=0). The honest "applied" signal is the governor's enforcement
+    # stamp in ``reasoning_budget_state`` (``mechanism:value``, e.g. reasoning_effort:medium /
+    # thinking_budget:1024); advisory/standard/none/error states never light the card.
+    reasoning_seen = lambda row: ":" in str(getattr(row, "reasoning_budget_state", "") or "")
     prediction_seen = lambda row: int(getattr(row, "prediction_prepared_tokens", 0) or 0) > 0 or code_delta_reported(row)
     payload_compiler_seen = lambda row: str(getattr(row, "provider_payload_compiler_status", "") or "") == "compiled"
     session_memory_seen = lambda row: str(getattr(row, "session_memory_status", "") or "") in {"used", "compacted"} or int(getattr(row, "memory_facts_used", 0) or 0) > 0
@@ -3359,11 +3410,29 @@ def register_product_routes(app: FastAPI) -> None:
         current: CurrentUser = Depends(require_user),
         session: AsyncSession = Depends(get_session),
         granularity: str = Query(default="day"),
+        since: str = Query(default=""),
+        until: str = Query(default=""),
+        limit: int | None = Query(default=None, ge=1),
     ) -> dict[str, Any]:
+        # C11: the CLI has always SENT since/until/limit; the server silently ignored them, so
+        # "usage --since 2026-06-01 --limit 7" returned the full unfiltered history. The window is
+        # since-inclusive / until-exclusive (the CLI documents "at or after" / "strictly before"),
+        # and limit keeps the MOST RECENT buckets.
+        window_since = _parse_window_bound(since, "since", code="BYTE_USAGE_BAD_WINDOW")
+        window_until = _parse_window_bound(until, "until", code="BYTE_USAGE_BAD_WINDOW")
+        if window_since is not None and window_since.tzinfo is None:
+            window_since = window_since.replace(tzinfo=UTC)
+        if window_until is not None and window_until.tzinfo is None:
+            window_until = window_until.replace(tzinfo=UTC)
         rows = await _org_rows(session, current.org_id)
         buckets: dict[str, list[ByteRequest]] = {}
         for row in rows:
-            key = _row_time(row).strftime("%Y-%m-%d" if granularity != "hour" else "%Y-%m-%dT%H:00:00Z")
+            moment = _row_time(row)
+            if window_since is not None and moment < window_since:
+                continue
+            if window_until is not None and moment >= window_until:
+                continue
+            key = moment.strftime("%Y-%m-%d" if granularity != "hour" else "%Y-%m-%dT%H:00:00Z")
             buckets.setdefault(key, []).append(row)
         series = []
         for key in sorted(buckets):
@@ -3391,7 +3460,14 @@ def register_product_routes(app: FastAPI) -> None:
                 "pricing_pending": sum(1 for item in items if item.pricing_status in {"pending", "stale"}),
                 "avg_latency_ms": int(sum(item.latency_ms for item in items) / total) if total else 0,
                 "cache_hit_rate": round((cached / total) * 100, 2) if total else 0,
+                # C11: the CLI usage table renders BCU + Bill columns per bucket; without these the
+                # columns read "0 BCU"/"$0.0000" forever. Money columns are integer micro-units on
+                # the row (billable rows only — free/dev/compare-probe rows are 0-BCU by contract).
+                "bcu_total": sum(int(getattr(item, "bcu_total_micro", 0) or 0) for item in items if getattr(item, "billable", True)) / 1_000_000.0,
+                "customer_bill_usd": sum(int(getattr(item, "customer_bill_micro_usd", 0) or 0) for item in items if getattr(item, "billable", True)) / 1_000_000.0,
             })
+        if limit is not None and len(series) > limit:
+            series = series[-limit:]
         return {"granularity": granularity, "series": series}
 
     @app.get("/api/v1/requests/{request_id}")
@@ -4366,6 +4442,21 @@ def register_product_routes(app: FastAPI) -> None:
                         direct_gate_state = "not_measured"
                         byte_gate_state = "not_measured"
                         dominance_status = "failed"
+                    divergence = _compare_divergence(
+                        byte_attachments=list(byte_metrics.get("attachments_used") or []),
+                        direct_attachments=list(direct_metrics.get("attachments_used") or []),
+                        content_equivalence=content_equivalence,
+                    )
+                    tokens_in_gap = compare_tokens_avoided
+                    divergence_blocked = bool(divergence["content_divergence_risk"]) and not compare_failed
+                    if divergence_blocked:
+                        # Content the byte lane never saw is LOSS, not savings: withhold every
+                        # credit, cap the verdict, and keep the raw gap visible as information.
+                        byte_savings = 0.0
+                        compare_tokens_avoided = 0
+                        token_delta = 0
+                        if dominance_status in {"dominant", "partial"}:
+                            dominance_status = "neutral"
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
                     byte_metrics["byte_cost_usd"] = float(byte_metrics.get("cost_usd") or 0.0)
                     byte_metrics["savings_usd"] = byte_savings
@@ -4406,6 +4497,9 @@ def register_product_routes(app: FastAPI) -> None:
                     byte_metrics["direct_gate_state"] = direct_gate_state
                     byte_metrics["byte_gate_state"] = byte_gate_state
                     byte_metrics["content_equivalence"] = content_equivalence
+                    byte_metrics["content_divergence_risk"] = divergence_blocked
+                    byte_metrics["content_reduced_tokens"] = int(divergence["content_reduced_tokens"])
+                    byte_metrics["tokens_in_gap"] = tokens_in_gap
                     byte_metrics["direct_provider"] = direct_provider
                     byte_metrics["byte_provider"] = byte_provider
                     byte_metrics["triad_win"] = not compare_failed and (bool(byte_metrics.get("triad_win")) or dominance_status == "dominant")
@@ -4448,6 +4542,9 @@ def register_product_routes(app: FastAPI) -> None:
                         "direct_gate_state": direct_gate_state,
                         "byte_gate_state": byte_gate_state,
                         "content_equivalence": content_equivalence,
+                        "content_divergence_risk": divergence_blocked,
+                        "content_reduced_tokens": int(divergence["content_reduced_tokens"]),
+                        "tokens_in_gap": tokens_in_gap,
                         "direct_provider": direct_provider,
                         "byte_provider": byte_provider,
                         "triad_state": byte_metrics.get("triad_state"),
@@ -4485,6 +4582,7 @@ def register_product_routes(app: FastAPI) -> None:
                         dominance_status=dominance_status,
                         byte_gate_state=byte_gate_state,
                         compare_failed=compare_failed,
+                        divergence_blocked=divergence_blocked,
                     )
                     direct_metrics["compare_mode"] = compare_mode
                     direct_metrics["direct_model_alias"] = direct_alias
