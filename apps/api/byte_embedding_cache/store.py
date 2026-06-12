@@ -156,15 +156,14 @@ class DbEmbeddingStore:
                     )
                 ).scalar_one_or_none()
                 if existing is not None:
-                    # Upsert: refresh the vector + bump recency. Keeps a single row per content triple.
+                    # Upsert: refresh the vector only. A write is not a read, so hit_count /
+                    # last_hit_at stay untouched (only _get counts hits).
                     await session.execute(
                         update(ByteEmbeddingVector)
                         .where(ByteEmbeddingVector.id == existing)
                         .values(
                             vector_json=payload,
                             dim=dim,
-                            hit_count=ByteEmbeddingVector.hit_count + 1,
-                            last_hit_at=_now(),
                         )
                     )
                 else:
@@ -175,8 +174,8 @@ class DbEmbeddingStore:
                             text_hash=text_hash,
                             dim=dim,
                             vector_json=payload,
-                            hit_count=1,
-                            last_hit_at=_now(),
+                            hit_count=0,
+                            last_hit_at=None,
                         )
                     )
                 await session.commit()

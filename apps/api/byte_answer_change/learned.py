@@ -494,7 +494,7 @@ def train_reuse_model_with_holdout(
 
     Pure-function and offline: the split is the first fifth as holdout (``reuse_validity_training_examples``
     shuffles so it is class-balanced), and a too-small / single-class holdout degrades to scoring on
-    the full set rather than crashing."""
+    the full set rather than crashing — but that in-sample score can never promote the model."""
     if len(examples) < 2:
         model = cold_start_reuse_model(org_id=org_id, kind=kind, version=version)
         return {
@@ -509,10 +509,11 @@ def train_reuse_model_with_holdout(
         }
 
     n_test = max(1, len(examples) // 5)
+    # When the split degenerates the "holdout" IS the training set; an in-sample win proves
+    # nothing, so the model can never promote off it.
+    holdout_in_sample = len(examples) - n_test < 2
     holdout, train_ex = (
-        (examples[:n_test], examples[n_test:])
-        if len(examples) - n_test >= 2
-        else (examples, examples)
+        (examples, examples) if holdout_in_sample else (examples[:n_test], examples[n_test:])
     )
     model = train_reuse_model(train_ex, org_id=org_id, kind=kind, version=version)
     cold = cold_start_reuse_model(org_id=org_id, kind=kind, version=version)
@@ -527,7 +528,9 @@ def train_reuse_model_with_holdout(
     base_fr = round(false_reuse_rate(h_labels, base_scores, threshold=reuse_threshold), 5)
 
     beats_cold = model_auc > base_auc or fr < base_fr
-    promote = model_auc >= base_auc and fr <= false_reuse_delta and beats_cold
+    promote = (
+        not holdout_in_sample and model_auc >= base_auc and fr <= false_reuse_delta and beats_cold
+    )
     return {
         "model": model,
         "serialized": serialize(model),

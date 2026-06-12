@@ -569,7 +569,10 @@ def train_triad_value_model_with_holdout(
     shape the DB trainer persists."""
     rows = list(examples if examples is not None else triad_value_training_examples())
     n_test = max(1, len(rows) // 5)
-    holdout, train_ex = (rows[:n_test], rows[n_test:]) if len(rows) - n_test >= 2 else (rows, rows)
+    # When the split degenerates the "holdout" IS the training set; an in-sample win proves
+    # nothing, so the model can never promote off it.
+    holdout_in_sample = len(rows) - n_test < 2
+    holdout, train_ex = (rows, rows) if holdout_in_sample else (rows[:n_test], rows[n_test:])
     model = train_triad_value_model(train_ex, org_id=org_id, kind=kind, version=version)
     cold = cold_start_value_model(org_id=org_id, kind=kind, version=version)
 
@@ -580,7 +583,7 @@ def train_triad_value_model_with_holdout(
 
     model_mae = round(_mae(actuals, model_preds), 5)
     heuristic_mae = round(_mae(actuals, heuristic_preds), 5)
-    promoted = model.source == "trained" and model_mae < heuristic_mae
+    promoted = not holdout_in_sample and model.source == "trained" and model_mae < heuristic_mae
     metrics = {
         "model_mae": model_mae,
         "heuristic_mae": heuristic_mae,

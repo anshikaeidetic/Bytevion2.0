@@ -24,9 +24,18 @@ def test_calibrate_bids_keeps_heuristic_until_sample_floor() -> None:
 
 
 def test_calibrate_bids_reprices_from_measured_outcomes() -> None:
-    bids = calibrate_bids([_bid("context_distill", 400, 18)], {"context_distill": {"samples": 12, "ewma_tokens_saved": 90.0, "ewma_latency_ms": 30.0, "regressions": 0}})
+    bids = calibrate_bids([_bid("context_distill", 400, 18)], {"context_distill": {"samples": 12, "samples_with_latency": 12, "ewma_tokens_saved": 90.0, "ewma_latency_ms": 30.0, "regressions": 0}})
     assert bids[0]["expected_tokens"] == 90
     assert bids[0]["expected_latency_ms"] == 30
+    assert bids[0]["calibration"] == "measured"
+
+
+def test_calibrate_bids_keeps_heuristic_latency_when_never_measured() -> None:
+    # An EWMA never fed a real latency (samples_with_latency == 0) must not overwrite the
+    # heuristic with EWMA(0)=0; tokens still reprice from the measured EWMA.
+    bids = calibrate_bids([_bid("context_distill", 400, 18)], {"context_distill": {"samples": 12, "ewma_tokens_saved": 90.0, "ewma_latency_ms": 0.0, "regressions": 0}})
+    assert bids[0]["expected_tokens"] == 90
+    assert bids[0]["expected_latency_ms"] == 18
     assert bids[0]["calibration"] == "measured"
 
 
@@ -62,10 +71,22 @@ def test_select_plan_skips_delisted() -> None:
 def test_fold_outcome_ewma_and_regressions() -> None:
     state = fold_outcome(None, tokens_saved=100, latency_ms=20, regression=False)
     assert state["samples"] == 1 and state["ewma_tokens_saved"] == 100.0
+    assert state["samples_with_latency"] == 1 and state["ewma_latency_ms"] == 20.0
     state = fold_outcome(state, tokens_saved=0, latency_ms=40, regression=True)
     assert state["samples"] == 2
     assert 0.0 < state["ewma_tokens_saved"] < 100.0
     assert state["regressions"] == 1
+
+
+def test_fold_outcome_signed_ewma_and_unmeasured_latency() -> None:
+    state = fold_outcome(None, tokens_saved=-80, latency_ms=0, regression=True)
+    assert state["ewma_tokens_saved"] == 0.0, "legacy field keeps its floor"
+    assert state["ewma_tokens_saved_signed"] == -80.0, "net-negative action stays visible"
+    assert state["samples_with_latency"] == 0 and state["ewma_latency_ms"] == 0.0
+    state = fold_outcome(state, tokens_saved=-40, latency_ms=25, regression=True)
+    assert state["ewma_tokens_saved_signed"] < 0.0
+    assert state["samples_with_latency"] == 1
+    assert state["ewma_latency_ms"] == 25.0, "first real measurement seeds the EWMA unpolluted"
 
 
 def test_plan_memo_round_trip_ttl_and_versioning() -> None:

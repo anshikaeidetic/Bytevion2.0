@@ -76,7 +76,10 @@ def calibrate_bids(
             samples = int(outcome.get("samples") or 0)
             if samples >= _MIN_SAMPLES_FOR_CALIBRATION:
                 next_bid["expected_tokens"] = max(0, int(round(float(outcome.get("ewma_tokens_saved") or 0.0))))
-                next_bid["expected_latency_ms"] = max(0, int(round(float(outcome.get("ewma_latency_ms") or 0.0))))
+                # Latency reprices only from real measurements: an EWMA never fed one
+                # (samples_with_latency == 0) would overwrite the heuristic with EWMA(0)=0.
+                if int(outcome.get("samples_with_latency") or 0) > 0:
+                    next_bid["expected_latency_ms"] = max(0, int(round(float(outcome.get("ewma_latency_ms") or 0.0))))
                 next_bid["calibration"] = "measured"
                 regressions = int(outcome.get("regressions") or 0)
                 if samples > 0 and (regressions / samples) > _REGRESSION_RATIO_CAP:
@@ -135,19 +138,37 @@ def fold_outcome(
     latency_ms: int,
     regression: bool,
 ) -> dict[str, Any]:
-    """Fold one realized outcome into the per-action aggregate (EWMA + counters)."""
+    """Fold one realized outcome into the per-action aggregate (EWMA + counters).
+
+    ``ewma_tokens_saved`` keeps its legacy floor-at-zero semantics for compatibility;
+    ``ewma_tokens_saved_signed`` folds the raw signed value so a net-negative action stays visible.
+    Latency folds only real (> 0) measurements — zero means "not measured", not "instant" — and
+    ``samples_with_latency`` records whether the latency EWMA was ever fed one."""
     state = dict(current or {})
     samples = int(state.get("samples") or 0)
+    samples_with_latency = int(state.get("samples_with_latency") or 0)
     prev_tokens = float(state.get("ewma_tokens_saved") or 0.0)
+    prev_signed = float(state.get("ewma_tokens_saved_signed") or 0.0)
     prev_latency = float(state.get("ewma_latency_ms") or 0.0)
     if samples <= 0:
-        next_tokens, next_latency = float(max(0, tokens_saved)), float(max(0, latency_ms))
+        next_tokens = float(max(0, tokens_saved))
+        next_signed = float(tokens_saved)
     else:
         next_tokens = (1.0 - _OUTCOME_ALPHA) * prev_tokens + _OUTCOME_ALPHA * max(0, tokens_saved)
-        next_latency = (1.0 - _OUTCOME_ALPHA) * prev_latency + _OUTCOME_ALPHA * max(0, latency_ms)
+        next_signed = (1.0 - _OUTCOME_ALPHA) * prev_signed + _OUTCOME_ALPHA * float(tokens_saved)
+    next_latency = prev_latency
+    if latency_ms > 0:
+        next_latency = (
+            float(latency_ms)
+            if samples_with_latency <= 0
+            else (1.0 - _OUTCOME_ALPHA) * prev_latency + _OUTCOME_ALPHA * float(latency_ms)
+        )
+        samples_with_latency += 1
     return {
         "samples": samples + 1,
+        "samples_with_latency": samples_with_latency,
         "ewma_tokens_saved": round(next_tokens, 4),
+        "ewma_tokens_saved_signed": round(next_signed, 4),
         "ewma_latency_ms": round(next_latency, 4),
         "regressions": int(state.get("regressions") or 0) + (1 if regression else 0),
     }

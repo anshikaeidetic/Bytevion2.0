@@ -228,7 +228,10 @@ def temperature_score(
         mean = means[i] if i < len(means) else 0.0
         z += float(weights[i]) * ((x[i] - mean) / scale)
     fraction = max(0.0, min(1.0, _sigmoid(z)))
-    return round(max(0.0, min(ceiling, fraction * ceiling)), 4)
+    # The learned DEFAULT honours the same intent band the heuristic enforces on callers above;
+    # provider ceiling still wins when it sits below the band floor.
+    temperature = min(band_ceiling, max(floor, fraction * ceiling))
+    return round(max(0.0, min(ceiling, temperature)), 4)
 
 
 def _standardize(rows: list[list[float]]) -> tuple[list[float], list[float]]:
@@ -542,7 +545,10 @@ def train_adaptive_temperature_model(
         examples if examples is not None else temperature_training_examples(provider_max=provider_max)
     )
     n_test = max(1, len(rows) // 5)
-    holdout, train_ex = (rows[:n_test], rows[n_test:]) if len(rows) - n_test >= 2 else (rows, rows)
+    # When the split degenerates the "holdout" IS the training set; an in-sample win proves
+    # nothing, so the model can never promote off it.
+    holdout_in_sample = len(rows) - n_test < 2
+    holdout, train_ex = (rows, rows) if holdout_in_sample else (rows[:n_test], rows[n_test:])
     model = train_temperature_model(train_ex, org_id=org_id, kind=kind, version=version)
 
     ceiling = _provider_ceiling(provider_max)
@@ -574,7 +580,12 @@ def train_adaptive_temperature_model(
     model_auc = round(_auc(h_labels, model_score_fracs), 5)
     model_mae = round(_mae(h_targets, model_preds), 5)
     heuristic_mae = round(_mae(h_targets, heuristic_preds), 5)
-    promoted = model.source == "trained" and model_auc >= float(min_auc) and model_mae < heuristic_mae
+    promoted = (
+        not holdout_in_sample
+        and model.source == "trained"
+        and model_auc >= float(min_auc)
+        and model_mae < heuristic_mae
+    )
     metrics = {
         "model_auc": model_auc,
         "model_mae": model_mae,

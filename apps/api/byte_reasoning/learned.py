@@ -451,7 +451,10 @@ def train_reasoning_model(
     DB trainer persists."""
     rows = list(examples if examples is not None else reasoning_training_examples())
     n_test = max(1, len(rows) // 5)
-    holdout, train_ex = (rows[:n_test], rows[n_test:]) if len(rows) - n_test >= 2 else (rows, rows)
+    # When the split degenerates the "holdout" IS the training set; an in-sample win proves
+    # nothing, so the model can never promote off it.
+    holdout_in_sample = len(rows) - n_test < 2
+    holdout, train_ex = (rows, rows) if holdout_in_sample else (rows[:n_test], rows[n_test:])
     model = train_effort_model(train_ex, org_id=org_id, kind=kind, version=version)
 
     h_targets = [_as_float(ex.get("label")) for ex in holdout]
@@ -464,7 +467,12 @@ def train_reasoning_model(
     model_auc = round(_auc(h_labels, model_preds), 5)
     model_mae = round(_mae(h_targets, model_preds), 5)
     heuristic_mae = round(_mae(h_targets, heuristic_preds), 5)
-    promoted = model.source == "trained" and model_auc >= float(min_auc) and model_mae < heuristic_mae
+    promoted = (
+        not holdout_in_sample
+        and model.source == "trained"
+        and model_auc >= float(min_auc)
+        and model_mae < heuristic_mae
+    )
     metrics = {
         "model_auc": model_auc,
         "model_mae": model_mae,

@@ -31,6 +31,11 @@ _EPS = 1e-9
 # made any new alias's objective ~1e6x larger than every measured one.
 _UNMEASURED_LATENCY_PRIOR_MS = 30_000.0
 _UNMEASURED_LATENCY_PRIOR_FACTOR = 1.5
+# Pessimistic cost prior (USD) for the quality-per-dollar objective when a candidate carries no
+# request cost (cost_usd <= 0). Dividing an unknown cost by _EPS made that candidate's objective
+# ~1e9x larger than every priced one, so a missing price always won the argmax.
+_UNPRICED_COST_PRIOR_USD = 1.0
+_UNPRICED_COST_PRIOR_FACTOR = 1.5
 
 # Presets whose objective is quality-per-dollar (cost in the denominator).
 _COST_PRESETS = frozenset({"cost", "balanced", "max_savings", "maximum"})
@@ -108,6 +113,15 @@ def rank_models(
         else _UNMEASURED_LATENCY_PRIOR_MS
     )
 
+    # Same guard for the quality-per-dollar denominator: a candidate with no cost evidence is
+    # scored as pricier than every priced candidate (parity when nothing is priced), never via a
+    # fabricated near-zero denominator.
+    priced_costs = [float(c.get("cost_usd", 0.0) or 0.0) for c in candidates]
+    priced_costs = [value for value in priced_costs if value > 0.0]
+    cost_prior_usd = (
+        max(priced_costs) * _UNPRICED_COST_PRIOR_FACTOR if priced_costs else _UNPRICED_COST_PRIOR_USD
+    )
+
     ranked: list[RankedCandidate] = []
     for cand in candidates:
         alias = str(cand.get("alias", ""))
@@ -138,7 +152,8 @@ def rank_models(
             # Quality alone (ties broken toward lower cost in the sort key below).
             objective = predicted_quality_adj
         else:  # cost / balanced / max_savings / maximum / unknown -> quality-per-dollar
-            objective = predicted_quality_adj / max(_EPS, cost_usd)
+            denom = cost_usd if cost_usd > 0 else cost_prior_usd
+            objective = predicted_quality_adj / max(_EPS, denom)
 
         ranked.append(
             RankedCandidate(

@@ -566,3 +566,29 @@ def test_reset_clears_all_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
     assert engine._BUCKETS
     reset_semantic_cache()
     assert not engine._BUCKETS
+
+
+# ---------------------------------------------------------------------------
+# Global bucket map: bounded multi-tenant growth (LRU bucket eviction)
+# ---------------------------------------------------------------------------
+
+
+def test_global_bucket_map_capped_with_lru_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_embedder, "embed_texts", lambda texts, *, model_ref="": None)
+    monkeypatch.setattr(engine, "_MAX_BUCKETS", 4)
+    for org in range(1, 6):  # 5 distinct (org, alias) buckets against a cap of 4
+        record_semantic_response(
+            org_id=org, alias="cap", prompt=f"prompt about topic {org}",
+            content="answer body", prompt_tokens=8, completion_tokens=8,
+        )
+    assert len(engine._BUCKETS) == 4
+    assert engine._bucket_key(1, "cap") not in engine._BUCKETS, "LRU bucket evicted whole"
+    # A lookup refreshes bucket recency, so the next overflow evicts the true LRU.
+    assert lookup_semantic_response(org_id=2, alias="cap", prompt="prompt about topic 2") is not None
+    record_semantic_response(
+        org_id=6, alias="cap", prompt="prompt about topic 6",
+        content="answer body", prompt_tokens=8, completion_tokens=8,
+    )
+    assert len(engine._BUCKETS) == 4
+    assert engine._bucket_key(2, "cap") in engine._BUCKETS
+    assert engine._bucket_key(3, "cap") not in engine._BUCKETS

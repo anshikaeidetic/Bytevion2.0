@@ -189,7 +189,8 @@ class TriadCertificate:
     # Evidence scope: "scoped" = same work-class history; "alias_fallback" = the
     # (alias, surface) history because the scoped slice was too thin (the certificate
     # may rest on DIFFERENT content than this request); "unscoped" = no work-class
-    # hash existed at all. Consumers decay confidence on non-scoped certificates.
+    # hash existed at all; "deterministic" = admitted on the request shape alone, zero
+    # measured history. Consumers decay confidence on non-scoped certificates.
     certificate_scope: str = "scoped"
     # Honest sample label: sample_count counts rows CONSIDERED, not wins.
     sample_basis: str = "rows_considered"
@@ -297,6 +298,8 @@ def _certificate_for(mode: str, certificates: dict[str, Any] | None) -> TriadCer
             avg_latency_delta_ms=int(raw.get("avg_latency_delta_ms") or raw.get("latency_delta_ms") or 0),
             avg_tokens_saved=int(raw.get("avg_tokens_saved") or raw.get("tokens_saved") or 0),
             reason=str(raw.get("reason") or ""),
+            certificate_scope=str(raw.get("certificate_scope") or "scoped"),
+            sample_basis=str(raw.get("sample_basis") or "rows_considered"),
         )
     return TriadCertificate(mode=mode, certified=False, reason="needs calibration")
 
@@ -549,16 +552,19 @@ def estimate_triad_decision(
     )
     if prompt_tokens >= 512 and bool(enabled_layers.get("context_distill")) and (context_cert.certified or deterministic_distill):
         if not context_cert.certified:
+            # Admission rests on the deterministic request shape, NOT on measured history: the
+            # certificate must say so, never fabricate a sample/win or a verified state.
             context_cert = TriadCertificate(
                 mode="context_distill",
                 certified=True,
-                sample_count=1,
-                win_count=1,
-                accuracy_state="verified",
+                sample_count=0,
+                win_count=0,
+                accuracy_state="not_measured",
                 avg_cost_delta_usd=0.0,
                 avg_latency_delta_ms=0,
                 avg_tokens_saved=0,
                 reason="deterministic request proof",
+                certificate_scope="deterministic",
             )
         byte_added = 0
         saved = max(context_cert.avg_tokens_saved, int(prompt_tokens * (0.20 if prompt_tokens < 4096 else 0.32)))

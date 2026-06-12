@@ -577,5 +577,8 @@ def evaluate_samples(samples: list[str], kind: str, threshold: float, artifact_c
         "cpt_50": round(cpt_50, 5),
         "cpt_80": round(cpt_80, 5),
         "avg_score": round(mean(scores), 5),
+        # quality_index/pgr/cpt come from the synthesized _quality_for curve, not measured outcomes;
+        # every persisted row must carry that basis so consumers cannot read them as benchmarks.
+        "quality_basis": "simulated_heuristic",
         "chart": points,
     }

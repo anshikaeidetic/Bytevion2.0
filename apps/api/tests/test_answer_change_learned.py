@@ -341,3 +341,13 @@ def test_auc_edge_cases() -> None:
     assert _auc([1, 1, 0, 0], [0.9, 0.8, 0.2, 0.1]) == 1.0   # perfect separation
     assert _auc([1, 1, 0, 0], [0.1, 0.2, 0.8, 0.9]) == 0.0   # inverted
     assert _auc([1, 0, 1, 0], [0.5, 0.5, 0.5, 0.5]) == 0.5   # all-tied -> half-wins
+
+
+def test_degenerate_in_sample_holdout_never_promotes() -> None:
+    # Two distinct-label rows force the (examples, examples) split: the "holdout" IS the training
+    # set, so even a perfect in-sample fit must not promote.
+    bank = reuse_validity_training_examples()
+    low = next(ex for ex in bank if int(ex["label"]) == 0)
+    high = next(ex for ex in bank if int(ex["label"]) == 1)
+    result = train_reuse_model_with_holdout([low, high], org_id=1, version=1)
+    assert result["promote"] is False

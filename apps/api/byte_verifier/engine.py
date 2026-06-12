@@ -55,6 +55,10 @@ def verify_claim(
     hint misses (the common failure mode that made the right verifier never fire), we fall back to
     content-based classification so the correct verifier still runs. Security is always the floor.
     """
+    # Security floor FIRST: a leaked secret / injection must fail the claim even when a typed
+    # verifier would otherwise return a passing result before the security fallback ran.
+    if _scan_secret(content) is not None:
+        return _security_verifier(claim=claim, content=content)
     hint_type = _HINT_TO_CLAIM_TYPE.get(claim.claim_type)
     if hint_type is not None:
         result = _run_verifier_for_claim_type(
@@ -954,7 +958,8 @@ def _sql_verifier(
         reason = "DELETE without FROM"
     if passed and ("SELECT" in found or "WITH" in upper_text):
         try:
-            sqlite3.connect(":memory:").execute(f"EXPLAIN {claim_text}")
+            with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+                conn.execute(f"EXPLAIN {claim_text}")
         except (sqlite3.Error, sqlite3.Warning) as exc:
             message = str(exc)
             if "no such table" not in message.lower() and "no such column" not in message.lower():

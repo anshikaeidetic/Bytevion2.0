@@ -28,11 +28,10 @@ from typing import Any
 _STATIC_PREDICTION_ACCEPTANCE = 0.9375  # 1 - 0.0625 output cost ratio
 _STATIC_PREFILL_ACCEPTANCE = 0.8        # 1 - 0.2 input cost ratio (recovered framing)
 _STATIC_STRUCTURED_ACCEPTANCE = 0.8     # schema-constrained decoding trims roughly the framing
-# The PLANNING-side modifier for a predicted token the provider accepts (the expected-net argmax in
-# ``plan_spend`` uses it to weigh prediction against the other strategies). The REALIZED accounting
-# in ``realized_token_economics`` deliberately does NOT credit accepted tokens with dollars:
-# providers bill accepted predicted tokens at the normal completion price (prediction is a latency
-# feature), so the only realized dollar effect is the rejected-token penalty.
+# Legacy provider-quoted ratio surfaced in ``estimated_output_cost_ratio`` for prediction plans.
+# It does NOT enter the expected-dollar math: like ``realized_token_economics``, the planner
+# credits accepted predicted tokens zero dollars (providers bill them at the normal completion
+# price — prediction is a latency feature), so only the rejected-token penalty is priced.
 _PREDICTION_ACCEPTED_OUTPUT_RATIO = 0.0625
 # Cache economics: a cache CREATION (write) is ~1.25x input price. The cache READ ratio is sourced
 # from the gateway settings (``provider_cached_input_price_ratio``, env default 0.5) so realized
@@ -388,7 +387,7 @@ def plan_spend(
     active_content: str = "",
     input_price: float = 0.0,
     output_price: float = 0.0,
-    expected_acceptance: float | None = None,
+    expected_acceptance: float | dict[str, float | None] | None = None,
     schema_token_estimate: int = 0,
 ) -> TokenEconomicsResult:
     """Estimate expected NET dollars for each candidate strategy and pick the argmax, with a hard
@@ -429,8 +428,7 @@ def plan_spend(
             prefill = _build_json_prefill()
         if prefill:
             prefill_tokens = _approx_tokens(prefill, model_ref, adapter_profile)
-            acc = expected_acceptance if expected_acceptance is not None else _STATIC_PREFILL_ACCEPTANCE
-            acc = _clamp01(acc)
+            acc = _acceptance_for("assistant_prefill", expected_acceptance, _STATIC_PREFILL_ACCEPTANCE)
             # The prefill commits `prefill_tokens` of framing the model would have emitted anyway;
             # the saved value is recovering that framing's input-side cost share. Conservative and
             # always >= 0 (the opener is free), so prefill is never-worse by construction.
@@ -453,8 +451,7 @@ def plan_spend(
     # worse than sending the schema with no economics awareness.
     if supports_structured and (has_response_format or expected_format in ("json", "structured")):
         schema_tokens = max(0, int(schema_token_estimate))
-        acc = expected_acceptance if expected_acceptance is not None else _STATIC_STRUCTURED_ACCEPTANCE
-        acc = _clamp01(acc)
+        acc = _acceptance_for("structured_decoding", expected_acceptance, _STATIC_STRUCTURED_ACCEPTANCE)
         # Saved output framing scales with the schema size (more fields => more framing the
         # constrained decode emits deterministically rather than the model paying to generate it).
         framing_tokens = max(1, schema_tokens // 2) if schema_tokens else 1
@@ -485,22 +482,21 @@ def plan_spend(
             )
             if prediction_content:
                 predicted_tokens = _approx_tokens(prediction_content, model_ref, adapter_profile)
-                acc = expected_acceptance if expected_acceptance is not None else _STATIC_PREDICTION_ACCEPTANCE
-                acc = _clamp01(acc)
-                # Accepted predicted tokens bill at 0.0625x output; rejected bill at full output.
-                # Expected net per predicted token:
-                #   acc * (1 - 0.0625) * out_price  -  (1 - acc) * out_price
-                # which goes NEGATIVE once acceptance drops below the break-even point, exactly the
-                # case the overlap gate and the <=0 floor below are there to catch.
-                per_tok = acc * (1.0 - _PREDICTION_ACCEPTED_OUTPUT_RATIO) - (1.0 - acc)
-                net = per_tok * predicted_tokens * out_price_per_tok
+                acc = _acceptance_for("prediction_injection", expected_acceptance, _STATIC_PREDICTION_ACCEPTANCE)
+                # Same dollar model as realized_token_economics: accepted predicted tokens bill at
+                # the normal completion price (prediction is a LATENCY feature, no dollar credit);
+                # rejected ones bill on top of the regenerated output. Expected dollars are
+                # therefore <= 0 by construction, so the <=0 floor below keeps a net-negative
+                # prediction out of the priced argmax — its latency upside is not a dollar and
+                # must not compete as one.
+                net = -(1.0 - acc) * predicted_tokens * out_price_per_tok
                 candidates.append(TokenEconomicsResult(
                     status="prediction_ready",
                     strategy="prediction_injection",
                     prefill_tokens=0,
                     predicted_tokens=predicted_tokens,
                     estimated_input_cost_ratio=1.0,
-                    estimated_output_cost_ratio=0.0625,
+                    estimated_output_cost_ratio=_PREDICTION_ACCEPTED_OUTPUT_RATIO,
                     estimated_savings_pct=0.0,
                     expected_net_savings_usd=net,
                     expected_acceptance=acc,
@@ -545,6 +541,25 @@ def _clamp01(value: float) -> float:
     return value
 
 
+def _acceptance_for(
+    strategy: str,
+    expected_acceptance: float | dict[str, float | None] | None,
+    static_ratio: float,
+) -> float:
+    """Resolve the expected acceptance for one strategy. A dict conditions only the strategies it
+    names (a missing/None entry keeps the static ratio, so a model trained only on prediction
+    leaves prefill/structured cold-start byte-identical); a bare float keeps the legacy
+    applies-to-all behaviour; None keeps every strategy on its static ratio."""
+    if isinstance(expected_acceptance, dict):
+        value = expected_acceptance.get(strategy)
+        if value is None:
+            return static_ratio
+        return _clamp01(float(value))
+    if expected_acceptance is None:
+        return static_ratio
+    return _clamp01(float(expected_acceptance))
+
+
 # ---------------------------------------------------------------------------
 # Back-compat wrapper (R3): preserves the legacy contract exactly
 # ---------------------------------------------------------------------------
@@ -561,7 +576,7 @@ def compute_token_economics(
     active_content: str = "",
     input_price: float = 0.0,
     output_price: float = 0.0,
-    expected_acceptance: float | None = None,
+    expected_acceptance: float | dict[str, float | None] | None = None,
 ) -> TokenEconomicsResult:
     """Thin wrapper over :func:`plan_spend`. Defaults (empty ``model_ref``, zero prices) keep the
     return byte-identical to the pre-innovation behaviour: char//4 token counts and the legacy

@@ -400,7 +400,10 @@ def train_fanout_model_with_holdout(
     tail scores well above 0.5 — that separation is the cost win, gated never-worse by the holdout."""
     rows = list(examples if examples is not None else fanout_training_examples())
     n_test = max(1, len(rows) // 5)
-    holdout, train_ex = (rows[:n_test], rows[n_test:]) if len(rows) - n_test >= 2 else (rows, rows)
+    # When the split degenerates the "holdout" IS the training set; an in-sample win proves
+    # nothing, so the model can never promote off it.
+    holdout_in_sample = len(rows) - n_test < 2
+    holdout, train_ex = (rows, rows) if holdout_in_sample else (rows[:n_test], rows[n_test:])
     model = train_fanout_model(train_ex, org_id=org_id, kind=kind, version=version)
 
     h_labels = [1 if int(ex.get("label", 0)) == 1 else 0 for ex in holdout]
@@ -409,7 +412,12 @@ def train_fanout_model_with_holdout(
     # score -> AUC 0.5. Any real ranking ability clears it.
     base_auc = 0.5
     model_auc = round(_auc(h_labels, model_preds), 5)
-    promote = model.source == "trained" and model_auc >= float(min_auc) and model_auc > base_auc
+    promote = (
+        not holdout_in_sample
+        and model.source == "trained"
+        and model_auc >= float(min_auc)
+        and model_auc > base_auc
+    )
     return {
         "serialized": serialize(model),
         "model_auc": model_auc,

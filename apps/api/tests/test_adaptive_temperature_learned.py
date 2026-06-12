@@ -232,3 +232,14 @@ def test_train_returns_serialized_model_and_promotion_metrics() -> None:
         [{"role": "user", "content": "design a consensus protocol"}], "reasoning"
     )
     assert restored.predict(features, intent_class="reasoning", provider_max=1.0) <= 1.0
+
+
+def test_degenerate_in_sample_holdout_never_promotes() -> None:
+    # Two distinct-label rows force the (rows, rows) split: the "holdout" IS the training set,
+    # so even a perfect in-sample fit must stay shadow.
+    bank = temperature_training_examples(provider_max=2.0)
+    low = min(bank, key=lambda ex: float(ex["label"]))
+    high = max(bank, key=lambda ex: float(ex["label"]))
+    _payload, metrics = train_adaptive_temperature_model([low, high], provider_max=2.0)
+    assert metrics["promoted"] is False
+    assert metrics["status"] == "shadow"

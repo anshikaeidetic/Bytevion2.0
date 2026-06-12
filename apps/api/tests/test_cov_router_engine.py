@@ -461,6 +461,8 @@ def test_evaluate_samples_full_metrics() -> None:
         assert key in metrics
     assert len(metrics["chart"]) == 11
     assert metrics["sample_count"] == 3
+    # Synthesized curve, not measured outcomes: every persisted row must carry the basis.
+    assert metrics["quality_basis"] == "simulated_heuristic"
 
 
 # --- helper internals -----------------------------------------------------

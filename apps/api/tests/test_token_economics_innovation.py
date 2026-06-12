@@ -218,7 +218,9 @@ def test_realized_output_token_reduction() -> None:
 # R3: planner argmax + <=0 floor + response_format fallback
 # ---------------------------------------------------------------------------
 
-def test_planner_picks_prediction_when_it_has_the_highest_net() -> None:
+def test_planner_prediction_never_books_positive_dollars() -> None:
+    # Realization credits accepted predicted tokens ZERO dollars (prediction is a latency
+    # feature), so even a high-acceptance prediction must not win the priced dollar argmax.
     result = plan_spend(
         _code_history(),
         capability={"family": "compatible", "supports_prediction": True},
@@ -228,9 +230,9 @@ def test_planner_picks_prediction_when_it_has_the_highest_net() -> None:
         output_price=10.0,
         expected_acceptance=0.95,
     )
-    assert result.strategy == "prediction_injection"
-    assert result.status == "prediction_ready"
-    assert result.expected_net_savings_usd > 0
+    assert result.strategy == "none"
+    assert result.status == "not_worth_it"
+    assert result.expected_net_savings_usd <= 0.0
     assert result.expected_acceptance == 0.95
 
 
@@ -250,21 +252,51 @@ def test_planner_floor_picks_none_when_best_net_non_positive() -> None:
     assert result.expected_net_savings_usd <= 0.0
 
 
-def test_planner_prediction_breakeven_acceptance_is_positive_above_threshold() -> None:
-    # net per token = acc*(1-0.0625) - (1-acc) = 0 at acc = 1/1.9375 ~= 0.5161.
-    breakeven = 1.0 / (1.0 + (1.0 - STATIC_PREDICTION_OUTPUT_RATIO))
-    just_above = plan_spend(
+def test_planner_prediction_net_matches_realization_dollar_model() -> None:
+    # Expected dollars = -(1-acc) * predicted_tokens * out_price: <= 0 by construction, strictly
+    # less negative as acceptance rises (the rejected-token penalty is the only priced effect).
+    high = plan_spend(
         _code_history(), capability={"family": "compatible", "supports_prediction": True},
         intent_class="code_edit", model_ref="gpt-4.1", input_price=1.0, output_price=10.0,
-        expected_acceptance=breakeven + 0.05,
+        expected_acceptance=0.9,
     )
-    just_below = plan_spend(
+    low = plan_spend(
         _code_history(), capability={"family": "compatible", "supports_prediction": True},
         intent_class="code_edit", model_ref="gpt-4.1", input_price=1.0, output_price=10.0,
-        expected_acceptance=breakeven - 0.05,
+        expected_acceptance=0.4,
     )
-    assert just_above.strategy == "prediction_injection"
-    assert just_below.strategy == "none"
+    assert high.strategy == "none" and low.strategy == "none"
+    assert high.expected_net_savings_usd <= 0.0
+    assert low.expected_net_savings_usd < high.expected_net_savings_usd
+
+
+def test_planner_acceptance_dict_conditions_only_named_strategies() -> None:
+    # A model conditioned only on prediction must leave prefill at its static ratio.
+    result = plan_spend(
+        _msgs("Return as JSON please"),
+        capability={"family": "messages"},
+        intent_class="short_answer",
+        model_ref="claude-4.5",
+        input_price=3.0,
+        output_price=15.0,
+        expected_acceptance={"prediction_injection": 0.1},
+    )
+    assert result.strategy == "assistant_prefill"
+    assert math.isclose(result.expected_acceptance, STATIC_PREFILL_ACCEPTANCE, rel_tol=1e-12)
+
+
+def test_planner_acceptance_dict_applies_to_named_strategy() -> None:
+    result = plan_spend(
+        _code_history(),
+        capability={"family": "compatible", "supports_prediction": True},
+        intent_class="code_edit",
+        model_ref="gpt-4.1",
+        input_price=2.0,
+        output_price=10.0,
+        expected_acceptance={"prediction_injection": 0.4},
+    )
+    assert result.expected_acceptance == 0.4
+    assert result.strategy == "none"
 
 
 def test_planner_response_format_messages_family_uses_prefill_not_dead_end() -> None:
@@ -594,6 +626,8 @@ def test_compute_wrapper_default_matches_legacy_contract() -> None:
 
 
 def test_compute_wrapper_engages_planner_with_prices() -> None:
+    # With prices the dollar argmax (not the legacy priority order) decides: the realization-
+    # aligned prediction net is <= 0, so the floor returns none — proof the prices threaded.
     result = compute_token_economics(
         _code_history(),
         capability={"family": "compatible", "supports_prediction": True},
@@ -603,5 +637,6 @@ def test_compute_wrapper_engages_planner_with_prices() -> None:
         output_price=10.0,
         expected_acceptance=0.9,
     )
-    assert result.strategy == "prediction_injection"
-    assert result.expected_net_savings_usd > 0
+    assert result.strategy == "none"
+    assert result.status == "not_worth_it"
+    assert result.expected_net_savings_usd <= 0.0

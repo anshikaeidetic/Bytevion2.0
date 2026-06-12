@@ -762,10 +762,16 @@ def test_sql_verifier_explain_syntax_error_fails() -> None:
     claim = make_claim("constraint", content="SELECT x FROM t")
 
     class _BoomConn:
+        closed = False
+
         def execute(self, *_args, **_kwargs):
             raise sqlite3.OperationalError('near "x": syntax error')
 
-    with mock.patch.object(engine.sqlite3, "connect", return_value=_BoomConn()):
+        def close(self):
+            self.closed = True
+
+    conn = _BoomConn()
+    with mock.patch.object(engine.sqlite3, "connect", return_value=conn):
         result = engine._sql_verifier(
             claim=claim,
             content="x",
@@ -777,6 +783,7 @@ def test_sql_verifier_explain_syntax_error_fails() -> None:
     assert result.passed is False
     assert result.score == 0.0
     assert "syntax error" in result.details["reason"]
+    assert conn.closed is True, "the in-memory EXPLAIN connection must be closed"
 
 
 def test_sql_verifier_non_select_keyword_passes_without_explain() -> None:

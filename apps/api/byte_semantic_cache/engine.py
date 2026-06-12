@@ -615,7 +615,10 @@ class _Bucket:
         return len(self.index)
 
 
-_BUCKETS: dict[str, _Bucket] = {}
+# Global (org, alias) bucket map, LRU-ordered (most-recently-used last) and hard-capped so
+# multi-tenant growth stays bounded: on overflow the least-recently-used bucket is evicted whole.
+_BUCKETS: OrderedDict[str, _Bucket] = OrderedDict()
+_MAX_BUCKETS = 512
 _LOCK = threading.Lock()
 
 
@@ -715,6 +718,7 @@ def lookup_semantic_response(
         bucket = _BUCKETS.get(bucket_key)
         if bucket is None:
             return None
+        _BUCKETS.move_to_end(bucket_key)
         _prune_expired(bucket, wall_now, mono_now, ttl_seconds)
         # Frequency signal: record that this query was seen (TinyLFU popularity).
         bucket.sketch.add(_entry_key(prompt))
@@ -818,7 +822,14 @@ def record_semantic_response(
     )
     cache_key = _entry_key(prompt)
     with _LOCK:
-        bucket = _BUCKETS.setdefault(bucket_key, _Bucket())
+        bucket = _BUCKETS.get(bucket_key)
+        if bucket is None:
+            bucket = _Bucket()
+            _BUCKETS[bucket_key] = bucket
+            while len(_BUCKETS) > _MAX_BUCKETS:
+                _BUCKETS.popitem(last=False)
+        else:
+            _BUCKETS.move_to_end(bucket_key)
         # Count this write toward the key's popularity before the admission decision so
         # a re-stored (recurring) prompt is correctly seen as frequent.
         bucket.sketch.add(cache_key)
