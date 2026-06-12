@@ -333,31 +333,6 @@ export interface BatchJob {
   completed_at?: string | null;
 }
 
-export interface SandboxRuntime {
-  language: string;
-  version: string;
-  aliases?: string[];
-}
-
-export interface SandboxRun {
-  id: string;
-  profile_slug?: string | null;
-  language: string;
-  version: string;
-  status: string;
-  run_status?: string | null;
-  compile_status?: string | null;
-  exit_code?: number | null;
-  latency_ms?: number | null;
-  created_at?: string;
-}
-
-export interface CodeFile {
-  name: string;
-  content: string;
-  encoding?: string;
-}
-
 export interface LiveStats {
   rps: number;
   cache_hit_rate: number;

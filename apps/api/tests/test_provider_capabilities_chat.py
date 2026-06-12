@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from byte_api.provider_capabilities import filter_candidates_by_capability, is_non_chat_model
 from byte_api.schemas import ChatRequest
@@ -42,6 +42,6 @@ def test_capabilities_window_overridden_by_tokenizer_authority() -> None:
 
     assert capabilities_for(None, "gpt-3.5-turbo").max_context_tokens == 16_385
     assert capabilities_for("byte_generative", "gemini-1.5-pro-002").max_context_tokens == 2_000_000
-    assert capabilities_for(None, "deepseek-chat").max_context_tokens == 64_000
+    assert capabilities_for(None, "deepseek-chat").max_context_tokens == 131_072
     # Unknown families keep the permissive ceiling so they are never filtered out.
     assert capabilities_for(None, "totally-unknown-model").max_context_tokens == 2_000_000

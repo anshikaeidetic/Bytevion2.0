@@ -238,20 +238,6 @@ class Settings:
         self.provider_fallback_preview_token_cap = int(os.getenv("BYTE_PROVIDER_FALLBACK_PREVIEW_TOKEN_CAP", "8192"))
         self.provider_fallback_concurrency_cap = int(os.getenv("BYTE_PROVIDER_FALLBACK_CONCURRENCY_CAP", "64"))
         self.provider_fallback_probe_timeout_seconds = float(os.getenv("BYTE_PROVIDER_FALLBACK_PROBE_TIMEOUT_SECONDS", "2"))
-        self.sandbox_url = os.getenv("BYTE_SANDBOX_URL", "").strip().rstrip("/")
-        self.sandbox_request_timeout_seconds = float(os.getenv("BYTE_SANDBOX_REQUEST_TIMEOUT_SECONDS", "15"))
-        self.sandbox_default_profile = os.getenv("BYTE_SANDBOX_DEFAULT_PROFILE", "default").strip() or "default"
-        self.sandbox_max_files = int(os.getenv("BYTE_SANDBOX_MAX_FILES", "8"))
-        self.sandbox_max_file_bytes = int(os.getenv("BYTE_SANDBOX_MAX_FILE_BYTES", "65536"))
-        self.sandbox_max_stdin_bytes = int(os.getenv("BYTE_SANDBOX_MAX_STDIN_BYTES", "16384"))
-        self.sandbox_max_args = int(os.getenv("BYTE_SANDBOX_MAX_ARGS", "32"))
-        self.sandbox_compile_timeout_ms = int(os.getenv("BYTE_SANDBOX_COMPILE_TIMEOUT_MS", "10000"))
-        self.sandbox_run_timeout_ms = int(os.getenv("BYTE_SANDBOX_RUN_TIMEOUT_MS", "3000"))
-        self.sandbox_compile_cpu_time_ms = int(os.getenv("BYTE_SANDBOX_COMPILE_CPU_TIME_MS", "10000"))
-        self.sandbox_run_cpu_time_ms = int(os.getenv("BYTE_SANDBOX_RUN_CPU_TIME_MS", "3000"))
-        self.sandbox_compile_memory_limit = int(os.getenv("BYTE_SANDBOX_COMPILE_MEMORY_LIMIT", "536870912"))
-        self.sandbox_run_memory_limit = int(os.getenv("BYTE_SANDBOX_RUN_MEMORY_LIMIT", "268435456"))
-        self.sandbox_output_preview_chars = int(os.getenv("BYTE_SANDBOX_OUTPUT_PREVIEW_CHARS", "4096"))
         # Early exact-hit fast path: when an exact, reusable cache row already exists for a request
         # whose skipped preflight stages are provably no-ops, prepare returns a minimal payload and
         # the cached answer is served without paying the planning stages. Deterministic kill-switch.

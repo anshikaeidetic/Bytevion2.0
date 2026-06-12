@@ -109,9 +109,10 @@ _KNOWN: list[tuple[str, str | None, ProviderCapability]] = [
     ("moonshot",      None, ProviderCapability(vision=False, reasoning=False, prompt_caching=True,  max_context_tokens=200_000)),
 
     # --- DeepSeek reasoning --------------------------------------------------
-    ("deepseek-r",    "byte_reasoning", ProviderCapability(vision=False, reasoning=True,  prompt_caching=True,  max_context_tokens=64_000)),
-    ("deepseek-v",    None,             ProviderCapability(vision=False, reasoning=False, prompt_caching=True,  max_context_tokens=64_000)),
-    ("deepseek",      None,             ProviderCapability(vision=False, reasoning=False, prompt_caching=True,  max_context_tokens=64_000)),
+    # v3.1+ publishes a 128K window; byte_tokenizer is the authority and overrides anyway.
+    ("deepseek-r",    "byte_reasoning", ProviderCapability(vision=False, reasoning=True,  prompt_caching=True,  max_context_tokens=131_072)),
+    ("deepseek-v",    None,             ProviderCapability(vision=False, reasoning=False, prompt_caching=True,  max_context_tokens=131_072)),
+    ("deepseek",      None,             ProviderCapability(vision=False, reasoning=False, prompt_caching=True,  max_context_tokens=131_072)),
 ]
 
 

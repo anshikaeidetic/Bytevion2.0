@@ -93,9 +93,8 @@ npm run dev:web    # operator console
 | API (control plane and `/v1` gateway) | http://127.0.0.1:8010 |
 | Operator console | http://127.0.0.1:3000 |
 | Gateway sidecar | http://127.0.0.1:8090 |
-| Sandbox service (optional, external) | http://127.0.0.1:2000 |
 
-The API supervises the gateway sidecar by default and reports its state through `/api/v1/health`. The sandbox is an optional external code-execution service; the Tool Contract Gate degrades to off when it is not configured.
+The API supervises the gateway sidecar by default and reports its state through `/api/v1/health`.
 
 ## Setup flow
 
@@ -103,7 +102,7 @@ The API supervises the gateway sidecar by default and reports its state through 
 2. Let Byte import the provider's models behind aliases, or map an alias yourself.
 3. Open Optimizations and enable the actions that are ready for the workspace.
 4. Run a Compare to capture a direct baseline before claiming savings.
-5. Send runtime traffic through Chat, Code Assist, Batch, or `POST /api/v1/chat/complete`.
+5. Send runtime traffic through Chat, Batch, a wired coding tool, or `POST /api/v1/chat/complete`.
 6. Read Requests and Operations for the signed cost delta, latency delta, quality state, queue wait, and repair status.
 7. Trust the evidence state: an unconfigured or uncalibrated workspace reports `needs_setup`, `needs_calibration`, `no_opportunity`, or `unavailable` rather than a fabricated win.
 

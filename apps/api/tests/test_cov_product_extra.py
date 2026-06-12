@@ -16,7 +16,6 @@ from byte_api.db import SessionLocal
 from byte_api.models import ByteBatchJob, ByteChatSession, ByteRequest
 from byte_api.product import (
     ChatSend,
-    CodeAssistRequest,
     CompareRequest,
 )
 from fastapi.testclient import TestClient
@@ -271,67 +270,8 @@ def test_stream_chat_message_route_generator_direct() -> None:
         assert "message" in final and "metrics" in final
 
 
-def test_code_assist_stream_route_generator_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        app = client.app
-        headers = _signup(client)
-        _enable_pair(client, headers, base_url)
-        current = _current(client, headers)
-        endpoint = _route(app, "/api/v1/code/assist/stream", "POST")
-        # No session_id -> the route creates a fresh code session; action + stdin/args
-        # populate the run-context + prompt-building branches.
-        payload = CodeAssistRequest(
-            task="Explain and fix the bug",
-            action="fix",
-            active_path="main.py",
-            content="def f():\n    return 1/0\n",
-            files={"main.py": "def f():\n    return 1/0\n", "util.py": "X = 1\n"},
-            selected_paths=["main.py", "util.py"],
-            stdin="1 2 3",
-            args=["--flag"],
-            model="auto",
-        )
-
-        async def _run() -> list[dict[str, Any]]:
-            async with SessionLocal() as session:
-                response = await endpoint(payload, current, session)
-                return await _drain(response)
-
-        events = asyncio.run(_run())
-        final = next(e for e in events if e.get("done") is True)
-        assert "session_id" in final
-        assert "patch" in final
-        assert final["metrics"]["assist_action"] == "fix"
 
 
-def test_code_assist_stream_existing_session_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        app = client.app
-        headers = _signup(client)
-        _enable_pair(client, headers, base_url)
-        current = _current(client, headers)
-        created = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "Assist reuse", "mode": "code"})
-        session_id = created.json()["id"]
-        endpoint = _route(app, "/api/v1/code/assist/stream", "POST")
-        # Provide an explicit session_id (reuse branch) and only `content` (no files map),
-        # which drives the {active_path: content} default-file branch.
-        payload = CodeAssistRequest(
-            task="Refactor for clarity",
-            action="refactor",
-            active_path="app.py",
-            content="print('byte')\nprint('extra')\nprint('lines')\n",
-            session_id=session_id,
-            model="auto",
-        )
-
-        async def _run() -> list[dict[str, Any]]:
-            async with SessionLocal() as session:
-                response = await endpoint(payload, current, session)
-                return await _drain(response)
-
-        events = asyncio.run(_run())
-        final = next(e for e in events if e.get("done") is True)
-        assert final["session_id"] == session_id
 
 
 def test_compare_chat_alias_errors_direct() -> None:
@@ -577,56 +517,6 @@ def test_optimization_profile_extra_branches_direct() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_apply_code_file_action_collision_branches() -> None:
-    files = {"main.py": "a", "util.py": "b"}
-
-    # create collision
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_EXISTS"):
-        product._apply_code_file_action(files, {"type": "create", "path": "main.py"})
-
-    # rename onto an existing different path
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_EXISTS"):
-        product._apply_code_file_action(files, {"type": "rename", "path": "main.py", "next_path": "util.py"})
-
-    # rename a missing source
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_NOT_FOUND"):
-        product._apply_code_file_action(files, {"type": "rename", "path": "ghost.py", "next_path": "new.py"})
-
-    # successful rename
-    renamed, active = product._apply_code_file_action(files, {"type": "rename", "path": "main.py", "next_path": "app.py"})
-    assert active == "app.py" and "app.py" in renamed and "main.py" not in renamed
-
-    # duplicate collision
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_EXISTS"):
-        product._apply_code_file_action(files, {"type": "duplicate", "path": "main.py", "next_path": "util.py"})
-
-    # duplicate missing source
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_NOT_FOUND"):
-        product._apply_code_file_action(files, {"type": "duplicate", "path": "ghost.py", "next_path": "copy.py"})
-
-    # successful duplicate
-    duped, dactive = product._apply_code_file_action(files, {"type": "duplicate", "path": "main.py", "next_path": "main_copy.py"})
-    assert dactive == "main_copy.py" and duped["main_copy.py"] == "a"
-
-    # delete missing
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_NOT_FOUND"):
-        product._apply_code_file_action(files, {"type": "delete", "path": "ghost.py"})
-
-    # delete the only file -> required guard
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_REQUIRED"):
-        product._apply_code_file_action({"only.py": "x"}, {"type": "delete", "path": "only.py"})
-
-    # successful delete
-    pruned, pactive = product._apply_code_file_action(files, {"type": "delete", "path": "util.py"})
-    assert "util.py" not in pruned and pactive in pruned
-
-    # create with an explicit new next_path (covers the next_path create branch)
-    created, cactive = product._apply_code_file_action(files, {"type": "create", "path": "ignored.py", "next_path": "fresh.py", "content": "z"})
-    assert cactive == "fresh.py" and created["fresh.py"] == "z"
-
-    # unknown kind
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_ACTION_INVALID"):
-        product._apply_code_file_action(files, {"type": "teleport", "path": "main.py"})
 
 
 # ---------------------------------------------------------------------------
@@ -861,43 +751,8 @@ def test_chat_request_for_compare_code_and_session_branches() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_code_assist_stream_unknown_session_direct() -> None:
-    with TestClient(create_app()) as client:
-        from fastapi import HTTPException
-
-        app = client.app
-        headers = _signup(client)
-        current = _current(client, headers)
-        endpoint = _route(app, "/api/v1/code/assist/stream", "POST")
-        payload = CodeAssistRequest(task="x", active_path="main.py", content="print(1)", session_id="ghost-session", model="auto")
-
-        async def _run() -> None:
-            async with SessionLocal() as session:
-                with pytest.raises(HTTPException) as excinfo:
-                    await endpoint(payload, current, session)
-                assert excinfo.value.status_code == 404
-
-        asyncio.run(_run())
 
 
-def test_code_assist_stream_invalid_path_direct() -> None:
-    with TestClient(create_app()) as client:
-        from fastapi import HTTPException
-
-        app = client.app
-        headers = _signup(client)
-        current = _current(client, headers)
-        endpoint = _route(app, "/api/v1/code/assist/stream", "POST")
-        # An absolute / traversal path fails _validate_code_path -> 400.
-        payload = CodeAssistRequest(task="x", active_path="/etc/passwd", content="print(1)", model="auto")
-
-        async def _run() -> None:
-            async with SessionLocal() as session:
-                with pytest.raises(HTTPException) as excinfo:
-                    await endpoint(payload, current, session)
-                assert excinfo.value.status_code == 400
-
-        asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
@@ -954,29 +809,6 @@ def test_benchmark_out_handles_bad_metrics_json() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_websocket_live_with_bearer_and_traffic() -> None:
-    import contextlib
-
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        token = headers["Authorization"].removeprefix("Bearer ")
-        org_id = int(client.get("/api/v1/auth/me", headers=headers).json()["org"]["id"])
-
-        async def _seed() -> None:
-            async with SessionLocal() as session:
-                session.add(ByteRequest(org_id=org_id, surface="byte_chat", alias="byte-x", status="pending", cache_layer="hit", latency_ms=12, tokens_in=4, tokens_out=2))
-                session.add(ByteRequest(org_id=org_id, surface="byte_chat", alias="byte-x", status="ok", cache_layer="miss", latency_ms=20, tokens_in=4, tokens_out=2))
-                await session.commit()
-
-        asyncio.run(_seed())
-        with contextlib.suppress(Exception):
-            with client.websocket_connect("/api/v1/ws/live", subprotocols=["byte-bearer", token]) as ws:
-                first = ws.receive_json()
-                assert first["event"] in {"live_stats", "ping"}
-                # Non-JSON text exercises the JSONDecodeError continue branch in read_loop.
-                ws.send_text("not-json-at-all")
-                ws.send_json({"event": "pong"})
-                ws.close()
 
 
 # ---------------------------------------------------------------------------

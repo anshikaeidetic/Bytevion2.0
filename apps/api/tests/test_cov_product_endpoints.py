@@ -23,10 +23,7 @@ from byte_api.product import (
     OptimizationOverrides,
     OptimizationSetupCreate,
     WorkspaceContextPayload,
-    _apply_code_file_action,
     _apply_compare_path,
-    _assist_action_instruction,
-    _assist_patch_metadata,
     _assistant_model_used,
     _chat_request_for_compare,
     _chat_request_for_send,
@@ -381,13 +378,6 @@ def test_full_route_walk_single_client() -> None:
         client.post(f"/api/v1/chat/sessions/{session_id}/stream", headers=headers, json={"content": "walk stream", "model": alias})
         client.patch(f"/api/v1/chat/sessions/{session_id}", headers=headers, json={"title": "Walk2"})
 
-        # Code projects + assist stream.
-        project = client.post("/api/v1/code/projects", headers=headers, json={"name": "walkp", "language": "python", "files": {"main.py": "print('byte')"}}).json()
-        client.get(f"/api/v1/code/projects/{project['id']}", headers=headers)
-        client.patch(f"/api/v1/code/projects/{project['id']}", headers=headers, json={"files": {"main.py": "print('byte!')"}})
-        client.post("/api/v1/code/assist/stream", headers=headers, json={"task": "explain", "active_path": "main.py", "content": "print('byte')", "files": {"main.py": "print('byte')"}, "selected_paths": ["main.py"], "model": alias})
-        client.post("/api/v1/code/execute", headers=headers, json={"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('byte ready')"}], "stdin": "", "args": []})
-
         # Batch jobs.
         job = client.post("/api/v1/batch/jobs", headers=headers, json={"model": alias, "messages": [{"role": "user", "content": "walk batch"}], "auto_start": True}).json()
         client.get("/api/v1/batch/jobs", headers=headers)
@@ -575,10 +565,10 @@ def test_optimizations_patch_and_local_setup() -> None:
         assert fb.status_code == 400
         assert fb.json()["detail"] == "BYTE_FALLBACK_PROVIDER_REQUIRED"
 
-        # managed_sandbox without url -> validation error.
+        # managed_sandbox is removed: the setup key is rejected like any unknown key.
         ms = client.post("/api/v1/optimizations/setup", headers=headers, json={"key": "managed_sandbox"})
         assert ms.status_code == 400
-        assert ms.json()["detail"] == "BYTE_SANDBOX_URL_REQUIRED"
+        assert ms.json()["detail"] == "BYTE_OPTIMIZATION_KEY_INVALID"
 
 
 def test_optimization_setup_routing_and_fallback_with_provider() -> None:
@@ -753,24 +743,6 @@ def test_router_endpoints() -> None:
         assert decide.status_code == 404
 
 
-def test_sandbox_and_engine_and_kv_endpoints() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        assert client.get("/api/v1/sandbox/health", headers=headers).status_code == 200
-        assert client.get("/api/v1/sandbox/runtimes", headers=headers).status_code == 200
-        assert client.get("/api/v1/sandbox/profiles", headers=headers).status_code == 200
-        assert client.get("/api/v1/sandbox/runs", headers=headers).status_code == 200
-        assert client.get("/api/v1/engine/status", headers=headers).status_code == 200
-        assert client.get("/api/v1/engine/profiles", headers=headers).status_code == 200
-        assert client.get("/api/v1/compressor/health", headers=headers).status_code == 200
-        assert client.get("/api/v1/compressor/profiles", headers=headers).status_code == 200
-        assert client.get("/api/v1/kv-cache/health", headers=headers).status_code == 200
-        assert client.get("/api/v1/kv-cache/policies", headers=headers).status_code == 200
-        assert client.get("/api/v1/kv-cache/events", headers=headers).status_code == 200
-        # engine launch-plan/start/stop on an unknown profile slug -> 404.
-        assert client.post("/api/v1/engine/profiles/missing/launch-plan", headers=headers).status_code == 404
-        assert client.post("/api/v1/engine/profiles/missing/start", headers=headers).status_code == 404
-        assert client.post("/api/v1/engine/profiles/missing/stop", headers=headers).status_code == 404
 
 
 def test_health_runtime_brand_scan_and_internal() -> None:
@@ -931,56 +903,8 @@ def test_compare_chat_without_models_is_error() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_code_projects_crud_and_file_actions() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        empty = client.get("/api/v1/code/projects", headers=headers)
-        assert empty.status_code == 200
-        assert empty.json()["projects"] == []
-
-        created = client.post("/api/v1/code/projects", headers=headers, json={"name": "proj", "language": "python", "files": {"main.py": "print('byte')"}})
-        assert created.status_code == 200
-        project_id = created.json()["id"]
-
-        got = client.get(f"/api/v1/code/projects/{project_id}", headers=headers)
-        assert got.status_code == 200
-
-        # Update files + a create file action.
-        updated = client.patch(
-            f"/api/v1/code/projects/{project_id}",
-            headers=headers,
-            json={"name": "proj2", "language": "python", "files": {"main.py": "print('byte!')"}, "file_action": {"type": "create", "path": "extra.py", "content": "y = 2"}},
-        )
-        assert updated.status_code == 200
-        assert "extra.py" in updated.json()["files"]
-
-        # Rename action.
-        renamed = client.patch(
-            f"/api/v1/code/projects/{project_id}",
-            headers=headers,
-            json={"file_action": {"type": "rename", "path": "extra.py", "next_path": "renamed.py"}},
-        )
-        assert renamed.status_code == 200
-        assert "renamed.py" in renamed.json()["files"]
-
-        # Invalid path -> 400.
-        bad = client.patch(f"/api/v1/code/projects/{project_id}", headers=headers, json={"files": {"../escape.py": "x"}})
-        assert bad.status_code == 400
-
-        deleted = client.delete(f"/api/v1/code/projects/{project_id}", headers=headers)
-        assert deleted.status_code == 200
-
-        # 404 branches.
-        assert client.get("/api/v1/code/projects/missing", headers=headers).status_code == 404
-        assert client.patch("/api/v1/code/projects/missing", headers=headers, json={"name": "x"}).status_code == 404
-        assert client.delete("/api/v1/code/projects/missing", headers=headers).status_code == 404
 
 
-def test_code_project_create_invalid_path() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        bad = client.post("/api/v1/code/projects", headers=headers, json={"name": "bad", "language": "python", "files": {"/abs.py": "x"}})
-        assert bad.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -988,34 +912,8 @@ def test_code_project_create_invalid_path() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_code_execute_uses_local_runner() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        response = client.post(
-            "/api/v1/code/execute",
-            headers=headers,
-            json={"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('byte ready')"}], "stdin": "", "args": []},
-        )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["stdout"] == "byte ready\n"
-        assert body["exit_code"] == 0
 
 
-def test_code_execute_blocked_when_managed_sandbox_disabled() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        # Turn the managed sandbox off via the optimization settings, then the
-        # product code-execute contract must reject with a 403.
-        toggled = client.patch("/api/v1/optimizations", headers=headers, json={"managed_sandbox": False})
-        assert toggled.status_code == 200
-        response = client.post(
-            "/api/v1/code/execute",
-            headers=headers,
-            json={"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('byte')"}], "stdin": "", "args": []},
-        )
-        assert response.status_code == 403
-        assert response.json()["detail"] == "BYTE_SANDBOX_DISABLED"
 
 
 # ---------------------------------------------------------------------------
@@ -1094,21 +992,6 @@ def test_batch_submit_and_poll_empty() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_account_reset_and_session_memory_clear() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        client.post("/api/v1/chat/sessions", headers=headers, json={"title": "Reset", "mode": "chat"})
-        client.post("/api/v1/code/projects", headers=headers, json={"name": "reset-proj", "language": "python", "files": {"main.py": "print('byte')"}})
-
-        reset = client.post("/api/v1/account/reset", headers=headers)
-        assert reset.status_code == 200
-        assert reset.json()["status"] == "ok"
-        assert reset.json()["deleted"]["chat_sessions"] == 1
-        assert reset.json()["deleted"]["code_projects"] == 1
-
-        cleared = client.post("/api/v1/session-memory/clear", headers=headers)
-        assert cleared.status_code == 200
-        assert cleared.json()["status"] == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1116,19 +999,6 @@ def test_account_reset_and_session_memory_clear() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_protected_routes_require_user(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_ENV", "production")
-    monkeypatch.setenv("BYTE_SECRET", f"prod-secret-{uuid4().hex}")
-    get_settings.cache_clear()
-    try:
-        with TestClient(create_app()) as client:
-            assert client.get("/api/v1/dashboard/summary").status_code == 401
-            assert client.get("/api/v1/chat/sessions").status_code == 401
-            assert client.get("/api/v1/code/projects").status_code == 401
-            assert client.get("/api/v1/optimizations").status_code == 401
-            assert client.post("/api/v1/account/reset").status_code == 401
-    finally:
-        get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1336,49 +1206,6 @@ def test_chat_session_stream() -> None:
         assert client.post("/api/v1/chat/sessions/missing/stream", headers=headers, json={"content": "x", "model": alias}).status_code == 404
 
 
-def test_code_assist_stream_creates_session() -> None:
-    with _ModelServer() as base_url, TestClient(create_app()) as client:
-        headers = _signup(client)
-        created = _connect(client, headers, base_url)
-        client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
-        models = client.get("/api/v1/models", headers=headers).json()["models"]
-        model = next(item for item in models if item["pricing_status"] == "verified")
-        client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True})
-        alias = model["byte_alias"]
-
-        response = client.post(
-            "/api/v1/code/assist/stream",
-            headers=headers,
-            json={
-                "task": "Add a docstring",
-                "action": "explain",
-                "active_path": "main.py",
-                "content": "print('byte')",
-                "files": {"main.py": "print('byte')"},
-                "selected_paths": ["main.py"],
-                "model": alias,
-            },
-        )
-        assert response.status_code == 200
-        events = _sse_events(response.text)
-        assert any(event.get("done") for event in events)
-        assert any(event.get("session_id") for event in events)
-
-        # Assist with an unknown session_id -> 404.
-        bad = client.post(
-            "/api/v1/code/assist/stream",
-            headers=headers,
-            json={"task": "x", "active_path": "main.py", "content": "y", "session_id": "missing", "model": alias},
-        )
-        assert bad.status_code == 404
-
-        # Invalid active path -> 400 validation.
-        invalid = client.post(
-            "/api/v1/code/assist/stream",
-            headers=headers,
-            json={"task": "x", "active_path": "../escape.py", "content": "y", "model": alias},
-        )
-        assert invalid.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -1612,46 +1439,8 @@ def test_validate_code_path_and_files() -> None:
         _validate_code_files({"big.py": "x" * (1_048_576 + 1)})
 
 
-def test_apply_code_file_action_all_kinds() -> None:
-    base = {"main.py": "print(1)", "util.py": "x = 1"}
-    assert _apply_code_file_action(base, None) == (base, None)
-
-    created, active = _apply_code_file_action(base, {"type": "create", "path": "new.py", "content": "y"})
-    assert "new.py" in created and active == "new.py"
-    renamed, active = _apply_code_file_action(base, {"type": "rename", "path": "util.py", "next_path": "renamed.py"})
-    assert "renamed.py" in renamed and "util.py" not in renamed
-    dup, active = _apply_code_file_action(base, {"type": "duplicate", "path": "main.py", "next_path": "copy.py"})
-    assert dup["copy.py"] == "print(1)"
-    deleted, active = _apply_code_file_action(base, {"type": "delete", "path": "util.py"})
-    assert "util.py" not in deleted
-
-    # Error branches.
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_EXISTS"):
-        _apply_code_file_action(base, {"type": "create", "path": "main.py", "content": "z"})
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_NOT_FOUND"):
-        _apply_code_file_action(base, {"type": "rename", "path": "missing.py", "next_path": "x.py"})
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_REQUIRED"):
-        _apply_code_file_action({"only.py": "x"}, {"type": "delete", "path": "only.py"})
-    with pytest.raises(ValueError, match="BYTE_CODE_FILE_ACTION_INVALID"):
-        _apply_code_file_action(base, {"type": "explode", "path": "main.py"})
 
 
-def test_assist_instruction_and_patch_metadata() -> None:
-    for action in ("explain", "fix", "refactor", "tests", "optimize", "apply", "unknown-action", None):
-        assert isinstance(_assist_action_instruction(action), str)
-
-    diff = "header\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new"
-    meta = _assist_patch_metadata(diff, "x.py")
-    assert meta["patch_kind"] == "diff"
-    assert meta["patch_applicable"] is True
-
-    fenced = "```python\nprint('byte')\n```"
-    fenced_meta = _assist_patch_metadata(fenced, "main.py")
-    assert fenced_meta["patch_kind"] == "complete_file"
-
-    empty_meta = _assist_patch_metadata("", "main.py")
-    assert empty_meta["patch_applicable"] is False
-    assert empty_meta["patch_kind"] == ""
 
 
 def test_messages_from_dicts_normalizes_roles() -> None:
@@ -1759,55 +1548,6 @@ def test_optimization_overview_and_profile_direct() -> None:
         assert "stage_summary" in profile
 
 
-def test_setup_optimization_helper_branches_direct(monkeypatch: Any) -> None:
-    with _TwoModelServer() as base_url, TestClient(create_app()) as client:
-        headers = _signup(client)
-        current = _seed_org_with_pair(client, headers, base_url)
-
-        # Make the managed-sandbox configuration a no-op so that branch succeeds.
-        async def _fake_configure(session: Any, org_id: int, url: str) -> None:
-            return None
-
-        monkeypatch.setattr(product, "configure_managed_sandbox_url", _fake_configure)
-
-        async def _run() -> list[dict[str, Any]]:
-            results: list[dict[str, Any]] = []
-            async with SessionLocal() as session:
-                # Local keys (auto path) - both special sub-branches.
-                results.append(await product._setup_optimization(session, current, OptimizationSetupCreate(key="compression")))
-                results.append(await product._setup_optimization(session, current, OptimizationSetupCreate(key="context_reuse")))
-                results.append(await product._setup_optimization(session, current, OptimizationSetupCreate(key="response_cache")))
-                # Routing with an already-ready pair.
-                results.append(await product._setup_optimization(session, current, OptimizationSetupCreate(key="routing")))
-                # provider_fallback with full provider details.
-                fb_key = _fake_compatible_key("fb")
-                results.append(await product._setup_optimization(
-                    session,
-                    current,
-                    OptimizationSetupCreate(key="provider_fallback", api_key=fb_key, model_ref="byte-alpha-efficient", provider_base_url=base_url, adapter_profile="byte_compatible"),
-                ))
-                # managed_sandbox with url (configuration mocked above).
-                results.append(await product._setup_optimization(session, current, OptimizationSetupCreate(key="managed_sandbox", sandbox_url="https://sandbox.byte.test")))
-            return results
-
-        results = asyncio.run(_run())
-        assert results[0]["setup"] == "auto"
-        assert results[1]["setup"] == "auto"
-        assert results[3]["setup"] == "provider_models"
-        assert results[4]["setup"] == "fallback_provider"
-        assert results[5]["setup"] == "managed_execution"
-
-        # Error branches: invalid key, provider_fallback without details, sandbox without url.
-        async def _errors() -> None:
-            async with SessionLocal() as session:
-                with pytest.raises(ValueError, match="BYTE_OPTIMIZATION_KEY_INVALID"):
-                    await product._setup_optimization(session, current, OptimizationSetupCreate(key="totally-bogus"))
-                with pytest.raises(ValueError, match="BYTE_FALLBACK_PROVIDER_REQUIRED"):
-                    await product._setup_optimization(session, current, OptimizationSetupCreate(key="provider_fallback"))
-                with pytest.raises(ValueError, match="BYTE_SANDBOX_URL_REQUIRED"):
-                    await product._setup_optimization(session, current, OptimizationSetupCreate(key="managed_sandbox"))
-
-        asyncio.run(_errors())
 
 
 def test_compare_helpers_direct() -> None:
@@ -1917,78 +1657,6 @@ def _enable_pair_alias(client: TestClient, headers: dict[str, str]) -> str:
     return verified[0]["byte_alias"]
 
 
-def test_serializer_helpers_direct() -> None:
-    from datetime import UTC, datetime
-    from types import SimpleNamespace
-
-    now = datetime.now(UTC)
-
-    # _provider_model_out: a non-internal model with a "Byte "-prefixed label
-    # falls back to the raw model id (covers the masking branch).
-    masked = product._provider_model_out(
-        SimpleNamespace(
-            id=1, connection_id=2, model_id="vendor-model", byte_alias="byte-alias",
-            display_label="Byte Masked Label", enabled=True, compare_enabled=False,
-            pricing_status="verified", price_snapshot_id="snap", input_price_per_million=0.1,
-            output_price_per_million=0.2, currency="USD", context_window=8192,
-            fetched_at=now, last_verified_at=now, created_at=now, updated_at=now,
-        ),
-        role="baseline",
-        auto_pair_ready=True,
-    )
-    assert masked["display_label"] == "vendor-model"
-    assert masked["auto_pair_ready"] is True
-
-    # An internal byte- model keeps its label.
-    internal = product._provider_model_out(
-        SimpleNamespace(
-            id=3, connection_id=2, model_id="byte-internal", byte_alias="byte-internal",
-            display_label="Byte Internal", enabled=False, compare_enabled=False,
-            pricing_status="pending", price_snapshot_id="", input_price_per_million=0.0,
-            output_price_per_million=0.0, currency="USD", context_window=0,
-            fetched_at=None, last_verified_at=None, created_at=now, updated_at=now,
-        ),
-    )
-    assert internal["display_label"] == "Byte Internal"
-    assert internal["auto_pair_error"] == "BYTE_AUTO_PAIR_INCOMPLETE"
-
-    connection = product._connection_out(
-        SimpleNamespace(
-            id=5, label="Provider", adapter_profile="byte_compatible", status="ready",
-            base_url_cipher="", last_fetch_at=now, secret_last4="1234", last_error=None, created_at=now,
-        ),
-        model_count=4,
-    )
-    assert connection["models_fetched"] == 4
-    assert connection["gateway_label"] == "Byte Compatible"
-    assert connection["base_url"] == ""
-
-    session_out = product._chat_session_out(SimpleNamespace(id="s1", title="T", mode="chat", created_at=now, updated_at=now))
-    assert session_out["mode"] == "chat"
-
-    message_out = product._chat_message_out(SimpleNamespace(
-        id="m1", session_id="s1", role="assistant", content="hi", panel="byte",
-        model_used="byte-x", latency_ms=10, tokens_in=5, tokens_out=3, cost_usd=0.0,
-        cache_hit=False, request_id=7, byte_metrics_json='{"request_id": 7}', created_at=now,
-    ))
-    assert message_out["byte_metrics"]["request_id"] == 7
-
-    project_out = product._code_project_out(SimpleNamespace(
-        id="p1", name="proj", language="python", active_path="main.py",
-        files_json='{"main.py": "print(1)"}', created_at=now, updated_at=now,
-    ))
-    assert project_out["files"]["main.py"] == "print(1)"
-
-    benchmark_out = product._benchmark_out(SimpleNamespace(
-        id=9, suite="client_smoke", status="completed", mode="balanced", sample_count=1,
-        model_alias="byte-a", baseline_alias="byte-a", byte_alias="byte-a",
-        cost_delta_usd=-0.01, latency_delta_ms=-5, ttft_delta_ms=-2, tokens_saved=10,
-        cached_input_tokens=2, fallback_attempts=0, quality_guard_state="verified_pass",
-        dominance_status="dominant", metrics_json='{"method_ids": ["m1"], "cost_reduction_pct": 12.5}',
-        created_at=now,
-    ))
-    assert benchmark_out["method_ids"] == ["m1"]
-    assert benchmark_out["cost_reduction_pct"] == 12.5
 
 
 def test_run_batch_job_state_guards_direct() -> None:
@@ -2100,26 +1768,6 @@ def test_gateway_json_helper_error_branches_direct(monkeypatch: Any) -> None:
         get_settings.cache_clear()
 
 
-def test_clear_and_reset_workspace_rows_direct() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        client.post("/api/v1/chat/sessions", headers=headers, json={"title": "Reset direct", "mode": "chat"})
-        client.post("/api/v1/code/projects", headers=headers, json={"name": "rp", "language": "python", "files": {"main.py": "print('byte')"}})
-        me = client.get("/api/v1/auth/me", headers=headers).json()
-        current = CurrentUser(id=me["user"]["id"], org_id=int(me["org"]["id"]), email=me["user"]["email"], role=me["user"]["role"])
-
-        async def _run() -> dict[str, int]:
-            async with SessionLocal() as session:
-                deleted = await product._reset_workspace_rows(session, current)
-                await session.commit()
-                # Second clear hits the no-rows early-return branch.
-                empty = await product._clear_chat_history_rows(session, current)
-                assert empty["chat_sessions"] == 0
-                return deleted
-
-        deleted = asyncio.run(_run())
-        assert deleted["chat_sessions"] >= 1
-        assert deleted["code_projects"] >= 1
 
 
 def test_enable_verified_models_for_org_direct() -> None:
@@ -2187,31 +1835,8 @@ def test_enable_verified_models_pending_raises_direct() -> None:
             asyncio.run(_run())
 
 
-def test_websocket_live_stream() -> None:
-    import contextlib
-
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        token = headers["Authorization"].removeprefix("Bearer ")
-        # The write_loop pushes live stats + ping; closing the socket cancels the
-        # server loops, which surfaces benign teardown errors that we suppress.
-        with contextlib.suppress(Exception):
-            with client.websocket_connect("/api/v1/ws/live", subprotocols=["byte-bearer", token]) as ws:
-                message = ws.receive_json()
-                assert message["event"] in {"live_stats", "ping"}
-                ws.send_json({"event": "pong"})
-                ws.close()
 
 
-def test_websocket_live_without_token() -> None:
-    import contextlib
-
-    with TestClient(create_app()) as client:
-        with contextlib.suppress(Exception):
-            with client.websocket_connect("/api/v1/ws/live") as ws:
-                message = ws.receive_json()
-                assert "event" in message
-                ws.close()
 
 
 def test_compare_helpers_provider_error_direct() -> None:

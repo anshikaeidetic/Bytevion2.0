@@ -10,11 +10,6 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-from byte_sandbox import (
-    ByteSandboxRemoteError,
-    ByteSandboxTimeout,
-    ByteSandboxUnavailable,
-)
 from fastapi import (
     Body,
     Depends,
@@ -24,8 +19,6 @@ from fastapi import (
     Query,
     Request,
     Response,
-    WebSocket,
-    WebSocketDisconnect,
 )
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -46,7 +39,6 @@ from .auth import (
     approve_device_authorization,
     clear_refresh_cookie,
     cookie_refresh_token,
-    current_user_from_authorization,
     device_authorization_info,
     find_or_create_google_user,
     google_authorize_url,
@@ -138,8 +130,6 @@ from .request_metrics import reconcile_layer_residual
 from .schemas import (
     ChatRequest,
     OptimizationOverrides,
-    SandboxExecuteCreate,
-    SandboxFile,
 )
 from .services import (
     AUTO_ROUTER_SELECTOR,
@@ -161,14 +151,12 @@ from .services import (
     byte_quality_gate_v2,
     clear_session_memory,
     compressor_health,
-    configure_managed_sandbox_url,
     create_engine_profile,
     create_model_connection,
     delete_model_connection,
     ensure_optimization_settings,
     execute_chat,
     execute_chat_stream_events,
-    execute_sandbox,
     fetch_connection_models,
     find_connection_by_fingerprint,
     idempotency_fingerprint,
@@ -269,39 +257,6 @@ class CompareRequest(BaseModel):
     optimization_overrides: OptimizationOverrides | None = None
     attachment_ids: list[str] = Field(default_factory=list)
 
-class CodeProjectCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
-    language: str = Field(default="typescript", min_length=1, max_length=80)
-    files: dict[str, str] = Field(default_factory=dict)
-    active_path: str | None = Field(default=None, max_length=240)
-
-class CodeProjectUpdate(BaseModel):
-    name: str | None = Field(default=None, max_length=160)
-    language: str | None = Field(default=None, max_length=80)
-    files: dict[str, str] | None = None
-    active_path: str | None = Field(default=None, max_length=240)
-    file_action: dict[str, str] | None = None
-
-class CodeExecuteRequest(BaseModel):
-    language: str = Field(min_length=1, max_length=80)
-    version: str = Field(default="*", min_length=1, max_length=80)
-    files: list[SandboxFile] = Field(min_length=1, max_length=32)
-    stdin: str = Field(default="", max_length=1_048_576)
-    args: list[str] = Field(default_factory=list, max_length=128)
-
-class CodeAssistRequest(BaseModel):
-    task: str = Field(min_length=1, max_length=8192)
-    action: str | None = Field(default=None, max_length=40)
-    active_path: str = Field(default="main.ts", max_length=240)
-    content: str = Field(default="", max_length=1_048_576)
-    files: dict[str, str] = Field(default_factory=dict)
-    selected_paths: list[str] = Field(default_factory=list, max_length=32)
-    stdin: str = Field(default="", max_length=1_048_576)
-    args: list[str] = Field(default_factory=list, max_length=128)
-    model: str = Field(default=AUTO_ROUTER_SELECTOR, min_length=1, max_length=120)
-    session_id: str | None = None
-    optimization_overrides: OptimizationOverrides | None = None
-
 class OptimizationBenchmarkCreate(BaseModel):
     suite: str = Field(default="client_smoke", min_length=1, max_length=80)
     model: str | None = Field(default=None, max_length=120)
@@ -339,7 +294,6 @@ class OptimizationSetupCreate(BaseModel):
     adapter_profile: str | None = Field(default=None, max_length=80)
     model_ref: str | None = Field(default=None, max_length=240)
     fallback_alias: str | None = Field(default=None, max_length=120)
-    sandbox_url: str | None = Field(default=None, max_length=2048)
 
 class BatchJobCreate(BaseModel):
     model: str = Field(default=AUTO_ROUTER_SELECTOR, min_length=1, max_length=120)
@@ -2186,7 +2140,7 @@ async def _setup_optimization(session: AsyncSession, current: CurrentUser, paylo
         "tool_contract",
         "output_contract",
     }
-    if key not in {"routing", "provider_fallback", "managed_sandbox", *local_keys}:
+    if key not in {"routing", "provider_fallback", *local_keys}:
         raise ValueError("BYTE_OPTIMIZATION_KEY_INVALID")
 
     result: dict[str, Any] = {"key": key, "configured": True, "status": "configured"}
@@ -2236,14 +2190,6 @@ async def _setup_optimization(session: AsyncSession, current: CurrentUser, paylo
         )
         await update_optimization_settings(session, current.org_id, {"provider_fallback": True})
         result["setup"] = "fallback_provider"
-        return result
-
-    if key == "managed_sandbox":
-        if not payload.sandbox_url:
-            raise ValueError("BYTE_SANDBOX_URL_REQUIRED")
-        await configure_managed_sandbox_url(session, current.org_id, payload.sandbox_url)
-        await update_optimization_settings(session, current.org_id, {"managed_sandbox": True})
-        result["setup"] = "managed_execution"
         return result
 
     return result
@@ -2602,17 +2548,6 @@ def _chat_message_out(item: ByteChatMessage) -> dict[str, Any]:
         "created_at": serialize_dt(item.created_at),
     }
 
-def _code_project_out(item: ByteCodeProject) -> dict[str, Any]:
-    return {
-        "id": item.id,
-        "name": item.name,
-        "language": item.language,
-        "active_path": item.active_path or "",
-        "files": json.loads(item.files_json or "{}"),
-        "created_at": serialize_dt(item.created_at),
-        "updated_at": serialize_dt(item.updated_at),
-    }
-
 def _validate_code_path(path: str) -> str:
     value = (path or "").strip().replace("\\", "/")
     if not value or len(value) > 240 or value.startswith("/") or ".." in value.split("/"):
@@ -2630,64 +2565,6 @@ def _validate_code_files(files: dict[str, str]) -> dict[str, str]:
             raise ValueError("BYTE_CODE_FILE_TOO_LARGE")
         clean[clean_path] = text
     return clean
-
-def _apply_code_file_action(files: dict[str, str], action: dict[str, str] | None) -> tuple[dict[str, str], str | None]:
-    if not action:
-        return files, None
-    kind = str(action.get("type") or "").strip()
-    path = _validate_code_path(str(action.get("path") or ""))
-    next_path = _validate_code_path(str(action.get("next_path") or path)) if action.get("next_path") else path
-    next_files = dict(files)
-    if kind == "create":
-        create_path = next_path if action.get("next_path") else path
-        if create_path in next_files:
-            raise ValueError("BYTE_CODE_FILE_EXISTS")
-        next_files[create_path] = str(action.get("content") or "")
-        return next_files, create_path
-    if kind == "rename":
-        if path not in next_files:
-            raise ValueError("BYTE_CODE_FILE_NOT_FOUND")
-        if next_path in next_files and next_path != path:
-            raise ValueError("BYTE_CODE_FILE_EXISTS")
-        next_files[next_path] = next_files.pop(path)
-        return next_files, next_path
-    if kind == "duplicate":
-        if path not in next_files:
-            raise ValueError("BYTE_CODE_FILE_NOT_FOUND")
-        if next_path in next_files:
-            raise ValueError("BYTE_CODE_FILE_EXISTS")
-        next_files[next_path] = next_files[path]
-        return next_files, next_path
-    if kind == "delete":
-        if path not in next_files:
-            raise ValueError("BYTE_CODE_FILE_NOT_FOUND")
-        if len(next_files) <= 1:
-            raise ValueError("BYTE_CODE_FILE_REQUIRED")
-        next_files.pop(path)
-        return next_files, next(iter(next_files), None)
-    raise ValueError("BYTE_CODE_FILE_ACTION_INVALID")
-
-def _assist_action_instruction(action: str | None) -> str:
-    key = (action or "ask").strip().lower()
-    return {
-        "explain": "Explain the active code clearly and point out risks or assumptions.",
-        "fix": "Find and fix the likely bug. Return a patch or complete corrected file.",
-        "refactor": "Refactor the code while preserving behavior. Return a patch or complete file.",
-        "tests": "Generate focused tests for the active code. Return runnable test code.",
-        "optimize": "Optimize the code for clarity, runtime, and maintainability. Return a patch or complete file.",
-        "apply": "Return the complete replacement content or a unified diff for the active file.",
-    }.get(key, "Answer the user's coding task for the active file.")
-
-def _assist_patch_metadata(answer: str, active_path: str) -> dict[str, Any]:
-    stripped = answer.strip()
-    has_diff = "\n--- " in stripped and "\n+++ " in stripped and "\n@@ " in stripped
-    fence = "```" in stripped
-    complete_file = bool(stripped) and not has_diff and (fence or len(stripped.splitlines()) >= 3)
-    return {
-        "patch_applicable": bool(has_diff or complete_file),
-        "patch_kind": "diff" if has_diff else "complete_file" if complete_file else "",
-        "target_path": active_path,
-    }
 
 def _gateway_headers(request: Request) -> dict[str, str]:
     authorization = request.headers.get("authorization", "").strip()
@@ -4870,252 +4747,6 @@ def register_product_routes(app: FastAPI) -> None:
                     yield f"data: {json.dumps({'done': True, 'metrics': final_metrics, 'message': _chat_message_out(assistant)})}\n\n".encode()
 
         return StreamingResponse(generate(), media_type="text/event-stream")
-
-    @app.post("/api/v1/code/execute")
-    async def code_execute(payload: CodeExecuteRequest, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        opt_settings = await ensure_optimization_settings(session, current.org_id)
-        if not opt_settings.managed_sandbox_enabled:
-            raise HTTPException(status_code=403, detail="BYTE_SANDBOX_DISABLED")
-        sandbox_payload = SandboxExecuteCreate(profile_slug=get_settings().sandbox_default_profile, **payload.model_dump())
-        try:
-            result = await execute_sandbox(session, sandbox_payload, org_id=current.org_id)
-        except ByteSandboxTimeout:
-            raise HTTPException(status_code=504, detail="BYTE_SANDBOX_TIMEOUT")
-        except ByteSandboxRemoteError:
-            raise HTTPException(status_code=502, detail="BYTE_SANDBOX_REMOTE_REJECTED")
-        except ByteSandboxUnavailable as exc:
-            raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_UNAVAILABLE")
-        run = result.get("run") or {}
-        compile_stage = result.get("compile") or {}
-        return {
-            "stdout": run.get("stdout") or "",
-            "stderr": (compile_stage.get("stderr") or "") + (run.get("stderr") or ""),
-            "exit_code": run.get("code") or 0,
-            "execution_time_ms": result.get("byte", {}).get("latency_ms", 0),
-            "byte": result.get("byte", {}),
-        }
-
-    @app.post("/api/v1/code/assist/stream")
-    async def code_assist_stream(payload: CodeAssistRequest, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> StreamingResponse:
-        session_id = payload.session_id
-        if session_id:
-            chat_session = await session.get(ByteChatSession, session_id)
-            if chat_session is None or chat_session.user_id != current.id:
-                raise HTTPException(status_code=404, detail="BYTE_CHAT_SESSION_NOT_FOUND")
-        else:
-            chat_session = ByteChatSession(id=str(uuid4()), org_id=current.org_id, user_id=current.id, title="Code assist", mode="code")
-            session.add(chat_session)
-            await session.commit()
-            session_id = chat_session.id
-        try:
-            active_path = _validate_code_path(payload.active_path)
-            clean_files = _validate_code_files(payload.files or ({active_path: payload.content} if payload.content else {}))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        try:
-            selected_paths = [_validate_code_path(path) for path in (payload.selected_paths or []) if path in clean_files]
-            if active_path not in clean_files:
-                clean_files[active_path] = payload.content
-            if not selected_paths:
-                selected_paths = [active_path]
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        selected_blob = "\n\n".join(
-            f"File: {path}\n```{path.rsplit('.', 1)[-1] if '.' in path else 'text'}\n{clean_files[path]}\n```"
-            for path in selected_paths[:8]
-        )
-        run_context = ""
-        if payload.stdin or payload.args:
-            run_context = f"\nRun input:\nstdin:\n{payload.stdin}\nargs: {json.dumps(payload.args)}\n"
-        prompt = (
-            f"{_assist_action_instruction(payload.action)}\n\n"
-            f"Active file: {active_path}\nSelected files: {', '.join(selected_paths)}\n\n"
-            f"{selected_blob}{run_context}\n\nTask: {payload.task}"
-        )
-        user_msg = ByteChatMessage(id=str(uuid4()), session_id=session_id, role="user", content=prompt, panel="byte")
-        session.add(user_msg)
-        await session.commit()
-        result = await session.execute(select(ByteChatMessage).where(ByteChatMessage.session_id == session_id).order_by(ByteChatMessage.created_at))
-        history = [{"role": item.role, "content": item.content} for item in result.scalars() if item.role in {"user", "assistant"}]
-
-        async def generate() -> AsyncIterator[bytes]:
-            content = ""
-            final_metrics: dict[str, Any] = {}
-            async for event in execute_chat_stream_events(
-                session,
-                ChatRequest(
-                    model=payload.model,
-                    messages=history,
-                    metadata={
-                        "context_kind": "code",
-                        "task": payload.task,
-                        "active_path": active_path,
-                        "active_content": clean_files.get(active_path, ""),
-                        "files": clean_files,
-                        "selected_paths": selected_paths,
-                        "stdin": payload.stdin,
-                        "args": payload.args,
-                        "assist_action": payload.action or "ask",
-                        "session_id": session_id,
-                        "user_id": current.id,
-                        "workspace_id": str(current.org_id),
-                    },
-                    optimization_overrides=payload.optimization_overrides,
-                ),
-                "byte_code",
-                org_id=current.org_id,
-            ):
-                if event.get("delta"):
-                    content += str(event["delta"])
-                    yield f"data: {json.dumps({'delta': event['delta'], 'done': False, 'session_id': session_id})}\n\n".encode()
-                elif event.get("error"):
-                    yield f"data: {json.dumps({'error': event['error'], 'done': False, 'session_id': session_id})}\n\n".encode()
-                elif event.get("done"):
-                    final_metrics = dict(event.get("metrics") or {})
-                    patch_meta = _assist_patch_metadata(content or str(event.get("content") or ""), active_path)
-                    final_metrics = {**final_metrics, **patch_meta, "selected_paths": selected_paths, "assist_action": payload.action or "ask"}
-                    assistant = ByteChatMessage(
-                        id=str(uuid4()),
-                        session_id=session_id or chat_session.id,
-                        role="assistant",
-                        content=content or str(event.get("content") or ""),
-                        panel="byte",
-                        latency_ms=int(final_metrics.get("latency_ms") or 0),
-                        tokens_in=int(final_metrics.get("tokens_in") or 0),
-                        tokens_out=int(final_metrics.get("tokens_out") or 0),
-                        cost_usd=float(final_metrics.get("cost_usd") or 0),
-                        cache_hit=str(final_metrics.get("cache_layer") or "") == "hit",
-                        model_used=_assistant_model_used(final_metrics, payload.model),
-                        request_id=int(final_metrics.get("request_id") or 0),
-                        byte_metrics_json=_metrics_json(final_metrics),
-                    )
-                    chat_session.updated_at = datetime.now(UTC)
-                    session.add(assistant)
-                    await session.commit()
-                    yield f"data: {json.dumps({'done': True, 'metrics': final_metrics, 'session_id': session_id, 'message': _chat_message_out(assistant), 'patch': patch_meta})}\n\n".encode()
-
-        return StreamingResponse(generate(), media_type="text/event-stream")
-
-    @app.get("/api/v1/code/projects")
-    async def list_code_projects(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        result = await session.execute(select(ByteCodeProject).where(ByteCodeProject.user_id == current.id).order_by(ByteCodeProject.updated_at.desc()))
-        return {"projects": [_code_project_out(item) for item in result.scalars()]}
-
-    @app.post("/api/v1/code/projects")
-    async def create_code_project(payload: CodeProjectCreate, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        try:
-            files = _validate_code_files(payload.files or {"main.ts": ""})
-            active_path = _validate_code_path(payload.active_path or next(iter(files)))
-            if active_path not in files:
-                active_path = next(iter(files))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        item = ByteCodeProject(id=str(uuid4()), org_id=current.org_id, user_id=current.id, name=payload.name, language=payload.language, active_path=active_path, files_json=json.dumps(files, sort_keys=True))
-        session.add(item)
-        await session.commit()
-        await session.refresh(item)
-        return _code_project_out(item)
-
-    @app.get("/api/v1/code/projects/{project_id}")
-    async def get_code_project(project_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        item = await session.get(ByteCodeProject, project_id)
-        if item is None or item.user_id != current.id:
-            raise HTTPException(status_code=404, detail="BYTE_CODE_PROJECT_NOT_FOUND")
-        return _code_project_out(item)
-
-    @app.patch("/api/v1/code/projects/{project_id}")
-    async def update_code_project(project_id: str, payload: CodeProjectUpdate, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        item = await session.get(ByteCodeProject, project_id)
-        if item is None or item.user_id != current.id:
-            raise HTTPException(status_code=404, detail="BYTE_CODE_PROJECT_NOT_FOUND")
-        if payload.name is not None:
-            item.name = payload.name
-        if payload.language is not None:
-            item.language = payload.language
-        try:
-            files = _validate_code_files(json.loads(item.files_json or "{}"))
-            if payload.files is not None:
-                files = _validate_code_files(payload.files)
-            files, action_active_path = _apply_code_file_action(files, payload.file_action)
-            active_path = _validate_code_path(action_active_path or payload.active_path or item.active_path or next(iter(files), "main.ts"))
-            if active_path not in files:
-                raise ValueError("BYTE_CODE_FILE_NOT_FOUND")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        item.active_path = active_path
-        item.files_json = json.dumps(files, sort_keys=True)
-        item.updated_at = datetime.now(UTC)
-        await session.commit()
-        await session.refresh(item)
-        return _code_project_out(item)
-
-    @app.delete("/api/v1/code/projects/{project_id}")
-    async def delete_code_project(project_id: str, current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, str]:
-        item = await session.get(ByteCodeProject, project_id)
-        if item is None or item.user_id != current.id:
-            raise HTTPException(status_code=404, detail="BYTE_CODE_PROJECT_NOT_FOUND")
-        await session.delete(item)
-        await session.commit()
-        return {"status": "ok"}
-
-    @app.websocket("/api/v1/ws/live")
-    async def websocket_live(socket: WebSocket) -> None:
-        subprotocols = list(socket.scope.get("subprotocols") or [])
-        token: str | None = None
-        accept_subprotocol: str | None = None
-        if len(subprotocols) >= 2 and subprotocols[0] == "byte-bearer":
-            token = subprotocols[1]
-            accept_subprotocol = "byte-bearer"
-        await socket.accept(subprotocol=accept_subprotocol)
-        alive = True
-
-        async def read_loop() -> None:
-            nonlocal alive
-            try:
-                while alive:
-                    message = await socket.receive_text()
-                    try:
-                        payload = json.loads(message)
-                    except json.JSONDecodeError:
-                        continue
-                    if payload.get("event") == "pong":
-                        continue
-            except WebSocketDisconnect:
-                alive = False
-
-        async def write_loop() -> None:
-            nonlocal alive
-            while alive:
-                async with SessionLocal() as session:
-                    current = await current_user_from_authorization(f"Bearer {token}" if token else None, session)
-                    if current:
-                        rows = await _org_rows(session, current.org_id)
-                    else:
-                        rows = []
-                    total = len(rows)
-                    active = sum(1 for row in rows if row.status == "pending")
-                    await socket.send_json({
-                        "event": "live_stats",
-                        "data": {
-                            "rps": 0,
-                            "cache_hit_rate": round((sum(1 for row in rows if row.cache_layer == "hit") / total) * 100, 2) if total else 0,
-                            "avg_latency_ms": int(sum(row.latency_ms for row in rows) / total) if total else 0,
-                            "tokens_per_second": 0,
-                            "active_requests": active,
-                        },
-                    })
-                await socket.send_json({"event": "ping"})
-                await asyncio.sleep(5)
-
-        reader = asyncio.create_task(read_loop())
-        writer = asyncio.create_task(write_loop())
-        done, pending = await asyncio.wait({reader, writer}, return_when=asyncio.FIRST_COMPLETED)
-        alive = False
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            _ = task.exception() if not task.cancelled() else None
 
     @app.get("/api/v1/internal/summary")
     async def internal_summary(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:

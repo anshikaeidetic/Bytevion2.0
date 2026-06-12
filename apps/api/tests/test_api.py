@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from uuid import uuid4
 
@@ -31,7 +31,7 @@ def test_health_runtime_and_router_catalog() -> None:
         assert health.json()["status"] == "ready"
         assert health.json()["engine"]["status"] == "needs_model"
         assert health.json()["engine_status"] == "ready"
-        assert health.json()["execution_status"] == health.json()["sandbox_status"]
+        assert health.json()["kv_cache_status"] == "ready"
         runtime = client.get("/api/v1/runtime")
         assert runtime.status_code == 200
         assert runtime.json()["logo"] == ">b_"

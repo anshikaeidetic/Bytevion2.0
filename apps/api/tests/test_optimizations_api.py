@@ -1282,21 +1282,20 @@ def _events_from_sse(text: str) -> list[dict[str, Any]]:
 
 
 def test_retired_code_context_optimizer_is_diagnostic_only(monkeypatch: Any) -> None:
-    monkeypatch.setattr(services, "native_stream", _fake_stream)
+    monkeypatch.setattr(services, "native_complete", _fake_complete)
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
         alias_name = f"byte-code-{uuid4().hex[:8]}"
         _create_alias(client, headers, alias_name)
         repeated_code = "\n".join(["print('same repeated line')" for _ in range(60)])
-        with client.stream(
-            "POST",
-            "/api/v1/code/assist/stream",
+        session = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "> chat_", "mode": "chat"})
+        response = client.post(
+            f"/api/v1/chat/sessions/{session.json()['id']}/send",
             headers=headers,
-            json={"task": "Explain this file.", "active_path": "main.py", "content": repeated_code, "model": alias_name},
-        ) as response:
-            assert response.status_code == 200
-            events = _events_from_sse("".join(response.iter_text()))
-        metrics = next(event["metrics"] for event in events if event.get("done"))
+            json={"content": f"Explain this file.\n```python\n{repeated_code}\n```", "model": alias_name},
+        )
+        assert response.status_code == 200
+        metrics = response.json()["metrics"]
         assert metrics["context_optimizer_status"] == "disabled"
         assert metrics["context_optimizer_tokens_saved"] == 0
         assert "code_context_optimizer" not in metrics["optimization_layers"]
@@ -1308,33 +1307,30 @@ def test_retired_code_context_optimizer_is_diagnostic_only(monkeypatch: Any) -> 
 def test_retired_deep_context_does_not_inject_code_workspace_manifest(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
-    async def capture_stream(payload: dict[str, Any], timeout_seconds: float):
+    async def capture_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
         captured.update(payload)
         prompt_tokens = max(1, sum(services.approx_tokens(str(item.get("content") or "")) for item in payload.get("messages") or []))
-        yield ByteNativeDelta(delta="Use checkout.ts and auth.ts to fix the token refresh path.", usage={"prompt_tokens": prompt_tokens, "completion_tokens": 10}, finish_reason="stop")
+        return ByteNativeResult(content="Use checkout.ts and auth.ts to fix the token refresh path.", usage={"prompt_tokens": prompt_tokens, "completion_tokens": 10}, finish_reason="stop")
 
-    monkeypatch.setattr(services, "native_stream", capture_stream)
+    monkeypatch.setattr(services, "native_complete", capture_complete)
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
         alias_name = f"byte-deep-code-{uuid4().hex[:8]}"
         _create_alias(client, headers, alias_name)
-        unrelated = "\n".join([f"export const marketingCopy{index} = 'landing page text';" for index in range(240)])
-        files = {
-            "src/checkout.ts": "import { refreshToken } from './auth';\nexport async function checkout(){ return refreshToken('cart'); }\n" * 30,
-            "src/auth.ts": "export function refreshToken(scope: string){ if(!scope) throw new Error('missing scope'); return scope; }\n" * 24,
-            "docs/brand.md": unrelated,
-            "src/landing.ts": unrelated,
-        }
-        with client.stream(
-            "POST",
-            "/api/v1/code/assist/stream",
+        workspace_blob = "\n".join(
+            [
+                "// src/checkout.ts",
+                "import { refreshToken } from './auth';" * 30,
+                "// src/auth.ts",
+                "export function refreshToken(scope: string){ return scope; }" * 24,
+            ]
+        )
+        session = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "> chat_", "mode": "chat"})
+        response = client.post(
+            f"/api/v1/chat/sessions/{session.json()['id']}/send",
             headers=headers,
             json={
-                "task": "Fix checkout token refresh using the active checkout file and related auth import.",
-                "active_path": "src/checkout.ts",
-                "content": files["src/checkout.ts"],
-                "files": files,
-                "selected_paths": ["src/checkout.ts", "src/auth.ts"],
+                "content": f"Fix checkout token refresh using the active checkout file and related auth import.\n{workspace_blob}",
                 "model": alias_name,
                 "optimization_overrides": {
                     "preset": "manual",
@@ -1346,10 +1342,9 @@ def test_retired_deep_context_does_not_inject_code_workspace_manifest(monkeypatc
                     "deep_context": True,
                 },
             },
-        ) as response:
-            assert response.status_code == 200
-            events = _events_from_sse("".join(response.iter_text()))
-        metrics = next(event["metrics"] for event in events if event.get("done"))
+        )
+        assert response.status_code == 200
+        metrics = response.json()["metrics"]
         assert metrics["deep_context_status"] == "disabled"
         assert metrics["deep_context_chunks_scanned"] == 0
         assert metrics["deep_context_tokens_saved"] == 0
@@ -1358,22 +1353,21 @@ def test_retired_deep_context_does_not_inject_code_workspace_manifest(monkeypatc
 
 
 def test_code_context_optimizer_can_be_disabled_per_org(monkeypatch: Any) -> None:
-    monkeypatch.setattr(services, "native_stream", _fake_stream)
+    monkeypatch.setattr(services, "native_complete", _fake_complete)
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
         alias_name = f"byte-code-off-{uuid4().hex[:8]}"
         _create_alias(client, headers, alias_name)
         patched = client.patch("/api/v1/optimizations", headers=headers, json={"code_context_optimizer": False})
         assert patched.status_code == 200
-        with client.stream(
-            "POST",
-            "/api/v1/code/assist/stream",
+        session = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "> chat_", "mode": "chat"})
+        response = client.post(
+            f"/api/v1/chat/sessions/{session.json()['id']}/send",
             headers=headers,
-            json={"task": "Explain this file.", "active_path": "main.py", "content": "\n".join(["x = 1" for _ in range(20)]), "model": alias_name},
-        ) as response:
-            assert response.status_code == 200
-            events = _events_from_sse("".join(response.iter_text()))
-        metrics = next(event["metrics"] for event in events if event.get("done"))
+            json={"content": "Explain this file.\n" + "\n".join(["x = 1" for _ in range(20)]), "model": alias_name},
+        )
+        assert response.status_code == 200
+        metrics = response.json()["metrics"]
         assert metrics["context_optimizer_status"] == "disabled"
         assert metrics["context_optimizer_tokens_saved"] == 0
 
@@ -1711,25 +1705,6 @@ def test_setup_provider_fallback_creates_org_scoped_backup_profile() -> None:
         other_org = client.get("/api/v1/optimizations", headers=headers_b)
         assert other_org.status_code == 200
         assert other_org.json()["settings"]["provider_fallback"] is True
-
-
-def test_setup_managed_sandbox_stores_verified_endpoint(monkeypatch: Any) -> None:
-    async def fake_runtimes(self: Any) -> list[dict[str, Any]]:
-        return [{"language": "python", "version": "3.11", "aliases": ["python3"]}]
-
-    monkeypatch.setattr(services.ByteSandboxClient, "runtimes", fake_runtimes)
-    with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
-        setup = client.post(
-            "/api/v1/optimizations/setup",
-            headers=headers,
-            json={"key": "managed_sandbox", "sandbox_url": "https://execute.byte.test"},
-        )
-        assert setup.status_code == 200
-        body = setup.json()
-        assert body["overview"]["settings"]["managed_sandbox"] is True
-        assert body["overview"]["settings"]["managed_sandbox_configured"] is True
-        assert "managed_sandbox" not in {item["key"] for item in body["overview"]["cards"]}
 
 
 def test_benchmark_returns_honest_setup_state_and_measured_result(monkeypatch: Any) -> None:

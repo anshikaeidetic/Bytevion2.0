@@ -118,7 +118,6 @@ def optimization_setup_fields() -> dict[str, list[str]]:
     return {
         "routing": ["api_key", "gateway_mode", "provider_base_url"],
         "provider_fallback": ["api_key", "provider_base_url", "model_ref", "adapter_profile", "fallback_alias"],
-        "managed_sandbox": ["sandbox_url"],
     }
 
 

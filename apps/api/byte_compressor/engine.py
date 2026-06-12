@@ -106,8 +106,11 @@ def compress_text(
             pass
 
     compressed, guard_missing = _structured_compress(text, config, query_terms, model=model, decision_sink=decision_sink, use_pruner=use_pruner)
-    status = "byte_fallback" if _count(compressed, config) < original_tokens else "passthrough"
-    return _result(config.profile_slug, status, text, compressed, original_tokens, started, config, guard_missing=guard_missing)
+    if _count(compressed, config) < original_tokens:
+        return _result(config.profile_slug, "byte_fallback", text, compressed, original_tokens, started, config, guard_missing=guard_missing)
+    # A guard-passing candidate that did not shrink is NOT served: passthrough means the
+    # text is untouched, never a same-size rewrite.
+    return _result(config.profile_slug, "passthrough", text, text, original_tokens, started, config)
 
 
 # Roles whose content is free-form context safe to compress (the structure-aware segmenter +

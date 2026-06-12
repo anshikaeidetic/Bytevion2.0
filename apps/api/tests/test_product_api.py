@@ -824,7 +824,6 @@ def test_production_routes_require_signed_access(monkeypatch: Any) -> None:
         with TestClient(create_app()) as client:
             assert client.get("/api/v1/metrics/summary").status_code == 401
             assert client.get("/api/v1/keys").status_code == 401
-            assert client.post("/api/v1/sandbox/execute", json={"language": "python", "files": [{"name": "main.py", "content": "print('Byte')"}]}).status_code == 401
             assert client.post("/api/v1/model-gateway/chat/completions", json={"model": "byte", "messages": []}).status_code == 401
 
             headers, _ = _signup(client)
@@ -907,41 +906,6 @@ def test_v1_client_payloads_require_key_and_hide_internal_fields(monkeypatch: An
         assert summary.json()["total_requests"] >= 2
 
 
-def test_code_projects_and_execution_use_authenticated_product_contract(monkeypatch: Any) -> None:
-    class FakeSandboxClient:
-        configured = True
-
-        async def execute(self, payload: dict[str, Any]) -> dict[str, Any]:
-            return {
-                "language": payload["language"],
-                "version": "3.12.0",
-                "status": "ok",
-                "run": {"stdout": "Byte ready\n", "stderr": "", "output": "Byte ready\n", "code": 0, "signal": None, "status": None, "cpu_time": 1, "wall_time": 2, "memory": 1024},
-                "compile": None,
-            }
-
-    monkeypatch.setattr(services, "sandbox_client", lambda: FakeSandboxClient())
-    with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
-        empty = client.get("/api/v1/code/projects", headers=headers)
-        assert empty.status_code == 200
-        assert empty.json()["projects"] == []
-
-        created = client.post("/api/v1/code/projects", headers=headers, json={"name": "runtime", "language": "python", "files": {"main.py": "print('Byte ready')"}})
-        assert created.status_code == 200
-        project_id = created.json()["id"]
-
-        updated = client.patch(f"/api/v1/code/projects/{project_id}", headers=headers, json={"files": {"main.py": "print('Byte ready')\n"}})
-        assert updated.status_code == 200
-        assert updated.json()["files"]["main.py"].endswith("\n")
-
-        execution = client.post(
-            "/api/v1/code/execute",
-            headers=headers,
-            json={"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('Byte ready')"}], "stdin": "", "args": []},
-        )
-        assert execution.status_code == 200
-        assert execution.json()["stdout"] == "Byte ready\n"
 
 
 def test_endpoint_labels_are_org_scoped_and_aliases_are_isolated() -> None:
@@ -979,18 +943,6 @@ def test_endpoint_labels_are_org_scoped_and_aliases_are_isolated() -> None:
         assert [item["id"] for item in listed_b.json()] == [endpoint_b.json()["id"]]
 
 
-def test_code_execution_uses_local_runner_without_managed_endpoint(monkeypatch: Any) -> None:
-    with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
-        execution = client.post(
-            "/api/v1/code/execute",
-            headers=headers,
-            json={"language": "python", "version": "*", "files": [{"name": "main.py", "content": "print('Byte ready')"}], "stdin": "", "args": []},
-        )
-        assert execution.status_code == 200
-        body = execution.json()
-        assert body["stdout"] == "Byte ready\n"
-        assert body["byte"]["execution_mode"] == "local"
 
 
 def test_model_connection_key_gateway_auto_fetch_and_secret_redaction(monkeypatch: Any) -> None:
@@ -1105,8 +1057,6 @@ def test_account_reset_clears_local_workspace_data() -> None:
         headers, _ = _signup(client)
         chat_session = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "Reset me", "mode": "chat"})
         assert chat_session.status_code == 200
-        project = client.post("/api/v1/code/projects", headers=headers, json={"name": "reset-project", "language": "python", "files": {"main.py": "print('Byte')"}})
-        assert project.status_code == 200
         key = client.post("/api/v1/keys", headers=headers, json={"name": "reset-key"})
         assert key.status_code == 200
 
@@ -1115,9 +1065,9 @@ def test_account_reset_clears_local_workspace_data() -> None:
         body = reset.json()
         assert body["status"] == "ok"
         assert body["deleted"]["chat_sessions"] == 1
-        assert body["deleted"]["code_projects"] == 1
+        # The retained ByteCodeProject table is still reset-managed; with none seeded it reports 0.
+        assert body["deleted"]["code_projects"] == 0
         assert client.get("/api/v1/chat/sessions", headers=headers).json()["sessions"] == []
-        assert client.get("/api/v1/code/projects", headers=headers).json()["projects"] == []
         assert client.get("/api/v1/keys", headers=headers).json() == []
 
 
@@ -2449,74 +2399,8 @@ def test_auto_pair_falls_back_to_direct_baseline_when_efficiency_lane_fails_qual
             get_settings.cache_clear()
 
 
-def test_code_project_file_actions_and_active_path_are_org_scoped() -> None:
-    with TestClient(create_app()) as client:
-        headers, _ = _signup(client)
-        created = client.post(
-            "/api/v1/code/projects",
-            headers=headers,
-            json={"name": "Byte Code", "language": "python", "active_path": "main.py", "files": {"main.py": "print('one')"}},
-        )
-        assert created.status_code == 200
-        project = created.json()
-        assert project["active_path"] == "main.py"
-
-        added = client.patch(
-            f"/api/v1/code/projects/{project['id']}",
-            headers=headers,
-            json={"files": project["files"], "active_path": "main.py", "file_action": {"type": "create", "path": "utils.py", "content": "VALUE = 1"}},
-        )
-        assert added.status_code == 200
-        assert added.json()["active_path"] == "utils.py"
-        assert "utils.py" in added.json()["files"]
-
-        renamed = client.patch(
-            f"/api/v1/code/projects/{project['id']}",
-            headers=headers,
-            json={"files": added.json()["files"], "active_path": "utils.py", "file_action": {"type": "rename", "path": "utils.py", "next_path": "helpers.py"}},
-        )
-        assert renamed.status_code == 200
-        assert renamed.json()["active_path"] == "helpers.py"
-        assert "helpers.py" in renamed.json()["files"]
-
-        other_headers, _ = _signup(client)
-        blocked = client.patch(f"/api/v1/code/projects/{project['id']}", headers=other_headers, json={"name": "nope"})
-        assert blocked.status_code == 404
 
 
-def test_code_assist_accepts_workspace_context_and_reports_patch_metadata() -> None:
-    with _ModelServer() as base_url, TestClient(create_app()) as client:
-        headers, _ = _signup(client)
-        created = client.post(
-            "/api/v1/model-connections",
-            headers=headers,
-            json={"label": "byte-code-provider", "base_url": base_url, "api_key": "byte-provider-secret", "adapter_mode": "byte_adapter", "auto_fetch": False},
-        ).json()
-        client.post(f"/api/v1/model-connections/{created['id']}/fetch-models", headers=headers)
-        model = next(item for item in client.get("/api/v1/models", headers=headers).json()["models"] if item["pricing_status"] == "verified")
-        client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
-
-        with client.stream(
-            "POST",
-            "/api/v1/code/assist/stream",
-            headers=headers,
-            json={
-                "action": "fix",
-                "task": "Fix this file",
-                "active_path": "main.py",
-                "content": "print('bad')",
-                "files": {"main.py": "print('bad')", "README.md": "notes"},
-                "selected_paths": ["main.py"],
-                "stdin": "input",
-                "args": ["--flag"],
-                "model": model["byte_alias"],
-            },
-        ) as response:
-            assert response.status_code == 200
-            text = "".join(response.iter_text())
-        assert '"selected_paths": ["main.py"]' in text
-        assert '"assist_action": "fix"' in text
-        assert '"patch_applicable"' in text
 
 
 def test_chat_code_mode_routes_workspace_context_through_byte_optimizations() -> None:

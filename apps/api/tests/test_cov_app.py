@@ -29,8 +29,6 @@ from byte_api.app import (
     kv_cache_policy_out,
     profile_out,
     request_out,
-    sandbox_profile_out,
-    sandbox_run_out,
     workflow_out,
 )
 from byte_api.config import get_settings
@@ -44,8 +42,6 @@ from byte_api.models import (
     ByteKVCachePolicy,
     ByteRequest,
     ByteRouterProfile,
-    ByteSandboxProfile,
-    ByteSandboxRun,
     ByteWorkflowRun,
 )
 from byte_api.schemas import (
@@ -62,8 +58,6 @@ from byte_api.schemas import (
     KVCachePolicyCreate,
     RouterDecisionRequest,
     RouterProfileCreate,
-    SandboxExecuteCreate,
-    SandboxProfileCreate,
 )
 from byte_api.services import (
     create_alias,
@@ -188,7 +182,7 @@ def test_health_anonymous_is_minimal_no_internal_state() -> None:
         assert body["status"] in {"ready", "degraded"}
         assert body["database"] in {"ready", "unavailable"}
         # The verbose internal keys are absent for an anonymous caller.
-        for key in ("engine", "engine_status", "execution_status", "sandbox_status", "kv_cache_status", "details"):
+        for key in ("engine", "engine_status", "kv_cache_status", "details"):
             assert key not in body
 
 
@@ -201,7 +195,7 @@ def test_health_authenticated_reports_module_statuses() -> None:
         body = response.json()
         assert body["status"] in {"ready", "degraded"}
         assert body["database"] in {"ready", "unavailable"}
-        for key in ("engine_status", "execution_status", "sandbox_status", "kv_cache_status"):
+        for key in ("engine_status", "kv_cache_status"):
             assert key in body
         assert "engine" in body["details"]
 
@@ -321,10 +315,6 @@ def test_authenticated_list_and_health_routes() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         get_routes = [
-            "/api/v1/sandbox/health",
-            "/api/v1/sandbox/runtimes",
-            "/api/v1/sandbox/profiles",
-            "/api/v1/sandbox/runs",
             "/api/v1/engine/status",
             "/api/v1/engine/profiles",
             "/api/v1/compressor/health",
@@ -363,33 +353,6 @@ def test_router_kinds_shape() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_create_compressor_and_kv_and_sandbox_profiles() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-
-        comp = client.post(
-            "/api/v1/compressor/profiles",
-            headers=headers,
-            json={"slug": f"cov-comp-{uuid4().hex[:6]}", "label": "Cov Compressor", "enabled": True, "target_rate": 0.5, "force_tokens": ["byte"]},
-        )
-        assert comp.status_code == 200, comp.text
-        assert comp.json()["force_tokens"] == ["byte"]
-
-        kv = client.post(
-            "/api/v1/kv-cache/policies",
-            headers=headers,
-            json={"slug": f"cov-kv-{uuid4().hex[:6]}", "label": "Cov KV", "enabled": True},
-        )
-        assert kv.status_code == 200, kv.text
-        assert kv.json()["label"] == "Cov KV"
-
-        sandbox = client.post(
-            "/api/v1/sandbox/profiles",
-            headers=headers,
-            json={"slug": f"cov-sb-{uuid4().hex[:6]}", "label": "Cov Sandbox", "enabled": True},
-        )
-        assert sandbox.status_code == 200, sandbox.text
-        assert sandbox.json()["label"] == "Cov Sandbox"
 
 
 def test_router_profile_create_decide_calibrate_evaluate() -> None:
@@ -873,64 +836,10 @@ def test_require_auth_blocks_dev_fallback(monkeypatch: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_sandbox_execute_local_runner_success() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        response = client.post(
-            "/api/v1/sandbox/execute",
-            headers=headers,
-            json={
-                "profile_slug": "default",
-                "language": "python",
-                "version": "*",
-                "files": [{"name": "main.py", "content": "print('Byte sandbox')"}],
-                "stdin": "",
-                "args": [],
-            },
-        )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["profile_slug"] == "default"
-        assert body["byte"]["execution_mode"] in {"local", "cache_hit"}
 
 
-def test_sandbox_execute_unknown_profile_is_404() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        response = client.post(
-            "/api/v1/sandbox/execute",
-            headers=headers,
-            json={
-                "profile_slug": "no-such-profile",
-                "language": "python",
-                "files": [{"name": "main.py", "content": "print('x')"}],
-            },
-        )
-        assert response.status_code == 404
-        assert response.json()["detail"] == "BYTE_SANDBOX_PROFILE_NOT_FOUND"
 
 
-def test_sandbox_execute_disabled_profile_is_400() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        slug = f"cov-disabled-{uuid4().hex[:6]}"
-        created = client.post(
-            "/api/v1/sandbox/profiles",
-            headers=headers,
-            json={"slug": slug, "label": "Cov Disabled", "enabled": False},
-        )
-        assert created.status_code == 200, created.text
-        response = client.post(
-            "/api/v1/sandbox/execute",
-            headers=headers,
-            json={
-                "profile_slug": slug,
-                "language": "python",
-                "files": [{"name": "main.py", "content": "print('x')"}],
-            },
-        )
-        assert response.status_code == 400
-        assert response.json()["detail"] == "BYTE_SANDBOX_PROFILE_DISABLED"
 
 
 # --------------------------------------------------------------------------- #
@@ -1172,12 +1081,11 @@ async def _seed_serializer_rows_async() -> None:
         engine_out = await engine_profile_out(engine_profile)
         assert engine_out.slug == engine_profile.slug
 
-        # compressor_profile_out + kv_cache_policy_out + sandbox_profile_out +
+        # compressor_profile_out + kv_cache_policy_out +
         # router profile_out (direct ORM inserts so every column default fills).
         default_alias = await _seed_default_org_alias_async()
         compressor = ByteCompressorProfile(org_id=org_id, slug=f"cov-ser-comp-{uuid4().hex[:6]}", label="Cov Ser Comp", force_tokens_json='["byte", "\\n"]')
         policy = ByteKVCachePolicy(org_id=org_id, slug=f"cov-ser-kv-{uuid4().hex[:6]}", label="Cov Ser KV")
-        sandbox_profile = ByteSandboxProfile(org_id=org_id, slug=f"cov-ser-sb-{uuid4().hex[:6]}", label="Cov Ser Sandbox")
         router = ByteRouterProfile(
             org_id=org_id,
             slug=f"cov-ser-router-{uuid4().hex[:6]}",
@@ -1186,20 +1094,18 @@ async def _seed_serializer_rows_async() -> None:
             efficient_alias=default_alias,
             strong_alias=default_alias,
         )
-        session.add_all([compressor, policy, sandbox_profile, router])
+        session.add_all([compressor, policy, router])
         await session.commit()
-        for row in (compressor, policy, sandbox_profile, router):
+        for row in (compressor, policy, router):
             await session.refresh(row)
         assert compressor_profile_out(compressor).force_tokens == ["byte", "\n"]
         assert kv_cache_policy_out(policy).label == "Cov Ser KV"
-        assert sandbox_profile_out(sandbox_profile).label == "Cov Ser Sandbox"
         assert profile_out(router).router_label == "Byte Random"
 
         # calibration_out + evaluation_out + workflow_out (direct ORM inserts)
         calibration = ByteCalibrationRun(org_id=org_id, profile_slug=router.slug, target_strong_route_pct=0.5, threshold=0.5, sample_count=4, metrics_json='{"strong_route_pct": 0.5}')
         evaluation = ByteEvaluationRun(org_id=org_id, profile_slug=router.slug, benchmark_label="cov-ser-bench", sample_count=4, metrics_json='{"accuracy": 0.9}', chart_json='[{"x": 1}]')
         workflow = ByteWorkflowRun(org_id=org_id, workflow_key="cov-ser-flow", status="ready", summary_json='{"ok": true}')
-        sandbox_run = ByteSandboxRun(org_id=org_id, profile_slug=sandbox_profile.slug, language="python", version="3.12", status="ok", run_status="ok", request_hash="abc123")
         kv_event = ByteKVCacheEvent(
             org_id=org_id,
             policy_slug=policy.slug,
@@ -1215,14 +1121,13 @@ async def _seed_serializer_rows_async() -> None:
             hit_rate=0.6,
             placement_json='[{"tier": "hot"}, {"tier": "warm"}]',
         )
-        session.add_all([calibration, evaluation, workflow, sandbox_run, kv_event])
+        session.add_all([calibration, evaluation, workflow, kv_event])
         await session.commit()
-        for row in (calibration, evaluation, workflow, sandbox_run, kv_event):
+        for row in (calibration, evaluation, workflow, kv_event):
             await session.refresh(row)
         assert calibration_out(calibration).sample_count == 4
         assert evaluation_out(evaluation).benchmark_label == "cov-ser-bench"
         assert workflow_out(workflow).workflow_key == "cov-ser-flow"
-        assert sandbox_run_out(sandbox_run).language == "python"
         event_out = kv_cache_event_out(kv_event)
         assert event_out.context_reuse_state == "warm"
         assert len(event_out.placement) == 2
@@ -1325,6 +1230,8 @@ async def _drive_routes_async() -> None:
         services.native_stream = saved_stream
 
 
+
+
 async def _drive_routes_body(routes: dict[Any, Any]) -> None:
     from byte_api.auth import CurrentUser
 
@@ -1367,10 +1274,6 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
     assert health["status"] in {"ready", "degraded"}
     runtime = await call("GET", "/api/v1/runtime", current=current)
     assert runtime["logo"] == ">b_"
-    assert (await call("GET", "/api/v1/sandbox/health"))["status"] is not None or True
-    assert isinstance(await call("GET", "/api/v1/sandbox/runtimes"), list)
-    assert isinstance(await call("GET", "/api/v1/sandbox/profiles"), list)
-    assert isinstance(await call("GET", "/api/v1/sandbox/runs", current=current), list)
     assert isinstance(await call("GET", "/api/v1/engine/status", current=current), dict)
     assert isinstance(await call("POST", "/api/v1/engine/start", current=current), dict)
     assert isinstance(await call("POST", "/api/v1/engine/stop", current=current), dict)
@@ -1406,10 +1309,6 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
     kv_payload = KVCachePolicyCreate(slug=f"rt-kv-{uuid4().hex[:6]}", label="RT KV", enabled=True)
     kv = await call("POST", "/api/v1/kv-cache/policies", payload=kv_payload, current=current)
     assert kv.slug == kv_payload.slug
-
-    sb_payload = SandboxProfileCreate(slug=f"rt-sb-{uuid4().hex[:6]}", label="RT Sandbox", enabled=True)
-    sb = await call("POST", "/api/v1/sandbox/profiles", payload=sb_payload)
-    assert sb.slug == sb_payload.slug
 
     ep_payload = EndpointCreate(label=f"rt-ep-{uuid4().hex[:8]}", endpoint_url="http://127.0.0.1:9/byte", secret_key="sec", adapter_profile="byte_compatible")
     ep = await call("POST", "/api/v1/endpoints", payload=ep_payload, current=current)
@@ -1458,10 +1357,6 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
     ev = await call("POST", "/api/v1/router/evaluations", payload=EvaluationCreate(profile_slug=router.slug, benchmark_label="rt-bench", samples=samples))
     assert ev.benchmark_label == "rt-bench"
 
-    # --- sandbox execute (local runner success) ---
-    exec_payload = SandboxExecuteCreate(profile_slug="default", language="python", files=[{"name": "main.py", "content": "print('Byte rt')"}])
-    sandbox_result = await call("POST", "/api/v1/sandbox/execute", payload=exec_payload, current=current)
-    assert sandbox_result.profile_slug == "default"
 
     # --- chat_complete (success path) ---
     chat_result = await call("POST", "/api/v1/chat/complete", payload=ChatRequest(model=alias_name, messages=[{"role": "user", "content": "hello"}], stream=False), current=current)
@@ -1476,6 +1371,7 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
     assert text_completion["object"] == "text_completion"
     messages = await call("POST", "/v1/messages", payload={"model": alias_name, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}, api_key=key_record)
     assert messages["type"] == "message"
+
 
 
 def test_direct_route_handlers_cover_async_bodies() -> None:

@@ -8,11 +8,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from byte_router import ROUTER_KIND_LABELS, router_runtime_status
-from byte_sandbox import (
-    ByteSandboxRemoteError,
-    ByteSandboxTimeout,
-    ByteSandboxUnavailable,
-)
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -46,8 +41,6 @@ from .models import (
     BytePlan,
     ByteRequest,
     ByteRouterProfile,
-    ByteSandboxProfile,
-    ByteSandboxRun,
     ByteSubscription,
     ByteUsageLedger,
     ByteWorkflowRun,
@@ -87,12 +80,6 @@ from .schemas import (
     RouterDecisionRequest,
     RouterProfileCreate,
     RouterProfileOut,
-    SandboxExecuteCreate,
-    SandboxExecuteOut,
-    SandboxProfileCreate,
-    SandboxProfileOut,
-    SandboxRunOut,
-    SandboxRuntimeOut,
     WorkflowRunOut,
 )
 from .security import configure_security
@@ -117,21 +104,18 @@ from .services import (
     create_engine_profile,
     create_kv_cache_policy,
     create_router_profile,
-    create_sandbox_profile,
     decide_route,
     engine_profile_launch_plan,
     engine_profile_public,
     engine_runtime_status,
     ensure_default_compressor_profile,
     ensure_default_engine_profile,
-    ensure_default_sandbox_profile,
     ensure_engine_alias,
     ensure_org,
     execute_chat,
     execute_chat_stream,
     execute_kv_cache_plan,
     execute_messages_stream,
-    execute_sandbox,
     execute_workload_plan,
     get_subscription,
     handle_razorpay_webhook,
@@ -146,8 +130,6 @@ from .services import (
     list_kv_cache_events,
     list_kv_cache_policies,
     list_router_profiles,
-    list_sandbox_profiles,
-    list_sandbox_runs,
     list_workflow_runs,
     maybe_run_agentic,
     metrics_summary,
@@ -159,8 +141,6 @@ from .services import (
     rotate_client_key,
     run_calibration,
     run_evaluation,
-    sandbox_health,
-    sandbox_runtime_catalog,
     serialize_dt,
     sidecar_health,
     start_engine_profile,
@@ -188,7 +168,6 @@ async def lifespan(app: FastAPI):
         await ensure_engine_alias(session)
         await ensure_default_engine_profile(session)
         await ensure_default_compressor_profile(session)
-        await ensure_default_sandbox_profile(session)
         await start_engine_runtime_if_configured(session)
     async with SessionLocal() as session:
         from .media_bootstrap import apply_overrides_from_env
@@ -788,51 +767,6 @@ def workflow_out(item: ByteWorkflowRun) -> WorkflowRunOut:
     )
 
 
-def sandbox_profile_out(item: ByteSandboxProfile) -> SandboxProfileOut:
-    return SandboxProfileOut(
-        id=item.id,
-        slug=item.slug,
-        label=item.label,
-        enabled=item.enabled,
-        max_files=item.max_files,
-        max_file_bytes=item.max_file_bytes,
-        max_stdin_bytes=item.max_stdin_bytes,
-        max_args=item.max_args,
-        compile_timeout_ms=item.compile_timeout_ms,
-        run_timeout_ms=item.run_timeout_ms,
-        compile_cpu_time_ms=item.compile_cpu_time_ms,
-        run_cpu_time_ms=item.run_cpu_time_ms,
-        compile_memory_limit=item.compile_memory_limit,
-        run_memory_limit=item.run_memory_limit,
-        output_preview_chars=item.output_preview_chars,
-        status=item.status,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
-def sandbox_run_out(item: ByteSandboxRun) -> SandboxRunOut:
-    return SandboxRunOut(
-        id=item.id,
-        profile_slug=item.profile_slug,
-        language=item.language,
-        version=item.version,
-        status=item.status,
-        run_status=item.run_status,
-        compile_status=item.compile_status,
-        exit_code=item.exit_code,
-        signal=item.signal,
-        latency_ms=item.latency_ms,
-        file_count=item.file_count,
-        input_bytes=item.input_bytes,
-        stdout_bytes=item.stdout_bytes,
-        stderr_bytes=item.stderr_bytes,
-        output_bytes=item.output_bytes,
-        request_hash=item.request_hash,
-        error_code=item.error_code,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
 def compressor_profile_out(item: ByteCompressorProfile) -> CompressorProfileOut:
     import json
 
@@ -1185,7 +1119,6 @@ def create_app() -> FastAPI:
 
         gateway_status = await _probe(sidecar_health())
         engine_status_value = await _probe(engine_runtime_status(session, org_id=getattr(current, "org_id", None)))
-        sandbox_status_value = await _probe(sandbox_health(session, org_id=getattr(current, "org_id", None)))
         kv_status_value = await _probe(kv_cache_health(session, org_id=getattr(current, "org_id", None)))
 
         def module_status(value: Any) -> str:
@@ -1200,7 +1133,6 @@ def create_app() -> FastAPI:
             "database": db_status,
             "gateway": module_status(gateway_status),
             "engine": module_status(engine_status_value),
-            "sandbox": module_status(sandbox_status_value),
             "kv_cache": module_status(kv_status_value),
         }
         ready = all(value in {"ready", "ok", "running"} for value in top_level.values())
@@ -1209,14 +1141,10 @@ def create_app() -> FastAPI:
             "database": db_status,
             "gateway": str(gateway_status or "ready"),
             "engine": engine_status_value,
-            "execution": sandbox_status_value,
-            "sandbox": sandbox_status_value,
             "kv_cache": kv_status_value,
             "engine_status": top_level["engine"],
-            "execution_status": top_level["sandbox"],
-            "sandbox_status": top_level["sandbox"],
             "kv_cache_status": top_level["kv_cache"],
-            "details": {"engine": engine_status_value, "execution": sandbox_status_value, "sandbox": sandbox_status_value, "kv_cache": kv_status_value},
+            "details": {"engine": engine_status_value, "kv_cache": kv_status_value},
         }
 
     @app.get("/api/v1/runtime")
@@ -1225,7 +1153,6 @@ def create_app() -> FastAPI:
             "logo": ">b_",
             "icon": ">b_",
             "engine": await engine_runtime_status(session, org_id=getattr(current, "org_id", None)),
-            "sandbox": await sandbox_health(session, org_id=getattr(current, "org_id", None)),
             "modules": [
                 "Byte Native Providers",
                 "Byte Native Action Set",
@@ -1239,7 +1166,6 @@ def create_app() -> FastAPI:
                 "Byte Gateway SLO Scheduler",
                 "Byte Batch Offline",
                 "Byte Runtime Evidence",
-                "Byte Local Code Runner",
                 "Byte Metrics",
                 "Byte Audit",
             ],
@@ -1257,68 +1183,6 @@ def create_app() -> FastAPI:
         and Cache-Control: no-store is set on every /api/* response by the security layer."""
         org_id = int(getattr(current, "org_id", 0) or 0)
         return byte_attest.verify_key_material_for_org(org_id)
-
-    @app.get("/api/v1/sandbox/health")
-    async def get_sandbox_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        return await sandbox_health(session)
-
-    @app.get("/api/v1/sandbox/runtimes", response_model=list[SandboxRuntimeOut])
-    async def get_sandbox_runtimes() -> list[SandboxRuntimeOut]:
-        try:
-            return [SandboxRuntimeOut(**item) for item in await sandbox_runtime_catalog()]
-        except (ByteSandboxTimeout, ByteSandboxUnavailable):
-            return []
-
-    @app.post("/api/v1/sandbox/profiles", response_model=SandboxProfileOut, dependencies=[Depends(require_user_or_dev)])
-    async def add_sandbox_profile(payload: SandboxProfileCreate, session: AsyncSession = Depends(get_session)) -> SandboxProfileOut:
-        item = await create_sandbox_profile(
-            session,
-            slug=payload.slug,
-            label=payload.label,
-            enabled=payload.enabled,
-            max_files=payload.max_files,
-            max_file_bytes=payload.max_file_bytes,
-            max_stdin_bytes=payload.max_stdin_bytes,
-            max_args=payload.max_args,
-            compile_timeout_ms=payload.compile_timeout_ms,
-            run_timeout_ms=payload.run_timeout_ms,
-            compile_cpu_time_ms=payload.compile_cpu_time_ms,
-            run_cpu_time_ms=payload.run_cpu_time_ms,
-            compile_memory_limit=payload.compile_memory_limit,
-            run_memory_limit=payload.run_memory_limit,
-            output_preview_chars=payload.output_preview_chars,
-        )
-        return sandbox_profile_out(item)
-
-    @app.get("/api/v1/sandbox/profiles", response_model=list[SandboxProfileOut], dependencies=[Depends(require_user_or_dev)])
-    async def get_sandbox_profiles(session: AsyncSession = Depends(get_session)) -> list[SandboxProfileOut]:
-        return [sandbox_profile_out(item) for item in await list_sandbox_profiles(session)]
-
-    @app.post("/api/v1/sandbox/execute", response_model=SandboxExecuteOut)
-    async def run_sandbox(
-        payload: SandboxExecuteCreate,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> SandboxExecuteOut:
-        try:
-            return SandboxExecuteOut(**await execute_sandbox(session, payload, org_id=getattr(current, "org_id", None)))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_SANDBOX_PROFILE_NOT_FOUND")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except ByteSandboxTimeout as exc:
-            raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_TIMEOUT")
-        except ByteSandboxRemoteError as exc:
-            raise HTTPException(status_code=400, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_REMOTE_REJECTED")
-        except ByteSandboxUnavailable as exc:
-            raise HTTPException(status_code=503, detail=str(exc).split(":", 1)[0] or "BYTE_SANDBOX_UNAVAILABLE")
-
-    @app.get("/api/v1/sandbox/runs", response_model=list[SandboxRunOut])
-    async def get_sandbox_runs(
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> list[SandboxRunOut]:
-        return [sandbox_run_out(item) for item in await list_sandbox_runs(session, org_id=getattr(current, "org_id", None))]
 
     @app.post("/api/v1/batch/chat")
     async def submit_batch_chat(

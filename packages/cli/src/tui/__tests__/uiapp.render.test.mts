@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict'
+﻿import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { render } from 'ink-testing-library'
@@ -30,10 +30,10 @@ const data: UiData = {
   },
   savingsSeries: [0, 1, 2, 3],
   requests: [
-    { id: '101', when: '06-12 19:30', model: 'byte-deepseek', status: 'success', latencyMs: 840, tokens: 9000, costUsd: 0.004, savedUsd: 0, provenance: 'discounted' },
-    { id: '100', when: '06-12 19:29', model: 'byte-deepseek', status: 'success', latencyMs: 2, tokens: 0, costUsd: 0, savedUsd: 0.002, provenance: 'served:exact' },
+    { id: '101', when: '06-12 19:30', model: 'byte-coder', status: 'success', latencyMs: 840, tokens: 9000, costUsd: 0.004, savedUsd: 0, provenance: 'discounted' },
+    { id: '100', when: '06-12 19:29', model: 'byte-coder', status: 'success', latencyMs: 2, tokens: 0, costUsd: 0, savedUsd: 0.002, provenance: 'served:exact' },
   ],
-  providers: [{ label: 'DeepSeek (native)', mode: 'byte_compatible', models: 12, status: 'ready' }],
+  providers: [{ label: 'Primary (native)', mode: 'byte_compatible', models: 12, status: 'ready' }],
   checks: [],
 }
 
@@ -71,7 +71,7 @@ test('UiApp Requests tab lists the live tail with provenance', async () => {
   unmount()
 
   assert.match(out, /Live requests/)
-  assert.match(out, /byte-deepseek/)
+  assert.match(out, /byte-coder/)
   assert.match(out, /discounted/)
   assert.match(out, /served:exact/)
 })

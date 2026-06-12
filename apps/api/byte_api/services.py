@@ -8,10 +8,7 @@ import json
 import math
 import random
 import re
-import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import unicodedata
@@ -127,12 +124,6 @@ from byte_salvage import (
     should_attempt_salvage,
 )
 from byte_salvage.engine import VERDICT_PATCH, VERDICT_REWRITE, VERDICT_VALID
-from byte_sandbox import (
-    ByteSandboxClient,
-    ByteSandboxRemoteError,
-    ByteSandboxTimeout,
-    ByteSandboxUnavailable,
-)
 from byte_stream_interceptor.engine import (
     InterceptorState,
     create_interceptor,
@@ -304,8 +295,6 @@ from .models import (
     ByteRouterPolicy,
     ByteRouterProfile,
     ByteSalvageStat,
-    ByteSandboxProfile,
-    ByteSandboxRun,
     ByteSeat,
     ByteSelfConsistencyModel,
     ByteSessionMemory,
@@ -951,7 +940,6 @@ def _apply_virtual_proof_setting(settings: ByteOptimizationSettings, key: str, e
         settings.code_delta_enabled = bool(enabled)
 
 def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str, Any]:
-    sandbox_url = _decrypt_or_empty(settings.managed_sandbox_url_cipher)
     cache_mode = str(getattr(settings, "cache_mode", "hybrid") or "hybrid")
     if cache_mode not in CACHE_MODES:
         cache_mode = "hybrid"
@@ -997,8 +985,6 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "provider_cache_signals": bool(settings.provider_cache_signals_enabled),
         "native_outcomes": bool(settings.native_outcomes_enabled),
         "provider_fallback": bool(settings.provider_fallback_enabled),
-        "managed_sandbox": bool(settings.managed_sandbox_enabled),
-        "managed_sandbox_configured": bool(sandbox_url or get_settings().sandbox_url or _local_sandbox_runtimes()),
         "code_context_optimizer": False,
         "quality_guard": bool(settings.quality_guard_enabled),
         "prefix_cache": bool(getattr(settings, "prefix_cache_enabled", True)),
@@ -1784,488 +1770,6 @@ def native_outcome_snapshot(
         "latency_ms": max(0, int(latency_ms or 0)),
         "error_code": "" if enabled else "BYTE_NATIVE_OUTCOMES_DISABLED",
     }
-
-def sandbox_client() -> ByteSandboxClient:
-    settings = get_settings()
-    return ByteSandboxClient(settings.sandbox_url, settings.sandbox_request_timeout_seconds)
-
-async def sandbox_client_for_org(session: AsyncSession, org_id: int | None = None) -> ByteSandboxClient:
-    if org_id is not None:
-        opt_settings = await ensure_optimization_settings(session, org_id)
-        org_url = _decrypt_or_empty(opt_settings.managed_sandbox_url_cipher)
-        if org_url:
-            return ByteSandboxClient(org_url, get_settings().sandbox_request_timeout_seconds)
-    return sandbox_client()
-
-async def configure_managed_sandbox_url(session: AsyncSession, org_id: int, sandbox_url: str) -> ByteOptimizationSettings:
-    url = sandbox_url.strip().rstrip("/")
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("BYTE_SANDBOX_URL_INVALID")
-    client = ByteSandboxClient(url, get_settings().sandbox_request_timeout_seconds)
-    try:
-        await client.runtimes()
-    except ByteSandboxTimeout as exc:
-        raise ValueError("BYTE_SANDBOX_TIMEOUT") from exc
-    except (ByteSandboxRemoteError, ByteSandboxUnavailable) as exc:
-        raise ValueError("BYTE_SANDBOX_UNAVAILABLE") from exc
-    settings = await ensure_optimization_settings(session, org_id)
-    settings.managed_sandbox_url_cipher = encrypt_text(url)
-    settings.managed_sandbox_enabled = True
-    settings.updated_at = datetime.now(UTC)
-    await session.commit()
-    await session.refresh(settings)
-    await ensure_default_sandbox_profile(session)
-    return settings
-
-def _sandbox_settings_profile() -> dict[str, int]:
-    settings = get_settings()
-    return {
-        "max_files": settings.sandbox_max_files,
-        "max_file_bytes": settings.sandbox_max_file_bytes,
-        "max_stdin_bytes": settings.sandbox_max_stdin_bytes,
-        "max_args": settings.sandbox_max_args,
-        "compile_timeout_ms": settings.sandbox_compile_timeout_ms,
-        "run_timeout_ms": settings.sandbox_run_timeout_ms,
-        "compile_cpu_time_ms": settings.sandbox_compile_cpu_time_ms,
-        "run_cpu_time_ms": settings.sandbox_run_cpu_time_ms,
-        "compile_memory_limit": settings.sandbox_compile_memory_limit,
-        "run_memory_limit": settings.sandbox_run_memory_limit,
-        "output_preview_chars": settings.sandbox_output_preview_chars,
-    }
-
-async def ensure_default_sandbox_profile(session: AsyncSession) -> ByteSandboxProfile:
-    org = await ensure_org(session)
-    settings = get_settings()
-    slug = settings.sandbox_default_profile
-    result = await session.execute(select(ByteSandboxProfile).where(ByteSandboxProfile.slug == slug))
-    item = result.scalar_one_or_none()
-    if item:
-        return item
-    item = ByteSandboxProfile(org_id=org.id, slug=slug, label="Byte Sandbox Default", enabled=True, **_sandbox_settings_profile())
-    session.add(item)
-    await session.commit()
-    await session.refresh(item)
-    await audit(session, "byte.sandbox.profile.created", slug)
-    return item
-
-async def create_sandbox_profile(
-    session: AsyncSession,
-    *,
-    slug: str,
-    label: str,
-    enabled: bool,
-    max_files: int,
-    max_file_bytes: int,
-    max_stdin_bytes: int,
-    max_args: int,
-    compile_timeout_ms: int,
-    run_timeout_ms: int,
-    compile_cpu_time_ms: int,
-    run_cpu_time_ms: int,
-    compile_memory_limit: int,
-    run_memory_limit: int,
-    output_preview_chars: int,
-) -> ByteSandboxProfile:
-    org = await ensure_org(session)
-    result = await session.execute(select(ByteSandboxProfile).where(ByteSandboxProfile.slug == slug))
-    item = result.scalar_one_or_none()
-    values = {
-        "label": label,
-        "enabled": enabled,
-        "max_files": max_files,
-        "max_file_bytes": max_file_bytes,
-        "max_stdin_bytes": max_stdin_bytes,
-        "max_args": max_args,
-        "compile_timeout_ms": compile_timeout_ms,
-        "run_timeout_ms": run_timeout_ms,
-        "compile_cpu_time_ms": compile_cpu_time_ms,
-        "run_cpu_time_ms": run_cpu_time_ms,
-        "compile_memory_limit": compile_memory_limit,
-        "run_memory_limit": run_memory_limit,
-        "output_preview_chars": output_preview_chars,
-        "status": "ready" if enabled else "disabled",
-    }
-    if item:
-        for key, value in values.items():
-            setattr(item, key, value)
-    else:
-        item = ByteSandboxProfile(org_id=org.id, slug=slug, **values)
-        session.add(item)
-    await session.commit()
-    await session.refresh(item)
-    await audit(session, "byte.sandbox.profile.saved", slug)
-    return item
-
-async def list_sandbox_profiles(session: AsyncSession) -> list[ByteSandboxProfile]:
-    await ensure_default_sandbox_profile(session)
-    result = await session.execute(select(ByteSandboxProfile).order_by(ByteSandboxProfile.id.desc()))
-    return list(result.scalars())
-
-async def get_sandbox_profile(session: AsyncSession, slug: str) -> ByteSandboxProfile:
-    if slug == get_settings().sandbox_default_profile:
-        return await ensure_default_sandbox_profile(session)
-    result = await session.execute(select(ByteSandboxProfile).where(ByteSandboxProfile.slug == slug))
-    item = result.scalar_one_or_none()
-    if not item:
-        raise LookupError("BYTE_SANDBOX_PROFILE_NOT_FOUND")
-    return item
-
-def _limit(value: int | None, default: int, cap: int, code: str) -> int:
-    selected = default if value is None else value
-    if cap >= 0 and (selected < 0 or selected > cap):
-        raise ValueError(code)
-    return selected
-
-def _request_digest(payload: dict[str, Any]) -> str:
-    digest = hashlib.sha256()
-    digest.update(str(payload.get("language") or "").encode("utf-8"))
-    digest.update(str(payload.get("version") or "").encode("utf-8"))
-    digest.update(str(payload.get("stdin") or "").encode("utf-8"))
-    for arg in payload.get("args") or []:
-        digest.update(str(arg).encode("utf-8"))
-    for file in payload.get("files") or []:
-        if isinstance(file, dict):
-            digest.update(str(file.get("name") or "").encode("utf-8"))
-            digest.update(str(file.get("encoding") or "").encode("utf-8"))
-            digest.update(str(file.get("content") or "").encode("utf-8"))
-    return digest.hexdigest()[:32]
-
-def _sandbox_payload(payload: Any, profile: ByteSandboxProfile) -> dict[str, Any]:
-    files = [file.model_dump(exclude_none=True) for file in payload.files]
-    if len(files) > profile.max_files:
-        raise ValueError("BYTE_SANDBOX_FILE_COUNT_EXCEEDED")
-    for file in files:
-        if len(str(file.get("content") or "").encode("utf-8")) > profile.max_file_bytes:
-            raise ValueError("BYTE_SANDBOX_FILE_SIZE_EXCEEDED")
-    if len(payload.stdin.encode("utf-8")) > profile.max_stdin_bytes:
-        raise ValueError("BYTE_SANDBOX_STDIN_SIZE_EXCEEDED")
-    if len(payload.args) > profile.max_args:
-        raise ValueError("BYTE_SANDBOX_ARG_COUNT_EXCEEDED")
-    return {
-        "language": payload.language,
-        "version": payload.version,
-        "files": files,
-        "stdin": payload.stdin,
-        "args": [str(arg) for arg in payload.args],
-        "compile_timeout": _limit(payload.compile_timeout, profile.compile_timeout_ms, profile.compile_timeout_ms, "BYTE_SANDBOX_COMPILE_TIMEOUT_EXCEEDED"),
-        "run_timeout": _limit(payload.run_timeout, profile.run_timeout_ms, profile.run_timeout_ms, "BYTE_SANDBOX_RUN_TIMEOUT_EXCEEDED"),
-        "compile_cpu_time": _limit(payload.compile_cpu_time, profile.compile_cpu_time_ms, profile.compile_cpu_time_ms, "BYTE_SANDBOX_COMPILE_CPU_EXCEEDED"),
-        "run_cpu_time": _limit(payload.run_cpu_time, profile.run_cpu_time_ms, profile.run_cpu_time_ms, "BYTE_SANDBOX_RUN_CPU_EXCEEDED"),
-        "compile_memory_limit": _limit(payload.compile_memory_limit, profile.compile_memory_limit, profile.compile_memory_limit, "BYTE_SANDBOX_COMPILE_MEMORY_EXCEEDED"),
-        "run_memory_limit": _limit(payload.run_memory_limit, profile.run_memory_limit, profile.run_memory_limit, "BYTE_SANDBOX_RUN_MEMORY_EXCEEDED"),
-    }
-
-def _local_sandbox_runtimes() -> list[dict[str, Any]]:
-    runtimes = [{"language": "python", "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "aliases": ["python", "py", "python3"]}]
-    node = shutil.which("node")
-    if node:
-        try:
-            version = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=2).stdout.strip().lstrip("v")
-        except Exception:
-            version = "*"
-        runtimes.append({"language": "javascript", "version": version or "*", "aliases": ["node", "js"]})
-    return runtimes
-
-def _local_stage(stdout: str = "", stderr: str = "", *, code: int | None = 0, status: str | None = None, wall_time: int = 0, signal: str | None = None, message: str | None = None) -> dict[str, Any]:
-    return {
-        "stdout": stdout,
-        "stderr": stderr,
-        "output": stdout + stderr,
-        "code": code,
-        "signal": signal,
-        "message": message,
-        "status": status,
-        "cpu_time": wall_time,
-        "wall_time": wall_time,
-        "memory": 0,
-    }
-
-def _local_sandbox_file_name(file: dict[str, Any], index: int, language: str) -> str:
-    provided = str(file.get("name") or "").strip().replace("\\", "/")
-    name = Path(provided).name if provided else ""
-    if not name:
-        suffix = ".py" if language in {"python", "py", "python3"} else ".js"
-        name = f"main{suffix}" if index == 0 else f"file_{index}{suffix}"
-    clean = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
-    return clean or f"file_{index}.txt"
-
-def _choose_local_main(files: list[dict[str, Any]], language: str) -> str:
-    suffixes = (".py",) if language in {"python", "py", "python3"} else (".js", ".mjs", ".cjs")
-    for file in files:
-        name = str(file.get("_local_name") or "")
-        if name.lower().endswith(suffixes):
-            return name
-    return str(files[0].get("_local_name") or "main.py")
-
-def _unsupported_local_execution(language: str, message: str) -> dict[str, Any]:
-    return {
-        "language": language,
-        "version": "local",
-        "status": "error",
-        "compile": _local_stage(stderr=message, code=1, status="unsupported"),
-        "run": None,
-        "error_code": "BYTE_LOCAL_EXECUTION_UNSUPPORTED",
-    }
-
-def _execute_local_sandbox_sync(request_payload: dict[str, Any]) -> dict[str, Any]:
-    language = str(request_payload.get("language") or "").strip().lower()
-    files = [dict(file) for file in request_payload.get("files") or [] if isinstance(file, dict)]
-    if not files:
-        return _unsupported_local_execution(language or "unknown", "No files were provided for execution.")
-    if language in {"typescript", "ts"}:
-        return _unsupported_local_execution(language, "TypeScript execution needs JavaScript output or a managed execution endpoint.")
-    if language not in {"python", "py", "python3", "javascript", "js", "node"}:
-        return _unsupported_local_execution(language or "unknown", f"Local execution is not available for {language or 'this language'}.")
-
-    for index, file in enumerate(files):
-        file["_local_name"] = _local_sandbox_file_name(file, index, language)
-
-    with tempfile.TemporaryDirectory(prefix="byte-run-") as temp_dir:
-        temp_path = Path(temp_dir)
-        for file in files:
-            content = str(file.get("content") or "")
-            (temp_path / str(file["_local_name"])).write_text(content, encoding="utf-8")
-        main_name = _choose_local_main(files, language)
-        main_path = temp_path / main_name
-        args = [str(arg) for arg in request_payload.get("args") or []]
-        timeout_seconds = max(0.1, float(int(request_payload.get("run_timeout") or 3000)) / 1000.0)
-        if language in {"python", "py", "python3"}:
-            command = [sys.executable, str(main_path), *args]
-            version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        else:
-            node = shutil.which("node")
-            if not node:
-                return _unsupported_local_execution(language, "Node.js is not available on this machine.")
-            command = [node, str(main_path), *args]
-            version = str(request_payload.get("version") or "local")
-        started = time.perf_counter()
-        try:
-            completed = subprocess.run(
-                command,
-                input=str(request_payload.get("stdin") or ""),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-                cwd=temp_dir,
-            )
-            wall_time = int((time.perf_counter() - started) * 1000)
-            run_stage = _local_stage(
-                completed.stdout or "",
-                completed.stderr or "",
-                code=completed.returncode,
-                status="error" if completed.returncode else None,
-                wall_time=wall_time,
-            )
-            return {"language": language, "version": version, "status": "error" if completed.returncode else "ok", "run": run_stage, "compile": None}
-        except subprocess.TimeoutExpired as exc:
-            wall_time = int((time.perf_counter() - started) * 1000)
-            stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
-            stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
-            stderr = stderr + ("\n" if stderr else "") + "Execution timed out."
-            return {
-                "language": language,
-                "version": version,
-                "status": "error",
-                "run": _local_stage(stdout, stderr, code=124, status="timeout", wall_time=wall_time, signal="timeout"),
-                "compile": None,
-                "error_code": "BYTE_LOCAL_EXECUTION_TIMEOUT",
-            }
-
-async def _execute_local_sandbox(request_payload: dict[str, Any]) -> dict[str, Any]:
-    return await asyncio.to_thread(_execute_local_sandbox_sync, request_payload)
-
-def _stage_text_bytes(stage: dict[str, Any] | None, key: str) -> int:
-    return len(str((stage or {}).get(key) or "").encode("utf-8"))
-
-def _clip_stage(stage: dict[str, Any] | None, max_chars: int) -> dict[str, Any] | None:
-    if not stage:
-        return None
-    clipped = dict(stage)
-    for key in ("stdout", "stderr", "output"):
-        value = str(clipped.get(key) or "")
-        clipped[key] = value[:max_chars] if max_chars else ""
-    return clipped
-
-async def record_sandbox_run(
-    session: AsyncSession,
-    *,
-    profile_slug: str,
-    request_payload: dict[str, Any],
-    result: dict[str, Any] | None,
-    latency_ms: int,
-    error_code: str = "",
-    org_id: int | None = None,
-) -> ByteSandboxRun:
-    org = await ensure_org(session) if org_id is None else None
-    selected_org_id = org.id if org is not None else int(org_id)
-    run_stage = result.get("run") if result else None
-    compile_stage = result.get("compile") if result else None
-    status = "error" if error_code else str(result.get("status") or "ok") if result else "error"
-    exit_code = run_stage.get("code") if isinstance(run_stage, dict) else compile_stage.get("code") if isinstance(compile_stage, dict) else 0
-    signal = run_stage.get("signal") if isinstance(run_stage, dict) else compile_stage.get("signal") if isinstance(compile_stage, dict) else ""
-    item = ByteSandboxRun(
-        org_id=selected_org_id,
-        profile_slug=profile_slug,
-        language=str(request_payload.get("language") or ""),
-        version=str((result or {}).get("version") or request_payload.get("version") or ""),
-        status=status,
-        run_status=str((run_stage or {}).get("status") or ""),
-        compile_status=str((compile_stage or {}).get("status") or ""),
-        exit_code=int(exit_code or 0),
-        signal=str(signal or ""),
-        latency_ms=latency_ms,
-        file_count=len(request_payload.get("files") or []),
-        input_bytes=sum(len(str(file.get("content") or "").encode("utf-8")) for file in request_payload.get("files") or []) + len(str(request_payload.get("stdin") or "").encode("utf-8")),
-        stdout_bytes=_stage_text_bytes(run_stage, "stdout") + _stage_text_bytes(compile_stage, "stdout"),
-        stderr_bytes=_stage_text_bytes(run_stage, "stderr") + _stage_text_bytes(compile_stage, "stderr"),
-        output_bytes=_stage_text_bytes(run_stage, "output") + _stage_text_bytes(compile_stage, "output"),
-        request_hash=_request_digest(request_payload),
-        error_code=error_code,
-    )
-    session.add(item)
-    await session.commit()
-    await session.refresh(item)
-    return item
-
-async def sandbox_health(session: AsyncSession, org_id: int | None = None) -> dict[str, Any]:
-    await ensure_default_sandbox_profile(session)
-    profile_query = select(func.count(ByteSandboxProfile.id))
-    run_query = select(func.count(ByteSandboxRun.id))
-    successful_run_query = select(func.count(ByteSandboxRun.id)).where(ByteSandboxRun.status != "error")
-    if org_id is not None:
-        profile_query = profile_query.where(ByteSandboxProfile.org_id == org_id)
-        run_query = run_query.where(ByteSandboxRun.org_id == org_id)
-        successful_run_query = successful_run_query.where(ByteSandboxRun.org_id == org_id)
-    profiles = (await session.execute(profile_query)).scalar_one()
-    runs = (await session.execute(run_query)).scalar_one()
-    successful_runs = (await session.execute(successful_run_query)).scalar_one()
-    client = await sandbox_client_for_org(session, org_id)
-    if not client.configured:
-        runtimes = _local_sandbox_runtimes()
-        return {
-            "status": "ready",
-            "configured": False,
-            "endpoint_state": "local_runner",
-            "execution_mode": "local",
-            "runtimes": len(runtimes),
-            "runtime_catalog": runtimes,
-            "profiles": profiles,
-            "runs": runs,
-            "successful_runs": successful_runs,
-            "limits": _sandbox_settings_profile(),
-        }
-    try:
-        runtimes = await client.runtimes()
-    except ByteSandboxTimeout:
-        return {"status": "unavailable", "configured": True, "endpoint_state": "timeout", "runtimes": 0, "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
-    except ByteSandboxUnavailable:
-        return {"status": "unavailable", "configured": True, "endpoint_state": "unavailable", "runtimes": 0, "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
-    return {"status": "ready", "configured": True, "endpoint_state": "ready", "runtimes": len(runtimes), "profiles": profiles, "runs": runs, "successful_runs": successful_runs, "limits": _sandbox_settings_profile()}
-
-async def sandbox_runtime_catalog() -> list[dict[str, Any]]:
-    client = sandbox_client()
-    if not client.configured:
-        return _local_sandbox_runtimes()
-    return await client.runtimes()
-
-async def execute_sandbox(session: AsyncSession, payload: Any, org_id: int | None = None) -> dict[str, Any]:
-    profile = await get_sandbox_profile(session, payload.profile_slug)
-    if not profile.enabled:
-        raise ValueError("BYTE_SANDBOX_PROFILE_DISABLED")
-    request_payload = _sandbox_payload(payload, profile)
-    # Deterministic sandbox runs (same code + stdin + args) replay from cache. P0 tenant isolation:
-    # the cache is org-scoped, so one org can never replay another org's sandbox output. A missing
-    # org_id folds onto org 0 (byte-identical to the pre-org-scope behaviour for single-tenant callers).
-    from byte_tool_cache import lookup_tool_result, record_tool_result
-    cache_org_id = int(org_id) if org_id is not None else 0
-    tool_cache_key = {"profile": profile.slug, **{k: request_payload.get(k) for k in ("language", "version", "files", "stdin", "args")}}
-    cached_hit = lookup_tool_result("sandbox.run", tool_cache_key, org_id=cache_org_id)
-    if cached_hit is not None and isinstance(cached_hit.result, dict):
-        cached_result = dict(cached_hit.result)
-        cached_byte = dict(cached_result.get("byte") or {})
-        cached_byte["execution_mode"] = "cache_hit"
-        cached_byte["cache_age_seconds"] = int(cached_hit.age_seconds)
-        cached_result["byte"] = cached_byte
-        return cached_result
-    client = await sandbox_client_for_org(session, org_id)
-    started = time.perf_counter()
-    if not client.configured:
-        result = await _execute_local_sandbox(request_payload)
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=result, latency_ms=latency_ms, error_code=str(result.get("error_code") or ""), org_id=org_id)
-        response = {
-            "id": item.id,
-            "profile_slug": profile.slug,
-            "status": item.status,
-            "language": item.language,
-            "version": item.version,
-            "run": _clip_stage(result.get("run"), profile.output_preview_chars),
-            "compile": _clip_stage(result.get("compile"), profile.output_preview_chars),
-            "byte": {
-                "latency_ms": item.latency_ms,
-                "file_count": item.file_count,
-                "input_bytes": item.input_bytes,
-                "stdout_bytes": item.stdout_bytes,
-                "stderr_bytes": item.stderr_bytes,
-                "output_bytes": item.output_bytes,
-                "request_hash": item.request_hash,
-                "output_preview_chars": profile.output_preview_chars,
-                "error_code": item.error_code,
-                "execution_mode": "local",
-            },
-        }
-        if not item.error_code:
-            record_tool_result("sandbox.run", tool_cache_key, response, org_id=cache_org_id)
-        return response
-    try:
-        result = await client.execute(request_payload)
-        error_code = ""
-    except ByteSandboxTimeout:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=None, latency_ms=latency_ms, error_code="BYTE_SANDBOX_TIMEOUT", org_id=org_id)
-        raise ByteSandboxTimeout(f"BYTE_SANDBOX_TIMEOUT:{item.id}")
-    except ByteSandboxRemoteError as exc:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=None, latency_ms=latency_ms, error_code="BYTE_SANDBOX_REMOTE_REJECTED", org_id=org_id)
-        raise ByteSandboxRemoteError(exc.status_code, f"BYTE_SANDBOX_REMOTE_REJECTED:{item.id}") from exc
-    except ByteSandboxUnavailable:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=None, latency_ms=latency_ms, error_code="BYTE_SANDBOX_UNAVAILABLE", org_id=org_id)
-        raise ByteSandboxUnavailable(f"BYTE_SANDBOX_UNAVAILABLE:{item.id}")
-    latency_ms = int((time.perf_counter() - started) * 1000)
-    item = await record_sandbox_run(session, profile_slug=profile.slug, request_payload=request_payload, result=result, latency_ms=latency_ms, error_code=error_code, org_id=org_id)
-    return {
-        "id": item.id,
-        "profile_slug": profile.slug,
-        "status": item.status,
-        "language": item.language,
-        "version": item.version,
-        "run": _clip_stage(result.get("run"), profile.output_preview_chars),
-        "compile": _clip_stage(result.get("compile"), profile.output_preview_chars),
-        "byte": {
-            "latency_ms": item.latency_ms,
-            "file_count": item.file_count,
-            "input_bytes": item.input_bytes,
-            "stdout_bytes": item.stdout_bytes,
-            "stderr_bytes": item.stderr_bytes,
-            "output_bytes": item.output_bytes,
-            "request_hash": item.request_hash,
-            "output_preview_chars": profile.output_preview_chars,
-            "error_code": item.error_code,
-        },
-    }
-
-async def list_sandbox_runs(session: AsyncSession, org_id: int | None = None) -> list[ByteSandboxRun]:
-    selected_org_id = int(org_id) if org_id is not None else (await ensure_org(session)).id
-    result = await session.execute(
-        select(ByteSandboxRun)
-        .where(ByteSandboxRun.org_id == selected_org_id)
-        .order_by(ByteSandboxRun.id.desc())
-        .limit(100)
-    )
-    return list(result.scalars())
 
 def request_cost(tokens_in: int, tokens_out: int, alias: ByteAlias) -> float:
     return ((tokens_in / 1_000_000) * alias.input_price_per_million) + ((tokens_out / 1_000_000) * alias.output_price_per_million)
@@ -13190,7 +12694,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             model_ref=model_ref,
             prices={
                 "input_price_per_million": float(alias.input_price_per_million or 0.0),
-                "cached_input_price_ratio": float(get_settings().provider_cached_input_price_ratio),
+                # The amortization gate prices reads with the SERVED model's published ratio
+                # (anthropic 0.10, deepseek 0.10, ...), not the flat env default.
+                "cached_input_price_ratio": cached_input_price_ratio(model_ref, fallback=get_settings().provider_cached_input_price_ratio),
             },
             provider_cache_signals=bool(optimizations.get("provider_cache_signals", True)),
             route_key=f"{selected_org_id}:{alias.alias}:{surface}",
@@ -18782,8 +18288,6 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
     kv_policies = await scoped_count(ByteKVCachePolicy)
     kv_chunks = await scoped_count(ByteKVCacheChunk)
     kv_events = await scoped_count(ByteKVCacheEvent)
-    sandbox_profiles = await scoped_count(ByteSandboxProfile)
-    sandbox_runs = await scoped_count(ByteSandboxRun)
     kv_hit_tokens = sum(row.kv_hit_tokens for row in rows)
     kv_total_tokens = sum(row.kv_hit_tokens + row.kv_miss_tokens for row in rows)
     compressed_tokens = sum(row.compressed_tokens for row in rows)
@@ -18817,8 +18321,6 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
         "kv_hit_tokens": kv_hit_tokens,
         "kv_hit_rate": round(kv_hit_tokens / kv_total_tokens, 5) if kv_total_tokens else 0.0,
         "kv_saved_ttft_ms": sum(row.kv_saved_ttft_ms for row in rows),
-        "sandbox_profiles": sandbox_profiles,
-        "sandbox_runs": sandbox_runs,
         "native_outcome_requests": sum(1 for row in rows if row.native_outcome_status in {"planned", "measured"}),
         "compression_saved_tokens": max(0, original_tokens - compressed_tokens),
         "avg_compression_ratio": round((sum(row.compression_ratio for row in rows) / requests), 5) if requests else 1.0,

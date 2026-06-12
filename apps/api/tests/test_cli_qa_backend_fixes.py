@@ -1,4 +1,4 @@
-"""Backend gateway fixes from the v0.8.1 CLI QA report (BV-019/033/036/037/038/052/053/054/055/056/072/073).
+﻿"""Backend gateway fixes from the v0.8.1 CLI QA report (BV-019/033/036/037/038/052/053/054/055/056/072/073).
 
 Driven end to end through the live FastAPI app + an in-process mock provider (the same harness
 shape as test_cli_backend_http.py): real signup -> enable a model -> mint a Byte key -> POST to the
@@ -543,7 +543,7 @@ def test_anonymous_health_hides_internal_state() -> None:
         resp = client.get("/api/v1/health")
         assert resp.status_code == 200
         body = resp.json()
-        for key in ("engine", "engine_status", "sandbox_status", "kv_cache_status", "details"):
+        for key in ("engine", "engine_status", "kv_cache_status", "details"):
             assert key not in body
 
 

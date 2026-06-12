@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 
 class EndpointCreate(BaseModel):
@@ -610,113 +610,6 @@ class WorkflowRunOut(BaseModel):
     workflow_key: str
     status: str
     summary: dict[str, Any]
-    created_at: str
-
-
-class SandboxProfileCreate(BaseModel):
-    slug: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")
-    label: str = Field(default="Byte Sandbox Default", min_length=1, max_length=160)
-    enabled: bool = True
-    max_files: int = Field(default=8, ge=1, le=32)
-    max_file_bytes: int = Field(default=65536, ge=1, le=1_048_576)
-    max_stdin_bytes: int = Field(default=16384, ge=0, le=1_048_576)
-    max_args: int = Field(default=32, ge=0, le=128)
-    compile_timeout_ms: int = Field(default=10000, ge=100, le=60000)
-    run_timeout_ms: int = Field(default=3000, ge=100, le=60000)
-    compile_cpu_time_ms: int = Field(default=10000, ge=100, le=60000)
-    run_cpu_time_ms: int = Field(default=3000, ge=100, le=60000)
-    compile_memory_limit: int = Field(default=536870912, ge=-1)
-    run_memory_limit: int = Field(default=268435456, ge=-1)
-    output_preview_chars: int = Field(default=4096, ge=0, le=65536)
-
-
-class SandboxProfileOut(SandboxProfileCreate):
-    id: int
-    status: str
-    created_at: str
-
-
-class SandboxFile(BaseModel):
-    name: str | None = Field(default=None, max_length=120)
-    content: str = Field(max_length=1_048_576)
-    encoding: Literal["utf8", "base64", "hex"] = "utf8"
-
-    @field_validator("name")
-    @classmethod
-    def safe_name(cls, value: str | None) -> str | None:
-        if value in (None, ""):
-            return None
-        if "/" in value or "\\" in value or ".." in value:
-            raise ValueError("BYTE_SANDBOX_FILENAME_INVALID")
-        allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
-        if any(char not in allowed for char in value):
-            raise ValueError("BYTE_SANDBOX_FILENAME_INVALID")
-        return value
-
-
-class SandboxExecuteCreate(BaseModel):
-    profile_slug: str = Field(default="default", min_length=1, max_length=80)
-    language: str = Field(min_length=1, max_length=80)
-    version: str = Field(default="*", min_length=1, max_length=80)
-    files: list[SandboxFile] = Field(min_length=1, max_length=32)
-    stdin: str = Field(default="", max_length=1_048_576)
-    args: list[str] = Field(default_factory=list, max_length=128)
-    compile_timeout: int | None = Field(default=None, ge=100, le=60000)
-    run_timeout: int | None = Field(default=None, ge=100, le=60000)
-    compile_cpu_time: int | None = Field(default=None, ge=100, le=60000)
-    run_cpu_time: int | None = Field(default=None, ge=100, le=60000)
-    compile_memory_limit: int | None = Field(default=None, ge=-1)
-    run_memory_limit: int | None = Field(default=None, ge=-1)
-
-
-class SandboxRuntimeOut(BaseModel):
-    language: str
-    version: str
-    aliases: list[str]
-
-
-class SandboxStageOut(BaseModel):
-    stdout: str
-    stderr: str
-    output: str
-    code: int | None = None
-    signal: str | None = None
-    message: str | None = None
-    status: str | None = None
-    cpu_time: int
-    wall_time: int
-    memory: int
-
-
-class SandboxExecuteOut(BaseModel):
-    id: int
-    profile_slug: str
-    status: str
-    language: str
-    version: str
-    run: SandboxStageOut | None = None
-    compile: SandboxStageOut | None = None
-    byte: dict[str, Any]
-
-
-class SandboxRunOut(BaseModel):
-    id: int
-    profile_slug: str
-    language: str
-    version: str
-    status: str
-    run_status: str
-    compile_status: str
-    exit_code: int
-    signal: str
-    latency_ms: int
-    file_count: int
-    input_bytes: int
-    stdout_bytes: int
-    stderr_bytes: int
-    output_bytes: int
-    request_hash: str
-    error_code: str
     created_at: str
 
 

@@ -8,7 +8,6 @@ import clsx from "clsx";
 import {
   ChatCircleText,
   Circuitry,
-  Code,
   Database,
   GearSix,
   GitBranch,
@@ -33,7 +32,6 @@ const navItems = [
   { href: "/keys", label: "Keys", icon: Key },
   { href: "/chat", label: "Chat", icon: ChatCircleText },
   { href: "/compare", label: "Compare", icon: GitBranch },
-  { href: "/code", label: "Code", icon: Code },
   { href: "/requests", label: "Requests", icon: ListMagnifyingGlass },
   { href: "/operations", label: "Operations", icon: Database },
   { href: "/mcp", label: "MCP", icon: PlugsConnected },

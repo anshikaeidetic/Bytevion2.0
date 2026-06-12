@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import sys
 import types
@@ -98,7 +98,7 @@ def test_flat_text_combines_role_and_text() -> None:
 
 
 # ---------------------------------------------------------------------------
-# count_tokens — heuristic fallback (no openai-family signal)
+# count_tokens â€” heuristic fallback (no openai-family signal)
 # ---------------------------------------------------------------------------
 def test_count_tokens_heuristic_for_claude() -> None:
     _reset_tiktoken_state()
@@ -161,7 +161,7 @@ def test_tiktoken_for_short_circuits_after_import_failed() -> None:
 
 
 # ---------------------------------------------------------------------------
-# count_tokens — tiktoken success path (fake module installed)
+# count_tokens â€” tiktoken success path (fake module installed)
 # ---------------------------------------------------------------------------
 def test_count_tokens_with_fake_tiktoken_gpt() -> None:
     _reset_tiktoken_state()
@@ -259,7 +259,7 @@ def test_model_window_known_prefixes() -> None:
     assert bt.model_window("gpt-3.5-turbo-16k") == 16_385
     assert bt.model_window("claude-3-5-sonnet-latest") == 200_000
     assert bt.model_window("gemini-1.5-pro-002") == 2_000_000
-    assert bt.model_window("deepseek-chat") == 64_000
+    assert bt.model_window("deepseek-chat") == 131_072
     assert bt.model_window("GPT-4") == 8_192  # case-insensitive exact
 
 

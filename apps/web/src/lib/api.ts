@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   ApiKeyCreateResponse,
   ApiKeyRecord,
   AttachmentRecord,
@@ -7,7 +7,7 @@ import type {
   ChatMessage,
   ChatRole,
   ChatSession,
-  CodeFile,
+
   DashboardSummary,
   HealthResponse,
   JsonRecord,
@@ -20,8 +20,8 @@ import type {
   RequestListResponse,
   RequestSummary,
   RuntimeResponse,
-  SandboxRun,
-  SandboxRuntime,
+
+
   User,
 } from "./types";
 
@@ -512,24 +512,6 @@ export const ByteAPI = {
   compare: {
     create: (body: JsonRecord) => request<{ url: string; token: string }>("/compare/chat", { method: "POST", body }),
     streamUrl: () => `${API_PREFIX}/compare/chat`,
-  },
-  code: {
-    execute: (body: { language: string; version?: string; files: CodeFile[]; stdin?: string; args?: string[] }) =>
-      request<JsonRecord>("/code/execute", { method: "POST", body }),
-    assistUrl: () => `${API_PREFIX}/code/assist/stream`,
-    projects: async () => unwrapArray<JsonRecord>(await request<JsonRecord>("/code/projects"), "projects"),
-    createProject: (body: JsonRecord) => request<JsonRecord>("/code/projects", { method: "POST", body }),
-    getProject: (id: string) => request<JsonRecord>(`/code/projects/${id}`),
-    updateProject: (id: string, body: JsonRecord) => request<JsonRecord>(`/code/projects/${id}`, { method: "PATCH", body }),
-    deleteProject: (id: string) => request<void>(`/code/projects/${id}`, { method: "DELETE" }),
-  },
-  sandbox: {
-    health: () => request<JsonRecord>("/sandbox/health"),
-    runtimes: async () => unwrapArray<SandboxRuntime>(await request<unknown>("/sandbox/runtimes"), "runtimes"),
-    profiles: async () => unwrapArray<JsonRecord>(await request<unknown>("/sandbox/profiles"), "profiles"),
-    createProfile: (body: JsonRecord) => request<JsonRecord>("/sandbox/profiles", { method: "POST", body }),
-    execute: (body: JsonRecord) => request<JsonRecord>("/sandbox/execute", { method: "POST", body }),
-    runs: async () => unwrapArray<SandboxRun>(await request<unknown>("/sandbox/runs"), "runs"),
   },
   engine: {
     status: () => request<JsonRecord>("/engine/status"),

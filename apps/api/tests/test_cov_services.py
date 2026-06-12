@@ -383,53 +383,6 @@ def test_context_pressure_and_native_snapshot() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_limit_and_request_digest() -> None:
-    assert svc._limit(None, 5, 10, "E") == 5
-    assert svc._limit(7, 5, 10, "E") == 7
-    try:
-        svc._limit(20, 5, 10, "E")
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
-    digest = svc._request_digest({"language": "python", "version": "*", "stdin": "", "args": ["a"], "files": [{"name": "m.py", "content": "x"}]})
-    assert len(digest) == 32
-
-
-def test_local_sandbox_name_and_main_and_stage() -> None:
-    assert svc._local_sandbox_file_name({"name": "a/b/../weird name.py"}, 0, "python").endswith(".py")
-    assert svc._local_sandbox_file_name({}, 0, "python") == "main.py"
-    assert svc._local_sandbox_file_name({}, 1, "javascript") == "file_1.js"
-    files = [{"_local_name": "helper.py"}, {"_local_name": "main.py"}]
-    assert svc._choose_local_main(files, "python") in {"helper.py", "main.py"}
-    stage = svc._local_stage("out", "err", code=1)
-    assert stage["output"] == "outerr"
-    assert svc._unsupported_local_execution("brainfuck", "no")["error_code"] == "BYTE_LOCAL_EXECUTION_UNSUPPORTED"
-
-
-def test_local_sandbox_runtimes() -> None:
-    runtimes = svc._local_sandbox_runtimes()
-    assert any(item["language"] == "python" for item in runtimes)
-
-
-def test_execute_local_sandbox_runs_python() -> None:
-    result = asyncio.run(
-        svc._execute_local_sandbox(
-            {"language": "python", "files": [{"name": "main.py", "content": "print('byte ready')"}], "stdin": "", "args": []}
-        )
-    )
-    assert result["status"] in {"ok", "error"}
-    if result.get("run"):
-        assert "byte ready" in result["run"]["stdout"] or result["status"] == "error"
-
-
-def test_clip_stage_and_stage_text_bytes() -> None:
-    stage = {"stdout": "a" * 100, "stderr": "b" * 100, "output": "c" * 100}
-    clipped = svc._clip_stage(stage, 10)
-    assert clipped is not None
-    assert len(clipped["stdout"]) <= 60
-    assert svc._clip_stage(None, 10) is None
-    assert svc._stage_text_bytes({"stdout": "abc"}, "stdout") == 3
-    assert svc._stage_text_bytes(None, "stdout") == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1131,37 +1084,20 @@ def test_default_profiles_and_lists() -> None:
             comp = await svc.ensure_default_compressor_profile(session)
             comp_again = await svc.get_compressor_profile(session, "default")
             comp_list = await svc.list_compressor_profiles(session)
-            sandbox = await svc.ensure_default_sandbox_profile(session)
-            sandbox_list = await svc.list_sandbox_profiles(session)
             kv = await svc.ensure_default_kv_cache_policy(session, org.id)
             kv_get = await svc.get_kv_cache_policy(session, "default", org.id)
             kv_list = await svc.list_kv_cache_policies(session, org.id)
             return {
                 "comp": comp.id == comp_again.id,
                 "comp_list": len(comp_list) >= 1,
-                "sandbox": sandbox.slug,
-                "sandbox_list": len(sandbox_list) >= 1,
                 "kv": kv.id == kv_get.id,
                 "kv_list": len(kv_list) >= 1,
             }
 
     out = asyncio.run(_run())
-    assert out["comp"] and out["comp_list"] and out["sandbox_list"] and out["kv"] and out["kv_list"]
+    assert out["comp"] and out["comp_list"] and out["kv"] and out["kv_list"]
 
 
-def test_create_compressor_and_sandbox_profiles() -> None:
-    async def _run() -> tuple[str, str]:
-        async with SessionLocal() as session:
-            comp = await svc.create_compressor_profile(session, slug="custom", label="Custom", enabled=True, target_rate=0.4, force_tokens=["\n", "."])
-            sandbox = await svc.create_sandbox_profile(
-                session, slug="custom-sandbox", label="Sandbox", enabled=True, max_files=4, max_file_bytes=1024,
-                max_stdin_bytes=512, max_args=8, compile_timeout_ms=5000, run_timeout_ms=3000,
-                compile_cpu_time_ms=5000, run_cpu_time_ms=3000, compile_memory_limit=1024, run_memory_limit=1024, output_preview_chars=2048,
-            )
-            return comp.slug, sandbox.slug
-
-    comp_slug, sandbox_slug = asyncio.run(_run())
-    assert comp_slug == "custom" and sandbox_slug == "custom-sandbox"
 
 
 def test_create_kv_policy_and_compressor_lookup_errors() -> None:
@@ -1173,21 +1109,16 @@ def test_create_kv_policy_and_compressor_lookup_errors() -> None:
                 hot_context_tokens=2048, warm_context_tokens=8192, archive_context_tokens=65536,
                 provider_cache_tokens=0, admission_min_tokens=16, ttl_seconds=600, org_id=org.id,
             )
-            comp_err = sandbox_err = "ok"
+            comp_err = "ok"
             try:
                 await svc.get_compressor_profile(session, "missing")
             except LookupError as exc:
                 comp_err = str(exc)
-            try:
-                await svc.get_sandbox_profile(session, "missing")
-            except LookupError as exc:
-                sandbox_err = str(exc)
-            return policy.slug, comp_err, sandbox_err
+            return policy.slug, comp_err
 
-    slug, comp_err, sandbox_err = asyncio.run(_run())
+    slug, comp_err = asyncio.run(_run())
     assert slug == "kvcustom"
     assert comp_err == "BYTE_COMPRESSOR_PROFILE_NOT_FOUND"
-    assert sandbox_err == "BYTE_SANDBOX_PROFILE_NOT_FOUND"
 
 
 def test_router_and_workflow_and_metric_records() -> None:
@@ -1305,31 +1236,8 @@ def test_create_client_key_with_overrides_and_preset() -> None:
     assert asyncio.run(_run())
 
 
-def test_sandbox_health_and_runtime_catalog_and_runs() -> None:
-    async def _run() -> dict[str, Any]:
-        async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
-            health = await svc.sandbox_health(session, org.id)
-            catalog = await svc.sandbox_runtime_catalog()
-            runs = await svc.list_sandbox_runs(session, org.id)
-            client = await svc.sandbox_client_for_org(session, org.id)
-            return {"health": "status" in health or "configured" in health, "catalog": isinstance(catalog, list), "runs": isinstance(runs, list), "client": client is not None}
-
-    out = asyncio.run(_run())
-    assert out["health"] and out["catalog"] and out["runs"] and out["client"]
 
 
-def test_configure_managed_sandbox_url_invalid() -> None:
-    async def _run() -> str:
-        async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
-            try:
-                await svc.configure_managed_sandbox_url(session, org.id, "not-a-url")
-            except ValueError as exc:
-                return str(exc)
-            return "no-error"
-
-    assert asyncio.run(_run()) == "BYTE_SANDBOX_URL_INVALID"
 
 
 def test_session_memory_and_retrieval() -> None:
@@ -1596,26 +1504,6 @@ def test_router_decision_calibration_evaluation() -> None:
     assert out["decision"] and out["calibration"] and out["evaluation"] and out["cal_list"] and out["eval_list"]
 
 
-def test_execute_sandbox_local_runner() -> None:
-    from byte_api.schemas import SandboxExecuteCreate, SandboxFile
-
-    async def _run() -> dict[str, Any]:
-        async with SessionLocal() as session:
-            org = await svc.ensure_org(session)
-            payload = SandboxExecuteCreate(
-                language="python",
-                version="*",
-                files=[SandboxFile(name="main.py", content="print('byte sandbox ok')")],
-                stdin="",
-                args=[],
-            )
-            result = await svc.execute_sandbox(session, payload, org_id=org.id)
-            runs = await svc.list_sandbox_runs(session, org.id)
-            return {"status": result.get("status"), "run": result.get("run"), "runs": len(runs)}
-
-    out = asyncio.run(_run())
-    assert out["status"] in {"ok", "error"}
-    assert out["runs"] >= 1
 
 
 def test_engine_runtime_status_and_auto_pair() -> None:

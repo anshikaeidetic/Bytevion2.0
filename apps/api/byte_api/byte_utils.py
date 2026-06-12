@@ -18,7 +18,6 @@ OPTIMIZATION_FIELDS = {
     "provider_cache_signals": "provider_cache_signals_enabled",
     "native_outcomes": "native_outcomes_enabled",
     "provider_fallback": "provider_fallback_enabled",
-    "managed_sandbox": "managed_sandbox_enabled",
     "code_context_optimizer": "code_context_optimizer_enabled",
     "quality_guard": "quality_guard_enabled",
     "prefix_cache": "prefix_cache_enabled",
