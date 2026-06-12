@@ -4451,10 +4451,16 @@ def register_product_routes(app: FastAPI) -> None:
                     divergence_blocked = bool(divergence["content_divergence_risk"]) and not compare_failed
                     if divergence_blocked:
                         # Content the byte lane never saw is LOSS, not savings: withhold every
-                        # credit, cap the verdict, and keep the raw gap visible as information.
+                        # credit (the incident booked 9478ms "saved" by skipping the term sheet),
+                        # cap the verdict, and keep the raw gap visible as information (the
+                        # signed movement fields stay untouched for forensics). An accuracy
+                        # lift measured across NON-EQUIVALENT content is not a lift — the
+                        # incident's wrong-document answer "beating" the correct one stays out.
                         byte_savings = 0.0
                         compare_tokens_avoided = 0
                         token_delta = 0
+                        latency_saved = 0
+                        accuracy_lift = None
                         if dominance_status in {"dominant", "partial"}:
                             dominance_status = "neutral"
                     byte_metrics["raw_cost_usd"] = float(direct_metrics.get("cost_usd") or 0.0)
