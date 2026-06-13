@@ -269,6 +269,7 @@ async def init_db() -> None:
                 "router_feature_json": "TEXT NOT NULL DEFAULT '{}'",
                 "compressor_profile": "VARCHAR(80) NOT NULL DEFAULT ''",
                 "compression_status": "VARCHAR(40) NOT NULL DEFAULT ''",
+                "thinking_governor_status": "VARCHAR(40) NOT NULL DEFAULT ''",
                 "original_tokens": "INTEGER NOT NULL DEFAULT 0",
                 "compressed_tokens": "INTEGER NOT NULL DEFAULT 0",
                 "compression_ratio": "FLOAT NOT NULL DEFAULT 1",

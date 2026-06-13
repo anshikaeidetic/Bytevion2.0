@@ -14,6 +14,8 @@ from byte_api.single_model_governor import compile_prompt_module
 from fastapi.testclient import TestClient
 
 CANONICAL_CARDS = {
+    "context_engine",
+    "thinking_governor",
     "verified_reuse",
     "context_distill",
     "rag_budget_controller",

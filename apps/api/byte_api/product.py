@@ -1433,7 +1433,31 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     adaptive_calibration_seen = lambda row: int(getattr(row, "calibration_policy_version", 1) or 1) > 1
     capability_route_seen = lambda row: bool(getattr(row, "capability_route_reason", "") or "") or float(getattr(row, "capability_score", 0.0) or 0.0) > 0
     output_contract_compiler_seen = lambda row: int(getattr(row, "output_contract_tokens_saved", 0) or 0) > 0 or str(getattr(row, "output_contract_status", "") or "") in {"prepared", "preserved", "shaped"}
+    context_engine_used = lambda row: str(getattr(row, "compression_status", "") or "") == "context_engine"
+    thinking_governor_capped = lambda row: str(getattr(row, "thinking_governor_status", "") or "") == "capped"
     cards = [
+        proof_card(
+            key="context_engine",
+            title="Byte Context Engine",
+            plain_label="Shrink repeated tool output in agent sessions, keep the original one fetch away.",
+            help_text="Byte replaces stale tool-result bodies with a typed digest plus a byte_recall handle. The original is stored and always retrievable, so context stops growing turn over turn without losing anything.",
+            enabled=bool(settings_body.get("context_engine", True)),
+            status="measured" if any(context_engine_used(row) for row in rows) else "ready",
+            reason="crushed reusable tool context with recall available" if any(context_engine_used(row) for row in rows) else "ready for multi-turn agent sessions",
+            predicate=context_engine_used,
+            activation_condition="Requires an agentic tool session with stale tool results above the crush floor.",
+        ),
+        proof_card(
+            key="thinking_governor",
+            title="Byte Thinking Governor",
+            plain_label="Skip deep reasoning on mechanical tool turns, keep it for planning.",
+            help_text="On reasoning-priced models the thinking stream is most of the output cost. Byte disables it on the forced next step after a tool result and keeps full thinking for planning and synthesis turns, gated so quality never drops.",
+            enabled=bool(settings_body.get("thinking_governor", True)),
+            status="measured" if any(thinking_governor_capped(row) for row in rows) else "ready",
+            reason="capped thinking on mechanical turns" if any(thinking_governor_capped(row) for row in rows) else "ready for reasoning models in agent loops",
+            predicate=thinking_governor_capped,
+            activation_condition="Requires a reasoning-capable model and mechanical agentic tool turns.",
+        ),
         proof_card(
             key="verified_reuse",
             title="Verified Work Reuse",

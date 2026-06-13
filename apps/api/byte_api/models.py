@@ -769,6 +769,7 @@ class ByteRequest(Base):
     router_feature_json: Mapped[str] = mapped_column(Text, default="{}")
     compressor_profile: Mapped[str] = mapped_column(String(80), default="")
     compression_status: Mapped[str] = mapped_column(String(40), default="")
+    thinking_governor_status: Mapped[str] = mapped_column(String(40), default="")
     original_tokens: Mapped[int] = mapped_column(Integer, default=0)
     compressed_tokens: Mapped[int] = mapped_column(Integer, default=0)
     compression_ratio: Mapped[float] = mapped_column(Float, default=1.0)

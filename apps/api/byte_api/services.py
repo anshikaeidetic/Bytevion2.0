@@ -15577,6 +15577,7 @@ async def _record_chat_metrics(
         kv_transfer_ms=int(kv_cache.get("transfer_ms") or 0),
         compressor_profile=str(compression.get("profile_slug") or ""),
         compression_status=str(compression.get("status") or ""),
+        thinking_governor_status=str((optimizations.get("thinking_governor_metrics") or {}).get("status") or ""),
         original_tokens=int(compression.get("original_tokens") or 0),
         compressed_tokens=int(compression.get("compressed_tokens") or 0),
         compression_ratio=float(compression.get("compression_ratio") or 1.0),
