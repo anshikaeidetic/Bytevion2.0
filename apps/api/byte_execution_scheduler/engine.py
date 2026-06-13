@@ -103,7 +103,7 @@ def classify_urgency(*, surface: str, metadata: dict, stream: bool) -> str:
         return "background"
     if execution in {"deferrable", "deferred"} or meta.get("deferrable") is True:
         return "deferrable"
-    return "deferrable"
+    return "interactive"
 
 
 def _passthrough_choice() -> SurfaceChoice:

@@ -134,9 +134,34 @@ def test_salience_regex_matches_expected_terms() -> None:
     assert not SALIENCE_RE.search("ordinary calm sentence")
 
 
-def test_prevented_cost_only_on_real_overflow_fit() -> None:
-    assert prevented_cost_tokens(original_request_tokens=5000, fitted_request_tokens=3000, risk_kind="context_overflow") == 5000
+def test_prevented_cost_is_the_fitted_delta_on_real_overflow() -> None:
+    # The honest figure is the tokens actually removed to fit (original - fitted), not the
+    # whole request — claiming the full original would overstate the avoided waste.
+    assert prevented_cost_tokens(original_request_tokens=5000, fitted_request_tokens=3000, risk_kind="context_overflow") == 2000
     assert prevented_cost_tokens(original_request_tokens=5000, fitted_request_tokens=5000, risk_kind="context_overflow") == 0
     assert prevented_cost_tokens(original_request_tokens=5000, fitted_request_tokens=3000, risk_kind="output_truncation_risk") == 0
     assert prevented_cost_tokens(original_request_tokens=5000, fitted_request_tokens=3000, risk_kind="none") == 0
+    # Negative/garbage token counts clamp to 0 — never a phantom prevented figure.
     assert prevented_cost_tokens(original_request_tokens=-10, fitted_request_tokens=-20, risk_kind="context_overflow") == 0
+
+
+def test_fit_plan_keeps_tool_units_atomic_no_orphan() -> None:
+    # A salient tool result must NOT be kept while its declaring assistant is dropped (or the
+    # reverse) - that orphan is the exact 400 this engine prevents.
+    messages = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u0"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "filler body one two three four five " * 40},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "ERROR traceback salient body " * 40},
+        {"role": "user", "content": "final"},
+    ]
+    plan = fit_plan(messages, target_tokens=50, count_tokens=lambda t: len(t.split()), sink_keep=2, recent_keep=1)
+    kept = set(plan.keep_indexes)
+    # For every kept tool message, its declaring assistant is also kept (no orphan), and vice versa.
+    for index, msg in enumerate(messages):
+        if msg.get("role") == "tool" and index in kept:
+            assert (index - 1) in kept, f"orphan tool at {index}"
+        if msg.get("role") == "assistant" and msg.get("tool_calls") and index in kept:
+            assert (index + 1) in kept, f"orphan assistant tool_calls at {index}"

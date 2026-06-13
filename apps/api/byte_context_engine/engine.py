@@ -454,6 +454,24 @@ def crush_payload(text: str, *, budget_tokens: int = 600, count_tokens: Callable
         return _passthrough(text, "text", tokens)
 
 
+def _tool_units(items: list[Any]) -> list[tuple[int, ...]]:
+    units: list[tuple[int, ...]] = []
+    index = 0
+    total = len(items)
+    while index < total:
+        item = items[index]
+        if isinstance(item, dict) and str(item.get("role") or "") == "assistant" and item.get("tool_calls"):
+            end = index + 1
+            while end < total and isinstance(items[end], dict) and str(items[end].get("role") or "") == "tool":
+                end += 1
+            units.append(tuple(range(index, end)))
+            index = end
+        else:
+            units.append((index,))
+            index += 1
+    return units
+
+
 def trim_history(messages: list[dict[str, Any]], *, window_tokens: int, count_tokens: Callable[[str], int] | None = None) -> TrimResult:
     items = messages if isinstance(messages, list) else []
     total_messages = len(items)
@@ -482,6 +500,12 @@ def trim_history(messages: list[dict[str, Any]], *, window_tokens: int, count_to
             salient_indexes=salient,
         )
     kept = set(range(sink_count)) | set(salient) | set(range(recent_start, total_messages))
+    # Keep whole tool-call units together: an assistant that declares tool_calls and its
+    # contiguous tool results are indivisible, so a salient/recent member protects the unit and
+    # a dropped unit takes all its members — neither side is ever left orphaned for the provider.
+    for unit in _tool_units(items):
+        if kept.intersection(unit):
+            kept.update(unit)
     keep_indexes = tuple(sorted(kept))
     dropped_indexes = tuple(index for index in range(total_messages) if index not in kept)
     return TrimResult(

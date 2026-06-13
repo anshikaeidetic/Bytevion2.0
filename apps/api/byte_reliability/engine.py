@@ -111,6 +111,27 @@ def predict_failure(
     return FailureRisk(kind="none", headroom_tokens=headroom, detail="within window")
 
 
+def _drop_units(items: list[Any]) -> list[tuple[int, ...]]:
+    # An assistant turn that declares tool_calls and its contiguous tool-result turns form ONE
+    # indivisible unit: dropping a tool result without its declaring assistant (or the reverse)
+    # leaves an orphan the provider 400s on — the very failure this engine prevents.
+    units: list[tuple[int, ...]] = []
+    index = 0
+    total = len(items)
+    while index < total:
+        item = items[index]
+        if isinstance(item, dict) and str(item.get("role") or "") == "assistant" and item.get("tool_calls"):
+            end = index + 1
+            while end < total and isinstance(items[end], dict) and str(items[end].get("role") or "") == "tool":
+                end += 1
+            units.append(tuple(range(index, end)))
+            index = end
+        else:
+            units.append((index,))
+            index += 1
+    return units
+
+
 def fit_plan(
     messages: list[dict[str, Any]],
     *,
@@ -143,14 +164,17 @@ def fit_plan(
             dropped_tokens=0,
         )
 
-    droppable = [index for index in range(total) if index not in protected]
+    units = _drop_units(items)
     dropped: set[int] = set()
     kept_tokens = total_tokens
-    for index in droppable:
+    for unit in units:
         if kept_tokens <= target:
             break
-        dropped.add(index)
-        kept_tokens -= token_by_index[index]
+        if any(index in protected for index in unit):
+            continue
+        for index in unit:
+            dropped.add(index)
+            kept_tokens -= token_by_index[index]
 
     keep_indexes = tuple(index for index in range(total) if index not in dropped)
     drop_indexes = tuple(sorted(dropped))
@@ -167,8 +191,6 @@ def fit_plan(
 def prevented_cost_tokens(*, original_request_tokens: int, fitted_request_tokens: int, risk_kind: str) -> int:
     if str(risk_kind or "") != "context_overflow":
         return 0
-    original = _int(original_request_tokens)
-    fitted = _int(fitted_request_tokens)
-    if fitted < original:
-        return max(0, original)
-    return 0
+    original = max(0, _int(original_request_tokens))
+    fitted = max(0, _int(fitted_request_tokens))
+    return original - fitted if fitted < original else 0

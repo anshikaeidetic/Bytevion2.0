@@ -34,10 +34,12 @@ def test_urgency_explicit_batch_is_background() -> None:
     assert classify_urgency(surface="anything", metadata={"byte_offline": True}, stream=False) == "background"
 
 
-def test_urgency_unknown_defaults_deferrable_but_live_never_waits() -> None:
-    assert classify_urgency(surface="some_async_job", metadata={}, stream=False) == "deferrable"
+def test_urgency_unknown_defaults_interactive_so_a_live_turn_never_waits() -> None:
+    # Never-worse: only an EXPLICIT deferrable/batch marker defers; an unrecognized request
+    # stays interactive so a live turn is never silently delayed.
+    assert classify_urgency(surface="some_async_job", metadata={}, stream=False) == "interactive"
     assert classify_urgency(surface="", metadata={"deferrable": True}, stream=False) == "deferrable"
-    assert classify_urgency(surface=None, metadata=None, stream=None) == "deferrable"
+    assert classify_urgency(surface=None, metadata=None, stream=None) == "interactive"
     assert classify_urgency(surface=None, metadata=None, stream=True) == "interactive"
 
 

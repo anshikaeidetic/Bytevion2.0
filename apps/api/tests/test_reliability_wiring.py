@@ -38,7 +38,8 @@ def test_overflow_agentic_transcript_is_fitted() -> None:
     # The opening (sink), the final user ask, and the system prompt survive.
     assert fitted[0] == messages[0]
     assert fitted[-1] == messages[-1]
-    assert metrics["prevented_cost_tokens"] == before
+    # Honest prevented figure = the tokens actually removed to fit, not the whole request.
+    assert metrics["prevented_cost_tokens"] == before - after
 
 
 def test_healthy_request_passes_through() -> None:

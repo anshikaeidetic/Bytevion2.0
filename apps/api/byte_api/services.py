@@ -7514,7 +7514,12 @@ def _apply_reliability_preflight(
         return messages
     drop = set(plan.drop_indexes)
     fitted = [msg for index, msg in enumerate(messages) if index not in drop]
+    # Authoritative recount on the real list (the plan's per-text counter can diverge from the
+    # full-list tokenizer); only claim prevention when the request ACTUALLY fits now.
     refitted = count_tokens(fitted, model_ref=model_ref, adapter_profile=adapter_profile)
+    if refitted > budget:
+        metrics.update({"status": "overflow_unfittable", "tokens_before": counted, "tokens_after": refitted, "budget": budget})
+        return messages
     metrics.update({
         "status": "overflow_prevented",
         "tokens_before": counted,
