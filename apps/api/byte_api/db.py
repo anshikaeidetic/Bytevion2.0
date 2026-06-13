@@ -186,6 +186,8 @@ async def init_db() -> None:
                 "context_engine_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "thinking_governor_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "reliability_engine_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "execution_scheduler_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "computation_ledger_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "loop_sentinel_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "loop_short_circuit_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "conversation_futures_enabled": "BOOLEAN NOT NULL DEFAULT 1",

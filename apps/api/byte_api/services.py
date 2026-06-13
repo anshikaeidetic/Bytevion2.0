@@ -965,6 +965,8 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "context_engine": bool(getattr(settings, "context_engine_enabled", True)),
         "thinking_governor": bool(getattr(settings, "thinking_governor_enabled", True)),
         "reliability_engine": bool(getattr(settings, "reliability_engine_enabled", True)),
+        "execution_scheduler": bool(getattr(settings, "execution_scheduler_enabled", True)),
+        "computation_ledger": bool(getattr(settings, "computation_ledger_enabled", True)),
         "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
         "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
         # Learned gate-phase per-org opt-outs (default on; the env mode is the operator ceiling).

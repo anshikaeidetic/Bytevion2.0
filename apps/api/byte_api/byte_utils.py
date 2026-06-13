@@ -110,6 +110,8 @@ OPTIMIZATION_FIELDS = {
     "loop_short_circuit": "loop_short_circuit_enabled",
     "conversation_futures": "conversation_futures_enabled",
     "exchange_composer": "exchange_composer_enabled",
+    "execution_scheduler": "execution_scheduler_enabled",
+    "computation_ledger": "computation_ledger_enabled",
 }
 
 RETIRED_OPTIMIZATION_KEYS = {

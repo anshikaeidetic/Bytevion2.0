@@ -199,6 +199,8 @@ class ByteOptimizationSettings(Base):
     context_engine_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     thinking_governor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     reliability_engine_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    execution_scheduler_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    computation_ledger_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     loop_sentinel_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     loop_short_circuit_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     conversation_futures_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
