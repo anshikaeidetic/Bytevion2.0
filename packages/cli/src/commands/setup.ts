@@ -166,8 +166,8 @@ export default class Setup extends BaseCommand {
       ...curated.filter((key) => !detectedKeys.has(key)).map((key) => ({ value: key, label: findIntegration(key)?.title ?? key })),
       { value: 'skip', label: 'Skip for now' },
     ]
-    const connect = await ui.select<string>({
-      message: 'Connect a coding tool now?',
+    const connect = await ui.searchSelect<string>({
+      message: 'Connect a coding tool now? (type to filter)',
       options,
       initialValue: options[0]?.value,
     })

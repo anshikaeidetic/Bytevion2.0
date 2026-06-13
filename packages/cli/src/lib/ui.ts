@@ -112,6 +112,29 @@ export async function select<T extends string>(opts: {
   return guard<T>(await c.select(opts), c)
 }
 
+// Type-ahead picker for long option lists (the 50-tool registry): type to filter,
+// arrows to move. Falls back to the plain select when autocomplete is unavailable.
+export async function searchSelect<T extends string>(opts: {
+  message: string
+  options: Array<SelectOption<T>>
+  initialValue?: T
+  maxItems?: number
+}): Promise<T> {
+  const c = await clack()
+  const picker = (c as Record<string, any>).autocomplete
+  if (typeof picker !== 'function') return select(opts)
+  return guard<T>(
+    await picker({
+      message: opts.message,
+      options: opts.options,
+      initialValue: opts.initialValue,
+      maxItems: opts.maxItems ?? 12,
+      placeholder: 'Type to filter…',
+    }),
+    c,
+  )
+}
+
 export async function multiselect<T extends string>(opts: {
   message: string
   options: Array<SelectOption<T>>

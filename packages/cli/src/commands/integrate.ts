@@ -124,9 +124,16 @@ export default class Integrate extends BaseCommand {
     let target = args.target
     if (!target) {
       if (interactive() && !this.jsonEnabled()) {
-        target = await ui.select<string>({
-          message: 'Connect which tool?',
-          options: listIntegrations().map((i) => ({ value: i.key, label: i.title, hint: i.compat })),
+        const installed = new Set(detectTools().filter((d) => d.installed).map((d) => d.key))
+        const all = listIntegrations()
+        const ordered = [
+          ...all.filter((i) => installed.has(i.key)).map((i) => ({ value: i.key, label: `${i.title} (detected)`, hint: i.compat })),
+          ...all.filter((i) => !installed.has(i.key)).map((i) => ({ value: i.key, label: i.title, hint: i.compat })),
+        ]
+        target = await ui.searchSelect<string>({
+          message: 'Connect which tool? (type to filter)',
+          options: ordered,
+          initialValue: ordered[0]?.value,
         })
       } else {
         return this.showList(flags)
