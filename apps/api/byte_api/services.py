@@ -10582,7 +10582,13 @@ async def _lookup_response_reuse(
                 if sem_hit is not None
                 else 0.0
             )
-            _lexical_ok = sem_hit is not None and _semantic_calibrator.should_reuse(
+            # Blind-serve the in-memory hit ONLY on a real DENSE match. On a model-less box this cache
+            # embeds with hashed bag-of-words (vector_kind="bow"), and BOW cosine cannot tell a one-word
+            # discriminator/antonym flip ("active"->"paused", "enabled"->"disabled") from a true match
+            # (~0.99) -- and the critical_change veto below misses status antonyms -- so a BOW match
+            # auto-serving is a real false-serve (live-proven). A BOW hit may only fall through to the
+            # provider (or, with salvage active, a model-verified draft); only a dense match can serve.
+            _lexical_ok = sem_hit is not None and sem_hit.vector_kind == "dense" and _semantic_calibrator.should_reuse(
                 max(float(sem_hit.similarity), _inmem_lexical),
                 delta=_calibrator_delta(semantic_risk_state, learned_threshold),
                 explore=0.0,
