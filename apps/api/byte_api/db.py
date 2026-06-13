@@ -183,6 +183,7 @@ async def init_db() -> None:
                 "answer_salvage_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "virtual_toolspace_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "prefix_forge_enabled": "BOOLEAN NOT NULL DEFAULT 1",
+                "context_engine_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "loop_sentinel_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "loop_short_circuit_enabled": "BOOLEAN NOT NULL DEFAULT 1",
                 "conversation_futures_enabled": "BOOLEAN NOT NULL DEFAULT 1",

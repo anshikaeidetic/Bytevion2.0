@@ -103,6 +103,7 @@ OPTIMIZATION_FIELDS = {
     "answer_salvage": "answer_salvage_enabled",
     "virtual_toolspace": "virtual_toolspace_enabled",
     "prefix_forge": "prefix_forge_enabled",
+    "context_engine": "context_engine_enabled",
     "loop_sentinel": "loop_sentinel_enabled",
     "loop_short_circuit": "loop_short_circuit_enabled",
     "conversation_futures": "conversation_futures_enabled",

@@ -24,6 +24,7 @@ from uuid import uuid4
 import httpx
 from byte_answer_change.engine import detect_answer_changes
 from byte_compressor.guard import faithfulness as compressor_faithfulness
+from byte_context_engine import crush_payload
 from byte_exchange import (
     ExchangePolicy,
     calibrate_bids,
@@ -146,6 +147,7 @@ from byte_toolspace import (
     search_deferred,
     virtual_tool_names,
 )
+from byte_toolspace.engine import VIRTUAL_RECALL_TOOL
 from byte_toolspace.engine import call_arguments as toolspace_call_arguments
 from byte_triad.engine import (
     ByteTriadDecision,
@@ -950,6 +952,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "compression": False,
         "compressor_learned": False,
         "compressor_pruner": False,
+        "context_engine": bool(getattr(settings, "context_engine_enabled", True)),
         "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
         "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
         # Learned gate-phase per-org opt-outs (default on; the env mode is the operator ceiling).
@@ -9751,6 +9754,80 @@ async def _store_toolspace_pages(session: AsyncSession, org_id: int, pages: list
             continue
     return stored
 
+async def _apply_context_engine(
+    session: AsyncSession,
+    org_id: int,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    compression: dict[str, Any],
+    optimizations: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    # Reversible tool-result compaction for agentic transcripts: typed crush of tool bodies
+    # OLDER than the newest tool turn, each original stored as a recallable page. Deterministic
+    # (content-addressed handles, byte-identical crush forms) so the provider-visible prefix is
+    # stable across turns and the model can always fetch the full original via byte_recall.
+    metrics: dict[str, Any] = {"status": "inactive"}
+    optimizations["context_engine_metrics"] = metrics
+    if not _is_agentic_tool_request(request) or not bool(optimizations.get("context_engine", True)):
+        return messages, compression
+    last_call_turn = -1
+    for index, item in enumerate(messages):
+        if isinstance(item, dict) and str(item.get("role") or "") == "assistant" and item.get("tool_calls"):
+            last_call_turn = index
+    if last_call_turn < 0:
+        metrics["status"] = "no_tool_turns"
+        return messages, compression
+    candidates: list[tuple[int, Any]] = []
+    pages: list[dict[str, Any]] = []
+    for index, item in enumerate(messages):
+        if index >= last_call_turn or not isinstance(item, dict) or str(item.get("role") or "") != "tool":
+            continue
+        body = _message_text_for_core(item)
+        result = crush_payload(body, count_tokens=approx_tokens)
+        if result.status != "crushed":
+            continue
+        handle = f"ctx-{hashlib.sha1(body.encode('utf-8')).hexdigest()[:16]}"
+        pages.append({"handle": handle, "content": body, "tokens": result.original_tokens})
+        candidates.append((index, (result, handle)))
+    if not candidates:
+        metrics["status"] = "no_candidates"
+        return messages, compression
+    stored = await _store_toolspace_pages(session, org_id, pages)
+    crushed_messages = list(messages)
+    original_tokens = 0
+    crushed_tokens = 0
+    crushed_count = 0
+    for index, (result, handle) in candidates:
+        if handle not in stored:
+            continue
+        replacement = result.text + "\n" + result.handle_line.replace("{handle}", handle)
+        crushed_messages[index] = {**crushed_messages[index], "content": replacement}
+        original_tokens += result.original_tokens
+        crushed_tokens += approx_tokens(replacement)
+        crushed_count += 1
+    if not crushed_count:
+        metrics["status"] = "store_failed"
+        return messages, compression
+    metrics.update({
+        "status": "active",
+        "crushed_payloads": crushed_count,
+        "original_tokens": original_tokens,
+        "crushed_tokens": crushed_tokens,
+        "recall_handles": sorted(handle for _i, (_r, handle) in candidates if handle in stored),
+    })
+    optimizations["context_engine_recall_available"] = True
+    updated = {
+        **compression,
+        "status": "context_engine",
+        "profile_slug": "byte_context_engine",
+        "original_tokens": int(compression.get("original_tokens") or 0) + original_tokens,
+        "compressed_tokens": int(compression.get("compressed_tokens") or 0) + crushed_tokens,
+    }
+    if updated["compressed_tokens"]:
+        updated["compression_ratio"] = float(updated["original_tokens"]) / float(updated["compressed_tokens"])
+    return crushed_messages, updated
+
+
 async def _load_toolspace_page(session: AsyncSession, org_id: int, handle: str) -> str | None:
     try:
         row = (
@@ -9827,18 +9904,33 @@ async def _apply_virtual_toolspace(
     """Prepare-side toolspace work: page absorbed tool results behind recall stubs and defer an
     over-budget catalog behind the virtual search tool. Shadow stamps the would-be effect only;
     active mutates the payload and injects the virtual tools the interception loop serves."""
+
+    def _inject_recall_for_context_engine() -> None:
+        # Context-engine handles need byte_recall regardless of the toolspace policy: crushed
+        # bodies without a servable recall tool would strand the originals.
+        if not bool(optimizations.get("context_engine_recall_available")):
+            return
+        tool_list = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        names = {str((t.get("function") if isinstance(t.get("function"), dict) else t).get("name") or "") for t in tool_list if isinstance(t, dict)}
+        if VIRTUAL_RECALL_TOOL not in names:
+            payload["tools"] = [*tool_list, recall_tool_schema()]
+            optimizations["toolspace_recall_injected"] = True
+
     policy = _toolspace_policy(optimizations)
     if not policy.engaged:
+        _inject_recall_for_context_engine()
         return
     settings_now = get_settings()
     if settings_now.parallel_hedging_enabled and str(optimizations.get("preset") or "") == "lowest_latency":
         optimizations["toolspace_metrics"] = {"status": "skipped_parallel_hedge"}
+        _inject_recall_for_context_engine()
         return
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
     existing_names = { str((t.get("function") if isinstance(t.get("function"), dict) else t).get("name") or "") for t in tools if isinstance(t, dict) }
     if existing_names & virtual_tool_names():
         optimizations["toolspace_metrics"] = {"status": "skipped_name_collision"}
+        _inject_recall_for_context_engine()
         return
     metrics: dict[str, Any] = {"status": "engaged", "policy": policy.as_dict()}
     inject_recall = False
@@ -9882,7 +9974,7 @@ async def _apply_virtual_toolspace(
             optimizations["toolspace_deferred_tools"] = deferred
         elif deferred:
             metrics["catalog"]["shadow_would_defer"] = len(deferred)
-    if inject_recall:
+    if inject_recall or bool(optimizations.get("context_engine_recall_available")):
         payload["tools"] = [*list(payload.get("tools") or []), recall_tool_schema()]
         optimizations["toolspace_recall_injected"] = True
     optimizations["toolspace_metrics"] = metrics
@@ -9908,7 +10000,8 @@ async def _resolve_virtual_tool_loop(
     policy = _toolspace_policy(optimizations)
     futures_policy = _futures_policy(optimizations)
     short_circuit = loop_short_circuit_admitted(request.metadata, futures_policy)
-    if not policy.active and not short_circuit:
+    recall_armed = bool(optimizations.get("context_engine_recall_available"))
+    if not policy.active and not short_circuit and not recall_armed:
         return content, telemetry, error_code, fallback, selected_alias
     max_hops = max(1, policy.max_hops if policy.active else futures_policy.max_hops)
     hops = 0
@@ -9919,7 +10012,13 @@ async def _resolve_virtual_tool_loop(
         tool_calls = telemetry.get("tool_calls") if isinstance(telemetry, dict) else None
         virtual, real = parse_virtual_calls(tool_calls if isinstance(tool_calls, list) else [])
         if not policy.active:
-            virtual = []  # toolspace off: only the opt-in short circuit may absorb hops
+            # Toolspace off: recall calls still resolve when context-engine handles are live
+            # (a crushed body without recall service would strand its original); search and
+            # everything else stays toolspace-gated, and the opt-in short circuit keeps its hops.
+            virtual = [
+                call for call in virtual
+                if recall_armed and str(((call.get("function") if isinstance(call.get("function"), dict) else call) or {}).get("name") or "") == "byte_recall"
+            ]
         # Loop short-circuit: a REAL tool call whose result the gateway can produce
         # authoritatively (declared-deterministic + fresh bound cache entry) never travels back
         # to the harness. Opt-in per request; every absorbed call is itemized in the loop trace.
@@ -12367,7 +12466,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             optimizations["work_graph_status"] = "error"
     _agentic_verbatim = _is_agentic_tool_request(request)
     if _agentic_verbatim:
-        # Agentic verbatim contract: no injected system prompts, no transcript rewrites.
+        # Agentic verbatim contract: no injected system prompts, no transcript rewrites of
+        # user/assistant text. The one principled exception is the context engine: stale tool
+        # RESULT bodies may be replaced by their typed digest + a byte_recall handle, because
+        # the original is stored and always retrievable - information is moved, never destroyed.
         optimizations["agentic_carveout"] = True
     if _agentic_verbatim:
         optimizations["typed_context_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0, "manifest_tokens": 0}
@@ -12466,6 +12568,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     # one-for-one with the tokens it saved. byte_context_engine is the replacement.
     compressed_messages = original_messages
     compression = _passthrough_compression(original_messages, "layer_removed")
+    compressed_messages, compression = await _apply_context_engine(
+        session, selected_org_id, request, compressed_messages, compression, optimizations,
+    )
     prompt_module_metrics = dict(optimizations.get("prompt_module_metrics") or {})
     if int(prompt_module_metrics.get("original_tokens") or 0) > int(compression.get("original_tokens") or 0):
         compression["original_tokens"] = int(prompt_module_metrics.get("original_tokens") or 0)

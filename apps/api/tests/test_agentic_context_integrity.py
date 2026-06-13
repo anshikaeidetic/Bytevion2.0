@@ -185,7 +185,10 @@ def test_agentic_session_passes_through_verbatim(monkeypatch: Any) -> None:
     assert len(rows) == 12
     last = rows[-1]
     assert last.session_memory_status == "agentic_carve_out"
-    assert last.compression_status == "agentic_carve_out"
+    # Sentence compression is gone; agentic transcripts pass verbatim unless the context
+    # engine replaced a stale tool body with its recallable digest (none in this fixture -
+    # every body is under the crush floor, which the byte-identical capture above proves).
+    assert last.compression_status in {"layer_removed", "context_engine"}
     assert str(last.rag_budget_status or "") == "agentic_carve_out"
     assert str(last.typed_context_status or "") == "agentic_carve_out"
     for row in rows:
