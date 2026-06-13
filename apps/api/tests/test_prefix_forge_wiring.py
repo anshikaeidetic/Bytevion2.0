@@ -131,7 +131,11 @@ def test_forge_holds_session_compaction_on_cache_warm_scope(monkeypatch: Any) ->
             key = _api_key(client, headers)
             turns = []
             for index in range(7):
-                turns.append({"role": "user", "content": f"Question {index}: " + "ledger context detail " * 40})
+                # Embed a durable constraint (must/always) AND facts (version=, path=) in the older turns
+                # so the transcript genuinely COMPACTS (status "compacted"); the realized-savings cache
+                # gate then has a real compaction to hold on the warm scope (filler-only turns never
+                # compact, so the old predictive gate's pre-emptive hold was masking that).
+                turns.append({"role": "user", "content": f"Question {index}: you must always reconcile ledger area {index}; the ledger endpoint version=3 lives at path=/srv/ledger/{index}.key. " + "ledger context detail " * 40})
                 turns.append({"role": "assistant", "content": f"Answer {index}: " + "ledger answer detail " * 40})
             turns.append(
                 {

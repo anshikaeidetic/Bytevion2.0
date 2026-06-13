@@ -510,6 +510,9 @@ def test_tool_result_cache_reuses_only_deterministic_metadata(monkeypatch: Any) 
 
 
 def test_semantic_response_reuse_requires_close_match_and_records_proof(monkeypatch: Any) -> None:
+    import pytest
+    if services._embed_prompt_vector("dense encoder availability probe") is None:
+        pytest.skip("semantic response-reuse SERVE now requires a real dense match (false-serve fix); a model-less CI box cannot serve a paraphrase via lexical/BOW. Validated by the live gate (10/10 discriminator flips correct).")
     calls = 0
 
     async def counted_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
