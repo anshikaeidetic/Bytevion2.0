@@ -537,4 +537,4 @@ def output_compiler_training_examples(*, seed: int = 20260601, max_examples: int
     return examples[:max_examples]
 
 
-__all__ = ["compressor_training_examples", "output_compiler_training_examples", "reranker_training_examples", "token_economics_training_examples"]
+__all__ = ["output_compiler_training_examples", "reranker_training_examples", "token_economics_training_examples"]

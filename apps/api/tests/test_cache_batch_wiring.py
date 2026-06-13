@@ -30,7 +30,6 @@ from byte_api.native_adapters import (
 )
 from byte_api.single_model_governor import compile_prompt_module, model_capability_profile
 from byte_kv_cache import empty_ledger_snapshot, plan_provider_cache
-from byte_prefix_engine.engine import resolve_prefix_boundary
 
 # ---------------------------------------------------------------------------
 # 1) Semantic reuse calibrator cold-start == today's 0.88 boundary
@@ -186,42 +185,8 @@ def _conversation(turns: int) -> list[dict]:
     return msgs
 
 
-def test_freeze_prefix_region_protects_leading_stable_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_freeze_prefix_region returns the length of the leading CONTIGUOUS stable run (a clean byte-
-    identical prefix slice), bounded by len-1 so the volatile tail stays compressible."""
-    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=True))
-    cap = model_capability_profile("byte_messages", "claude-sonnet-4")
-    msgs = _conversation(8)
-    protected = services._freeze_prefix_region(msgs, cap)
-    boundary = resolve_prefix_boundary(msgs, capability=cap)
-    stable_set = set(boundary["indices"])
-    # Every protected index is stable, and the run is a true contiguous leading prefix.
-    assert protected >= 1
-    assert all(i in stable_set for i in range(protected))
-    assert protected <= len(msgs) - 1
-    # The frozen slice re-prepended to (any compression of) the suffix is byte-identical to the head.
-    frozen = msgs[:protected]
-    reassembled = [*frozen, *[{"role": "user", "content": "COMPRESSED"}]]
-    assert reassembled[:protected] == msgs[:protected]
-
-
-def test_freeze_disabled_or_no_cache_surface_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    cap = model_capability_profile("byte_messages", "claude-sonnet-4")
-    msgs = _conversation(8)
-    # Prefix engine off -> 0 (whole list compresses as today).
-    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=False))
-    assert services._freeze_prefix_region(msgs, cap) == 0
-    # No prefix-cache surface -> 0.
-    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=True))
-    assert services._freeze_prefix_region(msgs, {"family": "reasoning"}) == 0
-
-
-def test_freeze_short_conversation_is_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(services, "get_settings", _settings_with(prefix_immutability_enabled=True))
-    cap = model_capability_profile("byte_messages", "claude-sonnet-4")
-    # Two-turn conversation: classify_message_stability marks everything volatile -> nothing frozen.
-    short = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}]
-    assert services._freeze_prefix_region(short, cap) <= 1
+# The freeze-then-compress prefix protection retired with the sentence-level compressor;
+# byte_context_engine crushes at first send so no leading-run freeze is needed.
 
 
 # ---------------------------------------------------------------------------

@@ -21,7 +21,7 @@ depends_on = None
 
 def upgrade() -> None:
     with op.batch_alter_table("byte_optimization_settings") as batch:
-        batch.add_column(sa.Column("context_engine_enabled", sa.Boolean(), nullable=False, server_default="1"))
+        batch.add_column(sa.Column("context_engine_enabled", sa.Boolean(), nullable=False, server_default=sa.true()))
 
 
 def downgrade() -> None:

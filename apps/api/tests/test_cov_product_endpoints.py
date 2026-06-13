@@ -549,12 +549,16 @@ def test_optimizations_patch_and_local_setup() -> None:
         assert patched.status_code == 200
         assert "settings" in patched.json()
 
-        # Local-key setup paths: compression + context_reuse hit special branches.
-        for key in ("compression", "context_reuse", "response_cache", "deep_context"):
+        # Local-key setup paths: context_reuse hits a special branch (compression was removed
+        # after the value audit, so its setup key no longer exists).
+        for key in ("context_reuse", "response_cache", "deep_context"):
             setup = client.post("/api/v1/optimizations/setup", headers=headers, json={"key": key})
             assert setup.status_code == 200, setup.text
             assert setup.json()["key"] == key
             assert setup.json()["setup"] == "auto"
+        # The removed compression key is now rejected, not silently accepted.
+        rejected = client.post("/api/v1/optimizations/setup", headers=headers, json={"key": "compression"})
+        assert rejected.status_code == 400
 
         invalid = client.post("/api/v1/optimizations/setup", headers=headers, json={"key": "not-a-real-key"})
         assert invalid.status_code == 400

@@ -73,8 +73,6 @@ def test_stale_tool_body_is_crushed_with_recallable_original(monkeypatch) -> Non
     assert fresh_body == "short fresh result"
     user_bodies = [m["content"] for m in sent if m.get("role") == "user"]
     assert "Final answer: which test failed and what were the totals?" in user_bodies
-    tool_names = {str((t.get("function") if isinstance(t.get("function"), dict) else t).get("name") or "") for t in (captured and [t for t in []] or [])}
-    del tool_names
 
     async def _row() -> ByteRequest:
         await engine.dispose()

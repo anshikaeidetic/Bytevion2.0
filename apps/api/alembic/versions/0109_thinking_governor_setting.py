@@ -23,7 +23,7 @@ depends_on = None
 
 def upgrade() -> None:
     with op.batch_alter_table("byte_optimization_settings") as batch:
-        batch.add_column(sa.Column("thinking_governor_enabled", sa.Boolean(), nullable=False, server_default="1"))
+        batch.add_column(sa.Column("thinking_governor_enabled", sa.Boolean(), nullable=False, server_default=sa.true()))
     with op.batch_alter_table("byte_requests") as batch:
         batch.add_column(sa.Column("thinking_governor_status", sa.String(length=40), nullable=False, server_default=""))
 

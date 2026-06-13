@@ -419,9 +419,7 @@ def test_learned_phase_org_optouts_round_trip_and_govern_router(monkeypatch: Any
             "triad_learned",
             "adaptive_temperature",
             "self_consistency",
-            "compressor_learned",
             "rag_reranker_learned",
-            "compressor_pruner",
             "rag_cross_encoder",
         ):
             assert key in settings, f"learned-phase org opt-out invisible: {key}"

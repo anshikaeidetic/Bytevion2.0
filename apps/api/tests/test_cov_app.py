@@ -453,7 +453,9 @@ def test_decide_unknown_profile_is_404() -> None:
         assert response.json()["detail"] == "BYTE_ROUTER_PROFILE_NOT_FOUND"
 
 
-def test_compressor_preview_unknown_profile_is_404() -> None:
+def test_compressor_preview_reports_identity_after_layer_removal() -> None:
+    # The sentence-level compressor was removed after the value audit; the preview now
+    # honestly reports an identity transform (layer_removed) regardless of profile.
     with TestClient(create_app()) as client:
         headers = _signup(client)
         response = client.post(
@@ -461,8 +463,10 @@ def test_compressor_preview_unknown_profile_is_404() -> None:
             headers=headers,
             json={"profile_slug": "missing-profile", "messages": [{"role": "user", "content": "compress me"}]},
         )
-        assert response.status_code == 404
-        assert response.json()["detail"] == "BYTE_COMPRESSOR_PROFILE_NOT_FOUND"
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "layer_removed"
+        assert body["compression_ratio"] == 1.0
 
 
 def test_kv_cache_plan_unknown_policy_is_404() -> None:
@@ -937,6 +941,7 @@ def test_compressor_preview_default_profile_success() -> None:
         body = response.json()
         assert body["profile_slug"] == "default"
         assert body["original_tokens"] >= 0
+        assert body["status"] == "layer_removed"
         assert isinstance(body["messages"], list)
 
 

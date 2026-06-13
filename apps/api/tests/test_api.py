@@ -137,7 +137,7 @@ def test_router_profile_decision_calibration_and_evaluation() -> None:
         assert chat.status_code == 200
         assert chat.json()["byte"]["metrics"]["router_profile"] == "runtime-default"
         assert chat.json()["byte"]["metrics"]["compressor_profile"] in {"", "default"}
-        assert chat.json()["byte"]["metrics"]["compression_status"] in {"disabled", "break_even_skipped", "eligible", "optimized"}
+        assert chat.json()["byte"]["metrics"]["compression_status"] in {"layer_removed", "context_engine", "context_distill"}
         assert chat.json()["byte"]["metrics"]["original_tokens"] >= chat.json()["byte"]["metrics"]["compressed_tokens"]
         assert "kv_hit_rate" in chat.json()["byte"]["metrics"]
         assert "native_outcome_status" in chat.json()["byte"]["metrics"]
