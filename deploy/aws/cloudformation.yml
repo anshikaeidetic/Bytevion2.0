@@ -388,7 +388,7 @@ Resources:
             - Name: BYTE_TOOLSPACE_MODE
               Value: shadow
             - Name: BYTE_PREFIX_FORGE_MODE
-              Value: shadow
+              Value: active
             - Name: BYTE_LOOP_SENTINEL_MODE
               Value: shadow
             - Name: BYTE_LOOP_SHORT_CIRCUIT_MODE
