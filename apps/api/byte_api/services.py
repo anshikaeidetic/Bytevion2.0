@@ -7490,36 +7490,22 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
 _WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
 
 
-_ROUTE_QUOTA_HEADERS: dict[str, dict[str, str]] = {}
-
-
-def _record_route_quota(scope: str, headers: Any) -> None:
-    # Fold a provider response's rate-limit headers into the per-route snapshot the NEXT request's
-    # governor reads. Best-effort, bounded; an evicted scope just re-learns from the next response.
-    if not scope or not isinstance(headers, dict) or not headers:
-        return
-    if scope not in _ROUTE_QUOTA_HEADERS and len(_ROUTE_QUOTA_HEADERS) >= 4096:
-        _ROUTE_QUOTA_HEADERS.pop(next(iter(_ROUTE_QUOTA_HEADERS)), None)
-    _ROUTE_QUOTA_HEADERS[scope] = {str(key).lower(): str(value) for key, value in headers.items() if value is not None}
-
-
 def _apply_execution_scheduler(surface: str, request: ChatRequest, alias_name: str, org_id: int, optimizations: dict[str, Any]) -> None:
     # P3: same-model price-surface arbitrage + quota-aware throughput governance. The customer's model
     # is NEVER substituted -- only WHEN/WHERE/HOW it runs. With no alternate surface configured (e.g.
     # DeepSeek: no batch endpoint, time-based off-peak) the surface choice is a passthrough; the
     # governor paces bursts only as quota tightens (0 delay for a healthy interactive turn -- so a
-    # live turn is never slowed) and exposes a tighter compression band under quota pressure. Reads
-    # the route's last-seen rate-limit headers; an unseen/healthy route is byte-identical to today.
+    # live turn is never slowed). The quota signal comes from rate-limit headers a fronting harness
+    # reports in request.metadata; an absent/healthy signal is byte-identical to today (inert).
     if not bool(optimizations.get("execution_scheduler", True)):
         optimizations["scheduler_metrics"] = {"status": "disabled"}
         return
-    urgency = classify_urgency(surface=surface, metadata=request.metadata or {}, stream=bool(request.stream))
+    meta = request.metadata if isinstance(request.metadata, dict) else {}
+    urgency = classify_urgency(surface=surface, metadata=meta, stream=bool(request.stream))
     surfaces = optimizations.get("execution_surfaces") if isinstance(optimizations.get("execution_surfaces"), list) else []
     choice = select_surface(urgency=urgency, surfaces=surfaces, latency_budget_ms=int(optimizations.get("latency_budget_ms") or 0))
-    quota = quota_pressure(_ROUTE_QUOTA_HEADERS.get(_forge_scope(org_id, alias_name)) or {})
-    intensity = compression_intensity(quota)
-    delay = pacing_delay_ms(quota=quota)
-    optimizations["governor_intensity"] = intensity
+    quota = quota_pressure(meta.get("byte_quota_headers") if isinstance(meta.get("byte_quota_headers"), dict) else {})
+    delay = pacing_delay_ms(quota=quota) if urgency != "interactive" or quota.throttled else 0
     optimizations["scheduler_pacing_ms"] = delay
     optimizations["scheduler_metrics"] = {
         "status": "active",
@@ -7529,7 +7515,7 @@ def _apply_execution_scheduler(surface: str, request: ChatRequest, alias_name: s
         "surface_reason": choice.reason,
         "quota_ratio": round(quota.remaining_ratio, 3),
         "throttled": quota.throttled,
-        "intensity": intensity,
+        "intensity": compression_intensity(quota),
         "pacing_ms": delay,
     }
 
