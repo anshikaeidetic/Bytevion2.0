@@ -121,6 +121,7 @@ from byte_salvage import (
     should_attempt_salvage,
 )
 from byte_salvage.engine import VERDICT_PATCH, VERDICT_REWRITE, VERDICT_VALID
+from byte_session_state import plan_state
 from byte_stream_interceptor.engine import (
     InterceptorState,
     create_interceptor,
@@ -9884,6 +9885,94 @@ async def _apply_context_engine(
     return crushed_messages, updated
 
 
+_MEMORY_RECENT_KEEP = 6
+_MEMORY_MIN_COLLAPSE = 3
+
+
+def _is_plain_conversational_turn(message: Any) -> bool:
+    if not isinstance(message, dict) or str(message.get("role") or "") not in ("user", "assistant"):
+        return False
+    return not message.get("tool_calls")
+
+
+async def _apply_agentic_memory(
+    session: AsyncSession,
+    org_id: int,
+    alias_name: str,
+    request: ChatRequest,
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+) -> list[dict[str, Any]]:
+    # Hierarchical session state for long agentic sessions: the OLD, non-salient plain
+    # conversational turns (which the tool-body crusher leaves verbatim) collapse into one
+    # condensed turn carrying pinned durable facts + a rolling salience summary + a byte_recall
+    # handle to the full original block. The system prompt, the recent window, salient turns,
+    # every tool-call unit, and durable facts survive untouched; nothing is destroyed (the block
+    # is a recallable page). Only plain text turns are folded, so tool-call pairing can never
+    # break, and the folded tokens are disjoint from the crusher's tool-body tokens (no
+    # double-count). The condensed turn sits AFTER the system prompt so the cached prefix holds.
+    if not _is_agentic_tool_request(request) or not bool(optimizations.get("session_memory", True)):
+        return messages
+    items = list(messages)
+    sink = 1 if items and str(items[0].get("role") or "") == "system" else 0
+    plan = plan_state(items[sink:], recent_keep=_MEMORY_RECENT_KEEP)
+    if plan.status != "planned" or not plan.recall_indexes:
+        return messages
+    recall_abs = {sink + index for index in plan.recall_indexes}
+    block: list[int] = []
+    cursor = sink
+    while cursor < len(items) and cursor in recall_abs and _is_plain_conversational_turn(items[cursor]):
+        block.append(cursor)
+        cursor += 1
+    if len(block) < _MEMORY_MIN_COLLAPSE:
+        return messages
+    block_messages = [items[index] for index in block]
+    original_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in block_messages)
+    raw = "\n\n".join(f"{item.get('role') or ''!s}: {_message_text_for_core(item)}" for item in block_messages)
+    handle = f"mem-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
+    lines: list[str] = []
+    if plan.pinned:
+        lines.append("Pinned facts from earlier turns:")
+        lines.extend(f"- {fact}" for fact in plan.pinned)
+    if plan.summary.strip():
+        lines.append("Earlier-turn summary:")
+        lines.append(plan.summary.strip())
+    lines.append(f"Full earlier conversation on demand: call byte_recall with handle {handle}")
+    condensed = {"role": "user", "content": "[Byte session memory — condensed earlier turns]\n" + "\n".join(lines)}
+    condensed_tokens = approx_tokens(_message_text_for_core(condensed))
+    if condensed_tokens >= original_tokens:
+        return messages
+    # Cache-coherence gate: the fold mutates the post-system prefix, forfeiting the provider's
+    # cache discount on an already-warm prefix. Fold only when the net token saving beats that
+    # forfeit. A cold scope (nothing observed cached) always folds -> the first-send win; a
+    # cache-warm continuation holds -> no prefix-break loss (live traffic showed an unconditional
+    # fold costing 6x on the warm continuation). Reuses the prefix-forge cost model verbatim.
+    forge = _forge_policy(optimizations)
+    observed = forge_observed_cached_tokens(_forge_scope(org_id, alias_name))
+    allowed, gate_reason, gate_detail = mutation_allowed(
+        predicted_savings_tokens=original_tokens - condensed_tokens,
+        observed_cached_tokens=observed,
+        cache_discount=forge.cache_discount,
+    )
+    if not allowed:
+        optimizations["session_memory_metrics"] = {"status": "cache_held", "facts_used": 0, "tokens_saved": 0, "cache_gate": gate_reason, **gate_detail}
+        return messages
+    stored = await _store_toolspace_pages(session, org_id, [{"handle": handle, "content": raw, "tokens": original_tokens}])
+    if handle not in stored:
+        return messages
+    kept_tail = [items[index] for index in range(sink, len(items)) if index not in set(block)]
+    optimizations["context_engine_recall_available"] = True
+    optimizations["session_memory_metrics"] = {
+        "status": "compacted",
+        "facts_used": len(plan.pinned),
+        "tokens_saved": original_tokens - condensed_tokens,
+        "collapsed_turns": len(block),
+        "recall_handle": handle,
+        "cache_gate": gate_reason,
+    }
+    return items[:sink] + [condensed] + kept_tail
+
+
 async def _load_toolspace_page(session: AsyncSession, org_id: int, handle: str) -> str | None:
     try:
         row = (
@@ -12626,6 +12715,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     compression = _passthrough_compression(original_messages, "layer_removed")
     compressed_messages, compression = await _apply_context_engine(
         session, selected_org_id, request, compressed_messages, compression, optimizations,
+    )
+    compressed_messages = await _apply_agentic_memory(
+        session, selected_org_id, alias.alias, request, compressed_messages, optimizations,
     )
     prompt_module_metrics = dict(optimizations.get("prompt_module_metrics") or {})
     if int(prompt_module_metrics.get("original_tokens") or 0) > int(compression.get("original_tokens") or 0):

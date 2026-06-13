@@ -7,13 +7,18 @@ from __future__ import annotations
 from byte_api import services
 from byte_api.byte_tokenizer import count_tokens, effective_window
 
+_ADAPTER = "byte_compatible"
+
 
 def _agentic_overflow_payload(model_ref: str) -> tuple[dict, list[dict]]:
     window = effective_window(model_ref, max_tokens_reserved=0)
     big = "data row with assorted tokens " * 600
     messages: list[dict] = [{"role": "system", "content": "You are a coding agent."}]
     turn = 1
-    while count_tokens(messages, model_ref=model_ref) < window + 20_000:
+    # Build the overflow on the SAME counting basis the preflight uses (the payload's
+    # byte_compatible adapter -> tiktoken), or the synthetic transcript that overflows the
+    # heuristic estimator can still sit under the tiktoken budget the engine actually checks.
+    while count_tokens(messages, model_ref=model_ref, adapter_profile=_ADAPTER) < window + 20_000:
         messages.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{turn}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
         messages.append({"role": "tool", "tool_call_id": f"c{turn}", "content": big})
         turn += 1
@@ -26,14 +31,14 @@ def test_overflow_agentic_transcript_is_fitted() -> None:
     model_ref = "deepseek-v4-flash"
     payload, messages = _agentic_overflow_payload(model_ref)
     opt: dict = {"reliability_engine": True}
-    before = count_tokens(messages, model_ref=model_ref)
+    before = count_tokens(messages, model_ref=model_ref, adapter_profile=_ADAPTER)
     fitted = services._apply_reliability_preflight(payload, messages, opt)
     # The fit must be WRITTEN BACK to the dispatch payload, not just returned — otherwise the
     # provider still receives the full transcript (the live-traffic regression).
     assert payload["messages"] is fitted
-    assert count_tokens(payload["messages"], model_ref=model_ref) <= count_tokens(messages, model_ref=model_ref)
+    assert count_tokens(payload["messages"], model_ref=model_ref, adapter_profile=_ADAPTER) <= count_tokens(messages, model_ref=model_ref, adapter_profile=_ADAPTER)
     budget = effective_window(model_ref, max_tokens_reserved=max(payload["max_tokens"], 1024) + services._WINDOW_HEADROOM_TOKENS)
-    after = count_tokens(fitted, model_ref=model_ref)
+    after = count_tokens(fitted, model_ref=model_ref, adapter_profile=_ADAPTER)
     metrics = opt["reliability_metrics"]
     assert metrics["status"] == "overflow_prevented"
     assert before > budget
