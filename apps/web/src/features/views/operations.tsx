@@ -7,7 +7,8 @@ import { Button, CommandBar, DataTable, EmptyState, Field, InlineError, Metric, 
 import { asText, compactNumber, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { readNumber, readString } from "../runtime-records";
-import { SectionGrid, StatusRows, layerDetail, layerStatusLabel, pageTitle, useLoadEffect, valueOf } from "./shared";
+import { SectionGrid, StatusRows, layerDetail, layerStatusLabel, pageTitle, usePolledLoad, valueOf } from "./shared";
+import { LiveBadge, RefreshButton } from "./dashboard-parts";
 import type { OptimizationLayerState } from "./shared";
 export function OperationsView() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -88,7 +89,9 @@ export function OperationsView() {
     setBatchJobs(valueOf(batchJobsResult, []));
   };
 
-  useLoadEffect(async (alive) => {
+  // Live monitoring view: poll + refetch on focus so queues, batch status, health, and the brand
+  // gate update without a manual reload (was mount-only useLoadEffect — the "not updating" report).
+  const { lastUpdated, loading, refresh } = usePolledLoad(async (alive) => {
     try {
       await reload();
       if (alive()) setError(null);
@@ -158,10 +161,21 @@ export function OperationsView() {
   const queuedJobs = batchJobs.filter((job) => job.status === "queued").length;
   const failedJobs = batchJobs.filter((job) => job.status === "failed").length;
   const completedJobs = batchJobs.filter((job) => job.status === "completed").length;
+  // The brand-scan route returns {ok, findings} and cache/stats returns hit-rate/mode — neither has
+  // a `status` field, so the old readString(... "status") stuck on "checking"/"ready" falsely.
+  const brandStatus = !brandScan ? "checking" : brandScan.ok === false ? "review" : "ready";
+  const cacheReady = cacheStats ? "ready" : "checking";
   const layer = (key: string) => (overview?.layers ?? []).find((item) => item.key === key);
   return (
     <div>
-      {pageTitle("Operations", "Queues, runtime, SLO, batch, diagnostics.")}
+      {pageTitle(
+        "Operations",
+        "Queues, runtime, SLO, batch, diagnostics.",
+        <div className="flex items-center gap-2">
+          <LiveBadge lastUpdated={lastUpdated} loading={loading} />
+          <RefreshButton onClick={refresh} loading={loading} />
+        </div>,
+      )}
       <CommandBar label="Command board">
         {[
           ["readiness", "Readiness"],
@@ -194,7 +208,7 @@ export function OperationsView() {
           <SignalRow label="Completed" value={compactNumber(completedJobs)} status="ready" detail={`${compactNumber(batchJobs.length)} total jobs.`} />
         </Panel>
         <Panel className="xl:col-span-3" title="Diagnostics" eyebrow="signals">
-          <SignalRow label="Brand gate" status={readString(brandScan, "status", brandScan ? "ready" : "checking")} detail="Product naming scan." />
+          <SignalRow label="Brand gate" status={brandStatus} detail="Product naming scan." />
           <SignalRow label="Runtime modules" value={compactNumber((runtime?.modules ?? []).length)} detail="Loaded module inventory." />
         </Panel>
       </SectionGrid>
@@ -242,7 +256,7 @@ export function OperationsView() {
           <Panel className="xl:col-span-4" title="Cache and reuse" eyebrow="state">
             <StatusRows
               rows={[
-                { label: "Response cache", status: readString(cacheStats, "status", "checking") },
+                { label: "Response cache", status: cacheReady },
                 { label: "Context cache", status: readString(kvHealth, "status", "checking") },
                 { label: "Recent events", status: compactNumber(kvEvents.length) },
               ]}
@@ -326,7 +340,7 @@ export function OperationsView() {
       {activeTab === "diagnostics" ? (
         <SectionGrid>
           <Panel className="xl:col-span-4" title="Brand gate" eyebrow="scan">
-            <StatusRows rows={[{ label: "Scan", status: readString(brandScan, "status", brandScan ? "ready" : "checking") }]} />
+            <StatusRows rows={[{ label: "Scan", status: brandStatus }]} />
             {brandScan ? <div className="mt-4"><Diagnostics value={brandScan} /></div> : null}
           </Panel>
           <Panel className="xl:col-span-4" title="Policies" eyebrow="cache">

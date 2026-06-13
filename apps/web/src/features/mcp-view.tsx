@@ -40,7 +40,7 @@ export function McpView() {
     /tool|mcp/i.test(`${layer.key} ${layer.plain_label ?? ""}`),
   );
   const enabledServers = servers.filter((server) => Boolean(server.enabled)).length;
-  const mode = optimizations?.summary && typeof optimizations.summary.default_mode === "string" ? optimizations.summary.default_mode : "—";
+  const mode = optimizations?.settings && typeof optimizations.settings.default_mode === "string" ? optimizations.settings.default_mode : "—";
 
   return (
     <div className="space-y-6">

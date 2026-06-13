@@ -74,7 +74,7 @@ export function RevenuePanel({ summary }: { summary: DashboardSummary | null }) 
   const valueShare = readRevenue(revenue, "value_share_usd");
   const customerBill = readRevenue(revenue, "customer_bill_usd");
   const summaryRecord = summary as unknown as JsonRecord | undefined;
-  const totalTokens = readNumber(summaryRecord, "total_tokens_in") + readNumber(summaryRecord, "total_tokens_out");
+  const totalTokens = readNumber(summaryRecord, "tokens_in") + readNumber(summaryRecord, "tokens_out");
   const effectivePrice = readNumber(summaryRecord, "effective_price_per_mtok");
   const split: ConfidenceSplit = {
     verified: readNumber(summaryRecord, "verified_savings_requests"),

@@ -14951,10 +14951,17 @@ async def _record_chat_metrics(
         provider_cached_tokens=0 if provider_call_skipped else int(provider_cached_tokens or 0),
         provider_cached_discount_usd=0.0 if provider_call_skipped else float(provider_cached_discount_usd or 0.0),
         cached_ratio_fallback=float(get_settings().provider_cached_input_price_ratio),
-        # Engagement is the token outcome itself (status-agnostic): any compression-family pass
-        # (compressor, byte_fallback, context_distill) that actually shrank the prompt owns the
-        # original-vs-billed delta; otherwise the delta is not a compression outcome.
-        compression_engaged=(0 < int(compression.get("compressed_tokens") or 0) < max(0, int(original_tokens or 0))),
+        # Engagement requires BOTH: (1) a compression-family pass actually crushed the prompt -
+        # compressed < original within the compression dict's OWN consistent basis (a passthrough/
+        # deletion leaves them equal, so pure compaction/window-trim never reads engaged); and (2)
+        # the BILLED input is below the would-have-paid baseline (mirrors billed_tokens_in), i.e.
+        # raw_cost > compressed_cost. The old single test compared the crush-REGION compressed sum
+        # against the whole-TRANSCRIPT baseline (different bases) and misfired on real crushes;
+        # deleted context is excluded from the baseline at 14752 and is never a compression outcome.
+        compression_engaged=(
+            0 < int(compression.get("compressed_tokens") or 0) < int(compression.get("original_tokens") or 0)
+            and 0 < (original_tokens if provider_call_skipped else int(tokens_in)) < max(0, int(original_tokens or 0))
+        ),
         # The baseline mixture is keyed on the same alias-invariant class the decision row carries.
         work_class_hash=_route_class_hash,
     )
@@ -18431,6 +18438,18 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
     total_cost = sum(row.cost_usd for row in rows)
     total_tokens = sum(row.tokens_in + row.tokens_out for row in rows)
     avg_latency = int(sum(row.latency_ms for row in rows) / requests) if requests else 0
+    # Latency percentiles off the in-memory rows (nearest-rank) so the dashboard's p95 sub-label
+    # is real, not a phantom 0. p50/p99 ride along for the MetricsSummary shape.
+    _latencies = sorted(int(row.latency_ms or 0) for row in rows)
+
+    def _latency_pctl(fraction: float) -> int:
+        if not _latencies:
+            return 0
+        return int(_latencies[min(len(_latencies) - 1, max(0, round(fraction * (len(_latencies) - 1))))])
+
+    p50_latency = _latency_pctl(0.50)
+    p95_latency = _latency_pctl(0.95)
+    p99_latency = _latency_pctl(0.99)
     errors = sum(1 for row in rows if row.status == "error")
 
     async def scoped_count(model: Any) -> int:
@@ -18465,6 +18484,9 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
         "requests": requests,
         "comparison_requests": comparison_requests,
         "avg_latency_ms": avg_latency,
+        "p50_latency_ms": p50_latency,
+        "p95_latency_ms": p95_latency,
+        "p99_latency_ms": p99_latency,
         "total_tokens": total_tokens,
         "cost_usd": total_cost,
         "revenue": revenue,

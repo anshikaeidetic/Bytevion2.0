@@ -1,6 +1,6 @@
 "use client";
 
-import { type ChangeEventHandler, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type ChangeEventHandler, ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Cpu, FileText, Image as ImageIcon, Info, Lightning, MagnifyingGlass, Paperclip, Waveform } from "@phosphor-icons/react";
 import type { AttachmentRecord, JsonRecord, ProviderModel, RequestSummary } from "@/lib/types";
 import { StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
@@ -29,6 +29,54 @@ export function useLoadEffect(load: (alive: () => boolean) => Promise<void>): vo
   }, []);
 }
 
+// Live data: load on mount, refetch on an interval, and re-pull whenever the tab regains
+// focus/visibility so a cockpit left open never shows a stale snapshot. Tracks lastUpdated
+// (epoch ms) and a loading flag, and exposes a manual refresh. The loader owns the state
+// writes; the alive() probe drops writes after unmount. Interval ticks pause while hidden.
+export function usePolledLoad(
+  load: (alive: () => boolean) => Promise<void>,
+  intervalMs = 20000,
+): { lastUpdated: number | null; loading: boolean; refresh: () => void } {
+  // Mount-time pin: the loader only closes over stable state setters + the API client, so the
+  // first closure stays correct for every refresh (no ref write during render).
+  const loadRef = useRef(load);
+  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const run = useCallback(async (alive: () => boolean) => {
+    if (alive()) setLoading(true);
+    try {
+      await loadRef.current(alive);
+      if (alive()) setLastUpdated(Date.now());
+    } finally {
+      if (alive()) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const alive = () => !cancelled;
+    const tick = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") void run(alive);
+    };
+    // Defer the first load out of the synchronous effect body so the loading flag is never set
+    // during the effect (cascading-render lint); the interval + focus listeners drive refresh.
+    queueMicrotask(tick);
+    const interval = window.setInterval(tick, intervalMs);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("focus", tick);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("focus", tick);
+    };
+  }, [run, intervalMs]);
+
+  const refresh = useCallback(() => void run(() => true), [run]);
+  return { lastUpdated, loading, refresh };
+}
+
 export function pageTitle(title: string, body: string, action?: ReactNode) {
   return (
     <div className="mb-5 grid gap-3 border-b border-line pb-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
@@ -43,8 +91,8 @@ export function pageTitle(title: string, body: string, action?: ReactNode) {
   );
 }
 
-export function SectionGrid({ children }: { children: ReactNode }) {
-  return <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">{children}</div>;
+export function SectionGrid({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={`grid grid-cols-1 gap-4 xl:grid-cols-12 ${className ?? ""}`}>{children}</div>;
 }
 
 export function attachmentIcon(kind: string | undefined) {

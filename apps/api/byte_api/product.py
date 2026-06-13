@@ -3331,6 +3331,23 @@ def register_product_routes(app: FastAPI) -> None:
             revenue = await revenue_rollup(session, org_id=current.org_id)
         except Exception:
             revenue = {}
+        # Savings-confidence split (the proof grade, not pricing status) for the cockpit confidence
+        # bar + Verified chip; internal compare probes excluded. Reads real graded counts instead of
+        # the three keys the route never emitted (which rendered an empty bar over real traffic).
+        _conf = (
+            await session.execute(
+                select(
+                    func.coalesce(func.sum(case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.savings_status == "verified"), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.savings_status == "sampled"), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.savings_status == "estimated"), 1), else_=0)), 0),
+                ).where(ByteRequest.org_id == current.org_id)
+            )
+        ).one()
+        verified_savings_requests, sampled_savings_requests, estimated_savings_requests = int(_conf[0]), int(_conf[1]), int(_conf[2])
+        # Blended effective price per million tokens (what the org pays Byte per MTok of throughput):
+        # real + non-zero whenever there is billed traffic; the client renders "—" at zero tokens.
+        _summary_tokens = int(tokens_in) + int(tokens_out)
+        effective_price_per_mtok = round(byte_cost / (_summary_tokens / 1_000_000), 4) if _summary_tokens else 0.0
         return {
             "period": "all",
             "total_requests": total,
@@ -3363,6 +3380,10 @@ def register_product_routes(app: FastAPI) -> None:
             "verified_priced_requests": int(_verified_priced),
             "pricing_pending_requests": int(_pricing_pending),
             "estimated_usage_requests": int(_estimated_usage),
+            "verified_savings_requests": verified_savings_requests,
+            "sampled_savings_requests": sampled_savings_requests,
+            "estimated_savings_requests": estimated_savings_requests,
+            "effective_price_per_mtok": effective_price_per_mtok,
         }
 
     @app.get("/api/v1/usage/timeseries")
