@@ -12,9 +12,8 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
-
 import byte_api.services as svc
+import pytest
 from byte_answer_change.learned import deserialize as deserialize_reuse
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal, init_db
