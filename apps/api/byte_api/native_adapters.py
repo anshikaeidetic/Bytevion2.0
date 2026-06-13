@@ -767,6 +767,7 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "prompt_cache_ttl",
         "reasoning_effort",
         "verbosity",
+        "thinking",
         "thinking_budget",
         "thinking_level",
         "adaptive_effort",
@@ -1138,6 +1139,10 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     body.update(generation)
     for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name", "response_schema", "response_mime_type"):
         body.pop(unsupported, None)
+    # The thinking toggle is a provider-specific body param (verified on DeepSeek); hosts that
+    # do not document it reject unknown fields, so it only travels to providers that take it.
+    if "thinking" in body and "deepseek" not in f"{model_ref} {urllib.parse.urlsplit(str(payload.get('endpoint_url') or '')).netloc}".lower():
+        body.pop("thinking", None)
     # OpenAI rejects `metadata` unless `store=true` is set on the same request.
     # We don't auto-opt callers into OpenAI's data retention -- if they didn't
     # ask for `store`, drop the metadata silently and log a debug breadcrumb.

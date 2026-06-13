@@ -953,6 +953,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "compressor_learned": False,
         "compressor_pruner": False,
         "context_engine": bool(getattr(settings, "context_engine_enabled", True)),
+        "thinking_governor": bool(getattr(settings, "thinking_governor_enabled", True)),
         "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
         "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
         # Learned gate-phase per-org opt-outs (default on; the env mode is the operator ceiling).
@@ -12623,6 +12624,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     }
     _append_generation_fields(payload, request)
     _reserve_reasoning_output_budget(payload, capability_profile, optimizations)
+    _apply_thinking_governor(payload, request, optimizations)
     _apply_tool_contract(payload, request, optimizations)
     _apply_code_delta(payload, request, optimizations, context_kind)
     _apply_output_budget_shaping(payload, request, optimizations)
@@ -12834,6 +12836,35 @@ def _record_stream_interceptor(optimizations: dict[str, Any], state: Interceptor
         optimizations["early_close_status"] = str(metrics.get("status") or "")
     except Exception:
         optimizations["stream_interceptor_metrics"] = {"status": "error"}
+
+def _apply_thinking_governor(payload: dict[str, Any], request: ChatRequest, optimizations: dict[str, Any]) -> None:
+    # Mechanical agentic continuations (the forced next step after tool results) do not need
+    # deep reasoning; on thinking-priced models the reasoning stream is the dominant output
+    # spend, so those turns run with thinking disabled. Planning and synthesis turns keep full
+    # thinking, the turn class comes from the transcript itself, and a client that explicitly
+    # set any reasoning knob is never overridden.
+    metrics: dict[str, Any] = {"status": "inactive"}
+    optimizations["thinking_governor_metrics"] = metrics
+    if not bool(optimizations.get("thinking_governor", True)):
+        metrics["status"] = "disabled"
+        return
+    if not _is_agentic_tool_request(request):
+        return
+    if any(key in payload for key in ("thinking", "reasoning_effort", "thinking_budget", "thinking_level")):
+        metrics["status"] = "client_pinned"
+        return
+    target = f"{payload.get('model_ref') or ''} {payload.get('endpoint_url') or ''}".lower()
+    if "deepseek" not in target:
+        metrics["status"] = "provider_unsupported"
+        return
+    raw_messages = [item.model_dump() if hasattr(item, "model_dump") else dict(item) for item in (request.messages or [])]
+    turn_class = classify_turn(raw_messages)
+    if turn_class != "mechanical_continuation":
+        metrics.update({"status": "full_thinking", "turn_class": turn_class})
+        return
+    payload["thinking"] = {"type": "disabled"}
+    metrics.update({"status": "capped", "turn_class": turn_class})
+
 
 def _stream_interceptor_org_enabled(optimizations: dict[str, Any]) -> bool:
     """Fix 7: the stream interceptor arms only when BOTH the platform env (the operator ceiling,

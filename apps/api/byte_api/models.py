@@ -197,6 +197,7 @@ class ByteOptimizationSettings(Base):
     virtual_toolspace_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     prefix_forge_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     context_engine_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    thinking_governor_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     loop_sentinel_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     loop_short_circuit_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     conversation_futures_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
