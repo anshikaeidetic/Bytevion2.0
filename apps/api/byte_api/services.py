@@ -33,6 +33,13 @@ from byte_exchange import (
     plan_memo_put,
     select_plan,
 )
+from byte_execution_scheduler import (
+    classify_urgency,
+    compression_intensity,
+    pacing_delay_ms,
+    quota_pressure,
+    select_surface,
+)
 from byte_futures import (
     FuturesPolicy,
     continuation_prompt,
@@ -48,6 +55,7 @@ from byte_kv_cache import (
     plan_provider_cache,
     update_ledger_snapshot,
 )
+from byte_ledger import extract_work, ledger_key
 from byte_loop_sentinel import (
     SentinelPolicy,
     TrajectoryState,
@@ -7482,6 +7490,68 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
 _WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
 
 
+_ROUTE_QUOTA_HEADERS: dict[str, dict[str, str]] = {}
+
+
+def _record_route_quota(scope: str, headers: Any) -> None:
+    # Fold a provider response's rate-limit headers into the per-route snapshot the NEXT request's
+    # governor reads. Best-effort, bounded; an evicted scope just re-learns from the next response.
+    if not scope or not isinstance(headers, dict) or not headers:
+        return
+    if scope not in _ROUTE_QUOTA_HEADERS and len(_ROUTE_QUOTA_HEADERS) >= 4096:
+        _ROUTE_QUOTA_HEADERS.pop(next(iter(_ROUTE_QUOTA_HEADERS)), None)
+    _ROUTE_QUOTA_HEADERS[scope] = {str(key).lower(): str(value) for key, value in headers.items() if value is not None}
+
+
+def _apply_execution_scheduler(surface: str, request: ChatRequest, alias_name: str, org_id: int, optimizations: dict[str, Any]) -> None:
+    # P3: same-model price-surface arbitrage + quota-aware throughput governance. The customer's model
+    # is NEVER substituted -- only WHEN/WHERE/HOW it runs. With no alternate surface configured (e.g.
+    # DeepSeek: no batch endpoint, time-based off-peak) the surface choice is a passthrough; the
+    # governor paces bursts only as quota tightens (0 delay for a healthy interactive turn -- so a
+    # live turn is never slowed) and exposes a tighter compression band under quota pressure. Reads
+    # the route's last-seen rate-limit headers; an unseen/healthy route is byte-identical to today.
+    if not bool(optimizations.get("execution_scheduler", True)):
+        optimizations["scheduler_metrics"] = {"status": "disabled"}
+        return
+    urgency = classify_urgency(surface=surface, metadata=request.metadata or {}, stream=bool(request.stream))
+    surfaces = optimizations.get("execution_surfaces") if isinstance(optimizations.get("execution_surfaces"), list) else []
+    choice = select_surface(urgency=urgency, surfaces=surfaces, latency_budget_ms=int(optimizations.get("latency_budget_ms") or 0))
+    quota = quota_pressure(_ROUTE_QUOTA_HEADERS.get(_forge_scope(org_id, alias_name)) or {})
+    intensity = compression_intensity(quota)
+    delay = pacing_delay_ms(quota=quota)
+    optimizations["governor_intensity"] = intensity
+    optimizations["scheduler_pacing_ms"] = delay
+    optimizations["scheduler_metrics"] = {
+        "status": "active",
+        "urgency": urgency,
+        "surface": choice.name or "passthrough",
+        "surface_kind": choice.kind,
+        "surface_reason": choice.reason,
+        "quota_ratio": round(quota.remaining_ratio, 3),
+        "throttled": quota.throttled,
+        "intensity": intensity,
+        "pacing_ms": delay,
+    }
+
+
+def _apply_computation_ledger(messages: list[dict[str, Any]], model_ref: str, optimizations: dict[str, Any]) -> None:
+    # P7 (shadow): a content-addressed fingerprint of the WORK -- the last user intent + the tool-result
+    # inputs + the model -- not the prompt bytes. The exact-prompt tier is already served by response
+    # reuse; this cross-context work-match tier is recorded in SHADOW ONLY (it never serves a stored
+    # computation) until a fleet-scale measured false-serve rate clears it, so it can never return a
+    # wrong prior result. Pure observability here -- byte-identical to today, never-worse.
+    if not bool(optimizations.get("computation_ledger", True)):
+        optimizations["ledger_metrics"] = {"status": "disabled"}
+        return
+    claim = extract_work(messages)
+    key = ledger_key(claim, model_ref)
+    optimizations["ledger_metrics"] = {
+        "status": "shadow" if key else "no_work",
+        "fingerprint_head": key[:12],
+        "servable": bool(getattr(claim, "servable", False)),
+    }
+
+
 def _apply_reliability_preflight(
     payload: dict[str, Any],
     messages: list[dict[str, Any]],
@@ -12764,6 +12834,8 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     _append_generation_fields(payload, request)
     _reserve_reasoning_output_budget(payload, capability_profile, optimizations)
     _apply_thinking_governor(payload, request, optimizations)
+    _apply_execution_scheduler(surface, request, alias.alias, selected_org_id, optimizations)
+    _apply_computation_ledger(compressed_messages, model_ref, optimizations)
     _apply_tool_contract(payload, request, optimizations)
     _apply_code_delta(payload, request, optimizations, context_kind)
     _apply_output_budget_shaping(payload, request, optimizations)
@@ -13362,6 +13434,12 @@ async def _complete_with_provider_fallback(
     fallback_enabled: bool = True,
 ) -> tuple[str, dict[str, Any], str, dict[str, Any], ByteAlias]:
     fallback = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
+    # P3 governor: honor the pre-computed pacing delay. Bounded and 0 for a healthy interactive turn
+    # (so a live request is never slowed); a small backoff only as quota nears the wall or on a
+    # throttle, which turns a would-be 429-stall-retry into one paced send.
+    _pace_ms = int((optimizations or {}).get("scheduler_pacing_ms") or 0)
+    if _pace_ms > 0:
+        await asyncio.sleep(min(_pace_ms, 5000) / 1000.0)
     try:
         result = await native_complete(payload, get_settings().request_timeout_seconds)
         tool_calls = list(getattr(result, "tool_calls", None) or [])
