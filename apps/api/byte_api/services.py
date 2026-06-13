@@ -7528,6 +7528,9 @@ def _apply_reliability_preflight(
         "dropped_messages": len(drop),
         "prevented_cost_tokens": prevented_cost_tokens(original_request_tokens=counted, fitted_request_tokens=refitted, risk_kind=risk.kind),
     })
+    # The fitted transcript must REACH the provider (mirror _enforce_window_budget): the caller's
+    # downstream copies payload["messages"], so a return value alone never gets dispatched.
+    payload["messages"] = fitted
     return fitted
 
 

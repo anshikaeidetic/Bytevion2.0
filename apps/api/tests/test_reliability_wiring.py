@@ -28,6 +28,10 @@ def test_overflow_agentic_transcript_is_fitted() -> None:
     opt: dict = {"reliability_engine": True}
     before = count_tokens(messages, model_ref=model_ref)
     fitted = services._apply_reliability_preflight(payload, messages, opt)
+    # The fit must be WRITTEN BACK to the dispatch payload, not just returned — otherwise the
+    # provider still receives the full transcript (the live-traffic regression).
+    assert payload["messages"] is fitted
+    assert count_tokens(payload["messages"], model_ref=model_ref) <= count_tokens(messages, model_ref=model_ref)
     budget = effective_window(model_ref, max_tokens_reserved=max(payload["max_tokens"], 1024) + services._WINDOW_HEADROOM_TOKENS)
     after = count_tokens(fitted, model_ref=model_ref)
     metrics = opt["reliability_metrics"]
