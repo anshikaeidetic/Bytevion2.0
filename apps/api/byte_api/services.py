@@ -10511,7 +10511,8 @@ async def _lookup_response_reuse(
         # pre-filter (a candidate must clear a modest lexical floor before its cosine is trusted, so a
         # dense false-friend can't auto-serve). Falls back to lexical-only when no vector is available.
         row_vector = _decode_cache_vector(row.vector_json) if _query_vector is not None else None
-        if _query_vector is not None and row_vector is not None:
+        dense_available = _query_vector is not None and row_vector is not None
+        if dense_available:
             if lexical < _SEMANTIC_DENSE_LEXICAL_PREFILTER:
                 continue
             score = _embedder_cosine(_query_vector, row_vector)
@@ -10521,8 +10522,13 @@ async def _lookup_response_reuse(
         # Calibrated, false-reuse-bounded decision (replaces the flat >= learned_threshold floor).
         # delta tightens for higher-risk intents; explore=0.0 keeps the hot path deterministic (the
         # exploration label-gathering happens on the dedicated learning path, not the serve path).
-        # Speculative entries never blind-serve, even above the calibrated boundary.
-        if not bool(getattr(row, "speculative", False)) and score > best_score and _semantic_calibrator.should_reuse(
+        # Speculative entries never blind-serve, even above the calibrated boundary. BLIND SERVE ONLY ON A
+        # DENSE MATCH: lexical Jaccard cannot tell a discriminator/polarity flip ("active"->"paused" is one
+        # differing word in a long prompt -> ~0.97 Jaccard, tail agreement also passes) from a genuine
+        # match, so a lexical-only candidate auto-serving is a real false-serve (wrong answer). Without a
+        # dense vector the candidate may only enter the salvage lane (model-verified) or fall through to
+        # the provider -- never a blind serve.
+        if dense_available and not bool(getattr(row, "speculative", False)) and score > best_score and _semantic_calibrator.should_reuse(
             score, delta=_calibrator_delta(semantic_risk_state, learned_threshold), explore=0.0,
         ):
             # The live ask sits at the prompt tail; whole-prompt similarity bridges two prompts
