@@ -220,7 +220,7 @@ def build_warmup_caller(deps: WarmupDeps) -> Callable[[int, str, str], Awaitable
     degrades that step to a no-op; the caller still returns and never raises.
     """
 
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, Any]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, Any]:
         result: dict[str, Any] = {
             "prefix_hash": prefix_hash,
             "warmed": False,
@@ -229,7 +229,7 @@ def build_warmup_caller(deps: WarmupDeps) -> Callable[[int, str, str], Awaitable
             "skipped_reason": "",
         }
 
-        candidate = {"org_id": org_id, "alias_name": alias_name, "prefix_hash": prefix_hash}
+        candidate = {"org_id": org_id, "alias_name": alias_name, "prefix_hash": prefix_hash, "occurrence_count": occurrence_count}
 
         # Never-worse gate. If the ledger doesn't predict the write repays
         # itself, do nothing at all. A gate that raises is treated as "do not

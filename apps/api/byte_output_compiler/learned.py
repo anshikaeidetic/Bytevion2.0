@@ -548,7 +548,7 @@ def deserialize(payload: str | dict[str, Any] | None) -> ByteCompilerModel | Non
             metric=float(data.get("metric", 0.0)),
             compliance_auc=float(data.get("compliance_auc", 0.5)),
             savings_r2=float(data.get("savings_r2", 0.0)),
-            source=str(data.get("source", "trained")),
+            source=str(data.get("source", "cold_start")),
         )
     except (TypeError, ValueError):
         return None

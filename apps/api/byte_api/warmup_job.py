@@ -386,12 +386,17 @@ def _build_deps(
         )
 
     def amortized(candidate: dict[str, Any]) -> bool:
-        # The collector is the amortization gate: only stable prefixes that recurred above the occurrence
-        # floor on a long-retention adapter profile reached this point, so the predicted reads-within-TTL
-        # already clear the write cost. A conservative occurrence-based gate -> always warm a collected
-        # candidate. (Kept as an injected callable so a stricter provider-plan margin check can replace it
-        # without touching the runtime.)
-        return True
+        # EV gate: a prefix observed `occurrence_count` times over the lookback predicts that many
+        # reads; one warm write (~write_premium of the tokens) repays itself only if the predicted
+        # reuse saving clears it. With per-read saving ~ (1 - cache_discount) and write premium well
+        # under one read, two predicted reuses already clear the write -> require >= 2. The collector's
+        # min_occurrences floor keeps this EV-positive in expectation; a missing/degenerate count fails
+        # safe (do not warm) rather than burning a ping on a prefix that won't be reused.
+        try:
+            reuses = int(candidate.get("occurrence_count") or 0)
+        except (TypeError, ValueError):
+            reuses = 0
+        return reuses >= 2
 
     class _S:
         max_warm_tokens = settings.cache_warmer_max_warm_tokens

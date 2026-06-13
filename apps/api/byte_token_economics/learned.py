@@ -240,7 +240,7 @@ def deserialize(payload: str | dict[str, Any] | None) -> ByteTokenEconomicsModel
             feature_scales=[float(x) for x in data.get("feature_scales", [])],
             n_train=int(data.get("n_train", 0)),
             r2=float(data.get("r2", 0.0)),
-            source=str(data.get("source", "trained")),
+            source=str(data.get("source", "cold_start")),
         )
     except (TypeError, ValueError):
         return None

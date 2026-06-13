@@ -103,8 +103,8 @@ async def schedule_warmup(
     concurrency: int = 2,
 ) -> dict[str, Any]:
     """Fan out warmup probes with bounded concurrency. `warmup_caller` is an
-    async callable accepting (org_id, alias_name, prefix_hash) -> dict. Returns
-    aggregate metrics for telemetry."""
+    async callable accepting (org_id, alias_name, prefix_hash, occurrence_count) -> dict.
+    Returns aggregate metrics for telemetry."""
     if not candidates:
         return {"status": "no_candidates", "issued": 0, "succeeded": 0, "failed": 0}
     sem = asyncio.Semaphore(max(1, concurrency))
@@ -116,7 +116,7 @@ async def schedule_warmup(
         nonlocal succeeded, failed
         async with sem:
             try:
-                await warmup_caller(candidate.org_id, candidate.alias_name, candidate.prefix_hash)
+                await warmup_caller(candidate.org_id, candidate.alias_name, candidate.prefix_hash, candidate.occurrence_count)
                 succeeded += 1
             except Exception:
                 failed += 1

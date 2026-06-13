@@ -11029,29 +11029,6 @@ async def _apply_session_memory_context(
     next_messages = list(messages)
     status = "miss"
     explicit = {str(item) for item in optimizations.get("explicit_optimization_overrides") or []}
-    # Forge cache-coherence gate: compaction REWRITES the conversation prefix, which forfeits the
-    # provider's cached-input discount on a warm scope. When the forge is active and the measured
-    # discount outweighs the compaction's predicted savings, hold the mutation (one governed
-    # decision instead of a per-layer heuristic). Cold scopes observe 0 -> always allowed.
-    _forge = _forge_policy(optimizations)
-    if _forge.active and original_tokens > 1200:
-        _observed = forge_observed_cached_tokens(_forge_scope(org_id, alias_name))
-        _older_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in body_messages[:-6]) if len(body_messages) > 6 else 0
-        _allowed, _reason, _detail = mutation_allowed(
-            predicted_savings_tokens=max(0, _older_tokens - 120),
-            observed_cached_tokens=_observed,
-            cache_discount=_forge.cache_discount,
-        )
-        if not _allowed:
-            optimizations["session_memory_metrics"] = {
-                "status": "held_cache_coherence",
-                "facts_used": 0,
-                "tokens_saved": 0,
-                "original_tokens": original_tokens,
-                "optimized_tokens": original_tokens,
-                "forge": _detail,
-            }
-            return messages
     compaction_dropped_messages = 0
     constraints_kept: list[str] = []
     if manifest:
@@ -11094,6 +11071,21 @@ async def _apply_session_memory_context(
             status = "compacted"
     optimized_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in next_messages)
     tokens_saved = max(0, original_tokens - optimized_tokens)
+    # Forge cache-coherence gate, on the REALIZED saving (not a pre-compaction estimate that could
+    # exceed it): compaction rewrites the prefix and forfeits the provider's cached-input discount on
+    # a warm scope. Hold the mutation when the measured forfeit outweighs the actual tokens saved.
+    # Cold scopes observe 0 -> always allowed. The compaction above is CPU-only, so reverting is free.
+    if status == "compacted":
+        _forge = _forge_policy(optimizations)
+        if _forge.active and original_tokens > 1200:
+            _allowed, _reason, _detail = mutation_allowed(
+                predicted_savings_tokens=tokens_saved,
+                observed_cached_tokens=forge_observed_cached_tokens(_forge_scope(org_id, alias_name)),
+                cache_discount=_forge.cache_discount,
+            )
+            if not _allowed:
+                optimizations["session_memory_metrics"] = {"status": "held_cache_coherence", "facts_used": 0, "tokens_saved": 0, "original_tokens": original_tokens, "optimized_tokens": original_tokens, "forge": _detail}
+                return messages
     optimizations["session_memory_metrics"] = {
         "status": status,
         "facts_used": len(rows) if manifest and status in {"used", "compacted"} else 0,

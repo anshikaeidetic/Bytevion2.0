@@ -256,7 +256,7 @@ def test_schedule_warmup_no_candidates() -> None:
 def test_schedule_warmup_all_succeed() -> None:
     calls: list[tuple[int, str, str]] = []
 
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, object]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, object]:
         calls.append((org_id, alias_name, prefix_hash))
         return {"ok": True}
 
@@ -276,7 +276,7 @@ def test_schedule_warmup_all_succeed() -> None:
 
 
 def test_schedule_warmup_all_fail() -> None:
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, object]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, object]:
         raise RuntimeError("boom")
 
     candidates = [_make_candidate(f"h{i}") for i in range(4)]
@@ -288,7 +288,7 @@ def test_schedule_warmup_all_fail() -> None:
 
 
 def test_schedule_warmup_mixed_outcomes() -> None:
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, object]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, object]:
         if prefix_hash == "bad":
             raise ValueError("nope")
         return {"ok": True}
@@ -306,7 +306,7 @@ def test_schedule_warmup_mixed_outcomes() -> None:
 
 def test_schedule_warmup_concurrency_floor_at_one() -> None:
     # concurrency <= 0 should be clamped to at least 1 (Semaphore(max(1, ...))).
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, object]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, object]:
         return {"ok": True}
 
     candidates = [_make_candidate(f"h{i}") for i in range(2)]
@@ -318,7 +318,7 @@ def test_schedule_warmup_concurrency_floor_at_one() -> None:
 def test_schedule_warmup_bounded_concurrency_not_exceeded() -> None:
     state = {"current": 0, "peak": 0}
 
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, object]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, object]:
         state["current"] += 1
         state["peak"] = max(state["peak"], state["current"])
         await asyncio.sleep(0)  # yield to let others interleave
@@ -332,7 +332,7 @@ def test_schedule_warmup_bounded_concurrency_not_exceeded() -> None:
 
 
 def test_schedule_warmup_single_candidate() -> None:
-    async def caller(org_id: int, alias_name: str, prefix_hash: str) -> dict[str, object]:
+    async def caller(org_id: int, alias_name: str, prefix_hash: str, occurrence_count: int = 0) -> dict[str, object]:
         return {"ok": True}
 
     result = asyncio.run(

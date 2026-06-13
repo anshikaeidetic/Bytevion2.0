@@ -375,7 +375,7 @@ def deserialize(payload: str | dict[str, Any] | None) -> ByteTriadValueModel | N
             output_scales=[float(x) for x in data.get("output_scales", [])],
             n_train=int(data.get("n_train", 0)),
             mae=float(data.get("mae", 0.0)),
-            source=str(data.get("source", "trained")),
+            source=str(data.get("source", "cold_start")),
         )
     except (TypeError, ValueError):
         return None

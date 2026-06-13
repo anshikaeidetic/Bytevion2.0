@@ -319,7 +319,7 @@ def deserialize(payload: str | dict[str, Any] | None) -> ReuseCalibrator | None:
             reuse_count=int(data.get("reuse_count", 0)),
             correct_count=int(data.get("correct_count", 0)),
             version=int(data.get("version", 1)),
-            source=str(data.get("source", "trained")),
+            source=str(data.get("source", "cold_start")),
             history=history,
         )
     except (TypeError, ValueError):
