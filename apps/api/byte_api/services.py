@@ -13128,8 +13128,15 @@ def _apply_prefix_forge(
     tools = payload.get("tools") if isinstance(payload.get("tools"), list) else None
     if tools and forge.engaged:
         canonical_tools, tool_metrics = canonicalize_tools(tools)
-        forge_metrics["tool_canonicalization"] = {**tool_metrics, "applied": forge.active and tool_metrics.get("changed", False)}
-        if forge.active and tool_metrics.get("changed"):
+        # Emit the canonical byte form (sorted list AND sorted dict keys via _stable_keys) on EVERY
+        # active request, not only when the list order `changed`. `changed` flags a list reorder, but
+        # key-order normalization also changes the serialized bytes -- writing only on a list-order
+        # change left a canonical-order catalog with the caller's key order, so it forked a SEPARATE
+        # provider cache pool instead of sharing the canonical one (the cross-order/cross-caller cache
+        # sharing this layer exists for). Idempotent + lossless (tool dict key order is irrelevant to
+        # the model); makes every caller with the same tool set hit ONE pool.
+        forge_metrics["tool_canonicalization"] = {**tool_metrics, "applied": forge.active}
+        if forge.active:
             payload["tools"] = canonical_tools
     # Legacy behaviour 1 (own org flag): the stable prefix-key metadata hint.
     if _prefix_cache_on:
