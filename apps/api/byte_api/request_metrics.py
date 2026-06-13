@@ -47,6 +47,10 @@ _INERT_LAYER_STATUSES = frozenset(
         # P2-6: telemetry-only states for the temperature/window rows. "band_caller"
         # means the caller's value was honored unchanged — not an action.
         "within_budget", "band_caller",
+        # Context engine / thinking governor non-actions: the engine ran but moved nothing
+        # (no candidates, full thinking kept, provider without the knob, client pinned it).
+        "inactive", "no_tool_turns", "no_candidates", "store_failed", "full_thinking",
+        "client_pinned", "provider_unsupported",
     }
 )
 
@@ -270,6 +274,8 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "prefix_immutability": _mapping_status(_dict(optimizations, "prefix_immutability_metrics"), "status", "disabled"),
         "token_economics": _mapping_status(_dict(optimizations, "token_economics_metrics"), "status", "disabled"),
         "byte_multimodal_coalesce": _mapping_status(_dict(optimizations, "media_coalesce_metrics"), "status", "disabled"),
+        "context_engine": _mapping_status(_dict(optimizations, "context_engine_metrics"), "status", "inactive"),
+        "thinking_governor": _mapping_status(_dict(optimizations, "thinking_governor_metrics"), "status", "inactive"),
     }
 
 
@@ -329,6 +335,14 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
             if _dict(optimizations, "media_coalesce_metrics").get("status") == "active"
             else 0
         ),
+        "context_engine": max(
+            0,
+            _nested_int(optimizations, "context_engine_metrics", "original_tokens")
+            - _nested_int(optimizations, "context_engine_metrics", "crushed_tokens"),
+        ),
+        # The thinking governor's measured benefit (fewer reasoning tokens) is reported on the
+        # reasoning_intelligence row; this row carries only its state, never a second token count.
+        "thinking_governor": str(_dict(optimizations, "thinking_governor_metrics").get("status") or ""),
     }
 
 
