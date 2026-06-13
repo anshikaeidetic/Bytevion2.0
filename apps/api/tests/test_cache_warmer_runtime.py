@@ -349,7 +349,7 @@ def test_amortization_false_skips_everything() -> None:
 def test_amortization_gate_receives_warmup_identity() -> None:
     fake = FakeDeps(amortized_value=False)
     _run(fake.build(), org_id=3, alias="route-x", prefix_hash="h9")
-    assert fake.amortized_calls[0] == {"org_id": 3, "alias_name": "route-x", "prefix_hash": "h9"}
+    assert fake.amortized_calls[0] == {"org_id": 3, "alias_name": "route-x", "prefix_hash": "h9", "occurrence_count": 0}
 
 
 def test_amortization_gate_raising_is_treated_as_skip() -> None:
