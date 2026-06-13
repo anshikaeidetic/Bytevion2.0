@@ -100,6 +100,7 @@ from byte_provider_arbitrage.engine import (
 )
 from byte_provider_arbitrage.viability import ChannelHealth
 from byte_reasoning.engine import compute_reasoning_budget
+from byte_reliability import fit_plan, predict_failure, prevented_cost_tokens
 from byte_router import (
     ROUTER_KIND_LABELS,
     calibrate_threshold,
@@ -954,6 +955,7 @@ def optimization_settings_public(settings: ByteOptimizationSettings) -> dict[str
         "compressor_pruner": False,
         "context_engine": bool(getattr(settings, "context_engine_enabled", True)),
         "thinking_governor": bool(getattr(settings, "thinking_governor_enabled", True)),
+        "reliability_engine": bool(getattr(settings, "reliability_engine_enabled", True)),
         "rag_reranker_learned": bool(getattr(settings, "rag_reranker_learned_enabled", True)),
         "rag_cross_encoder": bool(getattr(settings, "rag_cross_encoder_enabled", True)),
         # Learned gate-phase per-org opt-outs (default on; the env mode is the operator ceiling).
@@ -7479,6 +7481,51 @@ def _apply_adaptive_temperature(payload: dict[str, Any], optimizations: dict[str
 _WINDOW_HEADROOM_TOKENS = 256  # Leave room beyond max_tokens so providers don't 400.
 
 
+def _apply_reliability_preflight(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    optimizations: dict[str, Any],
+) -> list[dict[str, Any]]:
+    # Last-resort overflow backstop for AGENTIC traffic, which _enforce_window_budget passes
+    # through (it never deletes harness-managed turns). The context engine has already crushed
+    # stale tool bodies reversibly; if the transcript is STILL over the window the provider will
+    # 400 or silently truncate, so an attention-sink-aware fit (keep the sink, the recent window,
+    # and every salient turn; drop the crushed middle) prevents a whole doomed round-trip. The
+    # dropped middles were already stored as recall pages, so nothing is lost. Org opt-out + only
+    # acts when overflow is actually predicted, so a healthy request is byte-identical.
+    metrics: dict[str, Any] = {"status": "inactive"}
+    optimizations["reliability_metrics"] = metrics
+    if not bool(optimizations.get("reliability_engine", True)) or not _is_agentic_tool_payload(payload):
+        return messages
+    from .byte_tokenizer import count_tokens, effective_window
+    model_ref = str(payload.get("model_ref") or "")
+    adapter_profile = str(payload.get("adapter_profile") or "")
+    reservation = max(int(payload.get("max_tokens") or 0), 1024) + _WINDOW_HEADROOM_TOKENS
+    budget = effective_window(model_ref, max_tokens_reserved=reservation)
+    counted = count_tokens(messages, model_ref=model_ref, adapter_profile=adapter_profile)
+    window = effective_window(model_ref, max_tokens_reserved=0)
+    risk = predict_failure(request_tokens=counted, output_reservation=reservation, model_window=window, messages=messages)
+    if budget <= 0 or counted <= budget or risk.kind != "context_overflow":
+        metrics.update({"status": "no_overflow", "tokens": counted, "budget": budget, "risk": risk.kind})
+        return messages
+    plan = fit_plan(messages, target_tokens=budget, count_tokens=lambda text: count_tokens([{"role": "user", "content": text}], model_ref=model_ref, adapter_profile=adapter_profile))
+    if plan.status != "planned" or not plan.drop_indexes:
+        metrics.update({"status": "overflow_unfittable", "tokens": counted, "budget": budget})
+        return messages
+    drop = set(plan.drop_indexes)
+    fitted = [msg for index, msg in enumerate(messages) if index not in drop]
+    refitted = count_tokens(fitted, model_ref=model_ref, adapter_profile=adapter_profile)
+    metrics.update({
+        "status": "overflow_prevented",
+        "tokens_before": counted,
+        "tokens_after": refitted,
+        "budget": budget,
+        "dropped_messages": len(drop),
+        "prevented_cost_tokens": prevented_cost_tokens(original_request_tokens=counted, fitted_request_tokens=refitted, risk_kind=risk.kind),
+    })
+    return fitted
+
+
 def _enforce_window_budget(
     payload: dict[str, Any],
     messages: list[dict[str, Any]],
@@ -12661,6 +12708,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
     )
     _apply_adaptive_temperature(payload, optimizations, intent_class, capability_profile)
     compressed_messages = _enforce_window_budget(payload, compressed_messages, optimizations)
+    compressed_messages = _apply_reliability_preflight(payload, compressed_messages, optimizations)
     # BYTE-3: clamp max_tokens down to the model's published output cap (the hard safety ceiling that
     # also still applies to agentic tool turns). Runs after the window budget + savings-cap shaping so
     # it is the final word on answer length; it only ever lowers an over-cap value (never throttles a
@@ -15578,6 +15626,7 @@ async def _record_chat_metrics(
         compressor_profile=str(compression.get("profile_slug") or ""),
         compression_status=str(compression.get("status") or ""),
         thinking_governor_status=str((optimizations.get("thinking_governor_metrics") or {}).get("status") or ""),
+        reliability_status=str((optimizations.get("reliability_metrics") or {}).get("status") or ""),
         original_tokens=int(compression.get("original_tokens") or 0),
         compressed_tokens=int(compression.get("compressed_tokens") or 0),
         compression_ratio=float(compression.get("compression_ratio") or 1.0),

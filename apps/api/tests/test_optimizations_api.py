@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 CANONICAL_CARDS = {
     "context_engine",
     "thinking_governor",
+    "reliability_engine",
     "verified_reuse",
     "context_distill",
     "rag_budget_controller",

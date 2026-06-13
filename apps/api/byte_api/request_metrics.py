@@ -27,6 +27,7 @@ _INFORMATIONAL_LAYERS = frozenset(
         "reasoning_budget_gate",      # reasoning SPEND (tokens consumed, not saved)
         "reasoning_intelligence",     # same spend, surfaced once
         "provider_arbitrage",
+        "reliability_engine",         # avoided-waste tokens (a prevented doomed call), not booked savings
     }
 )
 # Layers whose delta is best read as a latency delta (ms).
@@ -51,6 +52,8 @@ _INERT_LAYER_STATUSES = frozenset(
         # (no candidates, full thinking kept, provider without the knob, client pinned it).
         "inactive", "no_tool_turns", "no_candidates", "store_failed", "full_thinking",
         "client_pinned", "provider_unsupported",
+        # Reliability preflight non-actions: no overflow to fix, or it couldn't be fitted.
+        "no_overflow", "overflow_unfittable",
     }
 )
 
@@ -276,6 +279,7 @@ def build_optimization_layers(values: Mapping[str, Any]) -> dict[str, str]:
         "byte_multimodal_coalesce": _mapping_status(_dict(optimizations, "media_coalesce_metrics"), "status", "disabled"),
         "context_engine": _mapping_status(_dict(optimizations, "context_engine_metrics"), "status", "inactive"),
         "thinking_governor": _mapping_status(_dict(optimizations, "thinking_governor_metrics"), "status", "inactive"),
+        "reliability_engine": _mapping_status(_dict(optimizations, "reliability_metrics"), "status", "inactive"),
     }
 
 
@@ -343,6 +347,7 @@ def build_layer_deltas(values: Mapping[str, Any]) -> dict[str, Any]:
         # The thinking governor's measured benefit (fewer reasoning tokens) is reported on the
         # reasoning_intelligence row; this row carries only its state, never a second token count.
         "thinking_governor": str(_dict(optimizations, "thinking_governor_metrics").get("status") or ""),
+        "reliability_engine": _nested_int(optimizations, "reliability_metrics", "prevented_cost_tokens"),
     }
 
 

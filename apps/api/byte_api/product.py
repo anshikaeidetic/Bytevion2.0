@@ -1435,7 +1435,19 @@ async def _optimization_overview(session: AsyncSession, org_id: int) -> dict[str
     output_contract_compiler_seen = lambda row: int(getattr(row, "output_contract_tokens_saved", 0) or 0) > 0 or str(getattr(row, "output_contract_status", "") or "") in {"prepared", "preserved", "shaped"}
     context_engine_used = lambda row: str(getattr(row, "compression_status", "") or "") == "context_engine"
     thinking_governor_capped = lambda row: str(getattr(row, "thinking_governor_status", "") or "") == "capped"
+    reliability_prevented = lambda row: str(getattr(row, "reliability_status", "") or "") == "overflow_prevented"
     cards = [
+        proof_card(
+            key="reliability_engine",
+            title="Byte Reliability Engine",
+            plain_label="Stop a doomed call before it is paid for.",
+            help_text="When an agent session would overflow the model's context window, Byte fits it to size (keeping the opening, the recent turns, and every error/decision line; the dropped middle is already a recall page) so the provider never rejects or silently truncates the turn. A whole wasted round-trip is avoided.",
+            enabled=bool(settings_body.get("reliability_engine", True)),
+            status="measured" if any(reliability_prevented(row) for row in rows) else "ready",
+            reason="prevented a context-overflow round-trip" if any(reliability_prevented(row) for row in rows) else "ready for long agent sessions near the window",
+            predicate=reliability_prevented,
+            activation_condition="Requires an agentic session whose transcript would exceed the model's input window.",
+        ),
         proof_card(
             key="context_engine",
             title="Byte Context Engine",
