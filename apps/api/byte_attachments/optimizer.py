@@ -361,6 +361,14 @@ def plan_dense(doc: CanonicalDocument, question: str) -> DensePlan:
     """Plan the cacheable dense prefix for one attachment, plus the raw sections
     the question anchors to. An empty dense_prefix tells the caller to use distill()."""
     empty = DensePlan("", "", [], "none", 0, 0)
+    full_tokens = doc.token_estimate or sum(section.token_estimate for section in doc.sections)
+    if doc.status == "ready" and doc.sections and 0 < full_tokens <= SMALL_DOC_TOKENS:
+        # A small attachment already fits the escalation budget; digest+escalation gains nothing
+        # and the relevance-floored escalation can drop a low-scoring section a multi-part
+        # question needs. Send the full content as the question-independent, cacheable prefix.
+        full_text = canonical_to_prompt(doc)
+        if full_text.strip():
+            return DensePlan(full_text, "", [], "dense_full", approx_tokens(full_text), 0)
     dense = doc.dense
     if dense is None or dense.version != DENSE_VERSION or not dense.section_digests:
         return empty
