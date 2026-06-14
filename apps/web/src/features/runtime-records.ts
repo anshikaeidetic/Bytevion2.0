@@ -17,6 +17,18 @@ export function readNumber(record: JsonRecord | null | undefined, key: string, f
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+// Measured read: the number only when it is genuinely present and finite, else null — so an
+// unmeasured field can render the honest em dash (ms/usd return EMPTY for null) instead of a
+// fabricated 0 that reads as a real measured zero.
+export function measuredNumber(record: JsonRecord | null | undefined, ...keys: string[]): number | null {
+  if (!record) return null;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
 export function readRecord(record: JsonRecord | null | undefined, key: string): JsonRecord | undefined {
   const value = record?.[key];
   return isRecord(value) ? value : undefined;

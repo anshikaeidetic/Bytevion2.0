@@ -1,25 +1,25 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import { CaretRight, CheckCircle, Cpu, GitBranch, PlugsConnected } from "@/components/ui/icon";
+import { CaretRight, CheckCircle, ICON, PlugsConnected } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, ModelConnection, ProviderModel } from "@/lib/types";
-import { BUTTON_ICON, Button, CommandBar, Field, InlineError, Panel, SelectField, StatusPill, SuccessNote, TraceTable } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, CommandBar, Field, InlineError, Panel, SelectField, StatusPill, SuccessNote, TraceTable, useConfirm } from "@/components/ui/primitives";
 import { asText, compactNumber } from "@/lib/format";
-import { StatTile } from "./dashboard-parts";
 import { readString } from "../runtime-records";
 import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, useLoadEffect, valueOf } from "./shared";
 
-type SetupStep = { label: string; detail: string; complete: boolean; href: string };
+type SetupStep = { label: string; detail: string; count: string; complete: boolean; href: string };
 
 // Horizontal readiness hero: the accent rests on exactly one step — the current task (first
 // incomplete one). Done steps read positive-quiet with a check; future steps stay neutral. The
 // connector cards under "Compatible endpoint"/"Alias mapping" are advanced, so step 1 here is
-// always "connect a provider", the clear primary action.
+// always "connect a provider", the clear primary action. Each card carries its own count, so
+// there is a single readiness row (no redundant duplicate KPI strip below it).
 function SetupStepper({ steps }: { steps: SetupStep[] }) {
   const currentIndex = steps.findIndex((step) => !step.complete);
   return (
-    <section className="surface-in overflow-hidden rounded-2xl border border-line bg-panel p-5 shadow-sm sm:p-6">
+    <section className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-5 shadow-[var(--shadow-1)] sm:p-6">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {steps.map((step, index) => {
           const active = index === currentIndex;
@@ -28,7 +28,7 @@ function SetupStepper({ steps }: { steps: SetupStep[] }) {
             <a
               key={step.label}
               href={step.href}
-              className={`group grid gap-2 rounded-xl border p-4 transition-colors duration-150 ${
+              className={`focus-ring group grid gap-2 rounded-[var(--radius-control)] border p-4 transition-colors duration-150 ${
                 active ? "border-accent bg-accent-soft" : "border-line bg-background/45 hover:border-line/60 hover:bg-panel-strong"
               }`}
             >
@@ -38,10 +38,11 @@ function SetupStepper({ steps }: { steps: SetupStep[] }) {
                     done ? "border-positive bg-positive/10 text-positive" : active ? "border-accent bg-panel text-accent" : "border-line bg-background text-muted"
                   }`}
                 >
-                  {done ? <CheckCircle size={14} weight="fill" /> : index + 1}
+                  {done ? <CheckCircle size={ICON.sm} weight="fill" /> : index + 1}
                 </span>
                 <span className={`truncate text-sm font-semibold ${active ? "text-accent" : "text-foreground"}`}>{step.label}</span>
               </div>
+              <span className="font-mono text-2xl font-semibold tabular tracking-tight text-foreground">{step.count}</span>
               <span className="text-xs leading-5 text-muted">{step.detail}</span>
             </a>
           );
@@ -52,6 +53,7 @@ function SetupStepper({ steps }: { steps: SetupStep[] }) {
 }
 
 export function SetupView() {
+  const { confirm, dialog } = useConfirm();
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [endpoints, setEndpoints] = useState<JsonRecord[]>([]);
@@ -145,7 +147,7 @@ export function SetupView() {
   };
 
   const removeConnection = async (id: string, label: string) => {
-    if (!window.confirm(`Delete the saved key for "${label}"? This also removes every model imported from this provider.`)) return;
+    if (!(await confirm({ title: "Delete this connection?", body: `Deletes the saved key for "${label}" and removes every model imported from this provider. This cannot be undone.`, confirmLabel: "Delete connection", tone: "danger" }))) return;
     setBusy(`delete:${id}`);
     setError(null);
     setSuccess(null);
@@ -205,32 +207,26 @@ export function SetupView() {
   const enabledFetchedModels = models.filter((model) => model.enabled).length;
 
   const steps: SetupStep[] = [
-    { label: "Connect a provider", detail: `${connections.length} connection${connections.length === 1 ? "" : "s"} saved`, complete: connections.length > 0, href: "#model-intake" },
-    { label: "Fetch inventory", detail: `${models.length} native model${models.length === 1 ? "" : "s"} discovered`, complete: models.length > 0, href: "#connection-inventory" },
-    { label: "Enable a route", detail: `${enabledFetchedModels} enabled model${enabledFetchedModels === 1 ? "" : "s"}`, complete: enabledFetchedModels > 0, href: "/models" },
-    { label: "Client surface", detail: `${aliases.length} alias${aliases.length === 1 ? "" : "es"} mapped`, complete: aliases.length > 0, href: "#client-surface" },
+    { label: "Connect a provider", count: compactNumber(connections.length), detail: `connection${connections.length === 1 ? "" : "s"} saved`, complete: connections.length > 0, href: "#model-intake" },
+    { label: "Fetch inventory", count: compactNumber(models.length), detail: `native model${models.length === 1 ? "" : "s"} discovered`, complete: models.length > 0, href: "#connection-inventory" },
+    { label: "Enable a route", count: compactNumber(enabledFetchedModels), detail: `enabled model${enabledFetchedModels === 1 ? "" : "s"}`, complete: enabledFetchedModels > 0, href: "/models" },
+    { label: "Client surface", count: compactNumber(aliases.length), detail: `alias${aliases.length === 1 ? "" : "es"} mapped`, complete: aliases.length > 0, href: "#client-surface" },
   ];
 
   return (
     <div>
+      {dialog}
       {pageTitle("Gateway setup", "Guided model access, inventory, and client route setup.")}
       <CommandBar label="Setup path">
-        <a href="#model-intake" className="text-xs font-medium text-foreground hover:text-accent">Model intake</a>
-        <a href="#connection-inventory" className="text-xs font-medium text-foreground hover:text-accent">Inventory</a>
-        <a href="#client-surface" className="text-xs font-medium text-foreground hover:text-accent">Client surface</a>
+        <a href="#model-intake" className="focus-ring rounded-[var(--radius-control)] px-1 text-xs font-medium text-foreground transition-colors duration-150 hover:text-accent">Model intake</a>
+        <a href="#connection-inventory" className="focus-ring rounded-[var(--radius-control)] px-1 text-xs font-medium text-foreground transition-colors duration-150 hover:text-accent">Inventory</a>
+        <a href="#client-surface" className="focus-ring rounded-[var(--radius-control)] px-1 text-xs font-medium text-foreground transition-colors duration-150 hover:text-accent">Client surface</a>
       </CommandBar>
 
       <SetupStepper steps={steps} />
 
-      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <StatTile icon={PlugsConnected} label="Connections" value={compactNumber(connections.length)} sub="Saved provider sources" />
-        <StatTile icon={Cpu} label="Models" value={compactNumber(models.length)} sub="Discovered native inventory" />
-        <StatTile icon={CheckCircle} label="Enabled" value={compactNumber(enabledFetchedModels)} sub="Routable on the client" />
-        <StatTile icon={GitBranch} label="Aliases" value={compactNumber(aliases.length)} sub="Mapped client model names" />
-      </div>
-
       <SectionGrid className="mt-4">
-        <Panel id="model-intake" className="xl:col-span-12" title="Connect a provider" eyebrow="model intake">
+        <Panel id="model-intake" className="lg:col-span-12 xl:col-span-12" title="Connect a provider" eyebrow="model intake">
           <form onSubmit={createConnection} className="grid gap-4">
             <div className="grid min-w-0 gap-4">
               <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.78fr)]">
@@ -263,7 +259,7 @@ export function SetupView() {
           </form>
         </Panel>
 
-        <Panel id="connection-inventory" className="xl:col-span-12" title="Connections" eyebrow="inventory">
+        <Panel id="connection-inventory" className="lg:col-span-12 xl:col-span-12" title="Connections" eyebrow="inventory">
           <TraceTable
             rows={connections}
             empty="Connect model access to fetch models and build Byte aliases."
@@ -271,7 +267,7 @@ export function SetupView() {
               { key: "label", header: "Label", render: (row) => <span className="text-foreground">{row.label}</span> },
               { key: "mode", header: "Mode", render: (row) => <span className="font-mono text-xs">{row.gateway_mode}</span> },
               { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
-              { key: "models", header: "Models", render: (row) => compactNumber(row.models_fetched ?? 0) },
+              { key: "models", header: "Models", align: "right", render: (row) => compactNumber(row.models_fetched ?? 0) },
               {
                 key: "action",
                 header: "Action",
@@ -290,7 +286,7 @@ export function SetupView() {
           />
         </Panel>
 
-        <Panel id="client-surface" className="xl:col-span-12" title="Fetched models and aliases" eyebrow="client surface">
+        <Panel id="client-surface" className="lg:col-span-12 xl:col-span-12" title="Fetched models and aliases" eyebrow="client surface">
           <div className="grid min-w-0 gap-5 lg:grid-cols-2">
             <PagedTable
               rows={models}
@@ -309,15 +305,17 @@ export function SetupView() {
               empty="Create an alias to expose a Byte model name."
               columns={[
                 { key: "alias", header: "Alias", render: (row) => <span className="font-mono text-xs text-foreground">{readString(row, "alias")}</span> },
-                { key: "model", header: "Model", render: (row) => readString(row, "model_ref") },
-                { key: "endpoint", header: "Endpoint", render: (row) => String(row.endpoint_id ?? "") },
+                // The alias response emits `enabled` and `endpoint_id` (never a model_ref), so bind
+                // the columns to fields the route actually returns instead of a permanently-blank cell.
+                { key: "enabled", header: "Enabled", render: (row) => <StatusPill status={Boolean(row.enabled)} /> },
+                { key: "endpoint", header: "Endpoint", align: "right", render: (row) => <span className="font-mono text-xs">{String(row.endpoint_id ?? "")}</span> },
               ]}
             />
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Advanced" eyebrow="self-hosted gateway">
-          <details className="group overflow-hidden rounded-lg border border-line bg-background/45">
+        <Panel className="lg:col-span-12 xl:col-span-12" title="Advanced" eyebrow="self-hosted gateway">
+          <details className="group overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/45">
             <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3">
               <span className="grid gap-0.5">
                 <span className="text-sm font-medium text-foreground">Compatible endpoint and alias mapping</span>
@@ -325,7 +323,7 @@ export function SetupView() {
               </span>
               <span className="flex items-center gap-2 text-xs font-medium text-muted">
                 <span className="hidden sm:inline">{endpoints.length} endpoint{endpoints.length === 1 ? "" : "s"}</span>
-                <CaretRight className="shrink-0 transition-transform duration-150 group-open:rotate-90" size={16} />
+                <CaretRight className="shrink-0 transition-transform duration-150 group-open:rotate-90" size={ICON.md} />
               </span>
             </summary>
             <div className="grid gap-4 border-t border-line/70 p-4 lg:grid-cols-2">

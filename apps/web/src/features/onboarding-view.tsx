@@ -88,24 +88,28 @@ const PRESETS: { name: string; desc: string }[] = [
 
 function CodeReveal({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border border-line bg-background/45 p-4">
+    <div className="rounded-[var(--radius-control)] border border-line bg-background/45 p-4">
       <p className="eyebrow">{label}</p>
-      <code className="mt-3 block break-all rounded-md border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{value}</code>
+      <code className="mt-3 block break-all rounded-[var(--radius-control)] border border-line bg-panel-strong p-3 font-mono text-sm text-foreground">{value}</code>
       <CopyButton className="mt-3" text={value} />
     </div>
   );
 }
 
+// Reference command in a dense, borderless divided list — the bordered-card treatment is
+// reserved for the primary "Get started" path so the reference doesn't read as 24 equal cards.
 function CommandRow({ cmd, desc, copied, onCopy }: { cmd: string; desc: string; copied: boolean; onCopy: () => void }) {
   return (
-    <li className="group rounded-lg border border-line bg-background/45 p-4 transition-colors duration-150 hover:border-accent/40">
-      <button type="button" onClick={onCopy} className="flex w-full items-start justify-between gap-3 text-left" title="Click to copy">
-        <code className="block break-all font-mono text-sm text-foreground">{cmd}</code>
-        <span className="mt-0.5 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-muted opacity-0 transition-opacity group-hover:opacity-100 group-hover:text-accent">
-          {copied ? "copied" : "copy"}
+    <li>
+      <button type="button" onClick={onCopy} className="focus-ring group block w-full rounded-[var(--radius-control)] px-2 py-2 text-left transition-colors duration-150 hover:bg-panel-strong" title="Click to copy">
+        <span className="flex items-start justify-between gap-3">
+          <code className="block break-all font-mono text-sm text-foreground">{cmd}</code>
+          <span className="mt-0.5 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-muted opacity-0 transition-opacity group-hover:opacity-100 group-hover:text-accent">
+            {copied ? "copied" : "copy"}
+          </span>
         </span>
+        <span className="mt-1 block text-xs leading-5 text-muted">{desc}</span>
       </button>
-      <p className="mt-1 text-xs leading-5 text-muted">{desc}</p>
     </li>
   );
 }
@@ -122,9 +126,16 @@ export function OnboardingView() {
   const [copied, setCopied] = useState<string | null>(null);
 
   const copy = async (text: string, id: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopied(id);
-    window.setTimeout(() => setCopied((current) => (current === id ? null : current)), 1800);
+    // Feature-detect: navigator.clipboard is undefined on insecure origins / older browsers, so
+    // guard and only flash "copied" when the write actually succeeds.
+    try {
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(text);
+      setCopied(id);
+      window.setTimeout(() => setCopied((current) => (current === id ? null : current)), 1800);
+    } catch {
+      // Clipboard denied — leave the command visible for manual copy, no false confirmation.
+    }
   };
 
   const approve = async (event: FormEvent) => {
@@ -140,25 +151,24 @@ export function OnboardingView() {
     }
   };
 
+  // Device-readiness pill reflects the real machine, co-located with the Approve panel (not the
+  // page header, where it would pair ambiguously with the gateway-health pill).
+  const devicePill = error ? "failed" : status === "approving" ? "approving" : status === "approved" ? "ready" : "pending";
+
   return (
     <div>
-      <div className="mb-5 grid gap-3 border-b border-line pb-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-        <div className="min-w-0">
-          <h1 className="max-w-3xl text-xl font-semibold leading-tight tracking-tight text-foreground sm:text-2xl sm:text-balance">
-            Connect your terminal.
-          </h1>
-          <p className="mt-2 max-w-[64ch] text-pretty text-sm leading-6 text-muted">
-            Install the Byte CLI, sign in, and approve this device. Then connect providers, mint keys, wire your coding
-            agents, and tune optimizations entirely from your terminal — this dashboard stays here for usage and traces.
-          </p>
-        </div>
-        <div className="lg:justify-self-end">
-          <StatusPill status={status === "approved" ? "ready" : "pending"} />
-        </div>
+      <div className="mb-5 border-b border-line pb-5">
+        <h1 className="display max-w-3xl text-2xl font-semibold text-foreground sm:text-balance">
+          Connect your terminal.
+        </h1>
+        <p className="mt-2 max-w-[64ch] text-pretty text-sm leading-6 text-muted">
+          Install the Byte CLI, sign in, and approve this device. Then connect providers, mint keys, wire your coding
+          agents, and tune optimizations entirely from your terminal — this dashboard stays here for usage and traces.
+        </p>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <Panel className="xl:col-span-5" title="Install" eyebrow="one command">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <Panel className="lg:col-span-6 xl:col-span-5" title="Install" eyebrow="one command">
           <div className="grid gap-4">
             <CodeReveal label="Install the CLI" value={INSTALL_CMD} />
             <CodeReveal label="Sign in" value={LOGIN_CMD} />
@@ -172,29 +182,29 @@ export function OnboardingView() {
           </p>
         </Panel>
 
-        <Panel className="xl:col-span-7" title="Steps" eyebrow="terminal-first">
+        <Panel className="lg:col-span-12 xl:col-span-7" title="Steps" eyebrow="terminal-first">
           <ReadinessStepper
             steps={[
               {
                 label: "Install & run bytevion login",
                 detail: "The CLI prints a verification code and opens this page.",
-                complete: status === "approved",
+                state: status === "approved" ? "done" : "active",
               },
               {
                 label: "Approve this device",
                 detail: "Confirm the code below to link your terminal to this workspace.",
-                complete: status === "approved",
+                state: status === "approved" ? "done" : status === "approving" ? "active" : "pending",
               },
               {
                 label: "Run bytevion setup",
                 detail: "Add a provider key, choose a preset, create your Byte API key, and wire a tool.",
-                complete: false,
+                state: status === "approved" ? "active" : "pending",
               },
             ]}
           />
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Approve device" eyebrow="device code">
+        <Panel className="lg:col-span-12 xl:col-span-12" title="Approve device" eyebrow="device code" action={<StatusPill status={devicePill} />}>
           {status === "approved" ? (
             <SuccessNote message="Device approved — return to your terminal. `bytevion login` will finish automatically." />
           ) : (
@@ -205,26 +215,30 @@ export function OnboardingView() {
                 placeholder="WDJB-MJHT"
                 onChange={(event) => setUserCode(event.target.value.toUpperCase())}
                 helper="Shown by `bytevion login` in your terminal."
+                error={error ? "We couldn't approve that code. Check it matches your terminal and try again." : undefined}
               />
               <Button type="submit" busy={status === "approving"} disabled={!userCode.trim()}>
                 Approve device
               </Button>
+              {/* Announced, recoverable failure co-located with the retry (not stranded elsewhere). */}
+              <InlineError message={error} />
             </form>
           )}
-          <div className="mt-4">
-            <InlineError message={error} />
-          </div>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Command reference" eyebrow="grouped by what you're doing">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {GROUPS.map((group) => (
-              <section key={group.title}>
+        {/* Primary path gets the bordered, slightly-lifted treatment; the rest are dense lists. */}
+        <Panel className="lg:col-span-12 xl:col-span-12" title="Command reference" eyebrow="grouped by what you're doing">
+          <div className="grid grid-cols-1 gap-x-8 gap-y-6 md:grid-cols-2 xl:grid-cols-3">
+            {GROUPS.map((group, groupIndex) => (
+              <section
+                key={group.title}
+                className={clsxLead(groupIndex === 0)}
+              >
                 <div className="mb-2 flex items-baseline justify-between gap-2">
                   <h3 className="text-sm font-semibold text-foreground">{group.title}</h3>
                   <span className="text-[10px] uppercase tracking-wide text-muted">{group.eyebrow}</span>
                 </div>
-                <ul className="grid gap-2.5">
+                <ul className={groupIndex === 0 ? "grid gap-1" : "grid divide-y divide-line/70"}>
                   {group.commands.map((item) => (
                     <CommandRow
                       key={item.cmd}
@@ -238,18 +252,18 @@ export function OnboardingView() {
               </section>
             ))}
           </div>
-          <p className="mt-4 text-xs leading-5 text-muted">
+          <p className="mt-6 text-xs leading-5 text-muted">
             Run <code className="font-mono">bytevion --help</code> for the full reference, any{" "}
             <code className="font-mono">bytevion &lt;command&gt; --help</code> for its flags, or{" "}
             <code className="font-mono">bytevion integrate --list</code> to see every supported tool.
           </p>
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Optimization presets" eyebrow="bytevion keys create --preset … · bytevion opt preset …">
-          <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+        <Panel className="lg:col-span-12 xl:col-span-12" title="Optimization presets" eyebrow="bytevion keys create --preset … · bytevion opt preset …">
+          <ul className="grid grid-cols-1 divide-y divide-line/70 sm:grid-cols-2 sm:divide-y-0 xl:grid-cols-3">
             {PRESETS.map((preset) => (
-              <li key={preset.name} className="rounded-lg border border-line bg-background/45 p-4">
-                <code className="block font-mono text-sm text-foreground">{preset.name}</code>
+              <li key={preset.name} className="px-2 py-2.5">
+                <code className="block font-mono text-sm font-semibold text-foreground">{preset.name}</code>
                 <p className="mt-1 text-xs leading-5 text-muted">{preset.desc}</p>
               </li>
             ))}
@@ -263,4 +277,12 @@ export function OnboardingView() {
       </div>
     </div>
   );
+}
+
+// The first group reads as the recommended path: an accent left-rule + lifted surface lifts it
+// above the reference columns without inventing a new card style.
+function clsxLead(lead: boolean): string {
+  return lead
+    ? "rounded-[var(--radius-control)] border-l-2 border-accent bg-panel-strong/60 pl-3 pr-2 py-2"
+    : "";
 }

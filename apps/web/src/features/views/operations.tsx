@@ -1,15 +1,15 @@
 "use client";
 
-import { useState } from "react";
+import { type KeyboardEvent, useRef, useState } from "react";
 import clsx from "clsx";
 import { Lightning, Receipt, WarningCircle } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { BatchJob, HealthResponse, JsonRecord, OptimizationsResponse, RuntimeResponse } from "@/lib/types";
-import { Button, DataTable, EmptyState, Field, InlineError, Metric, Panel, StatusPill, TextareaField } from "@/components/ui/primitives";
+import { Button, DataTable, EmptyState, Field, Metric, Panel, SignalRow, StatusPill, TextareaField } from "@/components/ui/primitives";
 import { asText, compactNumber, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
-import { readNumber, readString } from "../runtime-records";
-import { LiveBadge, RefreshButton, StatTile } from "./dashboard-parts";
+import { measuredNumber, readNumber, readString } from "../runtime-records";
+import { CockpitHero, ErrorRetry, LiveBadge, MetricSkeleton, RefreshButton, StatTile } from "./dashboard-parts";
 import { SectionGrid, StatusRows, layerDetail, layerStatusLabel, pageTitle, usePolledLoad, valueOf } from "./shared";
 import type { OptimizationLayerState } from "./shared";
 
@@ -47,6 +47,22 @@ export function OperationsView() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<OperationsTab>("readiness");
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  // Arrow-key roving focus across the tablist (ARIA tabs pattern): Left/Right move and select,
+  // Home/End jump to the ends, and focus follows selection.
+  const onTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const index = TABS.findIndex(([key]) => key === activeTab);
+    let next = index;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % TABS.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index - 1 + TABS.length) % TABS.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = TABS.length - 1;
+    else return;
+    event.preventDefault();
+    setActiveTab(TABS[next][0]);
+    tabRefs.current[next]?.focus();
+  };
 
   const reload = async () => {
     const [
@@ -203,27 +219,27 @@ export function OperationsView() {
           <RefreshButton onClick={refresh} loading={loading} />
         </div>,
       )}
-      <InlineError message={error} />
+      <ErrorRetry message={error} onRetry={refresh} />
 
-      {/* Status hero: one neutral verdict line with a small status dot — never a blue card. The
-          dot is the only color and it is semantic (green ready / amber blockers / quiet checking). */}
-      <section className="surface-in rounded-2xl border border-line bg-panel p-6 shadow-sm sm:p-7">
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
-          <div className="min-w-0">
-            <p className="eyebrow">System status</p>
+      {/* status hero: verdict line + semantic dot (green ready / amber blockers / checking) + 2x2 metrics */}
+      <CockpitHero
+        eyebrow="System status"
+        lead={
+          <>
             <div className="mt-2 flex items-center gap-3">
               <span
+                aria-hidden
                 className={clsx(
                   "h-2.5 w-2.5 shrink-0 rounded-full",
                   verdictTone === "good" && "bg-positive",
-                  verdictTone === "warn" && "bg-caution breathe",
+                  verdictTone === "warn" && "bg-caution",
                   verdictTone === "neutral" && "bg-subtle breathe",
                 )}
               />
               {initialLoading ? (
-                <div className="h-9 w-56 rounded-md shimmer" />
+                <div className="h-9 w-56 rounded-[var(--radius-control)] shimmer" />
               ) : (
-                <p className="truncate text-3xl font-semibold leading-none tracking-tight text-foreground sm:text-4xl">{verdict}</p>
+                <p aria-live="polite" className="display truncate text-3xl font-semibold tracking-tight text-foreground sm:text-[2.5rem]">{verdict}</p>
               )}
             </div>
             <p className="mt-4 max-w-[46ch] text-sm leading-6 text-muted">
@@ -233,29 +249,41 @@ export function OperationsView() {
                   ? "All API and runtime checks are ready and no batch job needs operator action."
                   : "Open the lanes below to clear non-ready checks and any failed batch jobs."}
             </p>
-          </div>
-
+          </>
+        }
+        aside={
           <div className="grid min-w-0 grid-cols-2 gap-3">
             <StatTile icon={WarningCircle} label="Health issues" value={settled ? compactNumber(healthIssues) : "—"} sub="Non-ready checks" tone={healthIssues ? "warn" : "good"} loading={initialLoading} />
             <StatTile icon={WarningCircle} label="Failed jobs" value={settled ? compactNumber(failedJobs) : "—"} sub="Need operator action" tone={failedJobs ? "bad" : "neutral"} loading={initialLoading} />
             <StatTile icon={Receipt} label="Queued" value={settled ? compactNumber(queuedJobs) : "—"} sub={`${compactNumber(batchJobs.length)} total jobs`} tone={queuedJobs ? "warn" : "neutral"} loading={initialLoading} />
             <StatTile icon={Lightning} label="Runtime modules" value={settled ? compactNumber((runtime?.modules ?? []).length) : "—"} sub="Loaded inventory" loading={initialLoading} />
           </div>
-        </div>
-      </section>
+        }
+      />
 
-      {/* Calm segmented control: the active tab lifts on the panel-strong surface, never a blue
-          fill. Inactive tabs are quiet muted text that warm to foreground on hover. */}
-      <div className="mt-4 inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-line bg-panel p-1 shadow-sm">
-        {TABS.map(([key, label]) => (
+      {/* Real ARIA tablist: roving tabindex + arrow-key navigation, aria-selected on each tab, and
+          each panel wired with role=tabpanel + aria-labelledby. The active tab reads as selected
+          via surface + a 1px inset border (one elevation idiom — no stacked second shadow). */}
+      <div
+        role="tablist"
+        aria-label="Operations sections"
+        className="mt-4 inline-flex max-w-full flex-wrap gap-1 rounded-[var(--radius-control)] border border-line bg-panel p-1"
+        onKeyDown={onTabKeyDown}
+      >
+        {TABS.map(([key, label], index) => (
           <button
             key={key}
+            ref={(node) => { tabRefs.current[index] = node; }}
+            id={`ops-tab-${key}`}
             type="button"
+            role="tab"
+            aria-selected={activeTab === key}
+            aria-controls={`ops-panel-${key}`}
+            tabIndex={activeTab === key ? 0 : -1}
             onClick={() => setActiveTab(key)}
-            aria-pressed={activeTab === key}
             className={clsx(
-              "focus-ring rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors duration-150",
-              activeTab === key ? "bg-panel-strong text-foreground shadow-sm" : "text-muted hover:text-foreground",
+              "focus-ring rounded-[var(--radius-chip)] px-3.5 py-1.5 text-sm font-medium transition-colors duration-150",
+              activeTab === key ? "border border-line bg-panel-strong text-foreground" : "border border-transparent text-muted hover:text-foreground",
             )}
           >
             {label}
@@ -263,10 +291,10 @@ export function OperationsView() {
         ))}
       </div>
 
-      <div className="mt-4">
+      <div id={`ops-panel-${activeTab}`} role="tabpanel" aria-labelledby={`ops-tab-${activeTab}`} tabIndex={0} className="focus:outline-none mt-4">
       {activeTab === "readiness" ? (
         <SectionGrid>
-          <Panel className="xl:col-span-4" title="System health" eyebrow="Readiness">
+          <Panel className="lg:col-span-6 xl:col-span-4" title="System health" eyebrow="Readiness">
             <StatusRows
               rows={["status", "database", "gateway", "engine_status", "kv_cache_status"].map((key) => ({
                 label: key === "engine_status" ? "execution" : key.replace("_status", "").replace("_", " "),
@@ -274,33 +302,53 @@ export function OperationsView() {
               }))}
             />
           </Panel>
-          <Panel className="xl:col-span-4" title="Live evidence" eyebrow="From recent traffic">
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Live evidence" eyebrow="From recent traffic">
+            {/* One loading vocabulary across the viewport: while the hero tiles shimmer, these
+                metrics shimmer too (structure-matched) instead of showing a misleading dash/zero. */}
             <div className="grid grid-cols-2 gap-3">
-              <Metric label="Active runtime actions" value={evidence("active_layers")} />
-              <Metric label="Activated actions" value={evidence("activated_actions_recorded")} />
-              <Metric label="Triad wins" value={evidence("triad_wins")} tone={summaryRec && readNumber(summaryRec, "triad_wins") > 0 ? "good" : "neutral"} />
-              <Metric label="No opportunity" value={evidence("triad_no_opportunity")} />
+              {initialLoading ? (
+                <>
+                  <MetricSkeleton />
+                  <MetricSkeleton />
+                  <MetricSkeleton />
+                  <MetricSkeleton />
+                </>
+              ) : (
+                <>
+                  <Metric label="Active runtime actions" value={evidence("active_layers")} />
+                  <Metric label="Activated actions" value={evidence("activated_actions_recorded")} />
+                  <Metric label="Triad wins" value={evidence("triad_wins")} tone={summaryRec && readNumber(summaryRec, "triad_wins") > 0 ? "good" : "neutral"} />
+                  <Metric label="No opportunity" value={evidence("triad_no_opportunity")} />
+                </>
+              )}
             </div>
           </Panel>
-          <Panel className="xl:col-span-4" title="Runtime modules" eyebrow="Loaded inventory">
-            {(runtime?.modules ?? []).length ? (
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Runtime modules" eyebrow="Loaded inventory">
+            {initialLoading ? (
+              // Chip skeletons match the loaded module chips — no dashed "Loading" empty state.
+              <div className="flex flex-wrap gap-1.5">
+                {[16, 24, 20, 28, 18, 22].map((w, i) => (
+                  <span key={i} className="h-7 rounded-[var(--radius-chip)] shimmer" style={{ width: `${w * 4}px` }} />
+                ))}
+              </div>
+            ) : (runtime?.modules ?? []).length ? (
               <div className="flex flex-wrap gap-1.5">
                 {(runtime?.modules ?? []).slice(0, 12).map((module) => (
-                  <span key={module} className="rounded-md border border-line bg-panel-strong px-2 py-1 text-xs font-medium text-muted">{module}</span>
+                  <span key={module} className="rounded-[var(--radius-chip)] border border-line bg-panel-strong px-2 py-1 text-xs font-medium text-muted">{module}</span>
                 ))}
               </div>
             ) : (
-              <EmptyState title={settled ? "No modules reported" : "Loading modules"} body="The runtime module inventory appears here once the gateway reports it." />
+              <EmptyState title="No modules reported" body="The runtime module inventory appears here once the gateway reports it." />
             )}
           </Panel>
         </SectionGrid>
       ) : null}
       {activeTab === "optimization" ? (
         <SectionGrid>
-          <Panel className="xl:col-span-8" title="Evidence groups" eyebrow="Byte path">
+          <Panel className="lg:col-span-12 xl:col-span-8" title="Evidence groups" eyebrow="Byte path">
             <div className="grid gap-3">
               {(overview?.groups ?? []).map((group) => (
-                <div key={group.key} className="rounded-lg border border-line bg-background/45 p-4">
+                <div key={group.key} className="rounded-[var(--radius-control)] border border-line bg-background/45 p-4">
                   <h3 className="mb-3 text-sm font-semibold tracking-tight text-foreground">{group.title}</h3>
                   <StatusRows rows={group.layers.map((layer) => ({ label: layer.title, status: layerStatusLabel(layer.status), detail: layerDetail(layer) }))} />
                 </div>
@@ -308,27 +356,32 @@ export function OperationsView() {
               {!overview ? <EmptyState title={settled ? "Evidence data unavailable" : "Loading evidence"} body="The optimization evidence groups appear here once the overview loads." /> : null}
             </div>
           </Panel>
-          <Panel className="xl:col-span-4" title="Cache and reuse" eyebrow="State">
-            <StatusRows
-              rows={[
-                { label: "Response cache", status: cacheReady },
-                { label: "Context cache", status: readString(kvHealth, "status", "checking") },
-                { label: "Recent events", status: compactNumber(kvEvents.length) },
-              ]}
-            />
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Cache and reuse" eyebrow="State">
+            {/* Statuses read as pills; the event count reads as a tabular figure (a count is not
+                a status) via SignalRow's value slot. */}
+            <div className="grid gap-1">
+              <SignalRow label="Response cache" status={cacheReady} />
+              <SignalRow label="Context cache" status={readString(kvHealth, "status", "checking")} />
+              <SignalRow label="Recent events" value={compactNumber(kvEvents.length)} mono />
+            </div>
           </Panel>
         </SectionGrid>
       ) : null}
       {activeTab === "execution" ? (
         <SectionGrid>
-          <Panel className="xl:col-span-6" title="Engine" eyebrow="Runtime">
-            <StatusRows rows={[{ label: "State", status: engineState }, { label: "Profiles", status: compactNumber(engineProfiles.length) }]} />
+          <Panel className="lg:col-span-6 xl:col-span-6" title="Engine" eyebrow="Runtime">
+            <div className="grid gap-1">
+              <SignalRow label="State" status={engineState} />
+              <SignalRow label="Profiles" value={compactNumber(engineProfiles.length)} mono />
+            </div>
             <div className="mt-4 flex flex-wrap gap-3">
-              {engineNeedsModel ? <Button onClick={() => (window.location.href = "/setup")}>Setup access</Button> : <Button onClick={() => void engineAction("start")} busy={busy === "start"}>Start</Button>}
-              {engineNeedsModel ? null : <Button variant="outline" onClick={() => void engineAction("stop")} busy={busy === "stop"}>Stop</Button>}
+              {/* A runtime state change must not be issued on top of an in-flight one: while either
+                  engine mutation runs, both buttons disable so a Stop can't fire mid-Start. */}
+              {engineNeedsModel ? <Button onClick={() => (window.location.href = "/setup")}>Setup access</Button> : <Button onClick={() => void engineAction("start")} busy={busy === "start"} disabled={busy === "start" || busy === "stop"}>Start</Button>}
+              {engineNeedsModel ? null : <Button variant="outline" onClick={() => void engineAction("stop")} busy={busy === "stop"} disabled={busy === "start" || busy === "stop"}>Stop</Button>}
             </div>
           </Panel>
-          <Panel className="xl:col-span-6" title="Runtime compiler" eyebrow="Request path">
+          <Panel className="lg:col-span-6 xl:col-span-6" title="Runtime compiler" eyebrow="Request path">
             <StatusRows
               rows={[
                 { label: "Provider payload", status: layerStatusLabel(layer("provider_payload_compiler")?.status ?? "ready"), detail: layerDetail(layer("provider_payload_compiler") ?? ({ reason: "Minimal request body compiler." } as OptimizationLayerState)) },
@@ -338,18 +391,25 @@ export function OperationsView() {
               ]}
             />
           </Panel>
-          <Panel className="xl:col-span-12" title="Router decision" eyebrow="Routing">
+          <Panel className="lg:col-span-12 xl:col-span-12" title="Router decision" eyebrow="Routing">
             <TextareaField label="Prompt" value={decisionPrompt} onChange={(event) => setDecisionPrompt(event.target.value)} rows={4} />
             <Button className="mt-4" onClick={() => void decide()} busy={busy === "decide"}>Run decision</Button>
             <div className="mt-4">
-              {decision ? <Diagnostics value={decision} /> : <StatusRows rows={[{ label: "Router", status: readString(routerHealth, "status", "checking") }, { label: "Profiles", status: compactNumber(routerProfiles.length) }]} />}
+              {decision ? (
+                <Diagnostics value={decision} />
+              ) : (
+                <div className="grid gap-1">
+                  <SignalRow label="Router" status={readString(routerHealth, "status", "checking")} />
+                  <SignalRow label="Profiles" value={compactNumber(routerProfiles.length)} mono />
+                </div>
+              )}
             </div>
           </Panel>
         </SectionGrid>
       ) : null}
       {activeTab === "batch" ? (
         <SectionGrid>
-          <Panel className="xl:col-span-4" title="Submit batch" eyebrow="Offline">
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Submit batch" eyebrow="Offline">
             <Field label="Model" value={batchModel} onChange={(event) => setBatchModel(event.target.value)} />
             <TextareaField label="Prompt" value={batchPrompt} onChange={(event) => setBatchPrompt(event.target.value)} rows={6} />
             <div className="mt-4 flex flex-wrap gap-3">
@@ -357,7 +417,7 @@ export function OperationsView() {
               <Button onClick={() => void submitBatch(true)} busy={busy === "batch-run-now"}>Run now</Button>
             </div>
           </Panel>
-          <Panel className="xl:col-span-8" title="Batch jobs" eyebrow="Same ledger path">
+          <Panel className="lg:col-span-12 xl:col-span-8" title="Batch jobs" eyebrow="Same ledger path">
             <DataTable
               rows={batchJobs}
               empty="Queued batch jobs appear here."
@@ -366,7 +426,7 @@ export function OperationsView() {
                 { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
                 { key: "model", header: "Model", render: (row) => <span className="text-muted">{row.model}</span> },
                 { key: "request", header: "Request", render: (row) => row.request_id ? <span className="font-mono text-xs text-muted">{String(row.request_id)}</span> : "pending" },
-                { key: "latency", header: "Latency", render: (row) => ms(readNumber(row.metrics as JsonRecord | undefined, "latency_ms")) },
+                { key: "latency", header: "Latency", align: "right", render: (row) => ms(measuredNumber(row.metrics as JsonRecord | undefined, "latency_ms")) },
                 {
                   key: "actions",
                   header: "Actions",
@@ -380,30 +440,41 @@ export function OperationsView() {
               ]}
             />
           </Panel>
-          <Panel className="xl:col-span-12" title="SLO and batch evidence" eyebrow="Operations">
+          <Panel className="lg:col-span-12 xl:col-span-12" title="SLO and batch evidence" eyebrow="Operations">
             <div className="grid min-w-0 gap-3 md:grid-cols-2 2xl:grid-cols-4">
               <Metric label="Jobs" value={compactNumber(batchJobs.length)} />
               <Metric label="Completed" value={compactNumber(completedJobs)} tone={completedJobs ? "good" : "neutral"} />
-              <Metric label="Queue wait" value={ms(readNumber(profile, "queue_wait_ms"))} />
+              {/* Durations the profile never reported render an honest em dash (ms(null)), not a
+                  fabricated "0 ms" — coalesced is a count and stays 0 when none have coalesced. */}
+              <Metric label="Queue wait" value={ms(measuredNumber(profile, "queue_wait_ms"))} />
               <Metric label="Coalesced" value={compactNumber(readNumber(profile, "coalesced_requests"))} />
-              <Metric label="Preflight" value={ms(readNumber(profile, "shared_preflight_ms"))} />
-              <Metric label="Router overhead" value={ms(readNumber(profile, "routed_action_overhead_ms"))} />
+              <Metric label="Preflight" value={ms(measuredNumber(profile, "shared_preflight_ms"))} />
+              <Metric label="Router overhead" value={ms(measuredNumber(profile, "routed_action_overhead_ms"))} />
             </div>
           </Panel>
         </SectionGrid>
       ) : null}
       {activeTab === "diagnostics" ? (
         <SectionGrid>
-          <Panel className="xl:col-span-4" title="Brand gate" eyebrow="Scan">
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Brand gate" eyebrow="Scan">
             <StatusRows rows={[{ label: "Scan", status: brandStatus }]} />
             {brandScan ? <div className="mt-4"><Diagnostics value={brandScan} /></div> : null}
           </Panel>
-          <Panel className="xl:col-span-4" title="Policies" eyebrow="Cache">
-            <StatusRows rows={[{ label: "Cache policies", status: compactNumber(cachePolicies.length) }, { label: "Adaptive policies", status: compactNumber(Array.isArray((adaptivePolicy?.policy as JsonRecord | undefined)?.items) ? ((adaptivePolicy?.policy as JsonRecord).items as unknown[]).length : 0) }, { label: "Events", status: compactNumber(kvEvents.length) }]} />
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Policies" eyebrow="Cache">
+            {/* Counts read as tabular figures, never status pills. */}
+            <div className="grid gap-1">
+              <SignalRow label="Cache policies" value={compactNumber(cachePolicies.length)} mono />
+              <SignalRow label="Adaptive policies" value={compactNumber(Array.isArray((adaptivePolicy?.policy as JsonRecord | undefined)?.items) ? ((adaptivePolicy?.policy as JsonRecord).items as unknown[]).length : 0)} mono />
+              <SignalRow label="Events" value={compactNumber(kvEvents.length)} mono />
+            </div>
             <div className="mt-4"><Diagnostics value={{ cacheStats, cachePolicies, adaptivePolicy, kvHealth, kvEvents: kvEvents.slice(0, 8) }} /></div>
           </Panel>
-          <Panel className="xl:col-span-4" title="Profiles" eyebrow="Runtime">
-            <StatusRows rows={[{ label: "Engine profiles", status: compactNumber(engineProfiles.length) }, { label: "Router profiles", status: compactNumber(routerProfiles.length) }, { label: "Model observations", status: compactNumber(Array.isArray(capabilities?.capabilities) ? capabilities.capabilities.length : 0) }]} />
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Profiles" eyebrow="Runtime">
+            <div className="grid gap-1">
+              <SignalRow label="Engine profiles" value={compactNumber(engineProfiles.length)} mono />
+              <SignalRow label="Router profiles" value={compactNumber(routerProfiles.length)} mono />
+              <SignalRow label="Model observations" value={compactNumber(Array.isArray(capabilities?.capabilities) ? capabilities.capabilities.length : 0)} mono />
+            </div>
             <div className="mt-4"><Diagnostics value={{ engineProfiles, routerProfiles, capabilities, runtime }} /></div>
           </Panel>
         </SectionGrid>

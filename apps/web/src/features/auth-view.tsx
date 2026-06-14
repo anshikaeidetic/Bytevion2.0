@@ -10,6 +10,7 @@ import { BUTTON_ICON, Button, Field, InlineError } from "@/components/ui/primiti
 
 type Mode = "login" | "signup";
 
+// Google brand mark: literal SVG in its own colors (not substitutable by the Lucide set).
 function GoogleMark() {
   return (
     <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
@@ -18,6 +19,21 @@ function GoogleMark() {
       <path fill="#FBBC05" d="M3.97 10.72A5.41 5.41 0 0 1 3.68 9c0-.6.1-1.18.29-1.72V4.95H.96A9 9 0 0 0 0 9c0 1.45.35 2.83.96 4.05l3.01-2.33Z" />
       <path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.95l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58Z" />
     </svg>
+  );
+}
+
+// Sample proof values for the marketing column.
+const PROOF = [
+  { label: "Cost", value: "−38%", detail: "vs direct, last 7d" },
+  { label: "p95 latency", value: "412 ms", detail: "time to first token" },
+  { label: "Quality", value: "0 loss", detail: "same model, verified" },
+];
+
+function Wordmark({ size = "base" }: { size?: "base" | "lg" }) {
+  return (
+    <span className={clsx("inline-flex items-center rounded-[var(--radius-control)] bg-foreground font-mono font-semibold text-background", size === "lg" ? "h-10 px-3 text-base" : "h-9 px-2.5 text-sm")}>
+      &gt;b_
+    </span>
   );
 }
 
@@ -119,49 +135,57 @@ export function AuthView() {
   };
 
   return (
-    <main className="grid min-h-[100dvh] overflow-hidden bg-background lg:grid-cols-[minmax(0,1fr)_440px]">
+    <main className="grid min-h-[100dvh] overflow-hidden bg-background lg:grid-cols-[minmax(0,1fr)_480px]">
       <section className="relative hidden flex-col justify-center border-r border-line px-12 py-12 lg:flex">
         <div className="w-full max-w-2xl">
-          <span className="inline-flex h-10 items-center rounded-md bg-foreground px-3 font-mono text-base font-semibold text-background">&gt;b_</span>
-          <h1 className="mt-8 max-w-xl text-balance text-4xl font-semibold leading-tight tracking-tight text-foreground">
+          <Wordmark size="lg" />
+          <h1 className="display mt-8 max-w-xl text-balance text-4xl font-semibold text-foreground">
             Runtime control for every model request.
           </h1>
           <p className="mt-4 max-w-lg text-base leading-7 text-muted">
             Model access, request evidence, and a signed savings ledger — in one workspace.
           </p>
           <div className="mt-10 grid max-w-xl grid-cols-3 gap-3">
-            {["Cost", "Latency", "Quality"].map((item) => (
-              <div key={item} className="rounded-lg border border-line bg-panel/70 px-4 py-3">
-                <p className="eyebrow">{item}</p>
-                <p className="mt-1 text-sm text-foreground">Measured per request</p>
+            {PROOF.map((item) => (
+              <div key={item.label} className="rounded-[var(--radius-control)] border border-line bg-panel px-4 py-3.5 shadow-[var(--shadow-1)]">
+                <p className="eyebrow">{item.label}</p>
+                <p className="mt-1.5 font-mono text-lg font-semibold tabular text-foreground">{item.value}</p>
+                <p className="mt-0.5 text-xs leading-5 text-subtle">{item.detail}</p>
               </div>
             ))}
           </div>
         </div>
       </section>
-      <section className="flex items-center justify-center bg-panel/72 px-5 py-10">
+      <section className="flex items-center justify-center bg-panel-strong px-5 py-10">
         <form
           onSubmit={submit}
-          className="w-full max-w-md rounded-lg border border-line bg-background/92 p-6 shadow-[0_28px_70px_-54px_hsl(var(--shadow-hue))]"
+          className="w-full max-w-sm rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-3)]"
         >
+          {/* Compact wordmark + value line above the form for <lg, where the hero column is hidden. */}
+          <div className="mb-6 lg:hidden">
+            <Wordmark />
+            <p className="mt-3 text-sm leading-6 text-muted">Runtime control for every model request.</p>
+          </div>
           <div className="mb-6">
             <p className="eyebrow">{mode === "login" ? "Returning workspace" : "New workspace"}</p>
             <h2 className="mt-1.5 text-xl font-semibold tracking-tight text-foreground">
               {mode === "login" ? "Sign in" : "Create workspace"}
             </h2>
+            {signupDisabled ? (
+              <p className="mt-2 text-pretty text-xs leading-5 text-muted">
+                This workspace is invite-only. Sign in with an existing account, or ask your workspace owner for access.
+              </p>
+            ) : null}
           </div>
-          {signupDisabled ? (
-            <p className="mb-6 rounded-md border border-line bg-panel-strong px-3 py-2.5 text-xs leading-5 text-muted">
-              This workspace is invite-only right now. Sign in with an existing account.
-            </p>
-          ) : (
-            <div className="mb-6 grid grid-cols-2 gap-1 rounded-md border border-line bg-panel-strong p-1">
+          {/* login/signup toggle; collapses when signup is disabled */}
+          {!signupDisabled ? (
+            <div className="mb-6 grid grid-cols-2 gap-1 rounded-[var(--radius-control)] border border-line bg-panel-strong p-1">
               <button
                 type="button"
                 onClick={() => setMode("login")}
                 className={clsx(
-                  "rounded-md px-3 py-2 text-xs font-semibold transition duration-200",
-                  mode === "login" ? "bg-foreground text-background" : "text-muted hover:text-foreground",
+                  "focus-ring rounded-[var(--radius-control)] px-3 py-2 text-xs font-semibold transition-colors duration-150",
+                  mode === "login" ? "bg-accent-strong text-on-accent" : "text-muted hover:text-foreground",
                 )}
               >
                 Log in
@@ -170,18 +194,19 @@ export function AuthView() {
                 type="button"
                 onClick={() => setMode("signup")}
                 className={clsx(
-                  "rounded-md px-3 py-2 text-xs font-semibold transition duration-200",
-                  mode === "signup" ? "bg-foreground text-background" : "text-muted hover:text-foreground",
+                  "focus-ring rounded-[var(--radius-control)] px-3 py-2 text-xs font-semibold transition-colors duration-150",
+                  mode === "signup" ? "bg-accent-strong text-on-accent" : "text-muted hover:text-foreground",
                 )}
               >
                 Sign up
               </button>
             </div>
-          )}
+          ) : null}
           <div className="grid gap-5">
             <Field
               label="Email"
               type="email"
+              name="email"
               inputMode="email"
               autoComplete="email"
               value={email}
@@ -192,32 +217,38 @@ export function AuthView() {
             {mode === "signup" ? (
               <Field
                 label="Workspace name"
+                name="organization"
+                autoComplete="organization"
                 value={orgName}
                 onChange={(event) => setOrgName(event.target.value)}
                 placeholder="Bytevion workspace"
                 helper="Shown across your workspace."
               />
             ) : null}
-            <label className="grid gap-1.5">
-              <span className="text-xs font-medium text-muted">Password</span>
-              <span className="relative">
+            <div className="grid gap-1.5">
+              <label htmlFor="auth-password" className="text-xs font-medium text-muted">Password</label>
+              <div className="relative">
                 <input
+                  id="auth-password"
+                  name="password"
                   type={showPassword ? "text" : "password"}
+                  autoComplete={mode === "login" ? "current-password" : "new-password"}
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
                   placeholder="Minimum 8 characters"
-                  className="focus-ring h-10 w-full rounded-md border border-line bg-background/72 px-3 pr-12 text-sm text-foreground placeholder:text-subtle transition duration-200 focus:border-accent/70"
+                  className="focus-ring h-10 w-full rounded-[var(--radius-control)] border border-line bg-background/72 px-3 pr-12 text-sm leading-normal text-foreground placeholder:text-muted transition-colors duration-150 focus:border-accent/70"
                 />
                 <button
                   type="button"
                   aria-label={showPassword ? "Hide password" : "Show password"}
+                  aria-pressed={showPassword}
                   onClick={() => setShowPassword((value) => !value)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
+                  className="focus-ring absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-[var(--radius-control)] text-muted transition-colors duration-150 hover:text-foreground"
                 >
                   {showPassword ? <EyeSlash size={16} /> : <Eye size={16} />}
                 </button>
-              </span>
-            </label>
+              </div>
+            </div>
             <InlineError message={error} />
             <Button type="submit" busy={busy} disabled={!canSubmit} className="w-full">
               Continue
@@ -227,14 +258,14 @@ export function AuthView() {
               <>
                 <div className="my-1 flex items-center gap-3" aria-hidden="true">
                   <span className="h-px flex-1 bg-line" />
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-subtle">or</span>
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted">or</span>
                   <span className="h-px flex-1 bg-line" />
                 </div>
                 <button
                   type="button"
                   onClick={continueWithGoogle}
                   disabled={googleBusy}
-                  className="focus-ring flex h-10 w-full items-center justify-center gap-2.5 rounded-md border border-line bg-background/72 text-sm font-medium text-foreground transition duration-200 hover:border-accent/70 disabled:cursor-not-allowed disabled:opacity-60"
+                  className="focus-ring flex h-9 w-full items-center justify-center gap-2.5 rounded-[var(--radius-control)] border border-line bg-background/72 text-sm font-medium text-foreground transition-colors duration-150 hover:border-accent/70 disabled:cursor-not-allowed disabled:opacity-[var(--disabled-opacity)]"
                 >
                   <GoogleMark />
                   {googleBusy ? "Redirecting…" : "Continue with Google"}

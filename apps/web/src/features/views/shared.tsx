@@ -1,7 +1,8 @@
 "use client";
 
 import { type ChangeEventHandler, ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Cpu, FileText, Image as ImageIcon, Info, Lightning, MagnifyingGlass, Paperclip, Waveform } from "@/components/ui/icon";
+import { createPortal } from "react-dom";
+import { ArrowLeft, ArrowRight, CaretDown, Cpu, FileText, ICON, Image as ImageIcon, Info, Lightning, MagnifyingGlass, Paperclip, Waveform } from "@/components/ui/icon";
 import type { AttachmentRecord, JsonRecord, ProviderModel, RequestSummary } from "@/lib/types";
 import { StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
 import { dateTime } from "@/lib/format";
@@ -92,15 +93,41 @@ export function pageTitle(title: string, body: string, action?: ReactNode) {
 }
 
 export function SectionGrid({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={`grid grid-cols-1 gap-4 xl:grid-cols-12 ${className ?? ""}`}>{children}</div>;
+  // Densify progressively instead of snapping straight from one column to twelve at xl. The 12-col
+  // track opens at lg; panels carry lg:col-span-* (mirroring their xl span) so the wide mid-band
+  // fills 2-up rather than stacking full-width across ~768-1280px.
+  return <div className={`grid grid-cols-1 gap-4 lg:grid-cols-12 ${className ?? ""}`}>{children}</div>;
+}
+
+// One pager control for every paged/stepped surface (TraceNav, PagedTable). One height, radius,
+// hover, focus ring, and the shared disabled token — no per-table opacity drift (40/50/etc).
+export function PagerButton({
+  children,
+  disabled,
+  onClick,
+}: {
+  children: ReactNode;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="focus-ring inline-flex h-8 items-center gap-1 rounded-[var(--radius-control)] border border-line bg-panel px-3 text-xs font-medium text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent disabled:cursor-not-allowed disabled:opacity-[var(--disabled-opacity)]"
+    >
+      {children}
+    </button>
+  );
 }
 
 export function attachmentIcon(kind: string | undefined) {
   const k = (kind || "").toLowerCase();
-  if (k === "image") return <ImageIcon size={12} weight="duotone" />;
-  if (k === "audio" || k === "video") return <Waveform size={12} weight="duotone" />;
-  if (k === "document" || k === "text" || k === "pdf") return <FileText size={12} weight="duotone" />;
-  return <Paperclip size={12} weight="duotone" />;
+  if (k === "image") return <ImageIcon size={ICON.xs} />;
+  if (k === "audio" || k === "video") return <Waveform size={ICON.xs} />;
+  if (k === "document" || k === "text" || k === "pdf") return <FileText size={ICON.xs} />;
+  return <Paperclip size={ICON.xs} />;
 }
 
 export function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; selected: JsonRecord; onJump: (id: string) => void }) {
@@ -117,25 +144,17 @@ export function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; s
   return (
     <div className="mb-4 grid gap-2 border-b border-line/70 pb-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <button
-          type="button"
-          disabled={!prevId}
-          onClick={() => prevId && onJump(prevId)}
-          className="focus-ring inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-panel/70 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          ← Previous
-        </button>
+        <PagerButton disabled={!prevId} onClick={() => prevId && onJump(prevId)}>
+          <ArrowLeft size={ICON.sm} />
+          Previous
+        </PagerButton>
         <span className="text-sm text-muted">
           {position > 0 ? <>Request <span className="font-medium text-foreground">{position}</span> of {total}</> : "No row context"}
         </span>
-        <button
-          type="button"
-          disabled={!nextId}
-          onClick={() => nextId && onJump(nextId)}
-          className="focus-ring inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-panel/70 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          Next →
-        </button>
+        <PagerButton disabled={!nextId} onClick={() => nextId && onJump(nextId)}>
+          Next
+          <ArrowRight size={ICON.sm} />
+        </PagerButton>
       </div>
       <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
         <span className="font-mono text-xs text-foreground">{requestId}</span>
@@ -154,7 +173,7 @@ export function AttachmentChips({ items }: { items: AttachmentRecord[] }) {
         <span
           key={item.id}
           title={item.filename}
-          className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-line/70 bg-background/60 px-1.5 py-0.5 text-[10px] text-muted"
+          className="inline-flex max-w-[220px] items-center gap-1 rounded-[var(--radius-chip)] border border-line/70 bg-background/60 px-2 py-0.5 text-xs text-muted"
         >
           {attachmentIcon(item.file_kind)}
           <span className="truncate">{item.filename}</span>
@@ -168,7 +187,7 @@ export type PortalStatus = string | number | boolean | null | undefined | { stat
 
 export function StatusRows({ rows }: { rows: { label: string; status: PortalStatus; detail?: string }[] }) {
   return (
-    <div className="grid gap-px overflow-hidden rounded-lg border border-line bg-line">
+    <div className="grid gap-px overflow-hidden rounded-[var(--radius-surface)] border border-line bg-line">
       {rows.map((row) => (
         <div key={row.label} className="grid gap-2 bg-background/52 px-3.5 py-2.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
           <div className="min-w-0">
@@ -202,39 +221,85 @@ export function nativeModelName(model: ProviderModel): string {
   return label;
 }
 
+// Popover rendered in a portal so it escapes the Panel's overflow-hidden + sticky stacking
+// context (was clipped at the panel edge and stuck under chrome). Collision-aware: right-aligned
+// to the trigger, placed below unless there's no room. Dismissed by Escape, outside click, or
+// scroll/resize. Width is fixed so positioning math is stable.
+const HINT_WIDTH = 288;
+
 export function InfoHint({ label, ariaLabel = "Show details" }: { label: string; ariaLabel?: string }) {
   const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const tooltipId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const place = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const margin = 8;
+    const maxLeft = window.innerWidth - HINT_WIDTH - margin;
+    const left = Math.max(margin, Math.min(rect.right - HINT_WIDTH, maxLeft));
+    const below = rect.bottom + 6;
+    // If the trigger sits low in the viewport, flip above so the popover stays on screen.
+    const top = below + 140 > window.innerHeight ? Math.max(margin, rect.top - 6 - 140) : below;
+    setPos({ top, left });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    place();
+    const onScroll = () => setOpen(false);
+    const onResize = () => setOpen(false);
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (triggerRef.current?.contains(target)) return;
+      const popover = document.getElementById(tooltipId);
+      if (popover?.contains(target)) return;
+      setOpen(false);
+    };
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [open, place, tooltipId]);
 
   return (
     <span
       className="relative inline-flex"
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          setOpen(false);
-        }
+        if (event.key === "Escape") setOpen(false);
       }}
     >
       <button
+        ref={triggerRef}
         type="button"
-        className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-line bg-background/70 text-muted transition hover:border-accent/60 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/35"
+        className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-control)] border border-line bg-background/70 text-muted transition-colors duration-150 hover:border-accent/60 hover:text-accent"
         aria-label={ariaLabel}
         aria-expanded={open}
         aria-describedby={open ? tooltipId : undefined}
         title={label}
         onClick={() => setOpen((value) => !value)}
       >
-        <Info size={14} weight="bold" />
+        <Info size={ICON.sm} weight="bold" />
       </button>
-      {open ? (
-        <span
-          id={tooltipId}
-          role="tooltip"
-          className="absolute right-0 top-8 z-30 w-[min(18rem,calc(100vw-2rem))] border border-line bg-panel-strong p-3 text-left text-xs leading-5 text-muted shadow-[0_18px_60px_rgba(0,0,0,0.22)]"
-        >
-          {label}
-        </span>
-      ) : null}
+      {open && pos
+        ? createPortal(
+            <span
+              id={tooltipId}
+              role="tooltip"
+              style={{ position: "fixed", top: pos.top, left: pos.left, width: HINT_WIDTH }}
+              className="z-50 block rounded-[var(--radius-control)] border border-line bg-panel-strong p-3 text-left text-xs leading-5 text-muted shadow-[var(--shadow-2)]"
+            >
+              {label}
+            </span>,
+            document.body,
+          )
+        : null}
     </span>
   );
 }
@@ -261,15 +326,18 @@ export function GatewayModeField({
           label="byte_auto is recommended. Use byte_compatible for standard chat endpoints, byte_reasoning for reasoning-style APIs, byte_messages for message-style APIs, byte_generative for generative endpoints, and byte_private for a private gateway."
         />
       </div>
-      <select
-        id={selectId}
-        aria-label="Gateway mode"
-        value={value}
-        onChange={onChange}
-        className="focus-ring h-10 w-full min-w-0 rounded-md border border-line bg-background/72 px-3 text-sm text-foreground transition duration-200 focus:border-accent/70"
-      >
-        {children}
-      </select>
+      <span className="relative min-w-0">
+        <select
+          id={selectId}
+          aria-label="Gateway mode"
+          value={value}
+          onChange={onChange}
+          className="focus-ring h-10 w-full min-w-0 appearance-none rounded-[var(--radius-control)] border border-line bg-background/72 pl-3 pr-9 text-sm text-foreground transition-colors duration-150 focus:border-accent/70"
+        >
+          {children}
+        </select>
+        <CaretDown size={ICON.sm} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" />
+      </span>
       <span className="min-w-0 break-words text-xs leading-5 text-muted">Default: byte_auto. Change only when the provider contract requires a specific adapter path.</span>
     </div>
   );
@@ -303,7 +371,7 @@ export function PagedTable<T>({
   return (
     <div className="grid min-w-0 gap-3">
       <div className="relative min-w-0">
-        <MagnifyingGlass size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-subtle" />
+        <MagnifyingGlass size={ICON.sm} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
         <input
           value={query}
           onChange={(event) => {
@@ -311,7 +379,8 @@ export function PagedTable<T>({
             setPage(0);
           }}
           placeholder={placeholder}
-          className="focus-ring h-9 w-full min-w-0 rounded-md border border-line bg-background/72 pl-9 pr-3 text-sm text-foreground placeholder:text-subtle transition duration-200 focus:border-accent/70"
+          aria-label={placeholder}
+          className="focus-ring h-9 w-full min-w-0 rounded-[var(--radius-control)] border border-line bg-background/72 pl-9 pr-3 text-sm text-foreground placeholder:text-muted transition-colors duration-150 focus:border-accent/70"
         />
       </div>
       <TraceTable rows={visible} columns={columns} empty={trimmed ? "No models match this search." : empty} />
@@ -321,22 +390,14 @@ export function PagedTable<T>({
             {current * pageSize + 1}—{Math.min(filtered.length, (current + 1) * pageSize)} of {filtered.length}
           </span>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setPage(current - 1)}
-              disabled={current === 0}
-              className="focus-ring rounded-md border border-line px-2.5 py-1 text-xs font-medium text-muted transition duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-            >
+            <PagerButton disabled={current === 0} onClick={() => setPage(current - 1)}>
+              <ArrowLeft size={ICON.sm} />
               Previous
-            </button>
-            <button
-              type="button"
-              onClick={() => setPage(current + 1)}
-              disabled={current >= pageCount - 1}
-              className="focus-ring rounded-md border border-line px-2.5 py-1 text-xs font-medium text-muted transition duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-            >
+            </PagerButton>
+            <PagerButton disabled={current >= pageCount - 1} onClick={() => setPage(current + 1)}>
               Next
-            </button>
+              <ArrowRight size={ICON.sm} />
+            </PagerButton>
           </div>
         </div>
       ) : null}
@@ -354,7 +415,7 @@ export function AnswerSource({ metrics }: { metrics: unknown }) {
     "the model";
   return (
     <p className="mt-3 flex items-center gap-1.5 border-t border-line/60 pt-2 text-xs text-subtle">
-      {cached ? <Lightning size={12} weight="fill" /> : <Cpu size={12} />}
+      {cached ? <Lightning size={ICON.xs} weight="fill" /> : <Cpu size={ICON.xs} />}
       <span>{cached ? "Served from Byte internal cache" : `Generated by ${model}`}</span>
     </p>
   );

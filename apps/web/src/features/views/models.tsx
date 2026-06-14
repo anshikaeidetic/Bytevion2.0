@@ -1,13 +1,29 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Coins, Cpu, Lightning, PlugsConnected } from "@/components/ui/icon";
+import { Coins, Cpu, ICON, Lightning, PlugsConnected, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ModelConnection, ProviderModel } from "@/lib/types";
-import { Button, InlineError, Metric, Panel, StatusPill, Switch } from "@/components/ui/primitives";
+import { Button, InlineError, Metric, Panel, Switch } from "@/components/ui/primitives";
 import { asText, compactNumber, usd } from "@/lib/format";
 import { StatTile } from "./dashboard-parts";
 import { PagedTable, SectionGrid, nativeModelName, pageTitle, valueOf } from "./shared";
+
+// Pricing "Verified" is a data attribute, not health: render neutral (check + muted label),
+// never green — green is reserved for true pass/fail.
+function PricingCell({ status }: { status: string | null | undefined }) {
+  const label = (status ?? "pricing pending").replace(/[_-]+/g, " ");
+  const verified = label.toLowerCase() === "verified";
+  if (verified) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+        <ShieldCheck size={ICON.sm} weight="bold" className="shrink-0 text-subtle" />
+        Verified
+      </span>
+    );
+  }
+  return <span className="text-xs text-muted">{label.charAt(0).toUpperCase() + label.slice(1)}</span>;
+}
 
 // A model carries usable pricing once both per-million rates are present and finite.
 function modelPrice(model: ProviderModel): { input: number; output: number } | null {
@@ -98,7 +114,7 @@ export function ModelsView() {
       </div>
 
       <SectionGrid className="mt-4">
-        <Panel className="xl:col-span-12" title="Models" eyebrow="routing candidates">
+        <Panel className="lg:col-span-12 xl:col-span-12" title="Models" eyebrow="routing candidates">
           <PagedTable
             rows={models}
             searchText={(row) => `${nativeModelName(row)} ${row.model_id} ${row.byte_alias ?? ""}`}
@@ -111,21 +127,35 @@ export function ModelsView() {
               {
                 key: "enabled",
                 header: "Enabled",
-                render: (row) => <Switch checked={row.enabled} label={row.enabled ? "on" : "off"} onChange={(checked) => void patch(row, { enabled: checked })} />,
+                render: (row) => <Switch checked={row.enabled} disabled={busy === row.id} label={row.enabled ? "on" : "off"} onChange={(checked) => void patch(row, { enabled: checked })} />,
               },
               {
                 key: "compare",
                 header: "Compare",
-                render: (row) => <Switch checked={row.compare_enabled} label={row.compare_enabled ? "on" : "off"} onChange={(checked) => void patch(row, { compare_enabled: checked })} />,
+                render: (row) => <Switch checked={row.compare_enabled} disabled={busy === row.id} label={row.compare_enabled ? "on" : "off"} onChange={(checked) => void patch(row, { compare_enabled: checked })} />,
               },
-              { key: "price", header: "Pricing", render: (row) => <StatusPill status={row.pricing_status ?? "pricing pending"} /> },
-              { key: "busy", header: "State", render: (row) => (busy === row.id ? <StatusPill status="saving" /> : <StatusPill status="ready" />) },
+              // Pricing is a verification attribute, not a live health signal: render it as neutral
+              // text so green stays reserved for a real pass/fail. Saving state surfaces inline only
+              // while a toggle round-trip is in flight (a real transient status), never a constant pill.
+              { key: "price", header: "Pricing", render: (row) => <PricingCell status={row.pricing_status} /> },
+              {
+                key: "busy",
+                header: "",
+                align: "right",
+                render: (row) =>
+                  busy === row.id ? (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-muted">
+                      <span className="h-3 w-3 shrink-0 rounded-full border-2 border-current border-r-transparent spin" aria-hidden="true" />
+                      Saving
+                    </span>
+                  ) : null,
+              },
             ]}
           />
           <InlineError message={error} />
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Capability and pricing" eyebrow="inventory summary">
+        <Panel className="lg:col-span-12 xl:col-span-12" title="Capability and pricing" eyebrow="inventory summary">
           {summary.count === 0 ? (
             <p className="text-sm leading-6 text-muted">
               No verified pricing yet. Run <span className="font-medium text-foreground">Refresh pricing</span> to pull per-million rates, then a price range and the cheapest model appear here.

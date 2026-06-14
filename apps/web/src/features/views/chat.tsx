@@ -1,11 +1,11 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Lightning, ShieldCheck } from "@/components/ui/icon";
+import { ICON, Lightning, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type { AttachmentRecord, ChatMessage, ChatSession, JsonRecord, ProviderModel } from "@/lib/types";
 import { AttachmentBar } from "../attachment-bar";
-import { BUTTON_ICON, Button, InlineError, Metric, Panel, RichText, SelectField, StatusPill, TextareaField, WorkbenchShell } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, InlineError, Metric, Panel, RichText, SelectField, StatusPill, TextareaField, WorkbenchShell, useConfirm } from "@/components/ui/primitives";
 import { asText, compactNumber, currency } from "@/lib/format";
 import { ByteProofPanel, proofStatusLabel } from "../runtime-evidence-panel";
 import { isRecord, readNumber, readRecord, readString } from "../runtime-records";
@@ -18,19 +18,23 @@ const EXAMPLE_PROMPTS = [
 ];
 
 // Compact rail KPI: muted label over a neutral tabular figure. Values stay foreground —
-// a measurement is not a status — and an absent figure reads as an em dash, never $0.00.
-function RailStat({ label, value, empty }: { label: string; value: string; empty: boolean }) {
+// a measurement is not a status — and an absent figure reads as an em dash, never $0.00. An
+// optional secondary sub-line holds a companion figure (e.g. the savings percent) so each tile
+// keeps one primary figure instead of cramming two into a single truncating cell.
+function RailStat({ label, value, sub, empty }: { label: string; value: string; sub?: string; empty: boolean }) {
   return (
-    <div className="min-w-0 rounded-md border border-line bg-background/50 px-2.5 py-2">
+    <div className="min-w-0 rounded-[var(--radius-control)] border border-line bg-background/50 px-2.5 py-2">
       <p className="truncate text-[0.7rem] font-medium text-muted">{label}</p>
       <p className={empty ? "mt-0.5 truncate font-mono text-sm tabular text-subtle" : "mt-0.5 truncate font-mono text-sm font-semibold tabular text-foreground"}>
         {empty ? "—" : value}
       </p>
+      {!empty && sub ? <p className="mt-0.5 truncate font-mono text-[0.7rem] leading-4 tabular text-subtle">{sub}</p> : null}
     </div>
   );
 }
 
 export function ChatView() {
+  const { confirm, dialog } = useConfirm();
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -122,7 +126,7 @@ export function ChatView() {
   };
 
   const clearHistory = async () => {
-    if (!window.confirm("Clear all chat sessions and stored chat evidence for this account?")) return;
+    if (!(await confirm({ title: "Clear chat history?", body: "Removes all chat sessions and stored chat evidence for this account. This cannot be undone.", confirmLabel: "Clear history", tone: "danger" }))) return;
     setHistoryBusy(true);
     setError(null);
     try {
@@ -144,9 +148,9 @@ export function ChatView() {
     }
   };
 
-  const send = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!prompt.trim()) return;
+  const send = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (!prompt.trim() || streaming) return;
     // Don't silently drop attachments still being distilled -- wait for them.
     if (attachments.some((item) => item.status === "extracting")) {
       setError("An attachment is still being processed. Send once it's ready.");
@@ -202,6 +206,7 @@ export function ChatView() {
 
   return (
     <div>
+      {dialog}
       {pageTitle("Chat", "Prompt, output, request metrics.")}
       <WorkbenchShell
         sidebar={
@@ -225,29 +230,35 @@ export function ChatView() {
               <Button className="w-full" variant="danger" onClick={() => void clearHistory()} busy={historyBusy} disabled={!sessions.length}>
                 Clear history
               </Button>
-              {sessions.map((session) => (
-                <button
-                  key={session.id}
-                  type="button"
-                  onClick={() => setSessionId(session.id)}
-                  className={
-                    session.id === sessionId
-                      ? "focus-ring rounded-md border border-accent bg-accent-soft px-3 py-2 text-left text-xs font-medium text-accent transition-colors duration-150"
-                      : "focus-ring rounded-md border border-line bg-background/45 px-3 py-2 text-left text-xs text-muted transition-colors duration-150 hover:border-accent/40 hover:text-foreground"
-                  }
-                >
-                  {session.title}
-                </button>
-              ))}
             </div>
+            {/* Bounded + scrollable: the session list can grow without limit, so cap its height so it
+                never pushes Session evidence below the fold and the sticky rail stays usable. */}
+            {sessions.length ? (
+              <div className="mt-2 grid max-h-64 gap-2 overflow-auto scrollbar-thin pr-1">
+                {sessions.map((session) => (
+                  <button
+                    key={session.id}
+                    type="button"
+                    onClick={() => setSessionId(session.id)}
+                    className={
+                      session.id === sessionId
+                        ? "focus-ring rounded-[var(--radius-control)] border border-accent bg-accent-soft px-3 py-2 text-left text-xs font-medium text-accent transition-colors duration-150"
+                        : "focus-ring rounded-[var(--radius-control)] border border-line bg-background/45 px-3 py-2 text-left text-xs text-muted transition-colors duration-150 hover:border-accent/40 hover:text-foreground"
+                    }
+                  >
+                    {session.title}
+                  </button>
+                ))}
+              </div>
+            ) : null}
             <div className="mt-4 border-t border-line pt-3">
               <p className="mb-2 eyebrow">Session evidence</p>
               <div className="grid grid-cols-2 gap-2">
                 <RailStat label="Requests" value={compactNumber(sessionEvidence.requests)} empty={!hasProof} />
                 <RailStat label="Cache hits" value={compactNumber(sessionEvidence.cacheHits)} empty={!hasProof} />
-                <RailStat label="Raw cost" value={currency(sessionEvidence.rawCost)} empty={!hasProof} />
-                <RailStat label="Byte cost" value={currency(sessionEvidence.byteCost)} empty={!hasProof} />
-                <RailStat label="Savings" value={`${currency(sessionEvidence.signedSavings)} · ${sessionEvidence.savingsPct.toFixed(1)}%`} empty={!hasProof} />
+                <RailStat label="Raw cost" value={currency(sessionEvidence.rawCost, 2)} empty={!hasProof} />
+                <RailStat label="Byte cost" value={currency(sessionEvidence.byteCost, 2)} empty={!hasProof} />
+                <RailStat label="Savings" value={currency(sessionEvidence.signedSavings, 2)} sub={`${sessionEvidence.savingsPct.toFixed(1)}% saved`} empty={!hasProof} />
                 <RailStat label="Tokens saved" value={compactNumber(sessionEvidence.kvTokens + sessionEvidence.contextSaved)} empty={!hasProof} />
               </div>
             </div>
@@ -262,24 +273,28 @@ export function ChatView() {
             {savingsShown ? (
               <div className="mb-3 flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-positive-soft px-2.5 py-1 text-xs font-semibold text-positive">
-                  <ShieldCheck size={13} weight="fill" />
+                  <ShieldCheck size={ICON.sm} weight="fill" />
                   Saved {currency(sessionEvidence.signedSavings)} ({sessionEvidence.savingsPct.toFixed(1)}%)
                 </span>
                 <span className="text-xs text-subtle">across {sessionEvidence.requests} request{sessionEvidence.requests === 1 ? "" : "s"} this session</span>
               </div>
             ) : null}
-            <div className="mb-4 flex max-h-[64dvh] min-h-[34rem] flex-col overflow-auto rounded-lg border border-line bg-background/35 p-3 scrollbar-thin">
+            <div className={`mb-4 flex max-h-[64dvh] flex-col overflow-auto rounded-[var(--radius-surface)] border border-line bg-background/35 p-3 scrollbar-thin ${messages.length === 0 ? "min-h-[22rem]" : "min-h-[34rem]"}`}>
               {messages.length === 0 ? (
-                <div className="flex flex-1 flex-col items-center justify-center px-4 py-10 text-center">
-                  <p className="text-sm font-semibold text-foreground">Start a conversation</p>
-                  <p className="mt-1.5 max-w-[42ch] text-sm leading-6 text-muted">Send a prompt to inspect output and per-request cost, latency, and savings.</p>
-                  <div className="mt-5 grid w-full max-w-md gap-2">
+                // Top-anchored teaching state: heading + benefit + seed prompts, so the empty
+                // workbench reads as a starting point rather than a tall hollow box.
+                <div className="flex flex-col items-start justify-start gap-3 px-1 py-2">
+                  <div>
+                    <p className="text-sm font-semibold text-foreground">Start a conversation</p>
+                    <p className="mt-1.5 max-w-[46ch] text-sm leading-6 text-muted">Send a prompt to inspect output and per-request cost, latency, and savings.</p>
+                  </div>
+                  <div className="grid w-full max-w-md gap-2">
                     {EXAMPLE_PROMPTS.map((example) => (
                       <button
                         key={example}
                         type="button"
                         onClick={() => applyExample(example)}
-                        className="focus-ring rounded-lg border border-line bg-panel px-3.5 py-2.5 text-left text-xs leading-5 text-muted transition-colors duration-150 hover:border-accent/40 hover:bg-panel-strong hover:text-foreground"
+                        className="focus-ring rounded-[var(--radius-control)] border border-line bg-panel px-3.5 py-2.5 text-left text-xs leading-5 text-muted transition-colors duration-150 hover:border-accent/40 hover:bg-panel-strong hover:text-foreground"
                       >
                         {example}
                       </button>
@@ -293,13 +308,13 @@ export function ChatView() {
                       key={message.id}
                       className={
                         message.role === "user"
-                          ? "ml-auto min-w-0 max-w-[88%] overflow-hidden rounded-lg border border-line bg-panel-strong px-4 py-3 text-foreground"
-                          : "min-w-0 max-w-full overflow-hidden rounded-lg border border-line/70 bg-panel/70 px-4 py-3 text-foreground"
+                          ? "ml-auto min-w-0 max-w-[88%] overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel-strong px-4 py-3 text-foreground"
+                          : "min-w-0 max-w-full overflow-hidden rounded-[var(--radius-surface)] border border-line/70 bg-panel/70 px-4 py-3 text-foreground"
                       }
                     >
                       <p className="mb-2 eyebrow">{message.role === "user" ? "Input" : "Output"}</p>
                       {message.role === "user" && message.attachments?.length ? <AttachmentChips items={message.attachments} /> : null}
-                      <RichText content={message.content} />
+                      <RichText content={message.content} placeholder={message.role === "assistant" ? "Generating response…" : undefined} />
                       {message.role === "assistant" ? <AnswerSource metrics={message.byte_metrics} /> : null}
                     </div>
                   ))}
@@ -307,7 +322,21 @@ export function ChatView() {
               )}
             </div>
             <form onSubmit={send} className="sticky bottom-0 grid gap-3 border-t border-line bg-panel/95 pt-3">
-              <TextareaField id="chat-prompt" label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask for an answer, code review, table, formula, or operational summary." />
+              <TextareaField
+                id="chat-prompt"
+                label="Prompt"
+                value={prompt}
+                onChange={(event) => setPrompt(event.target.value)}
+                onKeyDown={(event) => {
+                  // Enter submits; Shift+Enter inserts a newline. Mirrors the Send button's exact
+                  // disabled guards so the keyboard path never bypasses an in-flight attachment.
+                  if (event.key === "Enter" && !event.shiftKey && prompt.trim() && !streaming && !attachmentsPending) {
+                    event.preventDefault();
+                    void send();
+                  }
+                }}
+                placeholder="Ask for an answer, code review, table, formula, or operational summary.  (Enter to send, Shift+Enter for a new line)"
+              />
               <AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={streaming} onPendingChange={setAttachmentsPending} />
               <Button type="submit" busy={streaming} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
                 Send
@@ -316,7 +345,7 @@ export function ChatView() {
             </form>
             <InlineError message={error} />
             {latestProof ? (
-              <div className="mt-4 grid min-w-0 gap-3 overflow-hidden rounded-lg border border-line bg-background/38 p-3">
+              <div className="mt-4 grid min-w-0 gap-3 overflow-hidden rounded-[var(--radius-surface)] border border-line bg-background/38 p-3">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
                   <p className="eyebrow">Request metrics</p>
                   <StatusPill status={proofStatusLabel(latestProof)} />

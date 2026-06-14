@@ -1,5 +1,6 @@
 "use client";
 
+import clsx from "clsx";
 import type { JsonRecord } from "@/lib/types";
 import { EmptyState, StatusPill } from "@/components/ui/primitives";
 import { compactNumber, currency, ms, stringify } from "@/lib/format";
@@ -40,36 +41,52 @@ export function proofStatusLabel(value: JsonRecord | null | undefined): string {
 
 export function Diagnostics({ value, label = "Diagnostics" }: { value: unknown; label?: string }) {
   return (
-    <details className="min-w-0 overflow-hidden rounded-md border border-line bg-background/45 p-3">
+    <details className="min-w-0 overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/45 p-3">
       <summary className="cursor-pointer break-words eyebrow">{label}</summary>
-      <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-panel p-3 font-mono text-xs leading-5 text-muted scrollbar-thin">
+      <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-control)] border border-line bg-panel p-3 font-mono text-xs leading-5 text-muted scrollbar-thin">
         {stringify(value)}
       </pre>
     </details>
   );
 }
 
+// Read a number only when it is genuinely present and finite — returns null otherwise so an
+// unmeasured field renders an honest em dash instead of a fabricated 0 that reads as a win.
+function measuredNumber(record: JsonRecord | null | undefined, ...keys: string[]): number | null {
+  if (!record) return null;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+// Evidence tile: the surface and value stay NEUTRAL (a value is content, not status). Direction
+// is conveyed by one small signed-delta chip — good only for a real improvement (< 0 cost/latency
+// or > 0 tokens saved), never for an unmeasured 0. An absent reading shows the em-dash, untinted.
 function EvidenceTile({
   label,
   value,
   detail,
-  tone = "neutral",
+  delta,
 }: {
   label: string;
   value: string;
   detail?: string;
-  tone?: "good" | "warn" | "neutral";
+  // direction: "good" | "bad" | null for the small signed indicator; absent when not applicable.
+  delta?: { direction: "good" | "bad"; text: string } | null;
 }) {
-  const toneClass =
-    tone === "good"
-      ? "border-positive/30 bg-positive/5 text-positive"
-      : tone === "warn"
-        ? "border-caution/35 bg-caution/5 text-caution"
-        : "border-line bg-panel/72 text-foreground";
   return (
-    <div className={`min-w-0 overflow-hidden rounded-md border px-3 py-2.5 ${toneClass}`}>
-      <p className="truncate eyebrow">{label}</p>
-      <p className="mt-1 min-w-0 truncate font-mono text-lg font-semibold leading-6">{value}</p>
+    <div className="min-w-0 overflow-hidden rounded-[var(--radius-control)] border border-line bg-panel/72 px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <p className="truncate eyebrow">{label}</p>
+        {delta ? (
+          <span className={clsx("shrink-0 font-mono text-[0.65rem] font-semibold tabular", delta.direction === "good" ? "text-positive" : "text-caution")}>
+            {delta.text}
+          </span>
+        ) : null}
+      </div>
+      <p className="mt-1 min-w-0 truncate font-mono text-lg font-semibold leading-6 text-foreground">{value}</p>
       {detail ? <p className="mt-1 min-w-0 truncate text-xs leading-5 text-muted">{detail}</p> : null}
     </div>
   );
@@ -101,9 +118,15 @@ function EvidenceGroup({ title, description, rows }: { title: string; descriptio
 export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | null | undefined; diagnostics?: unknown }) {
   if (!proof) return null;
   const status = proofStatusLabel(proof);
-  const costMovement = readNumber(proof, "actual_cost_delta_usd", readNumber(proof, "cost_movement_usd", readNumber(proof, "signed_cost_delta_usd")));
-  const latencyMovement = readNumber(proof, "actual_latency_delta_ms", readNumber(proof, "latency_movement_ms", readNumber(proof, "signed_latency_delta_ms")));
-  const tokensSaved = readNumber(proof, "actual_tokens_saved", readNumber(proof, "budget_reduced_tokens", readNumber(proof, "compare_tokens_avoided")));
+  // Measured-aware reads for the headline tiles: null when the field is absent (renders an em
+  // dash, no false win), the number when truly present. The non-null fallbacks below keep the
+  // text-state derivations (cost_state / latency_state) working.
+  const costMeasured = measuredNumber(proof, "actual_cost_delta_usd", "cost_movement_usd", "signed_cost_delta_usd");
+  const latencyMeasured = measuredNumber(proof, "actual_latency_delta_ms", "latency_movement_ms", "signed_latency_delta_ms");
+  const tokensMeasured = measuredNumber(proof, "actual_tokens_saved", "budget_reduced_tokens", "compare_tokens_avoided");
+  const costMovement = costMeasured ?? 0;
+  const latencyMovement = latencyMeasured ?? 0;
+  const tokensSaved = tokensMeasured ?? 0;
   const reason =
     readString(proof, "discard_reason") ||
     readString(proof, "no_opportunity_reason") ||
@@ -125,7 +148,7 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
   const reusedWork = readNumber(proof, "reused_work", readNumber(proof, "claims_reused"));
   const regeneratedWork = readNumber(proof, "regenerated_work", readNumber(proof, "claims_generated"));
   const actionRouterState = displayState(readString(proof, "action_router_state", "active"));
-  const sharedPreflightMs = readNumber(proof, "shared_preflight_ms");
+  const sharedPreflightMs = measuredNumber(proof, "shared_preflight_ms");
   const longContextPolicy = displayState(readString(proof, "long_context_policy", "passthrough"));
   const fastThoughtState = displayState(readString(proof, "fast_thought_state", "disabled"));
   const projectedTokens = readNumber(activatedDelta, "projected_tokens_saved");
@@ -139,7 +162,9 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
   const repairStatus = displayState(readString(proof, "repair_status", "not needed"));
   const repairAttempts = readNumber(proof, "repair_attempts");
   const sloClass = displayState(readString(proof, "slo_class", "interactive"));
-  const queueWaitMs = readNumber(proof, "queue_wait_ms");
+  // Durations are measured-aware: an unreported wait/preflight renders the em dash via ms(null),
+  // never a fabricated "0 ms"; counts (coalesced) stay 0 when none coalesced.
+  const queueWaitMs = measuredNumber(proof, "queue_wait_ms");
   const coalescedRequests = readNumber(proof, "coalesced_requests");
   const streamSubscribers = readNumber(proof, "stream_coalesced_subscribers");
   const batchJobId = readString(proof, "batch_job_id");
@@ -236,8 +261,17 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
     ...(toolsBefore || toolsAfter || schemaTokensAvoided ? [{ label: "Tools", value: `${compactNumber(toolsAfter)}/${compactNumber(toolsBefore)} tools`, detail: `${compactNumber(schemaTokensAvoided)} schema tokens avoided` }] : []),
     ...(repairAttempts || repairStatus !== "not needed" ? [{ label: "Repair", value: repairStatus, detail: `${compactNumber(repairAttempts)} attempt${repairAttempts === 1 ? "" : "s"}` }] : []),
   ];
+  // Signed-delta chips: a real improvement reads green (cost/latency down, tokens saved up), a
+  // real regression reads in the attention tone; an unmeasured 0 gets no chip (no false win).
+  const costDelta =
+    costMeasured === null || costMeasured === 0 ? null : { direction: costMeasured < 0 ? "good" : "bad", text: costMeasured < 0 ? "lower" : "higher" } as const;
+  const latencyDelta =
+    latencyMeasured === null || latencyMeasured === 0 ? null : { direction: latencyMeasured < 0 ? "good" : "bad", text: latencyMeasured < 0 ? "faster" : "slower" } as const;
+  const tokensDelta = tokensMeasured && tokensMeasured > 0 ? ({ direction: "good", text: "saved" } as const) : null;
+  // @container so the tile/group grids reflow to the WIDTH OF THE PANEL, not the viewport — inside
+  // the 320px workbench rail they stack single-column instead of crushing values into ~60px cells.
   return (
-    <div className="grid gap-3 overflow-hidden border-t border-line/70 bg-background/20 pt-3">
+    <div className="@container grid gap-3 overflow-hidden border-t border-line/70 bg-background/20 pt-3">
       <div className="grid min-w-0 gap-2 border-b border-line/70 pb-3">
         <div className="min-w-0">
           <p className="eyebrow">Outcome</p>
@@ -245,26 +279,27 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
         </div>
       </div>
       {contentDivergenceRisk ? (
-        <p className="min-w-0 break-words border border-caution/35 bg-caution/5 px-3 py-2 text-xs font-medium leading-5 text-caution">
+        <p className="min-w-0 break-words rounded-[var(--radius-control)] border border-caution/35 bg-caution/5 px-3 py-2 text-xs font-medium leading-5 text-caution">
           Lanes saw different content — savings withheld for this pair
         </p>
       ) : null}
       {activatedActions.length ? (
+        // Read-only evidence labels stay neutral — blue is reserved for actionable elements only.
         <div className="flex min-w-0 flex-wrap gap-2">
           {activatedActions.slice(0, 8).map((action) => (
-            <span key={action} className="max-w-full rounded-md border border-accent/25 bg-accent-soft px-2 py-1 text-xs font-medium leading-4 text-accent">
+            <span key={action} className="max-w-full rounded-[var(--radius-chip)] border border-line bg-panel-strong px-2 py-1 text-xs font-medium leading-4 text-muted">
               {displayState(action)}
             </span>
           ))}
         </div>
       ) : null}
-      <div className="grid min-w-0 gap-2 md:grid-cols-2 2xl:grid-cols-4">
+      <div className="grid min-w-0 gap-2 @md:grid-cols-2 @3xl:grid-cols-4">
         <EvidenceTile label="Quality" value={displayState(readString(proof, "accuracy_state", readString(proof, "verifier_state", "not measured")))} detail={verifierState} />
-        <EvidenceTile label="Cost delta" value={currency(costMovement)} detail={displayState(costState)} tone={costMovement <= 0 ? "good" : "warn"} />
-        <EvidenceTile label="Latency delta" value={ms(latencyMovement)} detail={displayState(latencyState)} tone={latencyMovement <= 0 ? "good" : "warn"} />
-        <EvidenceTile label="Tokens" value={`${compactNumber(tokensSaved)} avoided`} detail={`${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} tone={tokensSaved >= 0 ? "good" : "warn"} />
+        <EvidenceTile label="Cost delta" value={costMeasured === null ? "—" : currency(costMovement)} detail={costMeasured === null ? "Not measured" : displayState(costState)} delta={costDelta} />
+        <EvidenceTile label="Latency delta" value={latencyMeasured === null ? "—" : ms(latencyMovement)} detail={latencyMeasured === null ? "Not measured" : displayState(latencyState)} delta={latencyDelta} />
+        <EvidenceTile label="Tokens" value={tokensMeasured === null ? "—" : `${compactNumber(tokensSaved)} avoided`} detail={tokensMeasured === null ? "Not measured" : `${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} delta={tokensDelta} />
       </div>
-      <div className="grid min-w-0 gap-3 xl:grid-cols-3">
+      <div className="grid min-w-0 gap-3 @2xl:grid-cols-3">
         <EvidenceGroup
           title="Work"
           description="Optimization strategy selected for this request"
@@ -297,7 +332,7 @@ export function RequestMetricsSection({
   emptyBody: string;
 }) {
   return (
-    <div className="mt-4 grid min-w-0 gap-3 overflow-hidden rounded-lg border border-line bg-background/38 p-3">
+    <div className="mt-4 grid min-w-0 gap-3 overflow-hidden rounded-[var(--radius-surface)] border border-line bg-background/38 p-3">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
         <p className="eyebrow">Request metrics</p>
         <StatusPill status={proof ? proofStatusLabel(proof) : "waiting"} />

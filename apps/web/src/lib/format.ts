@@ -1,5 +1,10 @@
+// Honest-empty contract: a MISSING reading (null/undefined/NaN) renders the em-dash sentinel,
+// never a fabricated 0 / $0.0000 / 0.0% that would imply real measured traffic before any
+// exists. A genuine measured 0 is real data and still formats as 0 / $0.00 / 0.0%.
+export const EMPTY = "—";
+
 export function compactNumber(value: number | null | undefined, digits = 1): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "0";
+  if (value === null || value === undefined || !Number.isFinite(value)) return EMPTY;
   return Intl.NumberFormat("en", {
     notation: "compact",
     maximumFractionDigits: digits,
@@ -7,7 +12,7 @@ export function compactNumber(value: number | null | undefined, digits = 1): str
 }
 
 export function currency(value: number | null | undefined, digits = 4): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "$0.0000";
+  if (value === null || value === undefined || !Number.isFinite(value)) return EMPTY;
   return Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -17,7 +22,7 @@ export function currency(value: number | null | undefined, digits = 4): string {
 }
 
 export function percent(value: number | null | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "0.0%";
+  if (value === null || value === undefined || !Number.isFinite(value)) return EMPTY;
   const normalized = Math.abs(value) <= 1 ? value * 100 : value;
   return `${normalized.toFixed(1)}%`;
 }
@@ -37,9 +42,11 @@ export function pricePerMtok(value: number | null | undefined, totalTokens: numb
 }
 
 // Plain two-decimal USD for invoice-grade money figures (revenue, customer bill). Distinct from
-// the four-decimal `currency()` used for per-request micro costs.
+// the four-decimal `currency()` used for per-request micro costs. Honors the honest-empty
+// contract: a missing/non-finite reading is the em dash, never a fabricated $0.00 (a genuine
+// measured 0 is finite and still renders as $0.00).
 export function usd(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "$0.00";
+  if (value === null || value === undefined || !Number.isFinite(value)) return EMPTY;
   return Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -48,8 +55,10 @@ export function usd(value: number | null | undefined): string {
   }).format(value);
 }
 
+// Honest-empty contract: a missing/non-finite latency is the em dash, never a fabricated "0 ms".
+// A genuine measured 0 is finite and still renders as "0 ms".
 export function ms(value: number | null | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "0 ms";
+  if (value === null || value === undefined || !Number.isFinite(value)) return EMPTY;
   return `${Math.round(value).toLocaleString()} ms`;
 }
 

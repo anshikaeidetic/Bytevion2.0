@@ -4,8 +4,7 @@ import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 
-// Premium type pairing: Inter for UI/body (the professional SaaS standard) + JetBrains Mono for the
-// tabular numbers/IDs a metrics cockpit leans on. Replaces Geist, which read as a generic default.
+// Inter for UI/body, JetBrains Mono for tabular numbers/IDs.
 const appSans = Inter({ subsets: ["latin"], variable: "--font-app-sans", display: "swap" });
 const appMono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-app-mono", display: "swap" });
 

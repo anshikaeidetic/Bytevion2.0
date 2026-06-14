@@ -3,6 +3,11 @@
 import type { ReactNode } from "react";
 import clsx from "clsx";
 
+// One inline code/math chip and one block code surface — fixed off-scale size (text-xs) and the
+// system control radius, instead of three fills and a context-relative em size that drifts.
+const INLINE_CODE_CLASS = "rounded-[var(--radius-control)] border border-line bg-panel-strong px-1.5 py-0.5 font-mono text-xs text-foreground";
+const BLOCK_CODE_CLASS = "overflow-hidden rounded-[var(--radius-control)] border border-line bg-panel-strong";
+
 type RichBlock =
   | { type: "paragraph"; value: string }
   | { type: "heading"; level: number; value: string }
@@ -143,13 +148,14 @@ function renderInline(value: string, keyPrefix: string): ReactNode[] {
     if (start > cursor) nodes.push(value.slice(cursor, start));
     if (match[1]) {
       nodes.push(
-        <code key={`${keyPrefix}-code-${start}`} className="rounded-sm border border-line bg-panel-strong px-1.5 py-0.5 font-mono text-[0.92em] text-foreground">
+        <code key={`${keyPrefix}-code-${start}`} className={INLINE_CODE_CLASS}>
           {match[1]}
         </code>,
       );
     } else if (match[2]) {
+      // Math is content, not an action — render neutral. Reserve the accent for links/focus.
       nodes.push(
-        <span key={`${keyPrefix}-math-${start}`} className="inline-flex max-w-full overflow-x-auto rounded-sm border border-line bg-background/70 px-1.5 py-0.5 font-mono text-[0.92em] text-accent scrollbar-thin">
+        <span key={`${keyPrefix}-math-${start}`} className={clsx(INLINE_CODE_CLASS, "inline-flex max-w-full overflow-x-auto scrollbar-thin")}>
           {match[2]}
         </span>,
       );
@@ -219,8 +225,8 @@ export function RichText({
         }
         if (block.type === "code") {
           return (
-            <div key={index} className="overflow-hidden rounded-md border border-line bg-background/80">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-panel-strong px-3 py-2 eyebrow">
+            <div key={index} className={BLOCK_CODE_CLASS}>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3 py-2 eyebrow">
                 <span>{block.language || "code"}</span>
                 <span className="shrink-0">{block.value.split("\n").length} lines</span>
               </div>
@@ -232,13 +238,13 @@ export function RichText({
         }
         if (block.type === "math") {
           return (
-            <div key={index} className="overflow-x-auto rounded-md border border-line bg-background/80 p-3 font-mono text-sm leading-6 text-accent scrollbar-thin">
+            <div key={index} className={clsx(BLOCK_CODE_CLASS, "overflow-x-auto p-3 font-mono text-sm leading-6 text-foreground scrollbar-thin")}>
               <pre className="min-w-max whitespace-pre">{block.value}</pre>
             </div>
           );
         }
         return (
-          <div key={index} className="overflow-x-auto rounded-md border border-line bg-background/70 scrollbar-thin">
+          <div key={index} className="overflow-x-auto rounded-[var(--radius-control)] border border-line bg-background/70 scrollbar-thin">
             <table className="w-full min-w-[34rem] border-collapse text-left text-sm">
               <thead className="bg-panel-strong text-xs text-muted">
                 <tr>

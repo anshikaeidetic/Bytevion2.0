@@ -1,26 +1,36 @@
 "use client";
 
 import { type ReactNode, useEffect, useState } from "react";
-import { CaretRight, FileText, Key, ShieldCheck } from "@/components/ui/icon";
+import { CaretDown, CaretRight, FileText, ICON, Key, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord, HealthResponse, JsonRecord, MediaOptimizationsResponse, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
-import { BUTTON_ICON, Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
-import { asText, compactNumber } from "@/lib/format";
+import { BUTTON_ICON, Button, CommandBar, CopyButton, EmptyState, Field, InlineError, Panel, SignalRow, StatusPill, Switch, useConfirm } from "@/components/ui/primitives";
+import { EMPTY, asText, compactNumber, dateTime } from "@/lib/format";
 import { displayState, isRecord, readNumber, readString } from "../runtime-records";
 import { InfoHint, OPTIMIZATION_PRESETS, SectionGrid, StatusRows, activePreset, layerDetail, layerEvidence, layerHelp, layerNeedsSetup, layerSetupAction, layerStatusLabel, layerToggleBlocked, makeOptimizationActions, pageTitle, valueOf } from "./shared";
 
-// Local collapsible grouping built on <details>: native open/close state, no effect or ref, so
-// the React-compiler rules stay satisfied. Default-open keeps every control reachable on load;
-// the marker rotates as an affordance. The body is a SectionGrid so panels keep dashboard rhythm.
+// Parse a raw user-agent into a human "Browser on OS" label for the session row headline; the
+// full UA stays available in a tooltip. Falls back to a generic "Session" when unrecognizable,
+// never the raw Mozilla/5.0 string as the primary label.
+function deviceLabel(ua: string): string {
+  if (!ua) return "Session";
+  const browser = /\bEdg\//.test(ua) ? "Edge" : /\bOPR\/|\bOpera\b/.test(ua) ? "Opera" : /\bChrome\//.test(ua) ? "Chrome" : /\bFirefox\//.test(ua) ? "Firefox" : /\bSafari\//.test(ua) ? "Safari" : "";
+  const os = /\bWindows NT\b/.test(ua) ? "Windows" : /\bMac OS X\b|\bMacintosh\b/.test(ua) ? "macOS" : /\bAndroid\b/.test(ua) ? "Android" : /\biPhone\b|\biPad\b|\biOS\b/.test(ua) ? "iOS" : /\bLinux\b/.test(ua) ? "Linux" : "";
+  if (browser && os) return `${browser} on ${os}`;
+  return browser || os || "Session";
+}
+
+// Collapsible group on native <details> (no effect/ref, keeps React-compiler rules satisfied).
+// Default-open so every control is reachable on load; body is a SectionGrid.
 function Section({ title, summary, defaultOpen = true, children }: { title: string; summary: string; defaultOpen?: boolean; children: ReactNode }) {
   return (
-    <details open={defaultOpen} className="group overflow-hidden rounded-xl border border-line bg-panel shadow-sm">
+    <details open={defaultOpen} className="group overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel shadow-[var(--shadow-1)]">
       <summary className="flex cursor-pointer items-center justify-between gap-3 px-5 py-4">
         <span className="min-w-0">
           <span className="block text-sm font-semibold tracking-tight text-foreground">{title}</span>
           <span className="mt-0.5 block text-xs leading-5 text-muted">{summary}</span>
         </span>
-        <CaretRight className="shrink-0 text-subtle transition-transform duration-150 group-open:rotate-90" size={16} />
+        <CaretRight className="shrink-0 text-subtle transition-transform duration-150 group-open:rotate-90" size={ICON.md} />
       </summary>
       <div className="border-t border-line/70 p-4 sm:p-5">
         <SectionGrid>{children}</SectionGrid>
@@ -30,6 +40,7 @@ function Section({ title, summary, defaultOpen = true, children }: { title: stri
 }
 
 export function SettingsView() {
+  const { confirm, dialog } = useConfirm();
   const [account, setAccount] = useState<JsonRecord | null>(null);
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
@@ -88,7 +99,7 @@ export function SettingsView() {
   });
 
   const clearChatHistory = async () => {
-    if (!window.confirm("Clear every chat session and stored chat evidence for this account?")) return;
+    if (!(await confirm({ title: "Clear chat history?", body: "Removes every chat session and stored chat evidence for this account. This cannot be undone.", confirmLabel: "Clear history", tone: "danger" }))) return;
     setBusy("clear-chat-history");
     setError(null);
     try {
@@ -102,7 +113,7 @@ export function SettingsView() {
   };
 
   const clearMemory = async () => {
-    if (!window.confirm("Clear persisted session memory for this account? Chat sessions and request history stay available.")) return;
+    if (!(await confirm({ title: "Clear session memory?", body: "Clears persisted session memory for this account. Chat sessions and request history stay available.", confirmLabel: "Clear memory", tone: "danger" }))) return;
     setBusy("clear-session-memory");
     setError(null);
     try {
@@ -116,7 +127,16 @@ export function SettingsView() {
   };
 
   const resetWorkspace = async () => {
-    if (!window.confirm("Reset local workspace data for this account? Sign-in stays active, but requests, cache, keys, model setup, jobs, projects, and chat history are cleared.")) return;
+    if (
+      !(await confirm({
+        title: "Reset workspace?",
+        body: "Clears requests, cache, keys, model setup, jobs, projects, and chat history. Sign-in stays active. This cannot be undone.",
+        confirmLabel: "Reset workspace",
+        confirmPhrase: "RESET",
+        tone: "danger",
+      }))
+    )
+      return;
     setBusy("reset-workspace");
     setError(null);
     try {
@@ -207,24 +227,25 @@ export function SettingsView() {
 
   return (
     <div>
+      {dialog}
       {pageTitle("Settings", "Workspace, access, keys, controls.")}
       <CommandBar label="Quick access">
-        <a href="/setup" className="text-xs font-medium text-foreground hover:text-accent">Setup access</a>
-        <a href="/models" className="text-xs font-medium text-foreground hover:text-accent">Manage models</a>
-        <a href="/operations" className="text-xs font-medium text-foreground hover:text-accent">Operations</a>
+        <a href="/setup" className="focus-ring rounded-[var(--radius-control)] px-1 text-xs font-medium text-foreground transition-colors duration-150 hover:text-accent">Setup access</a>
+        <a href="/models" className="focus-ring rounded-[var(--radius-control)] px-1 text-xs font-medium text-foreground transition-colors duration-150 hover:text-accent">Manage models</a>
+        <a href="/operations" className="focus-ring rounded-[var(--radius-control)] px-1 text-xs font-medium text-foreground transition-colors duration-150 hover:text-accent">Operations</a>
       </CommandBar>
 
       <div className="grid gap-4">
         <Section title="Workspace & Access" summary="Plan, model access, client keys, team, and security.">
-          <Panel className="xl:col-span-4" title="Workspace" eyebrow="account">
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Workspace" eyebrow="account">
             <SignalRow label="Workspace" value={readString(org, "name", "local workspace")} detail={readString(user, "email", "")} />
             <SignalRow label="Plan" value={readString(org, "plan", "free")} />
             <SignalRow label="API readiness" status={health?.status ?? "checking"} detail="Optional modules report their own status in Operations." />
           </Panel>
 
-          <Panel className="xl:col-span-4" title="Model access" eyebrow="connections">
-            <SignalRow label="Connections" value={compactNumber(connections.length)} detail={connections.length ? "Provider access is configured." : "Add model access in Setup."} />
-            <SignalRow label="Enabled models" value={compactNumber(enabledModels)} detail={`${pricedModels} priced models available`} />
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Model access" eyebrow="connections">
+            <SignalRow label="Connections" value={compactNumber(connections.length)} detail={connections.length ? "Provider access is configured." : "Add model access in Setup."} mono />
+            <SignalRow label="Enabled models" value={compactNumber(enabledModels)} detail={`${pricedModels} priced models available`} mono />
             <SignalRow label="Compare mode" status={enabledModels > 1 && pricedModels > 1 ? "routed ready" : enabledModels > 0 ? "same-model ready" : "needs setup"} />
             <div className="mt-4 flex flex-wrap gap-3">
               <Button variant="outline" onClick={() => (window.location.href = "/setup")}>Setup access</Button>
@@ -232,16 +253,16 @@ export function SettingsView() {
             </div>
           </Panel>
 
-          <Panel className="xl:col-span-4" title="Byte key" eyebrow="client access">
-            <SignalRow label="Active keys" value={compactNumber(activeKeys)} detail={activeKeys ? "Client key is ready." : "Create a Byte key before external API calls."} />
-            <SignalRow label="Last key count" value={compactNumber(keys.length)} />
+          <Panel className="lg:col-span-6 xl:col-span-4" title="Byte key" eyebrow="client access">
+            <SignalRow label="Active keys" value={compactNumber(activeKeys)} detail={activeKeys ? "Client key is ready." : "Create a Byte key before external API calls."} mono />
+            <SignalRow label="Last key count" value={compactNumber(keys.length)} mono />
             <Button className="mt-4" variant="outline" onClick={() => (window.location.href = "/keys")}>
               <Key size={BUTTON_ICON} />
               Open keys
             </Button>
           </Panel>
 
-          <Panel className="xl:col-span-6" title="Team" eyebrow="members & roles">
+          <Panel className="lg:col-span-6 xl:col-span-6" title="Team" eyebrow="members & roles">
             {members.length === 0 ? (
               <EmptyState
                 title={isManager ? "Just you so far" : "Members are managed by an admin"}
@@ -253,7 +274,7 @@ export function SettingsView() {
                   const memberId = readString(member, "id", "");
                   const memberRole = readString(member, "role", "member");
                   return (
-                    <div key={memberId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-md border border-line bg-background/45 px-3 py-2.5">
+                    <div key={memberId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-[var(--radius-control)] border border-line bg-background/45 px-3 py-2.5">
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium text-foreground">{readString(member, "email", memberId)}</p>
                         <p className="text-xs text-muted">
@@ -262,19 +283,22 @@ export function SettingsView() {
                         </p>
                       </div>
                       {isManager ? (
-                        <select
-                          aria-label={`Role for ${readString(member, "email", memberId)}`}
-                          value={memberRole}
-                          disabled={busy === `role-${memberId}`}
-                          onChange={(event) => void changeMemberRole(memberId, event.target.value)}
-                          className="focus-ring h-9 rounded-md border border-line bg-background/72 px-2 text-xs text-foreground"
-                        >
-                          {roleOptions.map((option) => (
-                            <option key={option} value={option}>
-                              {option}
-                            </option>
-                          ))}
-                        </select>
+                        <span className="relative">
+                          <select
+                            aria-label={`Role for ${readString(member, "email", memberId)}`}
+                            value={memberRole}
+                            disabled={busy === `role-${memberId}`}
+                            onChange={(event) => void changeMemberRole(memberId, event.target.value)}
+                            className="focus-ring h-9 appearance-none rounded-[var(--radius-control)] border border-line bg-background/72 pl-2.5 pr-8 text-xs text-foreground transition-colors duration-150 focus:border-accent/70 disabled:cursor-not-allowed disabled:opacity-[var(--disabled-opacity)]"
+                          >
+                            {roleOptions.map((option) => (
+                              <option key={option} value={option}>
+                                {option}
+                              </option>
+                            ))}
+                          </select>
+                          <CaretDown size={ICON.sm} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-muted" />
+                        </span>
                       ) : (
                         <span className="text-xs font-medium text-muted">{memberRole}</span>
                       )}
@@ -285,12 +309,13 @@ export function SettingsView() {
             )}
           </Panel>
 
-          <Panel className="xl:col-span-6" title="Security" eyebrow="MFA & sessions">
+          <Panel className="lg:col-span-6 xl:col-span-6" title="Security" eyebrow="MFA & sessions">
             <SignalRow label="Two-factor (TOTP)" value={mfa ? "enrolling" : "manage"} detail="Add an authenticator app for a second factor." />
             {mfa ? (
-              <div className="mt-3 rounded-md border border-line bg-panel-strong p-3">
+              <div className="mt-3 rounded-[var(--radius-control)] border border-line bg-panel-strong p-3">
                 <p className="text-xs text-muted">Add this secret to your authenticator, then enter the 6-digit code.</p>
-                <code className="mt-2 block break-all font-mono text-sm text-foreground">{mfa.secret}</code>
+                <code className="mt-2 block break-all rounded-[var(--radius-chip)] border border-line bg-background/70 p-2.5 font-mono text-sm text-foreground">{mfa.secret}</code>
+                <CopyButton className="mt-2" minor text={mfa.secret} label="Copy secret" />
                 <div className="mt-3 flex flex-wrap items-end gap-2">
                   <Field label="Code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} placeholder="123456" inputMode="numeric" />
                   <Button onClick={() => void verifyMfa()} busy={busy === "mfa-verify"} disabled={mfaCode.trim().length < 6}>
@@ -305,16 +330,21 @@ export function SettingsView() {
               </Button>
             )}
             <div className="mt-5">
-              <SignalRow label="Active sessions" value={compactNumber(sessions.length)} detail="Sign-in sessions for this account." />
+              <SignalRow label="Active sessions" value={compactNumber(sessions.length)} detail="Sign-in sessions for this account." mono />
               {/* Capped: the session list can run into the thousands; bound the height and scroll. */}
               <div className="mt-2 grid max-h-72 gap-2 overflow-auto scrollbar-thin pr-1">
                 {sessions.map((session) => {
                   const sessionId = readString(session, "id", "");
+                  const ua = readString(session, "user_agent", "");
+                  const label = readString(session, "client_name", "") || deviceLabel(ua);
+                  const ip = readString(session, "ip_address", "");
+                  const lastSeen = readString(session, "last_seen_at", readString(session, "created_at", ""));
+                  const meta = [ip || null, lastSeen ? dateTime(lastSeen) : null].filter(Boolean).join(" · ");
                   return (
-                    <div key={sessionId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-md border border-line bg-background/45 px-3 py-2">
+                    <div key={sessionId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-[var(--radius-control)] border border-line bg-background/45 px-3 py-2">
                       <div className="min-w-0">
-                        <p className="truncate text-xs text-foreground">{readString(session, "client_name", "") || readString(session, "user_agent", "session")}</p>
-                        <p className="truncate text-xs text-muted">{readString(session, "ip_address", "—")}</p>
+                        <p className="truncate text-xs font-medium text-foreground" title={ua || undefined}>{label}</p>
+                        <p className="truncate text-xs text-muted">{meta || EMPTY}</p>
                       </div>
                       <Button variant="quiet" onClick={() => void revokeOneSession(sessionId)} busy={busy === `session-${sessionId}`}>
                         Revoke
@@ -328,24 +358,37 @@ export function SettingsView() {
         </Section>
 
         <Section title="Data & Privacy" summary="Local resets, data export and retention, and the media pipeline.">
-          <Panel className="xl:col-span-12" title="Data controls" eyebrow="local account">
-            <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-center">
+          <Panel className="lg:col-span-12 xl:col-span-12" title="Data controls" eyebrow="local account">
+            <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
               <div className="min-w-0">
-                <SignalRow label="Local reset" value="available" detail="Clear chat history, session memory, or all workspace data without leaving Settings." />
+                <p className="text-sm font-medium tracking-tight text-foreground">Local reset</p>
+                <p className="mt-0.5 text-xs leading-5 text-muted">Clear chat history or session memory without leaving Settings. These do not sign you out.</p>
               </div>
-              <Button variant="outline" onClick={() => void clearChatHistory()} busy={busy === "clear-chat-history"}>
-                Clear chat history
-              </Button>
-              <Button variant="outline" onClick={() => void clearMemory()} busy={busy === "clear-session-memory"}>
-                Clear memory
-              </Button>
-              <Button variant="danger" onClick={() => void resetWorkspace()} busy={busy === "reset-workspace"}>
-                Reset workspace
-              </Button>
+              <div className="flex flex-wrap gap-2 sm:justify-end">
+                <Button variant="outline" onClick={() => void clearChatHistory()} busy={busy === "clear-chat-history"}>
+                  Clear chat history
+                </Button>
+                <Button variant="outline" onClick={() => void clearMemory()} busy={busy === "clear-session-memory"}>
+                  Clear memory
+                </Button>
+              </div>
+            </div>
+            {/* Highest-blast-radius action gets its own bordered danger zone with extra separation,
+                so a catastrophic reset never sits shoulder-to-shoulder with the benign clears. */}
+            <div className="mt-4 grid min-w-0 gap-2 rounded-[var(--radius-control)] border border-negative/30 bg-negative/[0.04] p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+              <div className="min-w-0">
+                <p className="text-sm font-medium tracking-tight text-foreground">Reset workspace</p>
+                <p className="mt-0.5 text-xs leading-5 text-muted">Clears requests, cache, keys, model setup, jobs, projects, and chat history. Sign-in stays active. This cannot be undone.</p>
+              </div>
+              <div className="sm:justify-self-end">
+                <Button variant="danger" onClick={() => void resetWorkspace()} busy={busy === "reset-workspace"}>
+                  Reset workspace
+                </Button>
+              </div>
             </div>
           </Panel>
 
-          <Panel className="xl:col-span-12" title="Data & privacy" eyebrow="GDPR">
+          <Panel className="lg:col-span-12 xl:col-span-12" title="Data & privacy" eyebrow="GDPR">
             <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto] lg:items-center">
               <div className="min-w-0">
                 <SignalRow label="Export your data" value="JSON" detail="Download your profile, workspace, and chat history." />
@@ -365,7 +408,7 @@ export function SettingsView() {
             </div>
           </Panel>
 
-          <Panel className="xl:col-span-12" title="Media pipeline" eyebrow="audio + video">
+          <Panel className="lg:col-span-12 xl:col-span-12" title="Media pipeline" eyebrow="audio + video">
             <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
               <div className="min-w-0">
                 <SignalRow
@@ -385,7 +428,7 @@ export function SettingsView() {
         </Section>
 
         <Section title="Optimization" summary="Default preset, benchmark gate, and wired runtime controls.">
-          <Panel className="xl:col-span-12" title="Optimization preset" eyebrow="default behavior">
+          <Panel className="lg:col-span-12 xl:col-span-12" title="Optimization preset" eyebrow="default behavior">
             <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
               {OPTIMIZATION_PRESETS.map((preset) => {
                 const selected = activePreset(overview?.settings) === preset.key;
@@ -394,7 +437,7 @@ export function SettingsView() {
                     key={preset.key}
                     type="button"
                     onClick={() => void applyPreset(preset)}
-                    className={`focus-ring min-w-0 overflow-hidden rounded-lg border p-4 text-left transition-colors duration-150 ${selected ? "border-accent bg-accent-soft" : "border-line bg-background/45 hover:border-line/60 hover:bg-panel-strong"}`}
+                    className={`focus-ring min-w-0 overflow-hidden rounded-[var(--radius-control)] border p-4 text-left transition-colors duration-150 ${selected ? "border-accent bg-accent-soft" : "border-line bg-background/45 hover:border-line/60 hover:bg-panel-strong"}`}
                   >
                     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                       <h3 className={`min-w-0 break-words text-sm font-semibold ${selected ? "text-accent" : "text-foreground"}`}>{preset.title}</h3>
@@ -420,14 +463,17 @@ export function SettingsView() {
             </div>
           </Panel>
 
-          <Panel className="xl:col-span-12" title="Advanced controls" eyebrow="runtime">
-            <details className="overflow-hidden rounded-lg border border-line bg-background/45 p-3">
-              <summary className="cursor-pointer eyebrow">Show wired runtime controls</summary>
+          <Panel className="lg:col-span-12 xl:col-span-12" title="Advanced controls" eyebrow="runtime">
+            <details className="group overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/45 p-3">
+              <summary className="flex cursor-pointer items-center justify-between gap-3">
+                <span className="eyebrow">Show wired runtime controls</span>
+                <CaretRight className="shrink-0 text-subtle transition-transform duration-150 group-open:rotate-90" size={ICON.md} />
+              </summary>
               <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-2">
                 {(overview?.layers ?? []).map((layer) => {
                   const setupAction = layerSetupAction(layer);
                   return (
-                    <div key={layer.key} className="grid min-w-0 gap-3 rounded-md border border-line bg-panel px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+                    <div key={layer.key} className="grid min-w-0 gap-3 rounded-[var(--radius-control)] border border-line bg-panel px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
                       <div className="min-w-0">
                         <div className="flex min-w-0 flex-wrap items-center gap-2">
                           <h4 className="min-w-0 break-words text-sm font-semibold text-foreground">{layer.title}</h4>
@@ -444,7 +490,7 @@ export function SettingsView() {
                           </Button>
                         ) : null}
                         {layer.managed_by === "platform" ? (
-                          <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-[11px] font-medium text-muted">Platform managed</span>
+                          <StatusPill status="platform managed" />
                         ) : (
                           <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
                         )}

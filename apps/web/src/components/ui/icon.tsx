@@ -7,6 +7,7 @@ import {
   ArrowRight as LuArrowRight,
   AudioLines as LuAudioLines,
   Cable as LuCable,
+  ChevronDown as LuChevronDown,
   ChevronRight as LuChevronRight,
   CircleAlert as LuCircleAlert,
   CircleCheck as LuCircleCheck,
@@ -53,6 +54,11 @@ import {
 // Keeps every <Icon size={n} weight="bold" /> call site working: Phosphor `weight`
 // maps to Lucide strokeWidth, Phosphor-only props are dropped, the rest pass through.
 
+// One icon-size scale for the whole app. Call sites pick a semantic step instead of a raw px
+// literal, so the icon set never drifts across 11/13/15/19 again. xs=inline-with-text,
+// sm=dense controls/chips, md=buttons/section actions, lg=toggles, nav=rail.
+export const ICON = { xs: 12, sm: 14, md: 16, lg: 18, nav: 20 } as const;
+
 export type IconWeight = "thin" | "light" | "regular" | "bold" | "fill" | "duotone";
 
 export interface IconProps extends ComponentPropsWithoutRef<"svg">, RefAttributes<SVGSVGElement> {
@@ -65,16 +71,25 @@ export interface IconProps extends ComponentPropsWithoutRef<"svg">, RefAttribute
 
 export type Icon = ForwardRefExoticComponent<IconProps>;
 
-// Phosphor draws weight as fill/stroke density; Lucide is stroke-only. Map to a stroke
-// width that reads at the same visual presence (no fill, so fill/duotone stay at 2).
-const STROKE: Record<IconWeight, number> = {
+// Phosphor draws weight as fill/stroke density; Lucide is stroke-only. Each weight maps to a
+// base stroke at the 16px reference box; fill/duotone read as the heaviest stroke (no true
+// fill in this set, so they get presence via weight rather than a silent downgrade to regular).
+const STROKE_AT_16: Record<IconWeight, number> = {
   thin: 1.25,
   light: 1.5,
-  regular: 2,
+  regular: 1.75,
   bold: 2.25,
-  fill: 2,
-  duotone: 2,
+  fill: 2.5,
+  duotone: 2.25,
 };
+
+// Constant optical density across sizes: the stroke is scaled so a glyph in a 13px box is not
+// ~2x heavier than the same glyph in a 19px box (the wireframe tell). Reference box = 16px.
+function strokeFor(weight: IconWeight, size: string | number): number {
+  const px = typeof size === "number" ? size : 16;
+  const scaled = (STROKE_AT_16[weight] * 16) / px;
+  return Math.max(1, Math.min(2.75, scaled));
+}
 
 // Phosphor regular default size is 1em; Lucide defaults to 24. Match Phosphor's 1em so
 // unsized icons inherit the font box rather than jumping to 24px.
@@ -87,7 +102,7 @@ function adapt(LucideComponent: LucideIcon, name: string): Icon {
       <LucideComponent
         ref={ref}
         size={size}
-        strokeWidth={strokeWidth ?? STROKE[weight]}
+        strokeWidth={strokeWidth ?? strokeFor(weight, size)}
         aria-label={alt}
         style={mirrored ? { transform: "scaleX(-1)", ...style } : style}
         {...rest}
@@ -98,10 +113,11 @@ function adapt(LucideComponent: LucideIcon, name: string): Icon {
   return Wrapped as unknown as Icon;
 }
 
-// Phosphor name -> closest premium Lucide glyph.
+// Phosphor name -> closest Lucide glyph.
 export const ArrowRight: Icon = adapt(LuArrowRight, "ArrowRight");
 export const ArrowLeft: Icon = adapt(LuArrowLeft, "ArrowLeft");
 export const CaretRight: Icon = adapt(LuChevronRight, "CaretRight");
+export const CaretDown: Icon = adapt(LuChevronDown, "CaretDown");
 export const ArrowsClockwise: Icon = adapt(LuRefreshCw, "ArrowsClockwise");
 export const ChatCircleText: Icon = adapt(LuMessageSquareText, "ChatCircleText");
 export const CheckCircle: Icon = adapt(LuCircleCheck, "CheckCircle");

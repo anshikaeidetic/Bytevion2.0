@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, Dispatch, DragEvent, SetStateAction } from "react";
 import Image from "next/image";
 import clsx from "clsx";
-import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@/components/ui/icon";
+import { File, FileAudio, FileZip, ICON, Image as ImageIcon, Paperclip, X } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import { asText } from "@/lib/format";
 import type { AttachmentRecord, ImageOcr, ImagePreflight, VideoChapter, VideoKeyframe, VoiceTranscriptSummary } from "@/lib/types";
@@ -231,7 +231,7 @@ export function AttachmentBar({
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
       className={clsx(
-        "grid gap-2 rounded-md border border-dashed px-3 py-2 transition duration-200",
+        "grid gap-2 rounded-[var(--radius-control)] border px-3 py-2 transition-colors duration-150",
         dragging ? "border-accent bg-accent-soft" : "border-line bg-background/40",
       )}
     >
@@ -240,9 +240,9 @@ export function AttachmentBar({
           type="button"
           onClick={() => inputRef.current?.click()}
           disabled={disabled}
-          className="focus-ring inline-flex items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted transition duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+          className="focus-ring inline-flex items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted transition-colors duration-150 hover:border-accent/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-[var(--disabled-opacity)]"
         >
-          <Paperclip size={15} />
+          <Paperclip size={ICON.sm} />
           Attach files
         </button>
         {!hasItems ? (
@@ -259,7 +259,7 @@ export function AttachmentBar({
             <span
               key={item.id}
               className={clsx(
-                "inline-flex max-w-full items-center gap-1.5 rounded-md border py-1 pl-1.5 pr-2 text-xs",
+                "inline-flex max-w-full items-center gap-1.5 rounded-[var(--radius-control)] border py-1 pl-1.5 pr-2 text-xs",
                 failed ? "border-caution/40 bg-caution/10 text-caution" : "border-line bg-panel",
                 pending ? "text-muted" : failed ? "" : "text-foreground",
               )}
@@ -269,7 +269,7 @@ export function AttachmentBar({
               ) : preview ? (
                 <Image src={preview} alt="" width={20} height={20} unoptimized className="h-5 w-5 shrink-0 rounded-sm object-cover" />
               ) : (
-                <Icon size={14} className="shrink-0" />
+                <Icon size={ICON.sm} className="shrink-0" />
               )}
               <span className="truncate">{item.filename}</span>
               <span className="shrink-0 text-subtle">
@@ -311,7 +311,7 @@ export function AttachmentBar({
                 aria-label={`Remove ${item.filename}`}
                 className="focus-ring shrink-0 text-muted hover:text-foreground"
               >
-                <X size={13} weight="bold" />
+                <X size={ICON.sm} weight="bold" />
               </button>
             </span>
           );
@@ -319,7 +319,7 @@ export function AttachmentBar({
         {uploading.map((item) => (
           <span
             key={item.key}
-            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line bg-panel px-2 py-1 text-xs text-muted"
+            className="inline-flex max-w-full items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-panel px-2 py-1 text-xs text-muted"
           >
             <span className="h-2 w-2 shrink-0 rounded-full breathe bg-accent" />
             <span className="truncate">{item.name}</span>
@@ -344,7 +344,7 @@ export function AttachmentBar({
 function VideoSceneDrawer({ record }: { record: { chapters: VideoChapter[]; keyframes: VideoKeyframe[] } | { error: string } }) {
   if ("error" in record) {
     return (
-      <div className="rounded-md border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
+      <div className="rounded-[var(--radius-control)] border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
         Scene data unavailable: {record.error}
       </div>
     );
@@ -352,13 +352,13 @@ function VideoSceneDrawer({ record }: { record: { chapters: VideoChapter[]; keyf
   const { chapters, keyframes } = record;
   if (chapters.length === 0 && keyframes.length === 0) {
     return (
-      <div className="rounded-md border border-line bg-background/60 px-3 py-2 text-xs text-muted">
+      <div className="rounded-[var(--radius-control)] border border-line bg-background/60 px-3 py-2 text-xs text-muted">
         Scene index is still building. Refresh in a moment.
       </div>
     );
   }
   return (
-    <div className="grid gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
+    <div className="grid gap-2 rounded-[var(--radius-control)] border border-line bg-background/60 px-3 py-2">
       {chapters.length > 0 ? (
         <ul className="grid gap-1 text-[11px]">
           {chapters.map((chapter) => (
@@ -394,7 +394,7 @@ function VideoSceneDrawer({ record }: { record: { chapters: VideoChapter[]; keyf
 function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; ocr: ImageOcr } | { error: string } }) {
   if ("error" in record) {
     return (
-      <div className="rounded-md border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
+      <div className="rounded-[var(--radius-control)] border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
         Image details unavailable: {record.error}
       </div>
     );
@@ -404,7 +404,7 @@ function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; o
     ? Math.round(100 - (preflight.size_bytes_normalized / preflight.size_bytes_original) * 100)
     : 0;
   return (
-    <div className="grid gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
+    <div className="grid gap-2 rounded-[var(--radius-control)] border border-line bg-background/60 px-3 py-2">
       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
         <span>
           <span className="text-subtle">class</span>{" "}
@@ -458,14 +458,14 @@ function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; o
 function VoiceTranscriptDrawer({ record }: { record: VoiceTranscriptSummary | { error: string } }) {
   if ("error" in record) {
     return (
-      <div className="rounded-md border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
+      <div className="rounded-[var(--radius-control)] border border-caution/40 bg-caution/10 px-3 py-2 text-xs text-caution">
         Transcript unavailable: {record.error}
       </div>
     );
   }
   const summary = record;
   return (
-    <div className="grid gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
+    <div className="grid gap-2 rounded-[var(--radius-control)] border border-line bg-background/60 px-3 py-2">
       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
         <span>
           <span className="text-subtle">tier</span> <span className="font-mono text-foreground">{summary.model_tier}</span>

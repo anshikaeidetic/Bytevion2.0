@@ -1,13 +1,31 @@
 "use client";
 
-import { type ComponentType, useEffect, useState } from "react";
+import { type ComponentType, type ReactNode, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowsClockwise, ShieldCheck, TrendDown, type IconProps } from "@/components/ui/icon";
-import { IconButton } from "@/components/ui/primitives";
+import { ArrowsClockwise, ICON, type IconProps, ShieldCheck, TrendDown } from "@/components/ui/icon";
+import { Button, IconButton, InlineError } from "@/components/ui/primitives";
 import { currency, percent } from "@/lib/format";
 
-// "Live · updated 4s ago" — a self-ticking freshness badge. The dot breathes while a
-// refresh is in flight so the cockpit always reads as live, not a frozen snapshot.
+// error message (role=alert) + retry; caller passes its refresh/reload
+export function ErrorRetry({ message, onRetry }: { message: string | null; onRetry: () => void }) {
+  if (!message) return null;
+  return (
+    <div className="grid gap-2">
+      <InlineError message={message} />
+      <div>
+        <Button variant="outline" size="minor" onClick={onRetry}>
+          <ArrowsClockwise size={ICON.sm} weight="bold" />
+          Try again
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// shared headline size for dashboard / operations / mcp hero
+const HERO_DISPLAY = "display text-[2.5rem] font-semibold leading-none sm:text-[3.25rem]";
+
+// self-ticking freshness badge; dot animates only while a refresh is in flight, aria-hidden
 export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null; loading: boolean }) {
   // The clock ticks in an interval (Date.now() off the render path); seconds derive from state.
   const [now, setNow] = useState(0);
@@ -30,8 +48,8 @@ export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null
             : `${Math.round(seconds / 60)}m ago`;
   return (
     <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel px-2.5 py-1 text-xs font-medium text-muted">
-      <span className={clsx("h-1.5 w-1.5 rounded-full breathe", loading ? "bg-caution" : "bg-positive")} />
-      Live <span className="text-subtle">· {label}</span>
+      <span aria-hidden className={clsx("h-1.5 w-1.5 rounded-full", loading ? "bg-accent breathe" : "bg-positive")} />
+      Live <span className="tabular text-subtle">· {label}</span>
     </span>
   );
 }
@@ -39,30 +57,42 @@ export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null
 export function RefreshButton({ onClick, loading }: { onClick: () => void; loading: boolean }) {
   return (
     <IconButton onClick={onClick} aria-label="Refresh now">
-      <ArrowsClockwise size={16} weight="bold" className={clsx(loading && "animate-spin")} />
+      <ArrowsClockwise size={ICON.md} weight="bold" className={clsx(loading && "spin")} />
     </IconButton>
   );
 }
 
-// Confidence label, not decoration: green once savings are verified, neutral while still
-// only measured. Never blue — blue is reserved for actions and navigation.
+// shared hero shell for dashboard / operations / mcp; items-start so headline and metrics share a baseline
+export function CockpitHero({ eyebrow, lead, aside }: { eyebrow: string; lead: ReactNode; aside: ReactNode }) {
+  return (
+    <section className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-1)] sm:p-7">
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-start lg:gap-10">
+        <div className="min-w-0">
+          <p className="eyebrow">{eyebrow}</p>
+          {lead}
+        </div>
+        <div className="min-w-0">{aside}</div>
+      </div>
+    </section>
+  );
+}
+
+// confidence label: green once verified, neutral while only measured
 function ProofChip({ verified }: { verified: boolean }) {
   return (
     <span
       className={clsx(
-        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wide",
+        "inline-flex items-center gap-1 rounded-[var(--radius-chip)] px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wide",
         verified ? "bg-positive-soft text-positive" : "bg-panel-strong text-muted",
       )}
     >
-      <ShieldCheck size={11} weight="fill" />
+      <ShieldCheck size={ICON.xs} weight="fill" />
       {verified ? "Verified" : "Measured"}
     </span>
   );
 }
 
-// The hero money story: signed savings as the focal number (green when it's a real saving,
-// neutral when there is nothing to claim yet), with the reconciliation invariant
-// (Byte cost + savings == would-have-paid) drawn as one bar so the proof is visual.
+// hero: signed savings + reconciliation bar (byte_cost + savings == would_have_paid)
 export function HeroValue({
   raw,
   byte,
@@ -80,86 +110,90 @@ export function HeroValue({
   verified: boolean;
   loading: boolean;
 }) {
-  const bytePct = raw > 0 ? Math.min(100, Math.max(0, (byte / raw) * 100)) : 100;
+  const bytePct = raw > 0 ? Math.min(100, Math.max(0, (byte / raw) * 100)) : 0;
   const savePct = raw > 0 ? Math.min(100, Math.max(0, (savings / raw) * 100)) : 0;
   const positive = savings > 0;
-  // Honest zero: no traffic means no figure to show, not a misleading $0.00.
+  // no traffic = no figure, not a misleading $0.00
   const noTraffic = raw <= 0 && requests <= 0;
+  // sub-dollar savings get 4dp else 2dp; same policy for figure and legend
+  const moneyDigits = savings !== 0 && Math.abs(savings) < 1 ? 4 : 2;
+  const splitLabel = `Byte cost ${currency(byte, 2)} of would-have-paid ${currency(raw, 2)}; saved ${currency(savings, 2)}`;
 
-  return (
-    <section className="surface-in rounded-2xl border border-line bg-panel p-6 shadow-sm sm:p-7">
-      <div className="grid gap-7 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="eyebrow">Signed savings</p>
-            {noTraffic ? null : <ProofChip verified={verified} />}
-          </div>
-          {loading ? (
-            <div className="mt-3 h-12 w-44 rounded-md shimmer" />
-          ) : noTraffic ? (
-            <p className="mt-2 font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-subtle sm:text-5xl">—</p>
-          ) : (
-            <p
-              className={clsx(
-                "mt-2 truncate font-mono text-[2.6rem] font-semibold leading-none tracking-tight sm:text-5xl",
-                positive ? "text-positive" : "text-foreground",
-              )}
-            >
-              {currency(savings, savings !== 0 && Math.abs(savings) < 1 ? 4 : 2)}
-            </p>
-          )}
-          {noTraffic ? (
-            <p className="mt-4 max-w-[44ch] text-sm leading-6 text-muted">
-              No traffic yet. Run a compare or send a request and signed savings appear here — proof only, never billed.
-            </p>
-          ) : (
-            <>
-              <p
-                className={clsx(
-                  "mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold",
-                  positive ? "bg-positive-soft text-positive" : savings < 0 ? "bg-negative-soft text-negative" : "bg-panel-strong text-muted",
-                )}
-              >
-                <TrendDown size={13} weight="bold" className={clsx(savings < 0 && "rotate-180")} />
-                {percent(Math.abs(savingsPct) / 100)} {savings < 0 ? "above baseline" : "below would-have-paid"}
-              </p>
-              <p className="mt-4 max-w-[42ch] text-sm leading-6 text-muted">
-                Direct-baseline counterfactual across {requests.toLocaleString()} requests. Proof only — never billed.
-              </p>
-            </>
-          )}
-        </div>
-
-        <div className="grid min-w-0 gap-4">
-          <div>
-            <div className="mb-2 flex items-center justify-between text-xs text-muted">
-              <span>What you actually paid</span>
-              <span className="font-mono tabular text-foreground">would have paid {currency(raw, 2)}</span>
-            </div>
-            <div className="flex h-3 w-full overflow-hidden rounded-full bg-surface-3">
-              <div className="h-full bg-foreground/55 transition-[width] duration-700 ease-out" style={{ width: `${bytePct}%` }} />
-              <div className="h-full bg-positive transition-[width] duration-700 ease-out" style={{ width: `${savePct}%` }} />
-            </div>
-            <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1 text-xs">
-              <span className="inline-flex items-center gap-1.5 text-muted">
-                <span className="h-2 w-2 rounded-full bg-foreground/55" /> Byte cost
-                <span className="font-mono tabular font-medium text-foreground">{currency(byte, 2)}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-muted">
-                <span className="h-2 w-2 rounded-full bg-positive" /> Saved
-                <span className="font-mono tabular font-medium text-foreground">{currency(savings, 2)}</span>
-              </span>
-            </div>
-          </div>
-        </div>
+  const lead = (
+    <>
+      <div className="mt-1 flex flex-wrap items-center gap-2">
+        {noTraffic ? null : <ProofChip verified={verified} />}
       </div>
-    </section>
+      {loading ? (
+        <div className="mt-3 h-12 w-44 rounded-[var(--radius-control)] shimmer" />
+      ) : noTraffic ? (
+        <p aria-live="polite" className={clsx("mt-2 truncate tracking-tight text-subtle", HERO_DISPLAY)}>—</p>
+      ) : (
+        <p aria-live="polite" className={clsx("mt-2 truncate tabular tracking-tight", HERO_DISPLAY, positive ? "text-positive" : "text-foreground")}>
+          {currency(savings, moneyDigits)}
+        </p>
+      )}
+      {noTraffic ? (
+        <p className="mt-4 max-w-[44ch] text-sm leading-6 text-muted">
+          No traffic yet. Run a compare or send a request and signed savings appear here — proof only, never billed.
+        </p>
+      ) : (
+        <>
+          <p
+            className={clsx(
+              "mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold tabular",
+              positive ? "bg-positive-soft text-positive" : savings < 0 ? "bg-negative-soft text-negative" : "bg-panel-strong text-muted",
+            )}
+          >
+            <TrendDown size={ICON.sm} weight="bold" className={clsx(savings < 0 && "rotate-180")} />
+            {percent(Math.abs(savingsPct) / 100)} {savings < 0 ? "above baseline" : "below would-have-paid"}
+          </p>
+          <p className="mt-4 max-w-[42ch] text-sm leading-6 text-muted">
+            Direct-baseline counterfactual across <span className="tabular">{requests.toLocaleString()}</span> requests. Proof only — never billed.
+          </p>
+        </>
+      )}
+    </>
   );
+
+  // gate the bar + legend behind real traffic too, so the em dash applies (no $0.00 bar)
+  const aside = loading ? (
+    <div className="grid gap-3">
+      <div className="h-3 w-full rounded-full shimmer" />
+      <div className="h-3 w-2/3 rounded-[var(--radius-chip)] shimmer" />
+    </div>
+  ) : noTraffic ? (
+    <div className="rounded-[var(--radius-control)] border border-line bg-background/35 p-4">
+      <p className="text-xs leading-5 text-muted">The cost-vs-savings reconciliation bar appears here once traffic is measured.</p>
+    </div>
+  ) : (
+    <div>
+      <div className="mb-2 flex items-center justify-between text-xs text-muted">
+        <span>What you actually paid</span>
+        <span className="tabular text-foreground">would have paid {currency(raw, 2)}</span>
+      </div>
+      {/* paid segment uses the neutral swatch so only the green savings fill is saturated */}
+      <div role="img" aria-label={splitLabel} className="flex h-3 w-full overflow-hidden rounded-full bg-panel-strong">
+        <div className="h-full bg-chart-neutral transition-[width] duration-700 ease-out" style={{ width: `${bytePct}%` }} />
+        <div className="h-full bg-positive transition-[width] duration-700 ease-out" style={{ width: `${savePct}%` }} />
+      </div>
+      <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1 text-xs">
+        <span className="inline-flex items-center gap-1.5 text-muted">
+          <span aria-hidden className="h-2 w-2 rounded-full bg-chart-neutral" /> Byte cost
+          <span className="tabular font-medium text-foreground">{currency(byte, 2)}</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted">
+          <span aria-hidden className="h-2 w-2 rounded-full bg-positive" /> Saved
+          <span className="tabular font-medium text-foreground">{currency(savings, moneyDigits)}</span>
+        </span>
+      </div>
+    </div>
+  );
+
+  return <CockpitHero eyebrow="Signed savings" lead={lead} aside={aside} />;
 }
 
-// A primary KPI tile: icon + label + a large monospace figure + one supporting line. The
-// figure stays neutral foreground (a value is not a status); tone lifts to green/amber/red
-// only when the number itself carries good/caution/bad meaning. The icon is quiet neutral.
+// KPI tile: icon + label + mono figure + sub-line. Figure neutral; tone only when the number means good/caution/bad. Non-interactive.
 export function StatTile({
   icon: Icon,
   label,
@@ -176,13 +210,13 @@ export function StatTile({
   loading?: boolean;
 }) {
   return (
-    <div className="surface-in rounded-xl border border-line bg-panel p-4 transition-colors duration-150 hover:border-line/60 hover:bg-panel-strong">
+    <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-panel p-4">
       <div className="flex items-center gap-2 text-subtle">
-        <Icon size={15} weight="regular" className="shrink-0" />
+        <Icon size={ICON.sm} weight="regular" className="shrink-0" />
         <p className="truncate text-xs font-medium text-muted">{label}</p>
       </div>
       {loading ? (
-        <div className="mt-2.5 h-7 w-20 rounded shimmer" />
+        <div className="mt-2.5 h-7 w-20 rounded-[var(--radius-chip)] shimmer" />
       ) : (
         <p
           className={clsx(
@@ -196,14 +230,23 @@ export function StatTile({
           {value}
         </p>
       )}
-      {sub ? <p className="mt-1 truncate text-xs text-subtle">{sub}</p> : null}
+      {/* sub-line is tabular so digit figures stay column-stable on each poll */}
+      {sub ? <p className="mt-1 truncate text-xs tabular text-subtle">{sub}</p> : null}
     </div>
   );
 }
 
-// Where the savings come from: each same-model channel as a proportional bar against the
-// largest absolute channel. A saving reads green (the outcome), a negative channel reads
-// honestly in the negative tone — meaning, not ornament.
+// skeleton matching a Metric tile's label+value positions so the grid resolves without shift
+export function MetricSkeleton({ compact = false }: { compact?: boolean }) {
+  return (
+    <div className={clsx("overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/50", compact ? "p-3" : "p-3.5")}>
+      <div className="h-3 w-20 rounded-[var(--radius-chip)] shimmer" />
+      <div className={clsx("mt-2 rounded-[var(--radius-chip)] shimmer", compact ? "h-4 w-12" : "h-5 w-16")} />
+    </div>
+  );
+}
+
+// each savings channel as a proportional bar vs the largest; saving green, negative in the negative tone
 export function SavingsChannels({
   channels,
 }: {
@@ -223,7 +266,7 @@ export function SavingsChannels({
                 {currency(channel.value, Math.abs(channel.value) < 1 ? 4 : 2)}
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel-strong">
               <div
                 className={clsx("h-full rounded-full transition-[width] duration-700 ease-out", positive ? "bg-positive" : "bg-negative")}
                 style={{ width: `${width}%` }}

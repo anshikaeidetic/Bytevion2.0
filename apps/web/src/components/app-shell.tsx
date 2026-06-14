@@ -4,27 +4,14 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import {
-  ChatCircleText,
-  Circuitry,
-  Database,
-  GearSix,
-  GitBranch,
-  Key,
-  ListMagnifyingGlass,
-  PlugsConnected,
-  SquaresFour,
-  Terminal,
-} from "@/components/ui/icon";
+import { ChatCircleText, Circuitry, Database, GearSix, GitBranch, ICON, Key, ListMagnifyingGlass, PlugsConnected, SquaresFour, Terminal, WarningCircle, X } from "@/components/ui/icon";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import { ThemeToggle } from "@/components/theme-toggle";
 import type { HealthResponse, User, Organization } from "@/lib/types";
 import { Button, StatusPill } from "@/components/ui/primitives";
 import { asText } from "@/lib/format";
 
-// Grouped Build / Run / Operate so the eleven destinations read as three intents, not a flat
-// stack. Dashboard leads on its own; thin dividers carry the grouping (no labels in the 88px
-// rail — the divider is the rhythm).
+// nav grouped Build/Run/Operate; dividers separate groups
 const navGroups = [
   [{ href: "/dashboard", label: "Dashboard", icon: SquaresFour }],
   [
@@ -45,6 +32,19 @@ const navGroups = [
   ],
 ];
 const navItems = navGroups.flat();
+// under-lg bottom bar shows these four; the rest open via the Menu sheet
+const primaryMobile = ["/dashboard", "/chat", "/requests", "/operations"];
+
+// shared active-state classes for rail, mobile bar, and sheet
+function navItemClass(active: boolean, layout: "rail" | "bar" | "sheet"): string {
+  return clsx(
+    "focus-ring relative transition-colors duration-150",
+    layout === "rail" && "flex h-12 flex-col items-center justify-center gap-1 rounded-[var(--radius-control)] text-[0.6875rem] font-medium",
+    layout === "bar" && "flex flex-col items-center justify-center gap-1 rounded-[var(--radius-control)] py-1.5 text-[0.6875rem] font-medium",
+    layout === "sheet" && "flex items-center gap-2 overflow-hidden rounded-[var(--radius-control)] px-3 py-3 text-xs font-medium",
+    active ? "bg-panel-strong text-foreground" : "text-muted hover:bg-panel-strong hover:text-foreground",
+  );
+}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -56,6 +56,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -128,7 +129,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [pathname, router]);
+  }, [pathname, router, retryTick]);
 
   const activeLabel = useMemo(() => navItems.find((item) => pathname === item.href)?.label ?? "Portal", [pathname]);
 
@@ -139,23 +140,53 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   if (authState !== "authenticated") {
+    if (authState === "checking") {
+      // Skeleton of the real shell so the authenticated layout resolves in place, no layout shift.
+      return (
+        <div className="min-h-[100dvh] overflow-x-hidden bg-background">
+          <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel lg:flex" aria-hidden>
+            <span className="mx-4 mt-4 h-11 rounded-[var(--radius-control)] shimmer" />
+            <div className="mt-6 grid gap-2 px-3">
+              {navItems.map((item) => (
+                <span key={item.href} className="h-12 rounded-[var(--radius-control)] shimmer" />
+              ))}
+            </div>
+          </aside>
+          <header className="sticky top-0 z-30 border-b border-line bg-panel lg:ml-[88px]" aria-hidden>
+            <div className="mx-auto flex max-w-[1500px] items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+              <span className="h-5 w-28 rounded-[var(--radius-chip)] shimmer" />
+              <span className="h-8 w-40 rounded-[var(--radius-chip)] shimmer" />
+            </div>
+          </header>
+          <div className="lg:ml-[88px]">
+            <main className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6">
+              <span className="sr-only" role="status">
+                Verifying your Bytevion workspace session.
+              </span>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {Array.from({ length: 4 }).map((_, index) => (
+                  <div key={index} className="h-28 rounded-[var(--radius-surface)] border border-line bg-panel shadow-[var(--shadow-1)]">
+                    <div className="p-4">
+                      <span className="block h-3 w-20 rounded-[var(--radius-chip)] shimmer" />
+                      <span className="mt-3 block h-7 w-24 rounded-[var(--radius-chip)] shimmer" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </main>
+          </div>
+        </div>
+      );
+    }
     return (
       <main className="grid min-h-[100dvh] place-items-center bg-background px-4">
-        <section className="w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-sm">
-          <span className="inline-flex h-9 items-center rounded-md bg-foreground px-2.5 font-mono text-sm font-semibold text-background">&gt;b_</span>
-          <h1 className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-            {authState === "checking" ? "Checking your session" : "Sign in required"}
-          </h1>
-          <p className="mt-2 text-sm leading-6 text-muted">
-            {authState === "checking"
-              ? "Verifying your Bytevion workspace session."
-              : "Sign in to your Bytevion workspace to load runtime controls."}
-          </p>
-          {authState === "unauthenticated" ? (
-            <Button className="mt-5 w-full" onClick={() => router.push(`/login?next=${encodeURIComponent(pathname || "/dashboard")}`)}>
-              Sign in to Bytevion
-            </Button>
-          ) : null}
+        <section className="w-full max-w-md rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-2)]">
+          <span className="inline-flex h-9 items-center rounded-[var(--radius-control)] bg-foreground px-2.5 font-mono text-sm font-semibold text-background">&gt;b_</span>
+          <h1 className="mt-4 text-lg font-semibold tracking-tight text-foreground">Sign in required</h1>
+          <p className="mt-2 text-sm leading-6 text-muted">Sign in to your Bytevion workspace to load runtime controls.</p>
+          <Button className="mt-5 w-full" onClick={() => router.push(`/login?next=${encodeURIComponent(pathname || "/dashboard")}`)}>
+            Sign in to Bytevion
+          </Button>
         </section>
       </main>
     );
@@ -163,14 +194,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background text-foreground">
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel/88 backdrop-blur-xl lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel lg:flex">
         <Link
           href="/dashboard"
-          className="focus-ring mx-4 mt-4 flex h-11 items-center justify-center rounded-md bg-foreground font-mono text-sm font-semibold text-background"
+          className="focus-ring mx-4 mt-4 flex h-11 items-center justify-center rounded-[var(--radius-control)] bg-foreground font-mono text-sm font-semibold text-background"
         >
           &gt;b_
         </Link>
-        <nav className="mt-6 flex flex-col px-3">
+        <nav className="mt-6 flex flex-col px-3" aria-label="Primary">
           {navGroups.map((group, groupIndex) => (
             <div
               key={group[0].href}
@@ -185,13 +216,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     href={item.href}
                     title={item.label}
                     aria-current={active ? "page" : undefined}
-                    className={clsx(
-                      "focus-ring relative flex h-11 flex-col items-center justify-center gap-1 rounded-md text-[0.6rem] font-medium transition-colors duration-150",
-                      active ? "bg-panel-strong text-foreground" : "text-subtle hover:bg-panel-strong hover:text-foreground",
-                    )}
+                    className={navItemClass(active, "rail")}
                   >
-                    {active ? <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                    <Icon size={19} weight="regular" className={clsx(active && "text-accent")} />
+                    {active ? <span className="absolute left-0 inset-y-2 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
+                    <Icon size={ICON.nav} weight="regular" className={clsx(active && "text-accent")} />
                     <span>{item.label}</span>
                   </Link>
                 );
@@ -200,42 +228,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           ))}
         </nav>
         <div className="mt-auto grid gap-2 p-3">
-          <ThemeToggle className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent" />
+          <ThemeToggle />
         </div>
       </aside>
 
-      <header className="sticky top-0 z-30 border-b border-line bg-panel/86 backdrop-blur-xl lg:ml-[88px]">
+      <header className="sticky top-0 z-30 border-b border-line bg-panel lg:ml-[88px]">
         <div className="mx-auto grid max-w-[1500px] gap-3 px-4 py-3.5 sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden"
-                aria-label="Toggle navigation"
-                onClick={() => setMobileOpen((value) => !value)}
-              >
-                <SquaresFour size={19} />
-              </button>
-              <span className="truncate text-xs font-semibold uppercase tracking-wider text-subtle">{activeLabel}</span>
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="truncate text-xs font-semibold uppercase tracking-wider text-muted">{activeLabel}</span>
             </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
               <StatusPill status={health?.status ?? "checking"} />
-              <div className="hidden max-w-[20rem] truncate rounded-md border border-line bg-background/55 px-3 py-2 text-xs text-muted sm:block">
-                {org?.name ?? (user ? "Local workspace" : "Signed out")}
-                {user ? <span className="text-subtle"> · {user.email}</span> : null}
+              <div className="flex min-w-0 max-w-[20rem] items-center gap-1 rounded-[var(--radius-control)] border border-line bg-background/55 px-3 py-2 text-xs text-muted">
+                <span className="truncate font-medium text-foreground">{org?.name ?? (user ? "Local workspace" : "Signed out")}</span>
+                {user ? <span className="hidden truncate text-subtle sm:inline"> · {user.email}</span> : null}
               </div>
-              <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden" />
+              <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-[var(--radius-control)] border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden" />
               <Button variant="quiet" onClick={user ? logout : () => router.push("/login")}>
                 {user ? "Sign out" : "Sign in"}
               </Button>
             </div>
           </div>
         </div>
-        {error ? (
-          <div className="border-t border-line bg-negative/10 px-4 py-2 text-sm text-negative">{error}</div>
-        ) : null}
         {mobileOpen ? (
-          <nav className="grid grid-cols-2 gap-2 border-t border-line px-4 py-4 sm:grid-cols-3 lg:hidden">
+          <nav id="mobile-nav" className="grid grid-cols-2 gap-2 border-t border-line px-4 py-4 sm:grid-cols-3 lg:hidden" aria-label="All destinations">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = pathname === item.href;
@@ -245,13 +262,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   href={item.href}
                   onClick={() => setMobileOpen(false)}
                   aria-current={active ? "page" : undefined}
-                  className={clsx(
-                    "focus-ring relative flex items-center gap-2 overflow-hidden rounded-md border px-3 py-3 text-xs font-medium transition-colors duration-150",
-                    active ? "border-line bg-panel-strong text-foreground" : "border-line bg-panel text-muted",
-                  )}
+                  className={navItemClass(active, "sheet")}
                 >
-                  {active ? <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                  <Icon className={clsx("shrink-0", active && "text-accent")} size={19} />
+                  {active ? <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
+                  <Icon className={clsx("shrink-0", active && "text-accent")} size={ICON.lg} />
                   <span>{item.label}</span>
                 </Link>
               );
@@ -261,10 +275,66 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </header>
 
       <div className="lg:ml-[88px]">
-        <main id="main-content" className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6">
+        <main id="main-content" className="mx-auto max-w-[1500px] px-4 py-6 pb-24 sm:px-6 lg:pb-6">
           {children}
         </main>
       </div>
+
+      {/* condensed nav under lg: primary destinations + a Menu toggle for the rest */}
+      <nav
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 gap-1 border-t border-line bg-panel px-2 py-1.5 shadow-[var(--shadow-2)] lg:hidden"
+        aria-label="Primary"
+      >
+        {navItems
+          .filter((item) => primaryMobile.includes(item.href))
+          .map((item) => {
+            const Icon = item.icon;
+            const active = pathname === item.href;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                aria-current={active ? "page" : undefined}
+                onClick={() => setMobileOpen(false)}
+                className={navItemClass(active, "bar")}
+              >
+                <Icon size={ICON.nav} className={clsx(active && "text-accent")} />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        <button
+          type="button"
+          onClick={() => setMobileOpen((value) => !value)}
+          aria-expanded={mobileOpen}
+          aria-controls="mobile-nav"
+          className={clsx(navItemClass(mobileOpen, "bar"), "w-full")}
+        >
+          {mobileOpen ? <X size={ICON.nav} /> : <SquaresFour size={ICON.nav} />}
+          <span>{mobileOpen ? "Close" : "Menu"}</span>
+        </button>
+      </nav>
+
+      {/* health-poll failure: fixed-position toast + retry so a blip doesn't reflow the page */}
+      {error ? (
+        <div
+          role="alert"
+          className="fixed bottom-20 left-4 right-4 z-50 mx-auto flex max-w-md items-start gap-3 rounded-[var(--radius-surface)] border border-caution/40 bg-panel px-4 py-3 shadow-[var(--shadow-3)] lg:bottom-4 lg:left-auto lg:right-4 lg:mx-0"
+        >
+          <WarningCircle size={ICON.lg} weight="bold" className="mt-0.5 shrink-0 text-caution" />
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-foreground">Couldn&apos;t reach the gateway</p>
+            <p className="mt-0.5 text-xs leading-5 text-muted">Retrying automatically every 24s. Your session is unaffected.</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRetryTick((tick) => tick + 1)}
+            className="focus-ring shrink-0 rounded-[var(--radius-control)] border border-line bg-panel-strong px-2.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 hover:border-accent/50 hover:text-accent"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

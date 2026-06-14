@@ -6,11 +6,17 @@ import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type { AttachmentRecord, CompareStreamRequest, CompareTurnMessage, HealthResponse, JsonRecord, ProviderModel, RuntimeResponse } from "@/lib/types";
 import { AttachmentBar } from "../attachment-bar";
 import { BUTTON_ICON, Button, InlineError, Panel, RichText, SelectField, SignalRow, TextareaField } from "@/components/ui/primitives";
-import { asText, currency, ms, runtimeStatus } from "@/lib/format";
+import { asText, compactNumber, currency, ms, runtimeStatus } from "@/lib/format";
 import { RequestMetricsSection } from "../runtime-evidence-panel";
 import { displayState, readString } from "../runtime-records";
 import { AttachmentChips, compareDiagnosticsValue, comparePanelKey, compareProofMetrics, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta } from "./shared";
 import type { CompareMetricState } from "./shared";
+
+const COMPARE_EXAMPLES = [
+  "Draft a precise one-paragraph release note for a latency fix.",
+  "Extract the three key risks from this contract clause.",
+  "Rewrite this paragraph to be 30% shorter without losing meaning.",
+];
 
 // A finite measured number or null — proof fields arrive as "not measured" strings until a
 // pair completes, so the delta header reads them honestly (em dash) rather than as 0.
@@ -19,9 +25,37 @@ function measured(record: JsonRecord | null, key: string): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-// A signed delta tile: value is neutral foreground; tone lifts to green/red ONLY by the
-// meaning of the sign (lower cost/latency is good). Em dash when the pair has no number yet.
-function DeltaTile({ label, value, tone, hint }: { label: string; value: string; tone: "neutral" | "good" | "bad"; hint: string }) {
+// Structure-matched typing affordance shown inside a running lane before the first token, so a
+// slow first delta reads as "working" in place rather than a hung blank box. The shimmer is
+// gated behind prefers-reduced-motion globally, where it falls back to a static muted bar.
+function LaneTypingSkeleton() {
+  return (
+    <div className="grid gap-2" aria-hidden>
+      <span className="block h-3.5 w-[92%] rounded-[var(--radius-chip)] shimmer" />
+      <span className="block h-3.5 w-[78%] rounded-[var(--radius-chip)] shimmer" />
+      <span className="block h-3.5 w-[60%] rounded-[var(--radius-chip)] shimmer" />
+    </div>
+  );
+}
+
+// Primary delta uses the headline size (text-2xl); value stays neutral, tone goes green/red by
+// the sign only (lower cost/latency = good), 0/absent neutral. `numeric` = mono+tabular; word
+// values (e.g. verifier label) use the sans body face.
+function DeltaTile({
+  label,
+  value,
+  tone,
+  hint,
+  numeric = true,
+  loading = false,
+}: {
+  label: string;
+  value: string;
+  tone: "neutral" | "good" | "bad";
+  hint: string;
+  numeric?: boolean;
+  loading?: boolean;
+}) {
   const valueClass =
     tone === "good"
       ? "text-positive"
@@ -31,9 +65,13 @@ function DeltaTile({ label, value, tone, hint }: { label: string; value: string;
           ? "text-subtle"
           : "text-foreground";
   return (
-    <div className="min-w-0 rounded-md border border-line bg-background/50 px-3 py-2.5">
+    <div className="min-w-0 rounded-[var(--radius-control)] border border-line bg-background/50 px-3 py-2.5">
       <p className="truncate text-xs text-muted">{label}</p>
-      <p className={`mt-1 truncate font-mono text-base font-semibold tabular ${valueClass}`}>{value}</p>
+      {loading ? (
+        <span className="mt-1.5 block h-7 w-20 rounded-[var(--radius-chip)] shimmer" />
+      ) : (
+        <p className={`mt-1 truncate text-2xl font-semibold tracking-tight ${numeric ? "font-mono tabular" : ""} ${valueClass}`}>{value}</p>
+      )}
       <p className="mt-0.5 truncate text-[0.7rem] leading-4 text-subtle">{hint}</p>
     </div>
   );
@@ -82,15 +120,22 @@ export function CompareView() {
     return () => { c = true; };
   }, []);
 
+  // Follow the stream only while the reader is already pinned to the bottom, and jump with
+  // behavior:auto so the tick never animates or fights a user who has scrolled up to read.
   useEffect(() => {
     if (!running) return;
-    const id = setInterval(() => { directScrollRef.current?.scrollTo({ top: directScrollRef.current.scrollHeight }); byteScrollRef.current?.scrollTo({ top: byteScrollRef.current.scrollHeight }); }, 200);
+    const pinToBottom = (el: HTMLDivElement | null) => {
+      if (!el) return;
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      if (atBottom) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+    };
+    const id = setInterval(() => { pinToBottom(directScrollRef.current); pinToBottom(byteScrollRef.current); }, 200);
     return () => clearInterval(id);
   }, [running]);
 
-  const run = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!prompt.trim()) return;
+  const run = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (!prompt.trim() || running) return;
     const content = prompt;
     const readyAttachments = attachments.filter((item) => item.status === "ready");
     // Session-scoped attachments: send the union of every ready id seen this conversation
@@ -142,35 +187,62 @@ export function CompareView() {
 
   const chatLane = (key: "direct" | "byte") => {
     const isByte = key === "byte";
+    const empty = turns.length === 0;
+    // Both lanes are neutral at rest so color never biases the comparison before a result: lane
+    // identity is carried by the eyebrow, and a single NEUTRAL activity dot marks the running
+    // lane. The positive win indicator only appears after a measured pair completes (header tiles).
     return (
-      <div className={`min-w-0 overflow-hidden rounded-lg border ${isByte ? "border-positive/30 bg-positive/[0.03]" : "border-line bg-background/60"}`}>
+      <div className="min-w-0 overflow-hidden rounded-[var(--radius-surface)] border border-line bg-background/60">
         <div className="flex min-w-0 items-center justify-between gap-3 border-b border-line/70 bg-panel/80 px-3 py-2">
           <p className="eyebrow">{isByte ? "Byte" : "Direct"}</p>
-          {laneRunning[key] ? <span className={`h-1.5 w-1.5 shrink-0 rounded-full breathe ${isByte ? "bg-positive" : "bg-subtle"}`} /> : null}
+          {laneRunning[key] ? <span className="h-1.5 w-1.5 shrink-0 rounded-full breathe bg-accent" /> : null}
         </div>
-        <div ref={isByte ? byteScrollRef : directScrollRef} className="flex max-h-[56dvh] min-h-[34rem] flex-col overflow-auto p-3 scrollbar-thin">
-          {turns.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center px-4 py-10 text-center">
-              <p className="text-sm font-semibold text-foreground">{isByte ? "Byte lane" : "Direct lane"}</p>
-              <p className="mt-1.5 max-w-[34ch] text-sm leading-6 text-muted">
-                {isByte ? "Byte-optimized output with the same prompt." : "The provider baseline, unoptimized."}
-              </p>
+        <div ref={isByte ? byteScrollRef : directScrollRef} className={`flex flex-col overflow-auto p-3 scrollbar-thin ${empty ? "max-h-[56dvh] min-h-[16rem]" : "max-h-[56dvh] min-h-[34rem]"}`}>
+          {empty ? (
+            <div className="flex flex-1 flex-col items-start justify-start gap-3 px-1 py-2">
+              <div>
+                <p className="text-sm font-semibold text-foreground">{isByte ? "Byte lane" : "Direct lane"}</p>
+                <p className="mt-1.5 max-w-[34ch] text-sm leading-6 text-muted">
+                  {isByte ? "The same prompt, optimized by Byte — compare cost, latency, and quality against the baseline." : "The provider baseline, unoptimized — the reference both lanes are measured against."}
+                </p>
+              </div>
+              {/* Seed prompts on the left (read-first) lane only — both lanes share one prompt, so
+                  duplicating the chips would add noise. The chips set the same prompt for both. */}
+              {!isByte ? (
+                <div className="grid w-full max-w-md gap-2">
+                  {COMPARE_EXAMPLES.map((example) => (
+                    <button
+                      key={example}
+                      type="button"
+                      onClick={() => setPrompt(example)}
+                      className="focus-ring rounded-[var(--radius-control)] border border-line bg-panel px-3.5 py-2.5 text-left text-xs leading-5 text-muted transition-colors duration-150 hover:border-accent/40 hover:bg-panel-strong hover:text-foreground"
+                    >
+                      {example}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="grid gap-4">
-              {turns.map((turn) => (
-                <div key={`${turn.id}-${key[0]}`} className="grid gap-3">
-                  <div className="ml-auto min-w-0 max-w-[88%] overflow-hidden rounded-lg border border-line bg-panel-strong px-4 py-3">
-                    <p className="mb-2 eyebrow">Input</p>
-                    {turn.attachments?.length ? <AttachmentChips items={turn.attachments} /> : null}
-                    <RichText content={turn.userContent} />
+              {turns.map((turn, index) => {
+                const output = isByte ? turn.byteContent : turn.directContent;
+                const isLast = index === turns.length - 1;
+                const awaiting = isLast && laneRunning[key] && output.length === 0;
+                return (
+                  <div key={`${turn.id}-${key[0]}`} className="grid gap-3">
+                    <div className="ml-auto min-w-0 max-w-[88%] overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel-strong px-4 py-3">
+                      <p className="mb-2 eyebrow">Input</p>
+                      {turn.attachments?.length ? <AttachmentChips items={turn.attachments} /> : null}
+                      <RichText content={turn.userContent} />
+                    </div>
+                    <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--radius-surface)] border border-line/70 bg-panel/70 px-4 py-3">
+                      <p className="mb-2 eyebrow">Output</p>
+                      {awaiting ? <LaneTypingSkeleton /> : <RichText content={output} placeholder="Generating response..." />}
+                    </div>
                   </div>
-                  <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-line/70 bg-panel/70 px-4 py-3">
-                    <p className="mb-2 eyebrow">Output</p>
-                    <RichText content={isByte ? turn.byteContent : turn.directContent} placeholder="Generating response..." />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
           <InlineError message={laneErrors[key] ?? null} />
@@ -208,13 +280,15 @@ export function CompareView() {
                 {modules.length ? (
                   <SignalRow
                     label="Modules"
-                    status={`${modules.length} active`}
+                    value={compactNumber(modules.length)}
+                    mono
+                    detail="optimization modules wired"
                     action={
                       <button
                         type="button"
                         onClick={() => setModulesOpen((open) => !open)}
                         aria-expanded={modulesOpen}
-                        className="focus-ring rounded-md border border-line px-2 py-1 text-xs font-medium text-muted transition-colors duration-150 hover:border-accent/40 hover:text-accent"
+                        className="focus-ring rounded-[var(--radius-control)] border border-line px-2 py-1 text-xs font-medium text-muted transition-colors duration-150 hover:border-accent/40 hover:text-accent"
                       >
                         {modulesOpen ? "Hide" : "View"}
                       </button>
@@ -224,7 +298,7 @@ export function CompareView() {
                 {modules.length && modulesOpen ? (
                   <div className="flex flex-wrap gap-1.5 px-1 pt-2">
                     {modules.map((mod) => (
-                      <span key={mod} className="rounded-md border border-line bg-background/55 px-2 py-1 text-[0.7rem] leading-4 text-muted">{mod}</span>
+                      <span key={mod} className="rounded-[var(--radius-chip)] border border-line bg-background/55 px-2 py-1 text-[0.7rem] leading-4 text-muted">{mod}</span>
                     ))}
                   </div>
                 ) : null}
@@ -249,6 +323,7 @@ export function CompareView() {
                 label="Quality"
                 value={qualityMeasured ? qualityState : "—"}
                 tone="neutral"
+                numeric={false}
                 hint={qualityMeasured ? "verifier state" : "no pair yet"}
               />
             </div>
@@ -256,10 +331,24 @@ export function CompareView() {
               {chatLane("direct")}
               {chatLane("byte")}
             </div>
-            <form onSubmit={run} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-3 rounded-lg border border-line bg-panel/95 p-3 shadow-sm">
-              <div className="col-span-2"><AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={running} onPendingChange={setAttachmentsPending} /></div>
-              <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Type a message to compare responses..." rows={2} />
-              <Button type="submit" busy={running} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
+            <form onSubmit={run} className="grid gap-3 rounded-[var(--radius-surface)] border border-line bg-panel/95 p-3 shadow-[var(--shadow-1)]">
+              <AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={running} onPendingChange={setAttachmentsPending} />
+              <TextareaField
+                label="Prompt"
+                value={prompt}
+                onChange={(event) => setPrompt(event.target.value)}
+                onKeyDown={(event) => {
+                  // Enter submits; Shift+Enter inserts a newline. Mirrors the Send button's exact
+                  // disabled guards so the keyboard path never bypasses an in-flight attachment.
+                  if (event.key === "Enter" && !event.shiftKey && prompt.trim() && !running && !attachmentsPending) {
+                    event.preventDefault();
+                    void run();
+                  }
+                }}
+                placeholder="Type a message to compare responses…  (Enter to send, Shift+Enter for a new line)"
+                rows={2}
+              />
+              <Button type="submit" className="w-full" busy={running} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
                 Send
                 <GitBranch size={BUTTON_ICON} />
               </Button>

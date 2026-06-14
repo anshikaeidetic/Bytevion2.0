@@ -1,33 +1,44 @@
 import Link from "next/link";
-import { ArrowLeft, Compass } from "@/components/ui/icon";
+import { ArrowLeft, CaretRight } from "@/components/ui/icon";
+import { buttonClassName } from "@/components/ui/primitives";
+
+const QUICK_LINKS = [
+  { href: "/dashboard", label: "Dashboard", detail: "Savings, latency, and live traffic" },
+  { href: "/requests", label: "Requests", detail: "Per-request evidence and traces" },
+  { href: "/setup", label: "Setup", detail: "Connect providers and import models" },
+];
 
 export default function NotFound() {
   return (
     <main className="flex min-h-[100dvh] items-center justify-center px-6 py-16">
-      <section className="grid w-full max-w-5xl gap-8 rounded-lg border border-line bg-panel p-6 shadow-[0_24px_64px_-44px_hsl(var(--shadow-hue))] md:grid-cols-[1.1fr_0.9fr] md:p-10">
+      <section className="grid w-full max-w-5xl gap-8 rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-2)] md:grid-cols-[1.1fr_0.9fr] md:p-10">
         <div>
-          <p className="font-mono text-sm text-accent">404 / route missing</p>
-          <h1 className="mt-5 max-w-3xl text-balance font-mono text-3xl font-semibold uppercase leading-[0.98] tracking-[0.02em] md:text-5xl">
-            Route unmapped.
+          <p className="font-mono text-sm text-muted">404 · route missing</p>
+          <h1 className="display mt-5 max-w-3xl text-balance text-4xl font-semibold text-foreground md:text-5xl">
+            This route isn&apos;t on the map.
           </h1>
           <p className="mt-5 max-w-[52ch] text-pretty text-sm leading-6 text-muted">
-            This path is outside the &gt;b_ portal route map.
+            The path you followed is outside the portal route map. Head back to the dashboard or jump straight to a section.
           </p>
-          <Link
-            href="/dashboard"
-            className="focus-ring mt-8 inline-flex items-center gap-2 bg-foreground px-4 py-3 font-mono text-xs font-semibold uppercase tracking-[0.12em] text-background transition duration-200 active:translate-y-px"
-          >
-            <ArrowLeft size={18} weight="bold" />
+          <Link href="/dashboard" className={buttonClassName("solid", "default", "mt-8")}>
+            <ArrowLeft size={16} weight="bold" />
             Back to dashboard
           </Link>
         </div>
-        <div className="relative min-h-64 overflow-hidden border border-line bg-background p-6">
-          <div className="absolute inset-x-8 top-8 h-px bg-accent/60" />
-          <div className="absolute bottom-8 left-8 right-8 h-px bg-accent/20" />
-          <Compass className="absolute right-8 top-8 text-accent/70" size={56} weight="duotone" />
-          <div className="absolute bottom-8 left-8 font-mono text-xs uppercase tracking-[0.32em] text-subtle">
-            &gt;b_ route index
-          </div>
+        <div className="rounded-[var(--radius-surface)] border border-line bg-background/40 p-2">
+          {QUICK_LINKS.map((link) => (
+            <Link
+              key={link.href}
+              href={link.href}
+              className="focus-ring group flex items-center gap-3 rounded-[var(--radius-control)] px-3 py-3 transition-colors duration-150 hover:bg-panel-strong"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium text-foreground">{link.label}</p>
+                <p className="mt-0.5 text-xs leading-5 text-muted">{link.detail}</p>
+              </div>
+              <CaretRight size={16} className="shrink-0 text-muted transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-accent" />
+            </Link>
+          ))}
         </div>
       </section>
     </main>

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import clsx from "clsx";
-import { Coins, Receipt } from "@/components/ui/icon";
+import { Coins, ICON, Receipt } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { DashboardSummary, JsonRecord, MediaDominanceSummary, MediaProbeSummaryRow, RevenueBlock } from "@/lib/types";
 import { EmptyState, InlineError, Metric, Panel, SignalRow, StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
@@ -21,18 +21,21 @@ export type ConfidenceSplit = { verified: number; sampled: number; estimated: nu
 
 export function ConfidenceSplitBar({ split }: { split: ConfidenceSplit }) {
   const total = Math.max(0, split.verified) + Math.max(0, split.sampled) + Math.max(0, split.estimated);
+  // 'estimated' is a confidence TIER, not a hazard — give it a quiet low-emphasis neutral, never
+  // the amber caution hue reserved for operator-attention states. Verified stays green; sampled
+  // and estimated step down the neutral ladder so the three read as graded confidence.
   const segments = [
     { key: "verified", label: "Verified", count: Math.max(0, split.verified), tone: "bg-positive", text: "text-positive" },
-    { key: "sampled", label: "Sampled", count: Math.max(0, split.sampled), tone: "bg-subtle", text: "text-muted" },
-    { key: "estimated", label: "Estimated", count: Math.max(0, split.estimated), tone: "bg-caution", text: "text-caution" },
+    { key: "sampled", label: "Sampled", count: Math.max(0, split.sampled), tone: "bg-chart-neutral", text: "text-muted" },
+    { key: "estimated", label: "Estimated", count: Math.max(0, split.estimated), tone: "bg-line", text: "text-subtle" },
   ] as const;
   return (
-    <div className="rounded-md border border-line bg-background/50 p-3.5">
+    <div className="rounded-[var(--radius-control)] border border-line bg-background/50 p-3.5">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs text-muted">Savings confidence</p>
         <p className="font-mono text-xs text-subtle tabular">{compactNumber(total)} proofs</p>
       </div>
-      <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-line">
+      <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-panel-strong">
         {total > 0 ? (
           segments.map((segment) =>
             segment.count > 0 ? (
@@ -91,27 +94,27 @@ export function RevenuePanel({ summary }: { summary: DashboardSummary | null }) 
 
   if (!hasRevenue) {
     return (
-      <Panel className="xl:col-span-8" title="Revenue and BCUs" eyebrow="Billing meter">
+      <Panel className="lg:col-span-12 xl:col-span-8" title="Revenue and BCUs" eyebrow="Billing meter">
         <EmptyState title="No billable usage yet" body="Figures appear after your first routed request." />
       </Panel>
     );
   }
 
   return (
-    <Panel className="xl:col-span-8" title="Revenue and BCUs" eyebrow="Billing meter" action={<StatusPill status="accrued" />}>
+    <Panel className="lg:col-span-12 xl:col-span-8" title="Revenue and BCUs" eyebrow="Billing meter" action={<StatusPill status="accrued" />}>
       <div className="grid gap-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="overflow-hidden rounded-md border border-line bg-background/50 p-4">
+          <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/50 p-4">
             <div className="flex items-center gap-2">
-              <Coins size={16} weight="duotone" className="text-muted" />
+              <Coins size={ICON.md} weight="duotone" className="text-muted" />
               <p className="truncate text-xs text-muted">Byte Compute Units billed</p>
             </div>
             <p className="mt-1.5 truncate font-mono text-2xl font-semibold tabular text-foreground">{usd(bcuFee)}</p>
             <p className="mt-1 truncate text-xs leading-5 text-subtle">Metered BCU fee this period. The headline meter.</p>
           </div>
-          <div className="overflow-hidden rounded-md border border-line bg-background/50 p-4">
+          <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/50 p-4">
             <div className="flex items-center gap-2">
-              <Receipt size={16} weight="duotone" className="text-muted" />
+              <Receipt size={ICON.md} weight="duotone" className="text-muted" />
               <p className="truncate text-xs text-muted">Customer bill</p>
             </div>
             <p className="mt-1.5 truncate font-mono text-2xl font-semibold tabular text-foreground">{usd(customerBill)}</p>
@@ -180,7 +183,7 @@ export function MediaDominancePanel() {
   ];
 
   return (
-    <Panel className="xl:col-span-12" title="Media dominance" eyebrow="Byte vs direct provider — both sides">
+    <Panel className="lg:col-span-12 xl:col-span-12" title="Media dominance" eyebrow="Byte vs direct provider — both sides">
       <InlineError message={error} />
       {summary && summary.total_probes === 0 ? (
         <EmptyState title="No media probes yet" body="Once the media pipeline runs sampled shadow comparisons, paired single-model and multi-model deltas will appear here." />

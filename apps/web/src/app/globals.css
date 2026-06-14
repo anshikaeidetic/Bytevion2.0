@@ -9,23 +9,20 @@
   --color-panel-strong: var(--panel-strong);
   --color-line: var(--line);
   --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
   --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
   --color-positive: var(--positive);
   --color-caution: var(--caution);
   --color-negative: var(--negative);
   --font-sans: var(--font-app-sans), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-app-mono), ui-monospace, monospace;
+  /* radius scale: surface > control = chip */
   --radius: 0.5rem;
-  /* Semantic surface/text ladders + chart ramp (C20). The legacy names above stay
-     mapped so existing views keep rendering while they migrate. */
-  --color-bg: var(--background);
-  --color-surface-1: var(--surface-1);
-  --color-surface-2: var(--surface-2);
-  --color-surface-3: var(--surface-3);
-  --color-border: var(--line);
-  --color-text-1: var(--foreground);
-  --color-text-2: var(--muted);
-  --color-text-3: var(--subtle);
+  --radius-surface: 0.625rem;
+  --radius-control: 0.375rem;
+  --radius-chip: 0.375rem;
+  /* surfaces: bg-background/<alpha>, bg-panel, bg-panel-strong */
   --color-positive-soft: var(--positive-soft);
   --color-caution-soft: var(--caution-soft);
   --color-negative-soft: var(--negative-soft);
@@ -35,52 +32,58 @@
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
   --color-chart-6: var(--chart-6);
+  --color-chart-neutral: var(--chart-neutral);
 }
 
 :root {
-  /* OKLCH tokens (perceptually uniform). Restraint: a near-neutral ladder (chroma kept very
-     low so it reads grayscale) + ONE confident azure-cobalt accent reserved for meaning.
-     Accent hue 245 is unmistakably blue, cooler than indigo, not the default tailwind blue. */
+  /* OKLCH; low-chroma neutral ladder + one accent at hue 245 (blue, not tailwind default) */
   --background: oklch(0.985 0.002 250);
   --foreground: oklch(0.20 0.012 250);
-  --muted: oklch(0.50 0.012 250);
-  --subtle: oklch(0.64 0.01 250);
+  --muted: oklch(0.49 0.012 250);
+  --subtle: oklch(0.52 0.012 250);
   --panel: oklch(1 0 0);
   --panel-strong: oklch(0.97 0.004 250);
   --line: oklch(0.915 0.006 250);
+  /* accent: interactive hue. accent-strong: AA fill for primary action. on-accent: text over either */
   --accent: oklch(0.52 0.17 245);
+  --accent-strong: oklch(0.47 0.16 245);
   --accent-soft: oklch(0.52 0.17 245 / 0.10);
-  --positive: oklch(0.58 0.13 162);
-  --positive-soft: oklch(0.58 0.13 162 / 0.12);
-  --caution: oklch(0.70 0.13 72);
-  --caution-soft: oklch(0.70 0.13 72 / 0.12);
-  --negative: oklch(0.57 0.20 22);
-  --negative-soft: oklch(0.57 0.20 22 / 0.12);
+  --on-accent: oklch(0.99 0.004 250);
+  --positive: oklch(0.52 0.14 162);
+  --positive-soft: oklch(0.52 0.14 162 / 0.12);
+  --caution: oklch(0.62 0.13 66);
+  --caution-soft: oklch(0.62 0.13 66 / 0.12);
+  --negative: oklch(0.55 0.20 22);
+  --negative-soft: oklch(0.55 0.20 22 / 0.12);
+  /* shadows ramp spread by elevation from one hue; no per-component drop shadow */
   --shadow-hue: 250 18% 50%;
-  /* Surface ladder: page bg -> raised card -> strong card -> overlay. */
-  --surface-1: oklch(1 0 0);
-  --surface-2: oklch(0.975 0.004 250);
-  --surface-3: oklch(0.955 0.005 250);
+  --shadow-1: 0 1px 2px -1px hsl(var(--shadow-hue) / 0.18), 0 2px 6px -3px hsl(var(--shadow-hue) / 0.14);
+  --shadow-2: 0 2px 5px -2px hsl(var(--shadow-hue) / 0.18), 0 8px 22px -10px hsl(var(--shadow-hue) / 0.18);
+  --shadow-3: 0 6px 16px -6px hsl(var(--shadow-hue) / 0.22), 0 22px 48px -24px hsl(var(--shadow-hue) / 0.28);
+  --disabled-opacity: 0.5;
+  /* chart ramp neutral by default; chart-neutral is the paid/comparison series swatch */
   --chart-1: oklch(0.52 0.17 245);
-  --chart-2: oklch(0.60 0.13 162);
-  --chart-3: oklch(0.66 0.10 235);
-  --chart-4: oklch(0.72 0.13 72);
-  --chart-5: oklch(0.62 0.19 20);
-  --chart-6: oklch(0.62 0.02 250);
+  --chart-2: oklch(0.55 0.13 162);
+  --chart-3: oklch(0.62 0.02 250);
+  --chart-4: oklch(0.46 0.02 250);
+  --chart-5: oklch(0.74 0.015 250);
+  --chart-6: oklch(0.62 0.018 250);
+  --chart-neutral: oklch(0.74 0.012 250);
 }
 
 .dark {
-  /* Near-black with a faint blue undertone (premium, never pure black). The neutral ladder
-     stays low-chroma; a brighter azure accent lifts off the dark for contrast and meaning. */
+  /* near-black blue undertone, not pure black; brighter accent for contrast on dark */
   --background: oklch(0.175 0.012 250);
   --foreground: oklch(0.96 0.005 250);
-  --muted: oklch(0.71 0.012 250);
-  --subtle: oklch(0.56 0.013 250);
+  --muted: oklch(0.72 0.012 250);
+  --subtle: oklch(0.66 0.013 250);
   --panel: oklch(0.21 0.014 250);
   --panel-strong: oklch(0.255 0.016 250);
   --line: oklch(0.31 0.016 250);
   --accent: oklch(0.70 0.155 245);
+  --accent-strong: oklch(0.62 0.165 245);
   --accent-soft: oklch(0.70 0.155 245 / 0.16);
+  --on-accent: oklch(0.16 0.02 250);
   --positive: oklch(0.78 0.15 162);
   --positive-soft: oklch(0.78 0.15 162 / 0.14);
   --caution: oklch(0.82 0.13 78);
@@ -88,15 +91,17 @@
   --negative: oklch(0.71 0.18 20);
   --negative-soft: oklch(0.71 0.18 20 / 0.14);
   --shadow-hue: 250 45% 3%;
-  --surface-1: oklch(0.21 0.014 250);
-  --surface-2: oklch(0.255 0.016 250);
-  --surface-3: oklch(0.30 0.018 250);
+  --shadow-1: 0 1px 2px -1px hsl(var(--shadow-hue) / 0.5), 0 2px 6px -3px hsl(var(--shadow-hue) / 0.45);
+  --shadow-2: 0 2px 6px -2px hsl(var(--shadow-hue) / 0.5), 0 10px 26px -12px hsl(var(--shadow-hue) / 0.55);
+  --shadow-3: 0 8px 20px -8px hsl(var(--shadow-hue) / 0.6), 0 26px 56px -28px hsl(var(--shadow-hue) / 0.7);
+  --disabled-opacity: 0.45;
   --chart-1: oklch(0.70 0.155 245);
   --chart-2: oklch(0.78 0.15 162);
-  --chart-3: oklch(0.72 0.10 235);
-  --chart-4: oklch(0.82 0.13 78);
-  --chart-5: oklch(0.73 0.18 20);
+  --chart-3: oklch(0.70 0.018 250);
+  --chart-4: oklch(0.82 0.015 250);
+  --chart-5: oklch(0.50 0.018 250);
   --chart-6: oklch(0.66 0.018 250);
+  --chart-neutral: oklch(0.56 0.016 250);
 }
 
 * {
@@ -154,12 +159,11 @@ body {
   overflow-x: hidden;
   background: var(--background);
   color: var(--foreground);
-  font-feature-settings: "tnum";
 }
 
 ::selection {
-  background: var(--accent);
-  color: #f7fbff;
+  background: var(--accent-soft);
+  color: var(--foreground);
 }
 
 button,
@@ -178,10 +182,20 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* tabular figures only where digits column-align (metrics, code, IDs), never on prose */
 code,
 pre,
 .tabular {
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+/* display tier: tighter tracking; tabular numerals so a streaming figure doesn't jitter */
+.display {
+  font-family: var(--font-sans);
+  font-feature-settings: "ss01";
+  letter-spacing: -0.022em;
+  line-height: 1.04;
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
 .skip-link {
@@ -191,7 +205,7 @@ pre,
   z-index: 70;
   transform: translateY(-160%);
   border: 1px solid var(--line);
-  border-radius: 0.35rem;
+  border-radius: var(--radius-control);
   background: var(--foreground);
   color: var(--background);
   padding: 0.7rem 1rem;
@@ -206,10 +220,11 @@ pre,
   outline: none;
 }
 
+/* focus ring inherits the element's radius so it traces the control's own corner */
 .focus-ring:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  border-radius: var(--radius);
+  border-radius: inherit;
 }
 
 .text-balance {
@@ -233,17 +248,6 @@ pre,
   color: var(--muted);
 }
 
-@keyframes surface-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
 @keyframes breathe {
   0%, 100% {
     opacity: 0.72;
@@ -264,8 +268,10 @@ pre,
   }
 }
 
-.surface-in {
-  animation: surface-in 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .breathe {
@@ -273,7 +279,39 @@ pre,
 }
 
 .shimmer {
-  background: linear-gradient(90deg, var(--panel) 0%, var(--panel-strong) 45%, var(--panel) 90%);
+  position: relative;
+  overflow: hidden;
+  background: var(--panel-strong);
+}
+
+.shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, hsl(var(--shadow-hue) / 0.04) 45%, transparent 90%);
   background-size: 220% 100%;
   animation: shimmer 1.4s ease-in-out infinite;
+}
+
+.spin {
+  animation: spin 0.7s linear infinite;
+}
+
+/* reduced-motion: kill infinite loops + transitions + smooth-scroll; state changes still resolve */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .breathe,
+  .shimmer::after,
+  .spin {
+    animation: none !important;
+  }
 }

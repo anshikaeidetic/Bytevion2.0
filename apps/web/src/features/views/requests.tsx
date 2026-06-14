@@ -1,15 +1,33 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Coins, Gauge, MagnifyingGlass, PaperPlaneTilt, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, RequestListResponse, RequestSummary } from "@/lib/types";
-import { BUTTON_ICON, Button, EmptyState, EvidenceRail, Field, InlineError, Metric, Panel, SelectField, StatusPill, TraceTable, WorkbenchShell } from "@/components/ui/primitives";
-import { asText, compactNumber, currency, dateTime, ms, percent } from "@/lib/format";
+import { BUTTON_ICON, Button, EmptyState, EvidenceRail, Field, Metric, Panel, SelectField, StatusPill, TraceTable, WorkbenchShell } from "@/components/ui/primitives";
+import { asText, compactNumber, currency, ms, percent } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, proofStatusLabel } from "../runtime-evidence-panel";
 import { displayState, readNumber, readString } from "../runtime-records";
-import { StatTile } from "./dashboard-parts";
+import { ErrorRetry, LiveBadge, RefreshButton, StatTile } from "./dashboard-parts";
 import { TraceNav, pageTitle } from "./shared";
+
+// Log-grade timestamp: a latency log needs unambiguous ordering, so include the year, seconds,
+// and an explicit timezone (viewer-local, named) — the default dateTime drops all three. Rendered
+// monospace + tabular + nowrap by the column so rows hold a single consistent height.
+function logTimestamp(value: string | null | undefined): string {
+  if (!value) return "never";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat("en", {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short",
+  }).format(date);
+}
 
 // Signed savings for one row: prefer the explicit same/routed split; fall back to the negated
 // actual cost delta (a cost reduction is a positive saving). Used only to total the rows in
@@ -33,34 +51,56 @@ export function RequestsView() {
   const [model, setModel] = useState("");
   const [page, setPage] = useState(1);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
 
-  const load = async (nextPage = page) => {
-    const params: Record<string, string> = { page: String(nextPage), limit: "20" };
-    if (status) params.status = status;
-    if (model) params.model = model;
-    try {
-      const response = await ByteAPI.requests.list(params);
-      setData(response);
-      setPage(nextPage);
-      setError(null);
-    } catch (err) {
-      setError(asText(err));
-    }
-  };
+  // Loads a page of the log. Drives manual navigation/apply AND the live poll (via loadRef), so
+  // the KPI strip and rows refresh every interval without losing the current page or filter.
+  const load = useCallback(
+    async (nextPage = page) => {
+      const params: Record<string, string> = { page: String(nextPage), limit: "20" };
+      if (status) params.status = status;
+      if (model) params.model = model;
+      setLoading(true);
+      try {
+        const response = await ByteAPI.requests.list(params);
+        setData(response);
+        setPage(nextPage);
+        setError(null);
+        setLastUpdated(Date.now());
+      } catch (err) {
+        setError(asText(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, status, model],
+  );
 
+  // Pin the latest loader so the interval re-pulls the CURRENT page/filter (the mount-time poll
+  // closure would otherwise freeze page 1). The ref write lives in an effect, never in render.
+  const loadRef = useRef(load);
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
+
+  // Live log: first load + refetch every 20s and on tab focus, so a request that just ran shows
+  // without a manual reload. Interval ticks pause while the tab is hidden.
   useEffect(() => {
     let cancelled = false;
-    const run = async () => {
-      try {
-        const response = await ByteAPI.requests.list({ page: "1", limit: "20" });
-        if (!cancelled) setData(response);
-      } catch (err) {
-        if (!cancelled) setError(asText(err));
-      }
+    const tick = () => {
+      if (cancelled) return;
+      if (typeof document === "undefined" || document.visibilityState === "visible") void loadRef.current();
     };
-    void run();
+    queueMicrotask(tick);
+    const interval = window.setInterval(tick, 20000);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("focus", tick);
     return () => {
       cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("focus", tick);
     };
   }, []);
 
@@ -74,6 +114,7 @@ export function RequestsView() {
   };
 
   const rows = data?.requests ?? [];
+  const initialLoading = loading && lastUpdated === null;
   // KPI strip from the rows in view: latency averages over rows that recorded one; the win rate
   // is wins over the rows that actually had a savings opportunity (passthrough / no-opportunity
   // rows are not eligible, so they neither help nor hurt the rate).
@@ -108,7 +149,7 @@ export function RequestsView() {
             {layers.length ? (
               <div className="flex flex-wrap gap-2">
                 {layers.map((layer, index) => (
-                  <span key={`${readString(layer, "layer")}-${index}`} className="rounded-md border border-line bg-background/60 px-2 py-1 text-xs text-muted">
+                  <span key={`${readString(layer, "layer")}-${index}`} className="rounded-[var(--radius-chip)] border border-line bg-background/60 px-2 py-1 text-xs text-muted">
                     {readString(layer, "layer")} <span className="font-mono tabular text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
                   </span>
                 ))}
@@ -129,41 +170,51 @@ export function RequestsView() {
   const main = (
     <div className="grid gap-4">
       <Panel title="Filters" eyebrow="Request log" density="compact">
-        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        {/* Real form: Enter applies the filter (matches every other input surface), not only the
+            Apply button. */}
+        <form
+          className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void load(1);
+          }}
+        >
           <SelectField label="Status" value={status} onChange={(event) => setStatus(event.target.value)}>
             <option value="">all</option>
             {["pending", "running", "success", "error", "timeout"].map((item) => <option key={item} value={item}>{item}</option>)}
           </SelectField>
           <Field label="Model contains" value={model} onChange={(event) => setModel(event.target.value)} />
-          <Button onClick={() => void load(1)}>
+          <Button type="submit">
             Apply
             <MagnifyingGlass size={BUTTON_ICON} />
           </Button>
-        </div>
-        <InlineError message={error} />
+        </form>
+        <ErrorRetry message={error} onRetry={() => void load(page)} />
       </Panel>
 
       <Panel title="Requests" eyebrow={`${compactNumber(data?.total ?? 0)} total`}>
         <TraceTable
           rows={rows}
+          loading={initialLoading}
           empty="Traffic appears after chat, compare, code, or compatible API requests run."
+          emptyTitle="No requests logged yet"
           rowKey={(row) => row.id}
           selectedKey={readString(selected, "id")}
           onRowClick={(row) => void detail(row.id)}
           columns={[
             { key: "id", header: "ID", render: (row: RequestSummary) => <span className="font-mono text-xs text-foreground">{row.id.slice(0, 12)}</span> },
             { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
-            { key: "model", header: "Model", render: (row) => <span className="text-foreground">{row.model ?? "not recorded"}</span> },
+            { key: "model", header: "Model", render: (row) => <span className="block max-w-[12rem] truncate text-foreground" title={row.model ?? undefined}>{row.model ?? "not recorded"}</span> },
             { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
-            { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
+            { key: "method", header: "Method", render: (row) => <span className="block max-w-[12rem] truncate" title={row.method_family ? displayState(row.method_family) : undefined}>{row.method_family ? displayState(row.method_family) : "not measured"}</span> },
             { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : "—" },
             { key: "cost", header: "Cost", align: "right", render: (row) => rowCost(row) },
-            { key: "time", header: "Time", render: (row) => dateTime(row.created_at) },
+            { key: "time", header: "Time", align: "right", render: (row) => <span className="whitespace-nowrap" title={row.created_at ?? undefined}>{logTimestamp(row.created_at)}</span> },
           ]}
         />
         <div className="mt-4 flex gap-3">
-          <Button variant="outline" disabled={page <= 1} onClick={() => void load(page - 1)}>Previous</Button>
-          <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0)} onClick={() => void load(page + 1)}>Next</Button>
+          <Button variant="outline" disabled={page <= 1 || loading} onClick={() => void load(page - 1)}>Previous</Button>
+          <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0) || loading} onClick={() => void load(page + 1)}>Next</Button>
         </div>
       </Panel>
     </div>
@@ -171,13 +222,22 @@ export function RequestsView() {
 
   return (
     <div>
-      {pageTitle("Request log", "Traffic, payloads, and the route evidence behind every request.")}
+      {pageTitle(
+        "Request log",
+        "Traffic, payloads, and the route evidence behind every request.",
+        <div className="flex items-center gap-2">
+          <LiveBadge lastUpdated={lastUpdated} loading={loading} />
+          <RefreshButton onClick={() => void load(page)} loading={loading} />
+        </div>,
+      )}
 
-      <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged traffic" />
-        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? "—" : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
-        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : "—"} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
-        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? "—" : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
+      {/* The Requests count is a global total; the other three are computed over the rows in view.
+          Each page-scoped tile says so in its sub-line, and a divider separates the global count. */}
+      <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged (all pages)" loading={initialLoading} />
+        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? "—" : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} loading={initialLoading} />
+        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : "—"} sub={hasRows ? `over ${compactNumber(rows.length)} shown` : "signed, proof only"} tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} loading={initialLoading} />
+        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? "—" : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} loading={initialLoading} />
       </div>
 
       <WorkbenchShell main={main} rail={rail} />

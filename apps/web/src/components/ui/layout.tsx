@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import clsx from "clsx";
-import { CheckCircle } from "@/components/ui/icon";
+import { CaretRight, CheckCircle, ICON } from "@/components/ui/icon";
 import { StatusPill, type StatusValue } from "./status";
 
 export function CommandBar({
@@ -15,7 +15,7 @@ export function CommandBar({
   className?: string;
 }) {
   return (
-    <div className={clsx("mb-4 overflow-hidden rounded-lg border border-line bg-panel p-2.5 shadow-sm", className)}>
+    <div className={clsx("mb-4 overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-2.5 shadow-[var(--shadow-1)]", className)}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="mr-1 shrink-0 border-r border-line pr-3 eyebrow">{label}</span>
         {children}
@@ -34,7 +34,7 @@ export function EvidenceRail({
   children: ReactNode;
 }) {
   return (
-    <aside className="overflow-hidden rounded-lg border border-line bg-panel/90 p-4">
+    <aside className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel shadow-[var(--shadow-1)] p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
         <p className="eyebrow">{title}</p>
         {status !== undefined ? <StatusPill status={status} /> : null}
@@ -78,32 +78,51 @@ export function WorkbenchShell({
   );
 }
 
+type StepState = "done" | "active" | "pending";
+
 export function ReadinessStepper({
   steps,
 }: {
-  steps: { label: string; detail: string; complete: boolean; href?: string }[];
+  // `state` carries three honest milestones (done/active/pending); `complete` is kept as the
+  // shorthand existing callers pass and maps to done/pending.
+  steps: { label: string; detail: string; complete?: boolean; state?: StepState; href?: string }[];
 }) {
   return (
     <div className="grid gap-0 border-y border-line">
       {steps.map((step, index) => {
+        const state: StepState = step.state ?? (step.complete ? "done" : "pending");
         const content = (
           <>
-            <span className={clsx("mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-xs", step.complete ? "border-positive bg-positive/10 text-positive" : "border-line bg-background text-muted")}>
-              {step.complete ? <CheckCircle size={13} weight="fill" /> : index + 1}
+            <span
+              className={clsx(
+                "mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-xs tabular",
+                state === "done" && "border-positive bg-positive/10 text-positive",
+                state === "active" && "border-accent bg-accent-soft text-accent",
+                state === "pending" && "border-line bg-background text-muted",
+              )}
+            >
+              {state === "done" ? <CheckCircle size={ICON.sm} weight="fill" /> : index + 1}
             </span>
             <span className="min-w-0">
               <span className="block text-sm font-medium text-foreground">{step.label}</span>
               <span className="mt-0.5 block text-xs leading-5 text-muted">{step.detail}</span>
             </span>
+            {step.href ? <CaretRight size={ICON.md} className="mt-0.5 shrink-0 self-center text-muted transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-accent" /> : null}
           </>
         );
-        const className = "grid grid-cols-[auto_1fr] gap-3 border-b border-line/70 px-1 py-3 text-left transition last:border-b-0 hover:bg-accent-soft/30";
+        // Hover/cursor/chevron only when the step links somewhere; a non-link step is static
+        // (no false affordance), while a real link is discoverable by cursor + caret + accent.
+        const base = "grid items-start gap-3 border-b border-line/70 px-1 py-3 text-left last:border-b-0";
         return step.href ? (
-          <a key={step.label} href={step.href} className={className}>
+          <a
+            key={step.label}
+            href={step.href}
+            className={clsx(base, "group grid-cols-[auto_1fr_auto] cursor-pointer transition-colors duration-150 hover:bg-panel-strong")}
+          >
             {content}
           </a>
         ) : (
-          <div key={step.label} className={className}>
+          <div key={step.label} className={clsx(base, "grid-cols-[auto_1fr]")}>
             {content}
           </div>
         );
