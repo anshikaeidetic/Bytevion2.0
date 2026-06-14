@@ -35,21 +35,17 @@ const navItems = navGroups.flat();
 // under-lg bottom bar shows these four; the rest open via the Menu sheet
 const primaryMobile = ["/dashboard", "/chat", "/requests", "/operations"];
 
-// shared nav classes for rail, mobile bar, and sheet. active = neutral fill + foreground text
-// (icon stays foreground at the call site; the only accent is a thin left tick on rail/sheet).
+// shared nav classes for rail, mobile bar, and sheet. active = the only filled item (strong
+// neutral fill + foreground icon/text); hover gets a lighter fill. No accent, no marker line.
 function navItemClass(active: boolean, layout: "rail" | "bar" | "sheet"): string {
   return clsx(
-    "focus-ring relative transition-colors duration-150",
+    "focus-ring transition-colors duration-150",
     layout === "rail" && "flex h-12 flex-col items-center justify-center gap-1 rounded-[var(--radius-control)] text-[0.6875rem] font-medium",
     layout === "bar" && "flex flex-col items-center justify-center gap-1 rounded-[var(--radius-control)] py-1.5 text-[0.6875rem] font-medium",
     layout === "sheet" && "flex items-center gap-2 overflow-hidden rounded-[var(--radius-control)] px-3 py-3 text-xs font-medium",
-    active ? "bg-panel-strong text-foreground" : "text-muted hover:bg-panel-strong hover:text-foreground",
+    active ? "bg-panel-strong text-foreground" : "text-muted hover:bg-panel-strong/50 hover:text-foreground",
   );
 }
-
-// Thin, vertically-inset accent tick marking the current item. Inset clears the rounded
-// corners so it reads as a deliberate marker, not a bar pinned to the fill's edge.
-const NAV_TICK = "absolute left-0 inset-y-2.5 w-0.5 rounded-full bg-accent/60";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -150,7 +146,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       return (
         <div className="min-h-[100dvh] overflow-x-hidden bg-background">
           <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel lg:flex" aria-hidden>
-            <span className="mx-3 mt-4 h-11 rounded-[var(--radius-control)] shimmer" />
+            <span className="mx-3 mt-4 h-12 rounded-[var(--radius-control)] shimmer" />
             <div className="mt-6 grid gap-1 px-3">
               {navItems.map((item) => (
                 <span key={item.href} className="h-12 rounded-[var(--radius-control)] shimmer" />
@@ -203,7 +199,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* mx-3 matches nav px-3 so the brand chip and item fills share left/right edges */}
         <Link
           href="/dashboard"
-          className="focus-ring mx-3 mt-4 flex h-11 items-center justify-center rounded-[var(--radius-control)] bg-foreground font-mono text-sm font-semibold text-background"
+          className="focus-ring mx-3 mt-4 flex h-12 items-center justify-center rounded-[var(--radius-control)] bg-foreground font-mono text-sm font-semibold text-background"
         >
           &gt;b_
         </Link>
@@ -224,7 +220,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     aria-current={active ? "page" : undefined}
                     className={navItemClass(active, "rail")}
                   >
-                    {active ? <span className={NAV_TICK} aria-hidden /> : null}
                     <Icon size={ICON.nav} weight="regular" />
                     <span>{item.label}</span>
                   </Link>
@@ -269,7 +264,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   aria-current={active ? "page" : undefined}
                   className={navItemClass(active, "sheet")}
                 >
-                  {active ? <span className={NAV_TICK} aria-hidden /> : null}
                   <Icon className="shrink-0" size={ICON.lg} />
                   <span>{item.label}</span>
                 </Link>
