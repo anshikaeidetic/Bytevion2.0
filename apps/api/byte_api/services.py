@@ -214,6 +214,7 @@ from .byte_utils import (
     RETIRED_OPTIMIZATION_KEYS,
     VOLATILE_CACHE_TERMS,
     approx_tokens,
+    billing_period_end,
     byte_dominance_status,
     native_kv_tier,
     normalize_quality_gate_state,
@@ -18930,7 +18931,7 @@ async def accrue_usage_meter(
         )
     ).scalar_one_or_none()
     if meter is None:
-        meter = ByteUsageMeter(org_id=int(org_id), period_start=period_start, period_end=period_start + timedelta(days=31))
+        meter = ByteUsageMeter(org_id=int(org_id), period_start=period_start, period_end=billing_period_end(period_start))
         session.add(meter)
         meter.metered_bcu_micro = 0
         meter.metered_customer_bill_micro_usd = 0
@@ -19000,7 +19001,7 @@ async def assemble_monthly_invoice(
     currency = (sub.invoice_currency if sub is not None else get_settings().billing_currency_default).upper()
     fx_micro = int(sub.fx_usd_to_currency_micro) if sub is not None else money.FX_MICRO_IDENTITY
     period_start = period_start or datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    period_end = period_start + timedelta(days=31)
+    period_end = billing_period_end(period_start)
 
     existing = (
         await session.execute(
@@ -19037,6 +19038,7 @@ async def assemble_monthly_invoice(
             ).where(
                 ByteUsageLedger.org_id == int(org_id),
                 ByteUsageLedger.created_at >= period_start,
+                ByteUsageLedger.created_at < period_end,
                 ByteUsageLedger.id <= checkpoint_id,
             )
         )

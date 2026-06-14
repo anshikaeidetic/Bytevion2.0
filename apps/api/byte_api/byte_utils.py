@@ -3,7 +3,16 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from datetime import datetime
 from typing import Any
+
+
+def billing_period_end(period_start: datetime) -> datetime:
+    # Exclusive month end = 1st of next month. A fixed +31d overruns short months and double-bills the spill days.
+    if period_start.month == 12:
+        return period_start.replace(year=period_start.year + 1, month=1)
+    return period_start.replace(month=period_start.month + 1)
+
 
 QUALITY_GATE_PASS_STATES = {"quality_held", "quality_improved", "passed_verification"}
 QUALITY_GATE_CACHE_STATES = {"quality_held", "quality_improved", "passed_basic"}

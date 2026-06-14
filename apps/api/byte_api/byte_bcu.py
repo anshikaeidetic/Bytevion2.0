@@ -368,29 +368,33 @@ def meter_embedding(
     plan: str = "free",
     per_bcu_rate_usd: Decimal | None = None,
     input_tokens: int = 0,
+    cache_read_tokens: int = 0,
     provider_supplier_cost_micro_usd: int = 0,
     provider_mode: str = PROVIDER_MODE_BYOK,
     margin_pct: Decimal | float | int | str = 0,
     billable: bool = True,
 ) -> BcuMeterResult:
-    """An embedding request's BCU: optimization-input on the input tokens, output 0, a simple route.
+    """An embedding request's BCU: optimization-input on embedded tokens, cache-read on cache-served tokens.
 
-    Embeddings have no generated output and no multi-candidate routing, so the meter is gateway + simple
-    route + optimization-input. Empty input (an errored embed) -> the standard no-work suppression yields
-    gateway-only; pass ``billable=False`` for free/dev keys.
+    Embeddings have no generated output and no multi-candidate routing. Tokens served from the embedding
+    cache skipped the provider, so they bill at the cache-read SKU, not optimization-input; a request that is
+    entirely cache hits pays gateway + cache-read only (no route premium), mirroring full-response reuse.
+    Pass ``billable=False`` for free/dev keys.
     """
+    embedded = max(0, input_tokens)
     return meter_request(
         plan=plan,
         per_bcu_rate_usd=per_bcu_rate_usd,
-        route_class=ROUTE_CLASS_SIMPLE,
-        optimized_input_tokens=max(0, input_tokens),
+        route_class=ROUTE_CLASS_SIMPLE if embedded > 0 else ROUTE_CLASS_NONE,
+        optimized_input_tokens=embedded,
         output_tokens=0,
+        cache_read_tokens=max(0, cache_read_tokens),
         provider_supplier_cost_micro_usd=provider_supplier_cost_micro_usd,
         provider_mode=provider_mode,
         margin_pct=margin_pct,
         request_type="embedding",
         billable=billable,
-        has_provider_tokens=max(0, input_tokens) > 0,
+        has_provider_tokens=embedded > 0,
     )
 
 

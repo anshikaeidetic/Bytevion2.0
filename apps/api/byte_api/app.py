@@ -4,7 +4,7 @@ import contextlib
 import json
 import secrets
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from byte_router import ROUTER_KIND_LABELS, router_runtime_status
@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from byte_api.byte_utils import native_kv_tier
+from byte_api.byte_utils import billing_period_end, native_kv_tier
 
 from . import byte_attest, byte_bcu, byte_prove, byte_recorder, byte_run_diff, money
 from .attachments import AttachmentNotReady, register_attachment_routes
@@ -1019,13 +1019,13 @@ async def _record_embeddings_usage(
     org_id: int,
     api_key: ByteClientKey,
     model: str,
-    prompt_tokens: int,
-    served: int,
+    input_tokens: int,
+    cache_read_tokens: int,
 ) -> None:
     """Mint a BILLABLE embeddings ByteRequest + usage-ledger row (Wave 2).
 
     Embeddings wrote NO billable row before - they were free/invisible. This mints an embedding BCU (the
-    input tokens metered at the optimization-input SKU, output 0, a simple route) so embeddings usage is
+    embedded tokens metered at the optimization-input SKU and cache-served tokens at the cache-read SKU) so usage is
     metered uniformly with chat/compare/media. A free/dev client key (a non-empty ``preset`` of free/dev or
     an inactive key) is recorded billable=False. byte_supplier_cost is 0 here (no priced embeddings alias).
     Never raises into the embeddings response path."""
@@ -1038,7 +1038,8 @@ async def _record_embeddings_usage(
         meter = byte_bcu.meter_embedding(
             plan=plan,
             per_bcu_rate_usd=rate_card.get("rate_usd"),
-            input_tokens=max(0, int(prompt_tokens)),
+            input_tokens=max(0, int(input_tokens)),
+            cache_read_tokens=max(0, int(cache_read_tokens)),
             provider_supplier_cost_micro_usd=0,
             provider_mode=mode,
             billable=billable,
@@ -1055,14 +1056,14 @@ async def _record_embeddings_usage(
             surface="byte_embeddings",
             alias=str(model or "byte-embeddings"),
             status="ok",
-            tokens_in=max(0, int(prompt_tokens)),
+            tokens_in=max(0, int(input_tokens)) + max(0, int(cache_read_tokens)),
             tokens_out=0,
             cost_usd=0.0,
             raw_cost_usd=0.0,
             byte_cost_usd=0.0,
             savings_usd=0.0,
             usage_source="embeddings",
-            cache_layer="hit" if int(served or 0) else "miss",
+            cache_layer="hit" if int(cache_read_tokens or 0) else "miss",
             **_record_fields_for_columns(record_fields),
         )
         session.add(record)
@@ -1945,8 +1946,9 @@ def create_app() -> FastAPI:
                 for i, vec in enumerate(vectors)
             ]
             prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
-            # Wave 2: mint the billable embeddings BCU row (embeddings wrote no billable row before).
-            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, prompt_tokens=prompt_tokens, served=len(texts) - len(pending_text))
+            embedded_tokens = sum(approx_tokens(text_value) for text_value in pending_text)
+            # Wave 2: bill embedded (provider-confirmed) tokens at optimization-input, cache-served tokens at cache-read.
+            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, input_tokens=embedded_tokens, cache_read_tokens=prompt_tokens - embedded_tokens)
             return {
                 "object": "list",
                 "data": data,
@@ -1962,8 +1964,8 @@ def create_app() -> FastAPI:
                 for i, vec in enumerate(local_vectors)
             ]
             prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
-            # Wave 2: mint the billable embeddings BCU row for the local-embedder path too.
-            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, prompt_tokens=prompt_tokens, served=0)
+            # Wave 2: mint the billable embeddings BCU row for the local-embedder path too (no cache layer).
+            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, input_tokens=prompt_tokens, cache_read_tokens=0)
             return {
                 "object": "list",
                 "data": data,
@@ -2229,7 +2231,7 @@ def create_app() -> FastAPI:
         # Money is integer micro-USD until the USD float view; the platform fee comes from the org's plan.
         org_id = current.org_id
         period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        period_end = period_start + timedelta(days=31)
+        period_end = billing_period_end(period_start)
         sums = (
             await session.execute(
                 select(
@@ -2299,7 +2301,7 @@ def create_app() -> FastAPI:
         org_id = current.org_id
         settings = get_settings()
         period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        period_end = period_start + timedelta(days=31)
+        period_end = billing_period_end(period_start)
         rows = list(
             (
                 await session.execute(
