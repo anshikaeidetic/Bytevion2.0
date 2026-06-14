@@ -62,9 +62,25 @@ def test_google_path_refuses_new_users_keeps_existing(locked_client: TestClient,
             )
             # New Google identity: refused.
             with pytest.raises(ValueError, match="BYTE_SIGNUP_DISABLED"):
-                await find_or_create_google_user(session, sub=f"sub-{uuid4().hex}", email=f"new-{suffix}@byte.test")
+                await find_or_create_google_user(session, sub=f"sub-{uuid4().hex}", email=f"new-{suffix}@byte.test", email_verified=True)
             # Existing account linking its Google identity: allowed.
-            linked, _ = await find_or_create_google_user(session, sub=f"sub-{uuid4().hex}", email=user.email)
+            linked, _ = await find_or_create_google_user(session, sub=f"sub-{uuid4().hex}", email=user.email, email_verified=True)
             assert linked.id == user.id
+
+    asyncio.run(scenario())
+
+
+def test_google_unverified_email_refused() -> None:
+    # The email_verified gate must fire before any link/create (and before the signup
+    # lockdown check): an unverified Google email can never bind to an account.
+    from byte_api.auth import find_or_create_google_user
+    from byte_api.db import SessionLocal
+
+    async def scenario() -> None:
+        async with SessionLocal() as session:
+            with pytest.raises(ValueError, match="BYTE_GOOGLE_EMAIL_UNVERIFIED"):
+                await find_or_create_google_user(
+                    session, sub=f"sub-{uuid4().hex}", email=f"u-{uuid4().hex[:8]}@byte.test", email_verified=False
+                )
 
     asyncio.run(scenario())

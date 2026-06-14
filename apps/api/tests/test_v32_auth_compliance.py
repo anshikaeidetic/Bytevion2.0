@@ -188,8 +188,8 @@ def test_find_or_create_google_user_reuses_identity() -> None:
         sub = f"g-{uuid4().hex}"
         email = f"g-{uuid4().hex[:8]}@byte.local"
         async with SessionLocal() as session:
-            user1, org1 = await find_or_create_google_user(session, sub=sub, email=email, name="G User")
-            user2, org2 = await find_or_create_google_user(session, sub=sub, email=email, name="G User")
+            user1, org1 = await find_or_create_google_user(session, sub=sub, email=email, name="G User", email_verified=True)
+            user2, org2 = await find_or_create_google_user(session, sub=sub, email=email, name="G User", email_verified=True)
             return user1.id, user2.id, user1.role, org1.id, org2.id
 
     id1, id2, role, org1, org2 = asyncio.run(_run())

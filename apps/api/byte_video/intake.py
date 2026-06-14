@@ -27,7 +27,7 @@ from byte_api.models import (
     ByteVideoSegmentEmbedding,
 )
 from byte_image.preflight import inline_jpeg_data_uri
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import chapters as video_chapters
@@ -90,6 +90,15 @@ async def ingest(
     # constraints on the derived index: drop this attachment's prior rows now
     # that the new bytes decoded. Children first — SQLite test runs don't
     # enforce the FK cascade.
+    # Serialize concurrent ingests of the same attachment (two uploads / workers) so the
+    # DELETE+INSERT can't interleave and collide on (attachment_id, ordinal). Postgres
+    # advisory xact lock, auto-released at commit; skipped on sqlite (single-writer).
+    try:
+        is_pg = session.bind.dialect.name == "postgresql"
+    except Exception:
+        is_pg = False
+    if is_pg:
+        await session.execute(text("SELECT pg_advisory_xact_lock(:ns, :aid)"), {"ns": 0x5649, "aid": int(attachment.id) % 2147483647})
     await session.execute(delete(ByteVideoSegmentEmbedding).where(ByteVideoSegmentEmbedding.attachment_id == attachment.id))
     await session.execute(delete(ByteVideoKeyframe).where(ByteVideoKeyframe.attachment_id == attachment.id))
     await session.execute(delete(ByteVideoScene).where(ByteVideoScene.attachment_id == attachment.id))
