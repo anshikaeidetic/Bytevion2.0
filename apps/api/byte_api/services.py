@@ -3901,15 +3901,18 @@ async def record_usage_ledger(
                 invoice_currency=str(record_fields.get("invoice_currency") or "INR"),
             )
         )
-    # Wave 3: accrue the integer-cumulative per-period meter for included-BCU drawdown + overage. Best-effort
-    # (never raises into finalize); the immutable ledger above stays the source of truth.
+        await session.flush()
+    # Wave 3: accrue the per-period meter inside a SAVEPOINT so a first-of-period UNIQUE race on the
+    # meter rolls back only the accrue, never the ledger row flushed above (the billing source of
+    # truth) in this same transaction. Best-effort; never raises into finalize.
     with contextlib.suppress(Exception):
-        await accrue_usage_meter(
-            session,
-            org_id=int(org_id),
-            bcu_micro=int(record_fields.get("bcu_total_micro") or 0),
-            customer_bill_micro=int(record_fields.get("customer_bill_micro_usd") or 0),
-        )
+        async with session.begin_nested():
+            await accrue_usage_meter(
+                session,
+                org_id=int(org_id),
+                bcu_micro=int(record_fields.get("bcu_total_micro") or 0),
+                customer_bill_micro=int(record_fields.get("customer_bill_micro_usd") or 0),
+            )
 
 
 def _record_fields_for_columns(record_fields: dict[str, Any]) -> dict[str, Any]:
