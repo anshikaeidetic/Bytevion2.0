@@ -357,8 +357,8 @@ async def run_diff(
     recorded tool results PINNED, and return a SIGNED run-diff envelope.
 
     Loads the bundle, then for each of ``samples`` replicate passes replays every recorded
-    turn through ``turn_runner`` (the real ``execute_chat`` by default) with the turn's
-    recorded tool results fed back via a pinned ``tool_exec``, diffs the pass against the
+    turn through ``turn_runner`` (the real ``execute_chat`` by default) against the turn's
+    recorded context — the prior turns' tool results are pinned in the recorded messages — diffs the pass against the
     recorded run, and aggregates the per-sample diffs into mean +/- 95% CI deltas, the
     worst-observed tool-sequence divergence, the mean output similarity, and the never-worse
     ``dominance_status``. The payload is signed with the per-org key so a skeptic verifies it
