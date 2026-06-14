@@ -147,6 +147,11 @@ export function ChatView() {
   const send = async (event: FormEvent) => {
     event.preventDefault();
     if (!prompt.trim()) return;
+    // Don't silently drop attachments still being distilled -- wait for them.
+    if (attachments.some((item) => item.status === "extracting")) {
+      setError("An attachment is still being processed. Send once it's ready.");
+      return;
+    }
     setStreaming(true);
     setError(null);
     const content = prompt;

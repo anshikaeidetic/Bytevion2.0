@@ -74,6 +74,31 @@ SPATIAL_TERMS = (
     "positioned",
     "placed",
 )
+# Verbatim text-extraction intents: the ONLY ones where the raw OCR dump is a
+# correct answer. A broader ocr_text question (translate/explain/classify the
+# text) must still go to a VLM, not short-circuit to the OCR text.
+VERBATIM_OCR_TERMS = (
+    "what does it say",
+    "what is written",
+    "what's written",
+    "whats written",
+    "transcribe",
+    "what text",
+    "extract text",
+    "ocr",
+    "read the",
+    "read ",
+    "what does the text",
+    "text say",
+    "text says",
+    "title say",
+    "title says",
+    "heading say",
+    "heading says",
+    "what does the title",
+    "say at the",
+    "written at",
+)
 COUNTING_TERMS = ("how many", "count the", "number of")
 COMPARE_TERMS = ("compare", "difference", "differ", "versus", " vs ")
 EMOTION_TERMS = ("emotion", "feeling", "mood", "expression", "looks like")
@@ -90,6 +115,11 @@ class ImageRoutePlan:
     ocr_density: float = 0.0
     used_ocr_only_path: bool = False
     target_short_side_px: int = 768
+
+
+def _is_verbatim_ocr(question: str) -> bool:
+    lowered = (question or "").strip().lower()
+    return any(term in lowered for term in VERBATIM_OCR_TERMS)
 
 
 def classify_question(question: str) -> str:
@@ -132,8 +162,10 @@ def select_tier(
             target_short_side_px=0,
         )
 
-    # Tier 1 — OCR is enough. Text-dense image + text-answerable question.
-    if qclass == "ocr_text" and ocr_density >= 4.0 and image_class in {"document", "ui", "screenshot", "chart"}:
+    # Tier 1 — OCR is enough. Text-dense image + VERBATIM extraction intent only.
+    # A broader ocr_text question (translate/explain/classify) needs the VLM, so
+    # returning the raw OCR dump for it would be a wrong answer.
+    if qclass == "ocr_text" and _is_verbatim_ocr(question) and ocr_density >= 4.0 and image_class in {"document", "ui", "screenshot", "chart"}:
         return ImageRoutePlan(
             enabled=True,
             reason="ocr_only_sufficient",

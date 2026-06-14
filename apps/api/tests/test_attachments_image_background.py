@@ -247,4 +247,6 @@ def test_store_attachment_reuse_branch_spawns_image_background_when_artifact_mis
 
     asyncio.run(go())
     spawned = captured.get("spawned", [])
-    assert any("_image_background" in name for name in spawned)
+    # Image indexing is now spawned through the in-flight guard (_spawn_image_index_once),
+    # which wraps _image_background so a concurrent duplicate upload can't double-index.
+    assert any("_image_background" in name or "_spawn_image_index_once" in name for name in spawned)

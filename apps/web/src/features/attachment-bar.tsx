@@ -54,6 +54,9 @@ export function AttachmentBar({
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
+  // Mirror of previews so the unmount cleanup can revoke without re-running on every change.
+  const previewsRef = useRef(previews);
+  previewsRef.current = previews;
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<Record<string, VoiceTranscriptSummary | { error: string }>>({});
   const [expandedVideoId, setExpandedVideoId] = useState<string | null>(null);
@@ -67,11 +70,22 @@ export function AttachmentBar({
   }, [pending, onPendingChange]);
 
   // Audio and video transcribe in the background -- poll until they are ready.
+  // Keyed on the pending-id set (not the whole array) so the interval survives the
+  // setAttachments updates the poll itself fires; in-flight ids are tracked so we never
+  // stack a second GET on an id whose previous poll hasn't returned.
+  const pendingKey = attachments
+    .filter((item) => item.status === "extracting")
+    .map((item) => item.id)
+    .sort()
+    .join(",");
   useEffect(() => {
-    const pendingIds = attachments.filter((item) => item.status === "extracting").map((item) => item.id);
-    if (pendingIds.length === 0) return;
+    if (!pendingKey) return;
+    const ids = pendingKey.split(",");
+    const inFlight = new Set<string>();
     const timer = setInterval(() => {
-      for (const id of pendingIds) {
+      for (const id of ids) {
+        if (inFlight.has(id)) continue;
+        inFlight.add(id);
         ByteAPI.attachments
           .get(id)
           .then((updated) => {
@@ -81,11 +95,19 @@ export function AttachmentBar({
               return prev.map((item) => (item.id === updated.id ? updated : item));
             });
           })
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => inFlight.delete(id));
       }
     }, 2000);
     return () => clearInterval(timer);
-  }, [attachments, setAttachments]);
+  }, [pendingKey, setAttachments]);
+
+  // Revoke any outstanding preview object URLs on unmount (navigating away mid-upload).
+  useEffect(() => {
+    return () => {
+      for (const url of Object.values(previewsRef.current)) URL.revokeObjectURL(url);
+    };
+  }, []);
 
   const uploadFiles = async (files: File[]) => {
     if (!files.length) return;
@@ -96,8 +118,8 @@ export function AttachmentBar({
       try {
         const record = await ByteAPI.attachments.upload(file);
         if (file.type.startsWith("image/")) {
-          const url = URL.createObjectURL(file);
-          setPreviews((prev) => (prev[record.id] ? prev : { ...prev, [record.id]: url }));
+          // Only mint the object URL if we'll keep it -- a deduped re-upload must not leak one.
+          setPreviews((prev) => (prev[record.id] ? prev : { ...prev, [record.id]: URL.createObjectURL(file) }));
         }
         setAttachments((prev) => (prev.some((item) => item.id === record.id) ? prev : [...prev, record]));
       } catch (err) {

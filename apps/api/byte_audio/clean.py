@@ -60,12 +60,15 @@ def clean(segments: list[SegmentLike], *, silence_spans_ms: list[tuple[int, int]
     kept: list[SegmentLike] = []
     dropped: list[SegmentLike] = []
     silence_spans = silence_spans_ms or []
+    considered = 0  # non-empty segments only — the hallucination_score denominator
 
     for segment in segments:
         text = (segment.text or "").strip()
         if not text:
-            dropped.append(segment)
+            # An empty segment is not transcript content and is not a
+            # hallucination — drop it silently without skewing the score.
             continue
+        considered += 1
         if _is_repetition(text) or _is_known_fixed_loop(text):
             dropped.append(segment)
             continue
@@ -74,11 +77,10 @@ def clean(segments: list[SegmentLike], *, silence_spans_ms: list[tuple[int, int]
             continue
         kept.append(segment)
 
-    total = len(segments) if segments else 1
-    score = len(dropped) / total
+    score = len(dropped) / considered if considered else 0.0
     return CleanResult(kept=kept, dropped=dropped, hallucination_score=score)
 
 
 def _is_inside_any_silence(start_ms: int, end_ms: int, spans: list[tuple[int, int]]) -> bool:
-    midpoint = (start_ms + end_ms) // 2
-    return any(span_start <= midpoint <= span_end for span_start, span_end in spans)
+    # Contract: drop only when the segment is ENTIRELY within a silence span.
+    return any(span_start <= start_ms and end_ms <= span_end for span_start, span_end in spans)

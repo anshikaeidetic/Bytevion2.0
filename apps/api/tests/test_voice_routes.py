@@ -273,7 +273,7 @@ def test_voice_escalate_rescores_flagged_segments(monkeypatch: pytest.MonkeyPatc
             received.append(dict(payload))
             return _FakeNativeResult(content='Sure: {"corrections": [{"seq": 1, "text": "weak segment fixed"}]}')
 
-        monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+        monkeypatch.setattr("byte_image.provider_arb.choose_text", fake_choose)
         monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
 
         response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
@@ -325,7 +325,7 @@ def test_voice_escalate_rescores_flagged_segments(monkeypatch: pytest.MonkeyPatc
         assert billed_rows == 1
 
 
-def test_voice_escalate_verified_no_changes_on_unparseable_response(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_voice_escalate_rescore_failed_on_unparseable_response(monkeypatch: pytest.MonkeyPatch) -> None:
     with TestClient(create_app()) as client:
         headers, _, org_id = _signup(client)
         attachment_id, _ = _seed_transcript(org_id=org_id, segments=[(0, "solid opening", 0.95), (1, "noisy bit", 0.40)])
@@ -336,18 +336,19 @@ def test_voice_escalate_verified_no_changes_on_unparseable_response(monkeypatch:
         async def fake_complete(payload, timeout_seconds=60.0):
             return _FakeNativeResult(content="no json to be found here")
 
-        monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+        monkeypatch.setattr("byte_image.provider_arb.choose_text", fake_choose)
         monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
 
         response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})
+        # An unparseable rescore must NOT be laundered into a verified transcript:
+        # no version bump, the flagged window stays escalatable.
         assert response.status_code == 200
         body = response.json()
-        assert body["status"] == "verified_no_changes"
+        assert body["status"] == "rescore_failed"
         assert body["segments_changed"] == 0
-        assert body["transcript_version"] == 2
-        # The reviewed segment is unflagged even without text changes (it was verified).
+        assert body["transcript_version"] == 1
         segments = client.get(f"/api/v1/voice/{attachment_id}/segments", headers=headers).json()["segments"]
-        assert all(segment["needs_rescore"] is False for segment in segments)
+        assert any(segment["needs_rescore"] is True for segment in segments)
 
 
 def test_voice_escalate_409_when_rescore_disabled() -> None:
@@ -393,7 +394,7 @@ def test_voice_escalate_502_when_provider_call_fails(monkeypatch: pytest.MonkeyP
 
             raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", "boom")
 
-        monkeypatch.setattr("byte_image.provider_arb.choose", fake_choose)
+        monkeypatch.setattr("byte_image.provider_arb.choose_text", fake_choose)
         monkeypatch.setattr("byte_api.native_adapters.complete", fake_complete)
 
         response = client.post(f"/api/v1/voice/{attachment_id}/escalate", headers=headers, json={})

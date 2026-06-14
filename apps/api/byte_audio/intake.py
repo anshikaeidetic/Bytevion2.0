@@ -78,10 +78,12 @@ async def ingest(
     segment_reuse_enabled = opt_settings is None or bool(getattr(opt_settings, "voice_segment_reuse_enabled", True))
     silence_gate_enabled = opt_settings is None or bool(getattr(opt_settings, "voice_silence_gate_enabled", True))
 
-    # 1. Preflight (PyAV decode)
+    # 1. Preflight (PyAV decode). An arbitrary upload can fail to decode any
+    # number of ways (PyAV/FFmpeg errors, bad containers); this boundary turns
+    # any decode failure into a clean skip so the caller falls back to legacy.
     try:
         prep = voice_preflight.preflight(audio_bytes)
-    except (ValueError, RuntimeError, Exception) as exc:
+    except Exception as exc:
         return VoiceIngestResult(ok=False, skipped_reason="preflight_failed", diagnostics={"error": str(exc)[:240]})
 
     # 2. Silence gate. Spans are always computed (spoken_ms is a stat); with the org
@@ -99,7 +101,9 @@ async def ingest(
     # 3a. Fuzzy SimHash lookup — catches same content in different encodings/bitrates.
     # Query candidates sharing the same bucket (indexed), then compute exact Hamming
     # distance. Threshold of 8/256 bits (~3%) treats near-duplicates as cache hits
-    # and avoids a full provider transcription call.
+    # and avoids a full provider transcription call. Duration must also corroborate:
+    # a coincidental sub-8-bit collision between two DIFFERENT recordings would serve
+    # the wrong transcript, but the same content re-encoded keeps the same duration.
     if segment_reuse_enabled:
         _bucket_candidates = (
             await session.execute(
@@ -109,7 +113,10 @@ async def ingest(
                 )
             )
         ).scalars().all()
+        _dur_tolerance_ms = max(250, int(prep.duration_ms * 0.02))
         for _candidate in _bucket_candidates:
+            if abs(int(_candidate.duration_ms or 0) - prep.duration_ms) > _dur_tolerance_ms:
+                continue
             if voice_fingerprint.hamming_distance(acoustic.bits, _candidate.acoustic_fingerprint) <= 8:
                 await _bump_attachment_voice_pointer(session, attachment, transcript_id=_candidate.transcript_id, tier=0, duration_ms=prep.duration_ms, fingerprint=_candidate.content_sha256)
                 await voice_dominance.record_voice_route(
@@ -417,7 +424,7 @@ def _segments_to_original_timeline(
             within = clamped <= trimmed_start + duration if is_end else clamped < trimmed_start + duration
             if within:
                 return original_start + (clamped - trimmed_start)
-        last_trimmed_start, last_original_start, last_duration = table[-1]
+        _, last_original_start, last_duration = table[-1]
         return last_original_start + last_duration
 
     return [

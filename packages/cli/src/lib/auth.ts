@@ -131,7 +131,13 @@ export async function silentRefresh(opts: { baseUrl: string; profile: string }):
   if (!token) return undefined
   const api = new ByteApi(opts.baseUrl, token)
   const res: any = await api.cliRefresh()
-  const newToken: string = res.token || res.access_token || token
-  setToken(opts.profile, newToken, expiryFromPayload(res))
-  return newToken
+  // Only persist when the refresh actually rotated the token. A malformed/partial 2xx body
+  // (no `token`) must not re-stamp: setToken would wipe the tracked expiry (undefined clears it),
+  // killing the proactive-renew window and the expiry nudge, while keeping the same old token.
+  const fresh: string | undefined = res?.token || res?.access_token
+  if (typeof fresh === 'string' && fresh) {
+    setToken(opts.profile, fresh, expiryFromPayload(res))
+    return fresh
+  }
+  return token
 }

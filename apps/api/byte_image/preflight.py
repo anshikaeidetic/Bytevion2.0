@@ -105,7 +105,8 @@ def inline_jpeg_data_uri(pixels: Any, *, max_px: int, quality: int) -> str:
     arr = pixels if hasattr(pixels, "astype") else None
     if arr is None or getattr(arr, "ndim", 0) < 2:
         return ""
-    image = Image.fromarray(arr.astype("uint8"))
+    original = Image.fromarray(arr.astype("uint8"))
+    image = original
     try:
         image.thumbnail((max_px, max_px))
         buffer = io.BytesIO()
@@ -115,4 +116,6 @@ def inline_jpeg_data_uri(pixels: Any, *, max_px: int, quality: int) -> str:
         payload = base64.b64encode(buffer.getvalue()).decode("ascii")
         return f"data:image/jpeg;base64,{payload}"
     finally:
+        # convert() returns a new image; close both so the original isn't leaked.
         image.close()
+        original.close()

@@ -7,6 +7,7 @@ the existing org-scoped auth (`require_user`).
 from __future__ import annotations
 
 import contextlib
+import logging
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -39,11 +40,15 @@ from .models import (
     Organization,
 )
 from .services import (
+    _managed_margin_pct,
     _org_plan_slug,
+    _org_provider_mode,
     _record_fields_for_columns,
     _resolve_bcu_rate_card,
     record_usage_ledger,
 )
+
+_LOG = logging.getLogger("byte.media")
 
 _BOOL_FLAGS = (
     "voice_silence_gate_enabled",
@@ -463,7 +468,9 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
         for row in kept_rows
     ]
 
-    choice = await image_provider_arb.choose(session, org_id=org_id, tier=2)
+    # Transcript rescore is a TEXT turn — resolve a chat-capable provider, not the
+    # vision-only image chooser, so text-only orgs (no vision model wired) can escalate.
+    choice = await image_provider_arb.choose_text(session, org_id=org_id, tier=2)
     if isinstance(choice, image_provider_arb.ImageProviderFailure):
         raise HTTPException(status_code=409, detail="BYTE_VOICE_PROVIDER_UNAVAILABLE")
 
@@ -514,7 +521,7 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
         await _record_media_usage(
             session, org_id=org_id, surface="byte_media_voice", modality="audio",
             alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
-            duration_ms=reviewed_span_ms, multi_candidate=False, latency_ms=provider_latency_ms,
+            duration_ms=max(reviewed_span_ms, _MIN_AUDIO_BILL_MS), multi_candidate=False, latency_ms=provider_latency_ms,
         )
         return {
             "transcript_id": transcript.id,
@@ -622,7 +629,7 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
     await _record_media_usage(
         session, org_id=org_id, surface="byte_media_voice", modality="audio",
         alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
-        duration_ms=reviewed_span_ms, multi_candidate=False, latency_ms=provider_latency_ms,
+        duration_ms=max(reviewed_span_ms, _MIN_AUDIO_BILL_MS), multi_candidate=False, latency_ms=provider_latency_ms,
     )
 
     return {
@@ -1065,8 +1072,10 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     from byte_image import router as image_router
     from byte_image.sweet_spots import for_profile
 
-    # Tier 0: cache hit — zero provider cost on repeat questions.
-    img_fingerprint = artifact.phash_8x8 or attachment_id
+    # Tier 0: cache hit — zero provider cost on repeat questions. Key on the
+    # collision-free content sha (a 64-bit phash collides for low-entropy images
+    # like blank scans/charts on white, serving one image's answer for another).
+    img_fingerprint = attachment.content_sha256 or artifact.phash_8x8 or attachment_id
     qhash = byte_media_cache.question_hash(question)
     cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=img_fingerprint, qhash=qhash, session=session)
     if cache_result is not None:
@@ -1175,6 +1184,12 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     # "unmeasured", so the row can never book an estimate "win". The aliases
     # still record what each baseline WOULD have been.
     byte_cost_est = _estimate_cost_usd(choice.input_price_per_million, bytes_uploaded)
+    # Billed cost is grounded in the provider's confirmed prompt tokens (falling
+    # back to the per-tile vision estimate), NOT the coarse byte-display figure
+    # above — that one under-stated the billed/supplier basis by ~1000x.
+    byte_cost_billed = _image_cost_usd(
+        choice.input_price_per_million, answer.usage, fallback_tokens=_VIDEO_VISION_TOKENS_PER_FRAME
+    )
     multi_choice = await image_provider_arb.baseline_user_default(session, org_id=org_id)
     await image_measure.record_probe(
         session,
@@ -1195,7 +1210,7 @@ async def _image_question_impl(session: AsyncSession, *, org_id: int, attachment
     # Wave 2: mint the billable media (image) BCU row - one processed frame, metered server-side.
     await _record_media_usage(
         session, org_id=org_id, surface="byte_media_image", modality="image",
-        alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_est,
+        alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_billed,
         frames=1, multi_candidate=False, latency_ms=int(answer.provider_latency_ms or 0),
     )
     result = {
@@ -1264,8 +1279,10 @@ async def _video_tier2_answer(
         t0 = int(_t2.perf_counter() * 1000)
         res = await _native_complete(call_payload)
         # Avoided frames = the EXTRACTED keyframe rows the vision path would have
-        # uploaded (already capped by the caller's query) — never a scene-count guess.
-        return res.content, 0, len(kf_rows) * _VIDEO_VISION_TOKENS_PER_FRAME, int(_t2.perf_counter() * 1000) - t0
+        # uploaded, capped at the Tier-2 upload window (4) so this transcript-only
+        # fallback credits the SAME avoided basis as the Tier-1 path, not up to 6.
+        avoided = min(len(kf_rows), 4) * _VIDEO_VISION_TOKENS_PER_FRAME
+        return res.content, 0, avoided, int(_t2.perf_counter() * 1000) - t0
     raise HTTPException(status_code=404, detail="BYTE_VIDEO_INSUFFICIENT_CONTEXT")
 
 
@@ -1291,8 +1308,15 @@ def _decode_keyframe_frames(kf_rows: list, adapter_profile: str) -> list[dict]:
                 _, _, b64payload = uri.partition(",")
                 raw = _b64.b64decode(b64payload) if b64payload else None
             else:
-                # Encrypted-blob fallback (e.g. object-store ciphertext path).
-                raw = decrypt_text(uri).encode("latin-1")
+                # Encrypted-blob fallback (e.g. object-store ciphertext path). The
+                # decrypted payload is base64 (binary JPEG can't round-trip through
+                # a str); decode it as such. latin-1 .encode() raised on any byte
+                # >0xFF and silently dropped the frame.
+                decrypted = decrypt_text(uri)
+                try:
+                    raw = _b64.b64decode(decrypted) if decrypted else None
+                except Exception:
+                    raw = decrypted.encode("latin-1", "ignore") if decrypted else None
             if not raw:
                 continue
             pf = _img_pf.preflight(raw, _sp(adapter_profile))
@@ -1507,7 +1531,15 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
     # frames derived from REAL extracted keyframes. The delta stays SIGNED and the
     # row carries basis=estimate — an estimated delta never claims a measured win.
     _price = float(getattr(choice, "input_price_per_million", 0.0) or 0.0)
-    _transcript_chars = min(len(transcript_text), 8000) if tier_used == 1 else 0
+    # Count the transcript chars actually sent: the text-only prompt caps at 8000,
+    # the vision turn's context caps at 4000 (_video_tier2_answer). A vision turn
+    # that also carried transcript text must bill those tokens, not drop them.
+    if tier_used == 1:
+        _transcript_chars = min(len(transcript_text), 8000)
+    elif frames_uploaded and transcript_text:
+        _transcript_chars = min(len(transcript_text), 4000)
+    else:
+        _transcript_chars = 0
     _byte_tokens = frames_uploaded * _VIDEO_VISION_TOKENS_PER_FRAME + (_transcript_chars // 4)
     byte_cost_usd = _video_token_cost_usd(_price, _byte_tokens)
     direct_cost_estimate_usd = _video_token_cost_usd(_price, _byte_tokens + tokens_avoided)
@@ -1538,7 +1570,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
     # still make a real, paid provider call over the transcript. Meter that work on the answered scene
     # span so it bills non-zero units instead of $0; frame uploads already meter on frame_units, so
     # only feed a duration when no frames were sent (never both -> no double count).
-    _video_duration_ms = scene_span_ms if (not frames_uploaded and _byte_tokens > 0) else 0
+    _video_duration_ms = max(scene_span_ms, _MIN_VIDEO_BILL_MS) if (not frames_uploaded and _byte_tokens > 0) else 0
     await _record_media_usage(
         session, org_id=org_id, surface="byte_media_video", modality="video",
         alias=provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
@@ -1594,6 +1626,10 @@ async def _record_media_usage(
         plan = await _org_plan_slug(session, org_id)
         rate_card = await _resolve_bcu_rate_card(session, org_id, plan)
         supplier_micro = to_micro_usd(max(0.0, float(byte_cost_usd)))
+        # Managed orgs bill the provider pass-through + premium on media too; BYOK
+        # (the default) bills the BCU fee only. Without the mode, managed media
+        # silently dropped the pass-through/premium the chat path already applies.
+        mode = await _org_provider_mode(session, org_id)
         meter = byte_bcu.meter_media(
             plan=plan,
             per_bcu_rate_usd=rate_card.get("rate_usd"),
@@ -1602,6 +1638,8 @@ async def _record_media_usage(
             frames=max(0, int(frames)),
             multi_candidate=multi_candidate,
             provider_supplier_cost_micro_usd=supplier_micro,
+            provider_mode=mode,
+            margin_pct=_managed_margin_pct() if mode == byte_bcu.PROVIDER_MODE_MANAGED else 0,
             billable=True,
         )
         record_fields = {
@@ -1633,20 +1671,52 @@ async def _record_media_usage(
         await record_usage_ledger(session, org_id=org_id, request_id=record.id, surface=surface, record_fields=record_fields)
         await session.commit()
     except Exception:
+        # A real provider call already happened; a dropped billing row is a
+        # revenue leak. Never raise into the response path, but make it visible.
+        _LOG.exception(
+            "BYTE_MEDIA_USAGE_DROPPED org_id=%s surface=%s modality=%s attachment_id=%s",
+            org_id, surface, modality, attachment_id,
+        )
         with contextlib.suppress(Exception):
             await session.rollback()
 
 
 def _estimate_cost_usd(input_price_per_million: float, bytes_uploaded: int) -> float:
-    # Rough cost surface for the probe row — bytes_uploaded x per-byte rate.
-    # Image-token billing is provider-specific; this is a coarse signed-delta
-    # input until the per-provider image-token math lands in byte_av_dominance.
+    # Rough DISPLAY surface for the probe row only — bytes_uploaded x per-byte
+    # rate. Never the billed/supplier figure (see _image_cost_usd): the billed
+    # image cost is grounded in provider-confirmed tokens.
     return float(bytes_uploaded) / 1_000_000.0 * float(input_price_per_million or 0.0) * 0.001
+
+
+def _image_cost_usd(input_price_per_million: float, usage: dict, *, fallback_tokens: int) -> float:
+    """Billed image cost grounded in provider-confirmed input tokens.
+
+    Uses the provider's reported prompt tokens when present (the same input-price
+    basis the video path bills on); otherwise falls back to a vision-token
+    estimate. Replaces the bytes*per-byte*0.001 probe surface, which under-stated
+    the billed cost and supplier basis by ~1000x."""
+    price = float(input_price_per_million or 0.0)
+    if price <= 0:
+        return 0.0
+    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    tokens = prompt_tokens if prompt_tokens > 0 else max(0, int(fallback_tokens))
+    return float(tokens) / 1_000_000.0 * price
 
 
 # Approximate vision input tokens billed per low-detail keyframe; matches the
 # per-frame avoidance heuristic used when crediting transcript-only routing.
 _VIDEO_VISION_TOKENS_PER_FRAME = 85
+
+# Floor for a billed audio span: a real provider call must meter >=1 BCU unit.
+# meter_media bills audio at 25 units/sec, so a span under ~40ms rounds to 0
+# units. Flagged windows can have a near-zero span yet still drive a real
+# rescore call, so we floor the metered duration when a provider call occurred.
+_MIN_AUDIO_BILL_MS = 40
+
+# Same floor for a transcript-only video answer (50 units/sec -> 1 unit at 20ms):
+# a video with no indexed scenes still makes a real text completion over the
+# transcript, which must not meter $0.
+_MIN_VIDEO_BILL_MS = 20
 
 
 def _video_token_cost_usd(input_price_per_million: float, tokens: int) -> float:

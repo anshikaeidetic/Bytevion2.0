@@ -31,6 +31,9 @@ const CLIENT_BASE =
 export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;
 
+// Encode any id before it lands in a URL path so a hostile value can't reshape the route (BV-041).
+const seg = (id: string | number): string => encodeURIComponent(String(id));
+
 type Method = "GET" | "POST" | "PATCH" | "DELETE";
 
 export class ByteAPIError extends Error {
@@ -380,11 +383,11 @@ export const ByteAPI = {
   },
   users: {
     list: async () => unwrapArray<User & { mfa_enabled: boolean; google_linked: boolean }>(await request<unknown>("/users"), "users"),
-    setRole: (id: string, role: string) => request<{ id: string; email: string; role: string }>(`/users/${id}/role`, { method: "POST", body: { role } }),
+    setRole: (id: string, role: string) => request<{ id: string; email: string; role: string }>(`/users/${seg(id)}/role`, { method: "POST", body: { role } }),
   },
   security: {
     sessions: async () => unwrapArray<JsonRecord>(await request<unknown>("/account/sessions"), "sessions"),
-    revokeSession: (id: string) => request<{ status: string }>(`/account/sessions/${id}`, { method: "DELETE" }),
+    revokeSession: (id: string) => request<{ status: string }>(`/account/sessions/${seg(id)}`, { method: "DELETE" }),
     mfaEnroll: () => request<{ secret: string; otpauth_uri: string }>("/account/mfa/enroll", { method: "POST" }),
     mfaVerify: (code: string) => request<{ mfa_enabled: boolean }>("/account/mfa/verify", { method: "POST", body: { code } }),
     mfaDisable: (code: string) => request<{ mfa_enabled: boolean }>("/account/mfa/disable", { method: "POST", body: { code } }),
@@ -424,12 +427,12 @@ export const ByteAPI = {
   modelConnections: {
     list: async () => unwrapArray<ModelConnection>(await request<JsonRecord>("/model-connections"), "connections"),
     create: (body: JsonRecord) => request<ModelConnection>("/model-connections", { method: "POST", body }),
-    fetchModels: (id: string) => request<{ fetched: number }>(`/model-connections/${id}/fetch-models`, { method: "POST" }),
-    remove: (id: string) => request<JsonRecord>(`/model-connections/${id}`, { method: "DELETE" }),
+    fetchModels: (id: string) => request<{ fetched: number }>(`/model-connections/${seg(id)}/fetch-models`, { method: "POST" }),
+    remove: (id: string) => request<JsonRecord>(`/model-connections/${seg(id)}`, { method: "DELETE" }),
   },
   models: {
     list: async (enabled?: boolean) => unwrapArray<ProviderModel>(await request<JsonRecord>(`/models${enabled === undefined ? "" : `?enabled=${enabled}`}`), "models"),
-    patch: (id: string, body: Partial<ProviderModel>) => request<ProviderModel>(`/models/${id}`, { method: "PATCH", body }),
+    patch: (id: string, body: Partial<ProviderModel>) => request<ProviderModel>(`/models/${seg(id)}`, { method: "PATCH", body }),
     refreshPricing: () => request<JsonRecord>("/pricing/refresh", { method: "POST" }),
     capabilities: () => request<JsonRecord>("/model-capabilities"),
   },
@@ -444,13 +447,13 @@ export const ByteAPI = {
   keys: {
     list: async () => unwrapArray<ApiKeyRecord>(await request<unknown>("/keys"), "keys"),
     create: (name: string) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body: { name } }),
-    remove: (id: string) => request<void>(`/keys/${id}`, { method: "DELETE" }),
+    remove: (id: string) => request<void>(`/keys/${seg(id)}`, { method: "DELETE" }),
   },
   mcp: {
     list: async () => unwrapArray<JsonRecord>(await request<unknown>("/mcp/servers"), "servers"),
     add: (body: JsonRecord) => request<JsonRecord>("/mcp/servers", { method: "POST", body }),
-    remove: (id: string) => request<JsonRecord>(`/mcp/servers/${id}`, { method: "DELETE" }),
-    test: (id: string) => request<JsonRecord>(`/mcp/servers/${id}/test`, { method: "POST" }),
+    remove: (id: string) => request<JsonRecord>(`/mcp/servers/${seg(id)}`, { method: "DELETE" }),
+    test: (id: string) => request<JsonRecord>(`/mcp/servers/${seg(id)}/test`, { method: "POST" }),
   },
   optimizations: {
     overview: async () => normalizeOptimizations(await request<unknown>("/optimizations")),
@@ -465,9 +468,9 @@ export const ByteAPI = {
   batch: {
     list: async () => unwrapArray<BatchJob>(await request<JsonRecord>("/batch/jobs"), "jobs"),
     create: async (body: JsonRecord) => unwrapRecord<BatchJob>(await request<JsonRecord>("/batch/jobs", { method: "POST", body }), "job"),
-    detail: async (id: string) => unwrapRecord<BatchJob>(await request<JsonRecord>(`/batch/jobs/${id}`), "job"),
-    run: async (id: string) => unwrapRecord<BatchJob>(await request<JsonRecord>(`/batch/jobs/${id}/run`, { method: "POST" }), "job"),
-    cancel: async (id: string) => unwrapRecord<BatchJob>(await request<JsonRecord>(`/batch/jobs/${id}/cancel`, { method: "POST" }), "job"),
+    detail: async (id: string) => unwrapRecord<BatchJob>(await request<JsonRecord>(`/batch/jobs/${seg(id)}`), "job"),
+    run: async (id: string) => unwrapRecord<BatchJob>(await request<JsonRecord>(`/batch/jobs/${seg(id)}/run`, { method: "POST" }), "job"),
+    cancel: async (id: string) => unwrapRecord<BatchJob>(await request<JsonRecord>(`/batch/jobs/${seg(id)}/cancel`, { method: "POST" }), "job"),
   },
   cache: {
     stats: () => request<JsonRecord>("/cache/stats"),
@@ -500,19 +503,19 @@ export const ByteAPI = {
     createSession: (body: { title: string; mode: "chat" | "compare" | "code" }) =>
       request<ChatSession>("/chat/sessions", { method: "POST", body }),
     renameSession: (id: string, body: { title: string }) =>
-      request<ChatSession>(`/chat/sessions/${id}`, { method: "PATCH", body }),
-    deleteSession: (id: string) => request<void>(`/chat/sessions/${id}`, { method: "DELETE" }),
+      request<ChatSession>(`/chat/sessions/${seg(id)}`, { method: "PATCH", body }),
+    deleteSession: (id: string) => request<void>(`/chat/sessions/${seg(id)}`, { method: "DELETE" }),
     clearHistory: () => request<JsonRecord>("/chat/sessions", { method: "DELETE" }),
-    messages: async (id: string) => unwrapArray<ChatMessage>(await request<JsonRecord>(`/chat/sessions/${id}/messages`), "messages"),
-    send: async (id: string, body: JsonRecord) => unwrapRecord<ChatMessage>(await request<JsonRecord>(`/chat/sessions/${id}/send`, { method: "POST", body }), "message"),
-    streamUrl: (id: string) => `${API_PREFIX}/chat/sessions/${id}/stream`,
+    messages: async (id: string) => unwrapArray<ChatMessage>(await request<JsonRecord>(`/chat/sessions/${seg(id)}/messages`), "messages"),
+    send: async (id: string, body: JsonRecord) => unwrapRecord<ChatMessage>(await request<JsonRecord>(`/chat/sessions/${seg(id)}/send`, { method: "POST", body }), "message"),
+    streamUrl: (id: string) => `${API_PREFIX}/chat/sessions/${seg(id)}/stream`,
     complete: (body: JsonRecord) => request<JsonRecord>("/chat/complete", { method: "POST", body }),
   },
   attachments: {
     upload: (file: File) => uploadFile<AttachmentRecord>("/attachments", file),
-    get: (id: string) => request<AttachmentRecord>(`/attachments/${id}`),
+    get: (id: string) => request<AttachmentRecord>(`/attachments/${seg(id)}`),
     list: async () => unwrapArray<AttachmentRecord>(await request<JsonRecord>("/attachments"), "attachments"),
-    remove: (id: string) => request<void>(`/attachments/${id}`, { method: "DELETE" }),
+    remove: (id: string) => request<void>(`/attachments/${seg(id)}`, { method: "DELETE" }),
   },
   compare: {
     create: (body: JsonRecord) => request<{ url: string; token: string }>("/compare/chat", { method: "POST", body }),
@@ -524,16 +527,16 @@ export const ByteAPI = {
     stop: () => request<JsonRecord>("/engine/stop", { method: "POST" }),
     profiles: async () => unwrapArray<JsonRecord>(await request<unknown>("/engine/profiles"), "profiles"),
     createProfile: (body: JsonRecord) => request<JsonRecord>("/engine/profiles", { method: "POST", body }),
-    launchPlan: (slug: string) => request<JsonRecord>(`/engine/profiles/${slug}/launch-plan`, { method: "POST" }),
-    startProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${slug}/start`, { method: "POST" }),
-    stopProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${slug}/stop`, { method: "POST" }),
+    launchPlan: (slug: string) => request<JsonRecord>(`/engine/profiles/${seg(slug)}/launch-plan`, { method: "POST" }),
+    startProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${seg(slug)}/start`, { method: "POST" }),
+    stopProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${seg(slug)}/stop`, { method: "POST" }),
   },
   requests: {
     list: (params?: Record<string, string>) => {
       const query = params ? `?${new URLSearchParams(params).toString()}` : "";
       return request<JsonRecord>(`/requests${query}`).then(normalizeRequestList);
     },
-    detail: (id: string) => request<JsonRecord>(`/requests/${id}`),
+    detail: (id: string) => request<JsonRecord>(`/requests/${seg(id)}`),
   },
   media: {
     optimizations: () => request<JsonRecord>("/media/optimizations"),
@@ -541,20 +544,20 @@ export const ByteAPI = {
     dominanceSummary: () => request<JsonRecord>("/media/dominance/summary"),
   },
   voice: {
-    transcript: (attachmentId: string) => request<JsonRecord>(`/voice/${attachmentId}/transcript`),
+    transcript: (attachmentId: string) => request<JsonRecord>(`/voice/${seg(attachmentId)}/transcript`),
   },
   video: {
-    chapters: (attachmentId: string) => request<JsonRecord>(`/video/${attachmentId}/chapters`),
+    chapters: (attachmentId: string) => request<JsonRecord>(`/video/${seg(attachmentId)}/chapters`),
     keyframes: (attachmentId: string, params?: { scene_id?: number; limit?: number }) => {
       const search = new URLSearchParams();
       if (params?.scene_id !== undefined) search.set("scene_id", String(params.scene_id));
       if (params?.limit !== undefined) search.set("limit", String(params.limit));
       const query = search.toString();
-      return request<JsonRecord>(`/video/${attachmentId}/keyframes${query ? `?${query}` : ""}`);
+      return request<JsonRecord>(`/video/${seg(attachmentId)}/keyframes${query ? `?${query}` : ""}`);
     },
   },
   image: {
-    preflight: (attachmentId: string) => request<JsonRecord>(`/image/${attachmentId}/preflight`),
-    ocr: (attachmentId: string) => request<JsonRecord>(`/image/${attachmentId}/ocr`),
+    preflight: (attachmentId: string) => request<JsonRecord>(`/image/${seg(attachmentId)}/preflight`),
+    ocr: (attachmentId: string) => request<JsonRecord>(`/image/${seg(attachmentId)}/ocr`),
   },
 };

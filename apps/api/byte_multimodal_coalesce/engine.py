@@ -41,22 +41,42 @@ class AttachmentBundleKey:
         )
 
 
+def _list_item_id(item: Any) -> str | None:
+    """Stable id for one list entry across the shapes metadata carries:
+    a bare id string, a legacy {id/attachment_id/digest} dict, or a staged
+    vision tile {b64,...} whose identity is the sha1 of its decoded bytes."""
+    if isinstance(item, str):
+        return item or None
+    if isinstance(item, dict):
+        explicit = item.get("id") or item.get("attachment_id") or item.get("digest")
+        if explicit:
+            return str(explicit)
+        b64 = item.get("b64")
+        if isinstance(b64, str) and b64:
+            return hashlib.sha1(b64.encode("utf-8")).hexdigest()
+    return None
+
+
 def _attachment_ids(metadata: dict[str, Any]) -> list[str]:
-    """Pull the deterministic attachment-id list from request metadata.
-    Bytevion accepts several legacy field names, normalize them here."""
+    """Pull the deterministic attachment-id set from request metadata.
+
+    Bytevion stages attachments under several field names and shapes:
+    `byte_attachment_bundle` is the content-digest DICT produced by
+    `attachment_context_bundle` (keyed on doc_sha256); `attachment_ids` is a
+    list of ids; `byte_vision_images` is a list of {b64} tiles with no id, so
+    each tile's identity is derived from its bytes. Normalize them all here."""
     ids: list[str] = []
     for key in ("byte_attachment_bundle", "attachment_ids", "byte_vision_images"):
         value = metadata.get(key)
-        if isinstance(value, list):
+        if isinstance(value, dict):
+            digest = value.get("doc_sha256") or value.get("digest")
+            if digest:
+                ids.append(str(digest))
+        elif isinstance(value, list):
             for item in value:
-                if isinstance(item, dict):
-                    val = item.get("id") or item.get("attachment_id") or item.get("digest")
-                elif isinstance(item, str):
-                    val = item
-                else:
-                    val = None
+                val = _list_item_id(item)
                 if val:
-                    ids.append(str(val))
+                    ids.append(val)
     return sorted(set(ids))
 
 
@@ -77,9 +97,10 @@ def attachment_bundle_key(
     if not session_id:
         # Without a session anchor, coalescing across users is unsafe.
         return None
-    query_str = str(metadata.get("query") or metadata.get("question") or "")
-    query_prefix = hashlib.sha1(query_str.encode("utf-8")).hexdigest()[:8]
-    digest = hashlib.sha1((query_prefix + "\n" + "\n".join(ids)).encode("utf-8")).hexdigest()[:24]
+    # Key the bundle on the attachment set only — NOT the question. Different
+    # questions about the same docs share one prefill; the downstream coalescer
+    # fans the distinct completions out.
+    digest = hashlib.sha1("\n".join(ids).encode("utf-8")).hexdigest()[:24]
     return AttachmentBundleKey(
         org_id=int(org_id),
         session_id=session_id,

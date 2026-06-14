@@ -752,8 +752,9 @@ export const AGENTIC_PROBE_TOOL = {
 } as const
 
 // Minimal slice of a streaming tool-call accumulator: the chosen function name and the
-// concatenated argument fragments, keyed by the delta index so parallel tool calls stay
-// separate. OpenAI-style streaming sends the name once then streams `arguments` in pieces.
+// concatenated argument fragments, one per distinct call so parallel tool calls stay separate.
+// OpenAI-style streaming sends the name once then streams `arguments` in pieces. `index` is the
+// delta index when the stream gave one, else an arrival ordinal (see accumulateToolCalls).
 interface ToolCallAccumulator {
   index: number
   name: string
@@ -761,27 +762,50 @@ interface ToolCallAccumulator {
 }
 
 // Reassemble the streamed tool_calls deltas across SSE chunks. Each chunk's
-// choices[].delta.tool_calls[] carries an index, an optional function.name, and an optional
-// function.arguments fragment; we concatenate fragments per index. Returns the per-index
-// accumulators in index order. Pure so it is unit-testable without a live stream.
+// choices[].delta.tool_calls[] carries an OPTIONAL index, an optional function.name, and an
+// optional function.arguments fragment; we concatenate fragments per call. Returns the
+// accumulators in arrival order. Pure so it is unit-testable without a live stream.
+//
+// Not every provider path stamps `index` (the gateway drops it on Gemini and buffered-Anthropic
+// tool-call deltas). Keying index-less deltas on a constant collapsed parallel calls into one
+// corrupt-JSON blob, so we degrade gracefully: index when present, else the call id, else a
+// boundary counter that advances on each fresh function.name (argument-only fragments append to
+// the call in flight). `ord` is a stable insertion ordinal for ordering across all three paths.
 export function accumulateToolCalls(chunks: any[]): ToolCallAccumulator[] {
-  const byIndex = new Map<number, ToolCallAccumulator>()
+  const byKey = new Map<string, ToolCallAccumulator & { ord: number }>()
+  let ord = 0
+  let bareKey: string | undefined // current argument-only bucket when neither index nor id is given
   for (const chunk of chunks) {
     const choices = Array.isArray(chunk?.choices) ? chunk.choices : []
     for (const choice of choices) {
       const calls = choice?.delta?.tool_calls
       if (!Array.isArray(calls)) continue
       for (const tc of calls) {
-        const index = typeof tc?.index === 'number' ? tc.index : 0
-        const acc = byIndex.get(index) ?? { index, name: '', args: '' }
         const fn = tc?.function ?? {}
-        if (typeof fn.name === 'string' && fn.name) acc.name = fn.name
+        const hasName = typeof fn.name === 'string' && fn.name !== ''
+        let key: string
+        if (typeof tc?.index === 'number') {
+          key = `i:${tc.index}`
+        } else if (typeof tc?.id === 'string' && tc.id !== '') {
+          key = `d:${tc.id}`
+        } else {
+          // No index and no id: a fresh name starts a new call; otherwise this is a
+          // continuation of the call we last opened.
+          if (hasName || bareKey === undefined) bareKey = `b:${ord}`
+          key = bareKey
+        }
+        let acc = byKey.get(key)
+        if (!acc) {
+          acc = { index: ord, name: '', args: '', ord }
+          byKey.set(key, acc)
+          ord += 1
+        }
+        if (hasName) acc.name = fn.name
         if (typeof fn.arguments === 'string') acc.args += fn.arguments
-        byIndex.set(index, acc)
       }
     }
   }
-  return [...byIndex.values()].sort((a, b) => a.index - b.index)
+  return [...byKey.values()].sort((a, b) => a.ord - b.ord).map(({ index, name, args }) => ({ index, name, args }))
 }
 
 // Pull the terminal finish_reason from the collected chunks (the last non-empty one wins).

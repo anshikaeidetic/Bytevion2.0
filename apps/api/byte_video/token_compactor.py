@@ -60,8 +60,10 @@ def compact(*, chapter_titles: list[str], scenes: list[SceneSummary], target_tok
     used = 0
     for scene in sorted_scenes:
         scene_tokens = _tokens_estimate(scene.summary) + sum(_tokens_estimate(f.caption) + _tokens_estimate(f.ocr_text) for f in scene.frames)
+        # Greedy fill: skip an over-budget scene but keep trying smaller ones,
+        # so a single long scene can't strand shorter scenes that still fit.
         if used + scene_tokens > budget and kept:
-            break
+            continue
         kept.append(scene)
         used += scene_tokens
 

@@ -120,15 +120,18 @@ def test_bundle_key_deterministic_for_same_inputs() -> None:
     assert k1 == k2
 
 
-def test_bundle_key_digest_varies_with_query() -> None:
+def test_bundle_key_digest_invariant_to_query() -> None:
+    # The bundle key is on the attachment SET only, not the question: different
+    # questions about the same docs must share one prefill (the downstream
+    # coalescer fans the distinct completions out).
     base = {"attachment_ids": ["a", "b"], "session_id": "s1"}
     k1 = attachment_bundle_key(org_id=1, metadata={**base, "query": "one"}, alias_name="a", surface="s")
     k2 = attachment_bundle_key(org_id=1, metadata={**base, "query": "two"}, alias_name="a", surface="s")
     assert k1 is not None and k2 is not None
-    assert k1.bundle_digest != k2.bundle_digest
+    assert k1.bundle_digest == k2.bundle_digest
 
 
-def test_bundle_key_uses_question_when_no_query() -> None:
+def test_bundle_key_builds_without_query() -> None:
     md = {"attachment_ids": ["a"], "session_id": "s1", "question": "fallback?"}
     key = attachment_bundle_key(org_id=1, metadata=md, alias_name="a", surface="s")
     assert key is not None

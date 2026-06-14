@@ -139,11 +139,40 @@ async def await_attachments_ready(
 # Strong refs so fire-and-forget background tasks aren't garbage-collected mid-run.
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
+# Attachment ids with an image-index pass in flight on this worker. A duplicate
+# upload of the same bytes lands on the dedup branch and would otherwise spawn a
+# second concurrent ingest, racing the artifact/fingerprint unique constraints.
+_IMAGE_INDEX_INFLIGHT: set[str] = set()
+
 
 def _spawn_background(coro: Any) -> None:
     task = asyncio.create_task(coro)
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+def _spawn_image_index_once(attachment_id: str, data: bytes) -> None:
+    """Spawn _image_background unless one is already running for this attachment
+    on this worker (cheap same-process dedup; ingest itself stays idempotent)."""
+    if attachment_id in _IMAGE_INDEX_INFLIGHT:
+        return
+    _IMAGE_INDEX_INFLIGHT.add(attachment_id)
+
+    async def _guarded() -> None:
+        try:
+            await _image_background(attachment_id, data)
+        finally:
+            _IMAGE_INDEX_INFLIGHT.discard(attachment_id)
+
+    coro = _guarded()
+    try:
+        _spawn_background(coro)
+    except Exception:
+        # Scheduling failed -> the coro's finally never runs; clear the marker
+        # ourselves so the attachment isn't stuck "in flight" forever.
+        coro.close()
+        _IMAGE_INDEX_INFLIGHT.discard(attachment_id)
+        raise
 
 
 def _attachment_out(record: ByteAttachment) -> AttachmentOut:
@@ -462,7 +491,7 @@ async def _store_attachment(
         # Retry image indexing if the first run never landed an artifact -- the
         # background task may have failed silently on a prior upload.
         if existing.file_kind == "image" and not getattr(existing, "image_artifact_id", 0):
-            _spawn_background(_image_background(existing.id, data))
+            _spawn_image_index_once(existing.id, data)
         return existing
     if detect_file_kind(filename, mime_type) in ASYNC_KINDS:
         return await _store_async_attachment(
@@ -490,7 +519,7 @@ async def _store_attachment(
         if document.status == "ready":
             _spawn_background(_densify_background(existing.id))
             if existing.file_kind == "image":
-                _spawn_background(_image_background(existing.id, data))
+                _spawn_image_index_once(existing.id, data)
         return existing
     record = ByteAttachment(
         id=str(uuid4()),
@@ -513,7 +542,7 @@ async def _store_attachment(
     if document.status == "ready":
         _spawn_background(_densify_background(record.id))
         if record.file_kind == "image":
-            _spawn_background(_image_background(record.id, data))
+            _spawn_image_index_once(record.id, data)
     return record
 
 

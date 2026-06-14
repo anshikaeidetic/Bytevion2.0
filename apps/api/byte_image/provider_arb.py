@@ -105,6 +105,68 @@ def _order_by_price(candidates: list[ByteProviderModel]) -> list[ByteProviderMod
     return priced + unpriced
 
 
+# Markers for speech-to-text-only models, which cannot serve a chat/text turn.
+_STT_ONLY_MARKERS = ("whisper", "transcribe", "speech-to-text", "stt", "tts")
+
+
+async def _chat_capable_models(session: AsyncSession, org_id: int) -> list[ByteProviderModel]:
+    """Enabled chat/text-capable models for the org. Any wired chat model works
+    for a text turn (vision models do text too); only STT/TTS-only models are
+    excluded. Used by text-only media paths (e.g. transcript rescore) so they
+    don't require a VISION model the way the image/video Q&A paths do."""
+    result = await session.execute(
+        select(ByteProviderModel).where(
+            ByteProviderModel.org_id == org_id,
+            ByteProviderModel.enabled.is_(True),
+        )
+    )
+    candidates: list[ByteProviderModel] = []
+    for model in result.scalars():
+        connection = await session.get(ByteModelConnection, int(model.connection_id))
+        if connection is None:
+            continue
+        if any(marker in (model.model_id or "").lower() for marker in _STT_ONLY_MARKERS):
+            continue
+        candidates.append(model)
+    return candidates
+
+
+async def _build_choice(
+    session: AsyncSession, *, selected: ByteProviderModel, tier: int, reason: str
+) -> ImageProviderChoice | ImageProviderFailure:
+    connection = await session.get(ByteModelConnection, int(selected.connection_id))
+    if connection is None:
+        return ImageProviderFailure(reason="connection_missing", detail=f"model={selected.byte_alias}")
+    try:
+        base_url = decrypt_text(connection.base_url_cipher).strip().rstrip("/")
+        secret_key = decrypt_text(connection.secret_cipher)
+    except Exception:
+        return ImageProviderFailure(reason="connection_decrypt_failed", detail=f"connection_id={connection.id}")
+    if not base_url or not secret_key:
+        return ImageProviderFailure(reason="connection_credentials_empty", detail=f"connection_id={connection.id}")
+    return ImageProviderChoice(
+        tier=tier,
+        provider_alias=selected.byte_alias,
+        provider_label=selected.display_label or selected.model_id,
+        adapter_profile=normalize_adapter_profile(connection.adapter_profile),
+        base_url=base_url,
+        secret_key=secret_key,
+        model_ref=selected.model_id,
+        reason=reason,
+        input_price_per_million=float(selected.input_price_per_million or 0.0),
+    )
+
+
+async def choose_text(session: AsyncSession, *, org_id: int, tier: int = 2) -> ImageProviderChoice | ImageProviderFailure:
+    """Pick the cheapest enabled chat/text model — for text-only media turns that
+    must NOT be gated on vision capability (transcript rescore, transcript Q&A)."""
+    candidates = await _chat_capable_models(session, org_id)
+    if not candidates:
+        return ImageProviderFailure(reason="no_chat_capable_connection", detail="No enabled provider model can serve a text turn.")
+    selected = _order_by_price(candidates)[0]
+    return await _build_choice(session, selected=selected, tier=tier, reason="cheapest_chat_capable")
+
+
 async def baseline_user_default(session: AsyncSession, *, org_id: int) -> ImageProviderChoice | ImageProviderFailure:
     """The 'one model used for everything' baseline = the strongest enabled vision model.
 

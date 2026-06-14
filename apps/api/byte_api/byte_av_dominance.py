@@ -81,6 +81,12 @@ class ProbeResult:
         require_both = settings.av_require_both_wins
         floor = settings.av_accuracy_floor
 
+        # A win must rest on measured accuracy. cost_estimate rows replay route
+        # economics with no shadow baseline run, so accuracy was never proven —
+        # they stay NEUTRAL rather than claiming a win on cost alone.
+        if self.accuracy_method == "cost_estimate":
+            return NEUTRAL
+
         single_present = self.single_model.cost_usd is not None
         multi_present = self.multi_model.cost_usd is not None
         if not single_present and not multi_present:
@@ -176,14 +182,10 @@ def probe_from_voice_intake(
         output_hash=text_hash,
         accuracy_score=None,
     )
-    multi = BaselineResult(
-        provider=provider_alias,
-        alias=model_ref,
-        cost_usd=baseline_cost,
-        latency_ms=None,
-        output_hash=text_hash,
-        accuracy_score=None,
-    )
+    # Only the single-model (same-model naive) baseline was replayed here; the
+    # multi-model baseline was never measured, so it stays empty rather than
+    # duplicating the single cost and being counted as a second lost baseline.
+    multi = BaselineResult()
     return ProbeResult(
         modality="audio",
         qclass="transcription",

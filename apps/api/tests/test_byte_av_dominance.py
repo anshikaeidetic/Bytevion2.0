@@ -246,9 +246,10 @@ def test_probe_from_video_route_builds_cost_estimate_probe() -> None:
     assert single_cost == pytest.approx(0.003)
     assert multi_cost == pytest.approx(0.003)
     assert single_latency is None  # route decisions carry no comparable latency
-    # Both (identical-estimate) baselines lose on cost -> headline win.
+    # cost_estimate basis: accuracy was never measured, so the probe stays NEUTRAL
+    # rather than claiming a win on cost alone (win requires measured accuracy).
     get_settings.cache_clear()
-    assert probe.dominance_status() == WIN
+    assert probe.dominance_status() == NEUTRAL
 
 
 def test_probe_from_video_route_defaults_for_sparse_rows() -> None:

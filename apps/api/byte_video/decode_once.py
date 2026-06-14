@@ -68,7 +68,11 @@ def decode_scenes_and_keyframes(
         if source_fps <= 0:
             source_fps = float(target_fps)
         seg_step = max(1, int(round(source_fps / target_fps)))
-        kf_step = max(1, int(round(source_fps / max(1, keyframe_fps))))
+        # Keyframe cadence is by TIMESTAMP, not frame index: gating on counter
+        # only sampled frames that cleared BOTH seg_step and kf_step, coupling the
+        # keyframe rate to the segmentation stride. A ms interval is independent.
+        kf_interval_ms = max(1, int(round(1000 / max(1, keyframe_fps))))
+        next_kf_ms = 0
 
         counter = 0
         for frame in container.decode(video_stream):
@@ -96,7 +100,8 @@ def decode_scenes_and_keyframes(
 
             # Keyframe candidate at the (sparser) keyframe cadence, deduped globally;
             # scene assignment + per-scene cap are applied after final spans are known.
-            if counter % kf_step == 0 and len(raw_candidates) < _MAX_CANDIDATES:
+            if ts_ms >= next_kf_ms and len(raw_candidates) < _MAX_CANDIDATES:
+                next_kf_ms = ts_ms + kf_interval_ms
                 ph = video_fp.phash(arr)
                 if not any(video_fp.is_near_duplicate(ph, prior, max_distance=4) for prior in kept_hashes):
                     kept_hashes.append(ph)
