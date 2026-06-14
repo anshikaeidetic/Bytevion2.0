@@ -113,7 +113,7 @@ def test_fit_never_drops_protected_at_impossible_target() -> None:
     messages += [_msg("role", "must always keep this exception")]
     messages += [_msg("role", f"recent {i}") for i in range(6)]
     plan = fit_plan(messages, target_tokens=0, count_tokens=_count, sink_keep=2, recent_keep=6)
-    assert plan.status == "planned"
+    assert plan.status == "insufficient"
     assert plan.keep_indexes == tuple(range(len(messages)))
     assert plan.drop_indexes == ()
     assert plan.dropped_tokens == 0

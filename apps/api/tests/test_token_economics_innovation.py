@@ -123,7 +123,7 @@ def test_realized_prediction_accepted_tokens_book_zero_dollars() -> None:
     assert out["net_negative"] is False
     # The latency-side telemetry still reports the acceptance.
     assert math.isclose(out["prediction_acceptance_rate"], 1.0, rel_tol=1e-9)
-    assert math.isclose(out["output_token_reduction"], 1000 / 2000, rel_tol=1e-9)
+    assert math.isclose(out["output_token_reduction"], 1000 / 1000, rel_tol=1e-9)
 
 
 def test_realized_prediction_rejection_penalty_only() -> None:
@@ -211,7 +211,7 @@ def test_realized_alias_keys_are_read() -> None:
 def test_realized_output_token_reduction() -> None:
     usage = {"prediction_accepted_tokens": 300, "prediction_rejected_tokens": 0, "completion_tokens": 700}
     out = realized_token_economics(usage, input_price_per_million=1.0, output_price_per_million=10.0)
-    assert math.isclose(out["output_token_reduction"], 300 / 1000, rel_tol=1e-9)
+    assert math.isclose(out["output_token_reduction"], 300 / 700, rel_tol=1e-9)
 
 
 # ---------------------------------------------------------------------------

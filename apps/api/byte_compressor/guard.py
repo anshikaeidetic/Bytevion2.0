@@ -90,7 +90,7 @@ def _retained(anchor: str, compressed: str) -> bool:
     if not (head.isalnum() or head in "+-"):
         return anchor in compressed
     lead = r"(?<![\d.])" if (head.isdigit() or head in "+-") else r"(?<!\w)"
-    trail = r"(?![\d.])" if tail.isdigit() else (r"(?!\w)" if tail.isalnum() else "")
+    trail = r"(?!\d)(?!\.\d)" if tail.isdigit() else (r"(?!\w)" if tail.isalnum() else "")
     return re.search(lead + re.escape(anchor) + trail, compressed) is not None
 
 

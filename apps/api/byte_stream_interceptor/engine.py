@@ -432,8 +432,8 @@ def _track_structure(state: InterceptorState, token: str) -> None:
 
         # Fence parity flips inline (outside JSON strings), so structure chars later in
         # the SAME delta already see in_code_block - a whole fenced JSON block arriving
-        # in one chunk can no longer arm the JSON terminator. The post-loop recount
-        # stays as exact reconciliation.
+        # in one chunk can no longer arm the JSON terminator. This string-aware inline
+        # counter is the single source of fence truth (the post-loop recount was removed).
         if char == "`":
             state.backtick_streak += 1
             if state.backtick_streak == 3:
