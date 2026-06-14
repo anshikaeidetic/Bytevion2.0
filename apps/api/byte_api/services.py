@@ -3674,7 +3674,9 @@ async def _month_accrued_value_share_micro(session: AsyncSession, org_id: int) -
 # usage - the byte compare side runs through execute_chat under the ``byte_compare`` surface, so it is
 # listed here too, keeping both probe sides at 0 BCU (memo invariant).
 _NON_BILLABLE_SURFACES = frozenset(
-    {"byte_sandbox", "byte_internal", "byte_dev", "byte_warmup", "byte_probe", "byte_eval", "byte_compare", "byte_compare_direct"}
+    {"byte_sandbox", "byte_internal", "byte_dev", "byte_warmup", "byte_probe", "byte_eval", "byte_compare", "byte_compare_direct",
+     # Measurement traffic (dominance benchmark both sides, cache probe, run-diff replay) is proof/diagnostics, not billable usage.
+     "byte_benchmark_direct", "byte_benchmark_optimized", "byte_cache_probe", "byte_run_diff"}
 )
 
 
