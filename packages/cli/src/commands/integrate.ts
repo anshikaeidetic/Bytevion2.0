@@ -766,11 +766,10 @@ interface ToolCallAccumulator {
 // optional function.arguments fragment; we concatenate fragments per call. Returns the
 // accumulators in arrival order. Pure so it is unit-testable without a live stream.
 //
-// Not every provider path stamps `index` (the gateway drops it on Gemini and buffered-Anthropic
-// tool-call deltas). Keying index-less deltas on a constant collapsed parallel calls into one
-// corrupt-JSON blob, so we degrade gracefully: index when present, else the call id, else a
-// boundary counter that advances on each fresh function.name (argument-only fragments append to
-// the call in flight). `ord` is a stable insertion ordinal for ordering across all three paths.
+// Defense-in-depth for raw streams that omit `index` (the Byte gateway always stamps both `index`
+// and `id`, so the index-0 collapse can't occur on the Byte path): we degrade gracefully -- index
+// when present, else the call id, else a boundary counter that advances on each fresh function.name
+// (argument-only fragments append to the call in flight). `ord` is a stable insertion ordinal.
 export function accumulateToolCalls(chunks: any[]): ToolCallAccumulator[] {
   const byKey = new Map<string, ToolCallAccumulator & { ord: number }>()
   let ord = 0

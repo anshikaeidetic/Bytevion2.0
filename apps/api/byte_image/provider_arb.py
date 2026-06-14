@@ -105,14 +105,17 @@ def _order_by_price(candidates: list[ByteProviderModel]) -> list[ByteProviderMod
     return priced + unpriced
 
 
-# Markers for speech-to-text-only models, which cannot serve a chat/text turn.
-_STT_ONLY_MARKERS = ("whisper", "transcribe", "speech-to-text", "stt", "tts")
+# Markers for non-chat models (speech, embedding, image-gen, rerank, moderation) that cannot serve a text turn.
+_NON_CHAT_MARKERS = (
+    "whisper", "transcribe", "speech-to-text", "stt", "tts",
+    "embedding", "embed", "dall-e", "dalle", "stable-diffusion", "rerank", "reranker", "moderation",
+)
 
 
 async def _chat_capable_models(session: AsyncSession, org_id: int) -> list[ByteProviderModel]:
     """Enabled chat/text-capable models for the org. Any wired chat model works
-    for a text turn (vision models do text too); only STT/TTS-only models are
-    excluded. Used by text-only media paths (e.g. transcript rescore) so they
+    for a text turn (vision models do text too); non-chat models (speech,
+    embedding, image-gen, rerank, moderation) are excluded. Used by text-only media paths (e.g. transcript rescore) so they
     don't require a VISION model the way the image/video Q&A paths do."""
     result = await session.execute(
         select(ByteProviderModel).where(
@@ -125,7 +128,7 @@ async def _chat_capable_models(session: AsyncSession, org_id: int) -> list[ByteP
         connection = await session.get(ByteModelConnection, int(model.connection_id))
         if connection is None:
             continue
-        if any(marker in (model.model_id or "").lower() for marker in _STT_ONLY_MARKERS):
+        if any(marker in (model.model_id or "").lower() for marker in _NON_CHAT_MARKERS):
             continue
         candidates.append(model)
     return candidates
