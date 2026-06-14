@@ -42,8 +42,9 @@ def test_accuracy_lift_uses_verifier_confidence_when_direct_is_already_high_qual
         byte_metrics={"verifier_receipt_status": "held", "output_contract_status": "prepared"},
     )
 
-    assert result["method"] == "risk_confidence_lift"
-    assert result["accuracy_lift_pct"] >= 20.0
+    assert result["method"] == "parity_no_regression"
+    assert result["accuracy_lift_pct"] == 0.0
+    assert result["no_regression"] is True
 
 
 def test_dominance_gate_requires_cost_latency_accuracy_and_pass_rates() -> None:
@@ -184,7 +185,7 @@ def test_proxy_cannot_mask_a_real_verifier_failure() -> None:
         metadata={"benchmark_family": "structured_output", "output_contract": _JSON_STATUS_SCHEMA},
     )
 
-    assert proxy["accuracy_lift_pct"] >= 20.0  # the proxy alone would have rewarded this lane
+    assert proxy["accuracy_lift_pct"] == 0.0  # the honest proxy no longer invents a lift on this already-ceiling lane
     assert sample["accuracy"]["proxy_accuracy_lift_pct"] == proxy["accuracy_lift_pct"]
     assert sample["accuracy"]["byte_verifier_failed"] is True
     assert sample["accuracy"]["accuracy_lift_pct"] <= 0.0  # but the real fail wins

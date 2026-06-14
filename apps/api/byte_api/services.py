@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import logging
 import math
 import random
 import re
@@ -15652,12 +15653,13 @@ async def _record_chat_metrics(
         _bcu_reuse_tokens = 0
         _bcu_compression_in = max(0, int(original_tokens)) if str(compression.get("status") or "") not in {"", "skipped", "passthrough"} else 0
         _bcu_cache_read = max(0, int(provider_cached_tokens) + int(kv_cache.get("hit_tokens") or 0))
-        # De-overlap the cache-read tokens from the opt-input basis so a provider-cached prefix is not
-        # metered twice (opt-input AND cache-read). OpenAI/DeepSeek/Gemini report prompt_tokens that
-        # INCLUDE the cached prefix; Anthropic (byte_messages) reports input_tokens that EXCLUDE it, so
-        # only the cached portion that actually reached the model is billed at the opt-input SKU.
-        if _bcu_cache_read and str(model_capability.get("adapter_profile") or "") != "byte_messages":
-            _bcu_opt_in = max(0, _bcu_opt_in - _bcu_cache_read)
+        # De-overlap ONLY the provider-confirmed cached prefix from the opt-input basis: OpenAI/DeepSeek/
+        # Gemini report prompt_tokens that INCLUDE the cached prefix (else it is metered twice, opt-input
+        # AND cache-read); Anthropic (byte_messages) excludes it. Byte's own KV-cache hit_tokens are
+        # simulated (not in the provider's prompt_tokens), so they bill at cache-read but are NOT subtracted
+        # here -- subtracting them would under-bill the opt-input SKU.
+        if int(provider_cached_tokens) > 0 and str(model_capability.get("adapter_profile") or "") != "byte_messages":
+            _bcu_opt_in = max(0, _bcu_opt_in - max(0, int(provider_cached_tokens)))
         _bcu_cache_write = max(0, int(prompt_module.get("cacheable_prefix_tokens") or 0)) if not _bcu_cache_read else 0
     _bcu_eval_tokens = max(0, int(optimizations.get("shadow_eval_tokens") or 0))
     _record_fields = build_byte_request_record(
@@ -19172,6 +19174,12 @@ async def assemble_monthly_invoice(
     # stored breakdown still sums to the authoritative total — the amount charged never drifts.
     _component_sum = pass_through_micro + bcu_micro + premium_micro + value_share_micro
     if customer_bill_micro != _component_sum:
+        # Provably 0 in normal operation (each row's customer_bill equals its summed components); a non-zero
+        # residual means a corrupt / pre-invariant ledger row, so surface it loudly before absorbing.
+        logging.getLogger("byte_api.services").warning(
+            "BYTE_INVOICE_RESIDUAL org_id=%s period_start=%s residual_micro=%s",
+            int(org_id), period_start.isoformat(), customer_bill_micro - _component_sum,
+        )
         value_share_micro += customer_bill_micro - _component_sum
     total_micro_usd = customer_bill_micro + platform_micro
     total_currency_micro = money.convert_micro_usd(total_micro_usd, fx_micro)
