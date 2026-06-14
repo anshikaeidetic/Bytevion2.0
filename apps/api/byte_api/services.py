@@ -19000,7 +19000,7 @@ async def assemble_monthly_invoice(
     sub = await get_subscription(session, org_id)
     currency = (sub.invoice_currency if sub is not None else get_settings().billing_currency_default).upper()
     fx_micro = int(sub.fx_usd_to_currency_micro) if sub is not None else money.FX_MICRO_IDENTITY
-    period_start = period_start or datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    period_start = (period_start or datetime.now(UTC)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     period_end = billing_period_end(period_start)
 
     existing = (

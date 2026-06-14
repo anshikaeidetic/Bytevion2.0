@@ -1051,6 +1051,7 @@ async def _record_embeddings_usage(
             "invoice_currency": get_settings().billing_currency_default.upper(),
             "_meter": meter,
         }
+        provider_skipped = max(0, int(input_tokens)) == 0 and max(0, int(cache_read_tokens)) > 0
         record = ByteRequest(
             org_id=org_id,
             surface="byte_embeddings",
@@ -1063,7 +1064,8 @@ async def _record_embeddings_usage(
             byte_cost_usd=0.0,
             savings_usd=0.0,
             usage_source="embeddings",
-            cache_layer="hit" if int(cache_read_tokens or 0) else "miss",
+            provider_call_skipped=provider_skipped,
+            cache_layer="hit" if provider_skipped else "miss",
             **_record_fields_for_columns(record_fields),
         )
         session.add(record)
