@@ -26,7 +26,11 @@ _LIMIT_TOKEN_KEYS = (
     "ratelimit-limit",
     "x-ratelimit-limit",
 )
-_RETRY_AFTER_KEYS = ("retry-after", "x-ratelimit-retry-after", "ratelimit-reset")
+# Genuine retry-after directives only. The bare `ratelimit-reset` (IETF RateLimit-Reset)
+# is a window countdown sent on EVERY response including 200s, so it must NOT live here —
+# treating its presence as a throttle flagged healthy traffic. It stays in _RESET_KEYS and
+# is only consulted for the wait magnitude once a real 429/Retry-After confirms a throttle.
+_RETRY_AFTER_KEYS = ("retry-after", "x-ratelimit-retry-after")
 _RESET_KEYS = (
     "x-ratelimit-reset-tokens",
     "x-ratelimit-reset-requests",
@@ -159,9 +163,16 @@ def quota_pressure(headers: dict) -> QuotaState:
     status = _to_float(_first_present(lowered, _STATUS_KEYS))
     retry_after = _to_float(_first_present(lowered, _RETRY_AFTER_KEYS))
     throttled = status == 429.0 or (retry_after is not None and retry_after > 0.0)
-    # Retry-After / reset is provider seconds-to-wait -> ms. Carried so pacing waits the
-    # magnitude the provider asked for, not a fixed local guess. Bad/absent value -> 0.
-    retry_after_ms = int(retry_after * 1000) if retry_after is not None and retry_after > 0.0 else 0
+    # Wait magnitude in ms, only meaningful when throttled. Prefer a genuine Retry-After; for a
+    # 429 that ships only a reset countdown, fall back to that so we still honor the real window.
+    # A reset countdown on a healthy (non-throttled) response is ignored — it is not a wait order.
+    retry_after_ms = 0
+    if throttled:
+        wait_seconds = retry_after
+        if wait_seconds is None or wait_seconds <= 0.0:
+            wait_seconds = _to_float(_first_present(lowered, _RESET_KEYS))
+        if wait_seconds is not None and wait_seconds > 0.0:
+            retry_after_ms = int(wait_seconds * 1000)
     remaining = _to_float(_first_present(lowered, _REMAINING_TOKEN_KEYS))
     limit = _to_float(_first_present(lowered, _LIMIT_TOKEN_KEYS))
     if remaining is None:

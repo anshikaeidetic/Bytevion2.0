@@ -179,11 +179,17 @@ def fit_plan(
     keep_indexes = tuple(index for index in range(total) if index not in dropped)
     drop_indexes = tuple(sorted(dropped))
     dropped_tokens = sum(token_by_index[index] for index in drop_indexes)
+    remaining = total_tokens - dropped_tokens
+    # The protected set (sink + recent window + salient turns) can alone exceed the target, in
+    # which case every droppable unit is gone yet we still overflow. Saying "planned" then would
+    # hand the caller a body that still 400s the provider — the exact failure this engine exists to
+    # prevent. Report "insufficient" so the caller hard-truncates or raises its reservation instead.
+    status = "planned" if remaining <= target else "insufficient"
     return FitPlan(
-        status="planned",
+        status=status,
         keep_indexes=keep_indexes,
         drop_indexes=drop_indexes,
-        kept_tokens=total_tokens - dropped_tokens,
+        kept_tokens=remaining,
         dropped_tokens=dropped_tokens,
     )
 

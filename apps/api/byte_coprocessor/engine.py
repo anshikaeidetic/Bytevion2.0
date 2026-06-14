@@ -202,6 +202,11 @@ def _eval_decimal(expression: str) -> Decimal | None:
         return None
     try:
         tokens = re.findall(r"\d+(?:\.\d+)?|[-+*/]", expr)
+        # Fold a leading unary sign onto the first number so the reductions below start on a value,
+        # not a bare "-"/"+" operator. Without this a sign-led expression (e.g. "-5+3") raised in
+        # Decimal(stack[0]) and parser A silently disagreed with the AST parser, dropping the fact.
+        if tokens and tokens[0] in {"-", "+"} and len(tokens) > 1:
+            tokens = [tokens[0] + tokens[1], *tokens[2:]]
         # Pass 1: * and /.
         stack: list[str] = []
         index = 0

@@ -54,6 +54,10 @@ _MIN_CHARS = 30
 _MAX_CHARS = 400
 _MAX_OFFERED = 3
 _MAX_MOTIFS_PER_SCOPE = 12
+# Occurrences decay each mining pass a motif does NOT recur, so a sentence that stops
+# appearing falls back below _MIN_OCCURRENCES and stops being offered instead of offering
+# forever on a count it earned long ago. A steadily-recurring motif still clears the floor.
+_OCCURRENCE_DECAY = 0.5
 _DELIST_COMPLIANCE = 0.4
 _EWMA_ALPHA = 0.3
 # EV gate inputs: the offer line wraps the motif text in '[[byte:mN]] = "..."',
@@ -144,6 +148,10 @@ def mine_motifs(verified_answers: list[str], *, existing: list[LexiconMotif] | N
     for motif in motifs:
         if motif.text in counts:
             motif.occurrences += counts[motif.text]
+        else:
+            # Stale this pass: decay so a motif that stopped recurring eventually drops below
+            # the offer floor rather than offering indefinitely on a long-ago count.
+            motif.occurrences = int(motif.occurrences * _OCCURRENCE_DECAY)
 
     # New sentences enter as CANDIDATES with their batch count — recurrence accrues
     # ACROSS calls (answers usually arrive one at a time), and only a motif whose

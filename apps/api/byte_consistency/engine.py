@@ -231,21 +231,23 @@ def _semantic_vote(
     samples: list[str],
     vectors: list[list[float] | None],
     sim_threshold: float,
+    intent_class: str,
 ) -> ConsistencyResult:
     """Cluster non-empty samples by cosine similarity (greedy single-link) and return
     the largest cluster's medoid as the winner. ``vote_count`` is the cluster size.
 
     Greedy single-link: each sample joins the first existing cluster whose nearest
     member is within ``sim_threshold``, else it seeds a new cluster. The winning
-    cluster is the one with the most members (ties -> the cluster whose first member
-    arrived earliest, preserving the leading-arrival answer like the lexical path).
-    The winning content is the cluster **medoid** — the member with the highest mean
+    cluster is the one with the most members (ties -> the cluster whose earliest member
+    arrived first, preserving the leading-arrival answer like the lexical path). The
+    winning content is the cluster **medoid** — the member with the highest mean
     intra-cluster similarity — so the representative answer is the most central one,
     not an arbitrary edge case.
 
-    Samples without a usable vector (``None`` / empty) can't be clustered semantically;
-    they each become singleton clusters keyed on identity, so they can still win a
-    degenerate all-unique vote exactly like the lexical singleton case.
+    Samples without a usable vector (``None`` / empty) can't be clustered semantically,
+    but they must still agree the way the lexical path would: they are first merged on
+    the lexical normalized key, so byte-identical / same-key unembedded samples co-vote
+    instead of shattering into singletons (a real majority can only grow, never shrink).
     """
     indexed = [(idx, sample) for idx, sample in enumerate(samples) if sample]
     if not indexed:
@@ -253,21 +255,33 @@ def _semantic_vote(
 
     # Each cluster: list of (original_index, sample, vector_or_None).
     clusters: list[list[tuple[int, str, list[float] | None]]] = []
+    # Unembedded samples seed clusters keyed by their lexical normalized key so equal-key samples
+    # merge — without this, two identical samples that failed to embed would each become a singleton
+    # and could shrink a majority the lexical vote would have found.
+    lexical_cluster: dict[str, list[tuple[int, str, list[float] | None]]] = {}
     for idx, sample in indexed:
         vec = vectors[idx] if idx < len(vectors) else None
-        placed = False
         if vec:
+            placed = False
             for cluster in clusters:
-                # Single-link: similar to ANY member joins the cluster.
+                # Single-link: similar to ANY vectored member joins the cluster.
                 if any(member_vec and _cosine(vec, member_vec) >= sim_threshold for _, _, member_vec in cluster):
                     cluster.append((idx, sample, vec))
                     placed = True
                     break
-        if not placed:
-            clusters.append([(idx, sample, vec)])
+            if not placed:
+                clusters.append([(idx, sample, vec)])
+        else:
+            key = _normalize_for_vote(sample, intent_class)
+            bucket = lexical_cluster.get(key)
+            if bucket is None:
+                bucket = []
+                lexical_cluster[key] = bucket
+                clusters.append(bucket)
+            bucket.append((idx, sample, vec))
 
-    # Largest cluster wins; tie -> earliest first-arrival (min original index of member 0).
-    best = max(clusters, key=lambda c: (len(c), -c[0][0]))
+    # Largest cluster wins; tie -> earliest first-arrival across ALL members, not just the seed.
+    best = max(clusters, key=lambda c: (len(c), -min(idx for idx, _, _ in c)))
     winner = _cluster_medoid(best)
     return ConsistencyResult(
         winning_content=winner,
@@ -319,7 +333,7 @@ def majority_vote(
     """
     if vectors is None:
         return _lexical_vote(samples, intent_class)
-    return _semantic_vote(samples, vectors, sim_threshold)
+    return _semantic_vote(samples, vectors, sim_threshold, intent_class)
 
 
 def build_universal_arbiter_prompt(samples: list[str], question: str) -> str:

@@ -262,8 +262,11 @@ def fold_rule_outcome(rule: AntibodyRule, *, kept: bool) -> AntibodyRule:
             rule.armed = True
     else:
         rule.consecutive_keeps = 0
-        if rule.armed and rule.keep_ewma < _RETIRE_KEEP_EWMA:
-            rule.retired = True
+    # Retire the moment an armed rule's keep-EWMA drops below the floor, whatever this replay's
+    # verdict was. Gating this on the not-kept branch let a rule decaying through a run of barely
+    # kept replays stay armed below 0.9 — the documented kill criterion would never fire.
+    if rule.armed and rule.keep_ewma < _RETIRE_KEEP_EWMA:
+        rule.retired = True
     return rule
 
 

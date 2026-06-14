@@ -69,6 +69,7 @@ class FuturesPolicy:
             "min_transition_count": self.min_transition_count,
             "min_transition_share": self.min_transition_share,
             "loop_short_circuit_mode": self.loop_short_circuit_mode,
+            "loop_short_circuit_org_enabled": self.loop_short_circuit_org_enabled,
             "max_hops": self.max_hops,
         }
 

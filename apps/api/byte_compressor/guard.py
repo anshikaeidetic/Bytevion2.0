@@ -77,6 +77,23 @@ def _anchors(text: str) -> list[str]:
     return ordered
 
 
+def _retained(anchor: str, compressed: str) -> bool:
+    # Substring containment falsely passes a load-bearing short anchor when it survives only
+    # as a fragment of an unrelated token ("5" inside "2025", "id" inside "video"). Require a
+    # boundary-delimited occurrence, guarding each END of the anchor by what abuts it there: a
+    # numeric edge must not be flanked by a digit/decimal point, a word edge must sit on a word
+    # boundary. (A number+unit anchor like "4096 tokens" has a numeric head and a word tail, so
+    # the guards differ per end.) Quoted spans / URLs carry their own delimiters -> plain match.
+    if not anchor:
+        return True
+    head, tail = anchor[0], anchor[-1]
+    if not (head.isalnum() or head in "+-"):
+        return anchor in compressed
+    lead = r"(?<![\d.])" if (head.isdigit() or head in "+-") else r"(?<!\w)"
+    trail = r"(?![\d.])" if tail.isdigit() else (r"(?!\w)" if tail.isalnum() else "")
+    return re.search(lead + re.escape(anchor) + trail, compressed) is not None
+
+
 def faithfulness(
     original: str,
     compressed: str,
@@ -92,7 +109,7 @@ def faithfulness(
     ratio = count_tokens(compressed) / original_tokens
 
     anchors = _anchors(original)
-    missing = [a for a in anchors if a not in compressed]
+    missing = [a for a in anchors if not _retained(a, compressed)]
     retention = 1.0 - (len(missing) / len(anchors)) if anchors else 1.0
     # P2-3 (D9): a sparse prompt (<= 20 anchors) keeps EVERY anchor — there is no
     # crowd for the 10% loss allowance to hide in.

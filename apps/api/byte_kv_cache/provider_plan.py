@@ -353,6 +353,7 @@ def _segment_tokens(messages: list[dict[str, Any]]) -> dict[str, Any]:
     history_tokens = 0
     history_count = 0
     last_user_index = -1
+    last_history_index = -1
     for index, message in enumerate(messages):
         if str(message.get("role") or "user") == "user":
             last_user_index = index
@@ -365,13 +366,30 @@ def _segment_tokens(messages: list[dict[str, Any]]) -> dict[str, Any]:
         elif index != last_user_index:
             history_tokens += tokens
             history_count += 1
+            last_history_index = index
     return {
         "system_tokens": system_tokens,
         "system_count": system_count,
         "history_tokens": history_tokens,
         "history_count": history_count,
         "last_user_index": last_user_index,
+        # The stable-history breakpoint must sit on the LAST stable (non-final-user) message.
+        # last_user_index-1 is wrong whenever a tool/assistant turn trails the final user turn
+        # (agentic flows) — the stable region then extends PAST last_user_index.
+        "last_history_index": last_history_index,
     }
+
+
+def _stable_breakpoint_index(segments: dict[str, Any]) -> int:
+    """Message index the stable prefix ends at: the last stable (non-final-user) history
+    message when one exists, else the last system block, else the pre-final-user position."""
+    last_history = int(segments.get("last_history_index", -1))
+    if last_history >= 0:
+        return last_history
+    system_count = int(segments.get("system_count", 0))
+    if system_count > 0:
+        return system_count - 1
+    return int(segments["last_user_index"]) - 1
 
 
 def _tools_tokens(prices: dict[str, Any] | None, capability: dict[str, Any], extra: dict[str, Any] | None) -> int:
@@ -564,7 +582,7 @@ def _plan_anthropic(
     if system_tokens > 0:
         candidate_specs.append(("system", last_system_index, system_tokens))
     if history_tokens > 0:
-        candidate_specs.append(("stable_history", int(segments["last_user_index"]) - 1, history_tokens))
+        candidate_specs.append(("stable_history", _stable_breakpoint_index(segments), history_tokens))
     for segment, index, tokens in candidate_specs:
         cumulative += tokens
         if cumulative >= floor:
@@ -679,7 +697,7 @@ def _plan_openai(
     # ``net_savings_est`` still reports the discounted-read value for honest accounting.
     metrics = {"segments": segments, "tools_tokens": tools_tokens, **amort}
     return ProviderCachePlan(
-        breakpoints=[ProviderCacheBreakpoint(segment="stable_route_key", index=int(segments["last_user_index"]) - 1, tokens=prefix_tokens)],
+        breakpoints=[ProviderCacheBreakpoint(segment="stable_route_key", index=_stable_breakpoint_index(segments), tokens=prefix_tokens)],
         provider_hint="openai",
         ttl_class=_TTL_5M,
         predicted_reads=predicted_reads,
@@ -735,7 +753,7 @@ def _plan_gemini(
     # otherwise Gemini rides the free implicit prefix cache (never-worse).
     if stable_tokens >= floor and observed_reads >= min_reuses:
         return ProviderCachePlan(
-            breakpoints=[ProviderCacheBreakpoint(segment="explicit_cached_content", index=int(segments["last_user_index"]) - 1, tokens=stable_tokens)],
+            breakpoints=[ProviderCacheBreakpoint(segment="explicit_cached_content", index=_stable_breakpoint_index(segments), tokens=stable_tokens)],
             provider_hint="gemini_explicit",
             ttl_class=_TTL_1H,
             predicted_reads=predicted_reads,

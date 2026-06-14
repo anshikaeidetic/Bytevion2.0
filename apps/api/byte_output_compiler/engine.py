@@ -293,11 +293,14 @@ def expand_compiled_output(
 
     expanded = _normalize_whitespace(expanded)
     chars_saved = max(0, original_len - len(expanded))
-    tokens_saved = max(0, chars_saved // 4)
-
+    # The provider already generated and BILLED every one of these output tokens; stripping
+    # preamble/summary/hedging from the delivered text saves the customer nothing on this
+    # request, so it books NO tokens_saved (a post-hoc prose strip is a delivered-quality
+    # transform, not a saving). chars_saved stays for telemetry; the win is cleaner output.
     return expanded.strip(), {
-        "status": "expanded" if tokens_saved > 0 else "no_change",
-        "tokens_saved": tokens_saved,
+        "status": "shaped" if chars_saved > 0 else "no_change",
+        "tokens_saved": 0,
+        "chars_saved": chars_saved,
         "chars_before": original_len,
         "chars_after": len(expanded.strip()),
         "preamble_stripped": contract.strip_preamble,

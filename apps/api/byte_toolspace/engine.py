@@ -259,7 +259,11 @@ def defer_catalog(
         "tools_inline": len(inline),
         "deferred": len(deferred),
         "schema_tokens_after": _schema_tokens(inline_with_search),
+        # Projected, not realized: deferred tools stay reachable via the search tool and are
+        # re-injected on a later turn when searched, so this is the THIS-TURN payload reduction,
+        # not a session-net saving. Provisional flag keeps any consumer from booking it as proven.
         "schema_tokens_saved": max(0, total_tokens - _schema_tokens(inline_with_search)),
+        "schema_tokens_saved_provisional": True,
     }
 
 

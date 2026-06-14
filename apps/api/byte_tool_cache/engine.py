@@ -55,6 +55,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -251,12 +252,17 @@ def is_cacheable_tool(tool: str, annotations: Any = None, policy: Any = None) ->
     decided = _policy_decision(tool, policy)
     if decided is not None:
         return decided
-    # (2) annotation-driven
+    # (2) hard non-deterministic denylist beats any advertised hint: a web fetch / realtime
+    # tool can carry readOnlyHint:true yet its output varies over time, so caching it serves
+    # a stale world. Only an explicit operator policy (above) may override this.
+    if (tool or "").strip().lower() in _NEVER_CACHE_TOOLS:
+        return False
+    # (3) annotation-driven
     if isinstance(annotations, dict) and annotations:
         if bool(annotations.get("destructiveHint")) or bool(annotations.get("openWorldHint")):
             return False
         return tool_is_idempotent(annotations)
-    # (3) cold-start allowlist fallback == today
+    # (4) cold-start allowlist fallback == today
     return is_deterministic_tool(tool)
 
 
@@ -291,6 +297,8 @@ def lookup_tool_result(
     schema: dict[str, Any] | None = None,
     ttl_seconds: float = _DEFAULT_TTL_SECONDS,
     cacheable: bool | None = None,
+    annotations: Any = None,
+    policy: Any = None,
 ) -> ToolCacheHit | None:
     """Return a live cache hit for (org_id, tool, args) or None.
 
@@ -299,8 +307,11 @@ def lookup_tool_result(
     inputSchema) enables default-drop / enum-fold canonicalization on lookup.
     ``cacheable`` lets a caller that already resolved cacheability (MCP readOnlyHint,
     an org ByteToolPolicy) bypass the static allowlist - without it those tools could
-    never hit this tier."""
-    if not (cacheable if cacheable is not None else is_deterministic_tool(tool)):
+    never hit this tier. When ``cacheable`` is not supplied the gate re-resolves via the
+    full ``is_cacheable_tool`` policy (annotations + override), so an annotation-cacheable
+    tool is not silently dropped to the static allowlist; with neither annotations nor
+    policy this is byte-identical to ``is_deterministic_tool`` (today)."""
+    if not (cacheable if cacheable is not None else is_cacheable_tool(tool, annotations, policy)):
         return None
     key = _args_key(org_id, tool, args, schema=schema)
     with _LOCK:
@@ -311,7 +322,9 @@ def lookup_tool_result(
             _CACHE.pop(key, None)
             return None
         _CACHE.move_to_end(key)
-        return hit
+        # Hand back a copy of the result: the cached object is shared across every tenant hit
+        # on this key, so a caller mutating it in place would corrupt the entry org-wide.
+        return ToolCacheHit(tool=hit.tool, args_key=hit.args_key, result=deepcopy(hit.result), stored_at=hit.stored_at)
 
 
 def record_tool_result(
@@ -322,12 +335,16 @@ def record_tool_result(
     org_id: Any = 0,
     schema: dict[str, Any] | None = None,
     cacheable: bool | None = None,
+    annotations: Any = None,
+    policy: Any = None,
 ) -> None:
     """Store a tool result under the org-scoped (org_id, tool, args) key.
 
-    `org_id` defaults to 0 (single-tenant back-compat). No-op for tools that are
-    not on the deterministic allowlist unless the caller resolved ``cacheable``."""
-    if not (cacheable if cacheable is not None else is_deterministic_tool(tool)):
+    `org_id` defaults to 0 (single-tenant back-compat). When ``cacheable`` is not supplied
+    the write gate re-resolves via ``is_cacheable_tool`` (annotations + override) rather than
+    the static allowlist alone, so the write and read paths agree on cacheability; with
+    neither annotations nor policy this is byte-identical to ``is_deterministic_tool``."""
+    if not (cacheable if cacheable is not None else is_cacheable_tool(tool, annotations, policy)):
         return
     key = _args_key(org_id, tool, args, schema=schema)
     with _LOCK:

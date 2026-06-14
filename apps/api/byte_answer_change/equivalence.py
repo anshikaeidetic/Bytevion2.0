@@ -77,60 +77,65 @@ _NEGATION_CUES: frozenset[str] = frozenset(
     }
 )
 
-# Polarity antonym groups: each inner tuple is a set of surface forms that, when one side has a member
-# and the other does not, signals an inverted intent. The first element doubles as the group id.
-_POLARITY_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("include", "exclude"),
-    ("enable", "disable"),
-    ("enabled", "disabled"),
-    ("benefit", "benefits", "risk", "risks", "drawback", "drawbacks", "downside", "downsides"),
-    ("advantage", "advantages", "disadvantage", "disadvantages"),
-    ("allow", "allowed", "deny", "denied", "forbid", "forbidden", "block", "blocked"),
-    ("accept", "accepted", "reject", "rejected"),
-    ("with", "without"),
-    ("add", "remove", "delete", "drop"),
-    ("start", "started", "stop", "stopped"),
-    ("open", "opened", "close", "closed"),
-    ("true", "false"),
-    ("yes", "no"),
-    ("on", "off"),
-    ("increase", "increased", "decrease", "decreased", "reduce", "reduced"),
-    ("up", "down"),
-    ("buy", "sell"),
-    ("more", "less", "fewer"),
-    ("before", "after"),
-    ("pros", "cons"),
-    ("succeed", "success", "fail", "failure", "failed"),
-    ("show", "hide"),
-    ("grant", "granted", "revoke", "revoked"),
-    ("encrypt", "encrypted", "decrypt", "decrypted"),
-    ("compress", "compressed", "decompress", "decompressed"),
-    ("ascending", "descending"),
-    ("min", "minimum", "max", "maximum"),
-    ("first", "last"),
+# Polarity antonym groups, modelled as explicit POLES. Each group is a tuple of poles; each pole is a
+# tuple of surface forms (singular/plural/inflection variants) that mean the SAME thing. A flip fires
+# only when the two prompts land on DIFFERENT non-empty poles of the same group (include vs exclude).
+# Within-pole surface variation (benefit vs benefits) is NOT a flip — only a needless regeneration
+# would result. Mere presence of one pole in one prompt and silence in the other is NOT a flip either
+# (so "deploy with logging" vs "deploy logging" no longer trips on the common word "with"); both
+# prompts must name opposing poles. The first pole's first form doubles as the stable group id.
+_POLARITY_GROUPS: tuple[tuple[tuple[str, ...], ...], ...] = (
+    (("include",), ("exclude",)),
+    (("enable", "enabled"), ("disable", "disabled")),
+    (("benefit", "benefits", "advantage", "advantages", "pro", "pros", "upside", "upsides"),
+     ("risk", "risks", "drawback", "drawbacks", "downside", "downsides", "disadvantage", "disadvantages", "con", "cons")),
+    (("allow", "allowed", "grant", "granted", "accept", "accepted"),
+     ("deny", "denied", "forbid", "forbidden", "block", "blocked", "reject", "rejected", "revoke", "revoked")),
+    (("with",), ("without",)),
+    (("add",), ("remove", "delete", "drop")),
+    (("start", "started"), ("stop", "stopped")),
+    (("open", "opened"), ("close", "closed")),
+    (("true",), ("false",)),
+    (("yes",), ("no",)),
+    (("on",), ("off",)),
+    (("increase", "increased"), ("decrease", "decreased", "reduce", "reduced")),
+    (("up",), ("down",)),
+    (("buy",), ("sell",)),
+    (("more",), ("less", "fewer")),
+    (("before",), ("after",)),
+    (("succeed", "success"), ("fail", "failure", "failed")),
+    (("show",), ("hide",)),
+    (("encrypt", "encrypted"), ("decrypt", "decrypted")),
+    (("compress", "compressed"), ("decompress", "decompressed")),
+    (("ascending",), ("descending",)),
+    (("min", "minimum"), ("max", "maximum")),
+    (("first",), ("last",)),
 )
 
-# P2-4 (D16) attribute groups: request ATTRIBUTES whose change rewrites the answer even
-# though the topic tokens are identical — audience, tone, output format, language, unit
-# system, temporal frame. Same group semantics as polarity: a group whose member set
-# differs between the prompts is a flip. A false flip only costs a regeneration.
-_ATTRIBUTE_GROUPS: tuple[tuple[str, ...], ...] = (
+# P2-4 (D16) attribute groups: request ATTRIBUTES whose change rewrites the answer even though the
+# topic tokens are identical — audience, tone, output format, language, unit system, temporal frame.
+# Same pole semantics as polarity: each pole holds the variants of one value (beginner/beginners), and
+# a flip is the two prompts naming DIFFERENT poles of the same group (beginner vs expert). Within-pole
+# surface variation (beginner vs beginners) is not a flip. A false flip only costs a regeneration.
+_ATTRIBUTE_GROUPS: tuple[tuple[tuple[str, ...], ...], ...] = (
     # audience
-    ("beginner", "beginners", "kids", "child", "children", "novice", "novices", "expert", "experts", "advanced"),
+    (("beginner", "beginners", "novice", "novices"), ("kid", "kids", "child", "children"), ("expert", "experts", "advanced")),
     # tone
-    ("formal", "formally", "casual", "casually", "friendly", "playful", "serious"),
+    (("formal", "formally"), ("casual", "casually"), ("friendly",), ("playful",), ("serious",)),
     # output format
-    ("bullet", "bullets", "bulleted", "pointers", "table", "json", "yaml", "csv", "markdown", "prose", "paragraph", "paragraphs", "essay", "poem", "haiku", "tldr"),
+    (("bullet", "bullets", "bulleted", "pointers"), ("table",), ("json",), ("yaml",), ("csv",),
+     ("markdown",), ("prose", "paragraph", "paragraphs", "essay"), ("poem",), ("haiku",), ("tldr",)),
     # language
-    ("english", "french", "spanish", "german", "hindi", "japanese", "chinese", "portuguese", "italian", "korean", "arabic", "russian"),
+    (("english",), ("french",), ("spanish",), ("german",), ("hindi",), ("japanese",), ("chinese",),
+     ("portuguese",), ("italian",), ("korean",), ("arabic",), ("russian",)),
     # units
-    ("km", "kilometers", "kilometres", "miles", "mile"),
-    ("kg", "kilograms", "pounds", "lbs"),
-    ("celsius", "fahrenheit", "kelvin"),
-    ("usd", "dollars", "eur", "euros", "inr", "rupees", "gbp"),
+    (("km", "kilometer", "kilometers", "kilometre", "kilometres"), ("mile", "miles")),
+    (("kg", "kilogram", "kilograms"), ("pound", "pounds", "lb", "lbs")),
+    (("celsius",), ("fahrenheit",), ("kelvin",)),
+    (("usd", "dollar", "dollars"), ("eur", "euro", "euros"), ("inr", "rupee", "rupees"), ("gbp",)),
     # temporal frame
-    ("today", "yesterday", "tomorrow", "latest", "current", "currently"),
-    ("daily", "weekly", "monthly", "quarterly", "yearly", "annually"),
+    (("today",), ("yesterday",), ("tomorrow",), ("latest", "current", "currently")),
+    (("daily",), ("weekly",), ("monthly",), ("quarterly",), ("yearly", "annually")),
 )
 
 # Token regex for polarity scanning: words and contractions (apostrophes stripped first).
@@ -188,81 +193,53 @@ def _words(text: str) -> list[str]:
     return _WORD_RE.findall(lowered)
 
 
-def _polarity_fingerprint(words: list[str]) -> tuple[frozenset[str], frozenset[str]]:
-    """Return (negation_cues_present, polarity_group_ids_present) for a token list.
+def _poles_present(word_set: set[str], groups: tuple[tuple[tuple[str, ...], ...], ...]) -> dict[int, set[int]]:
+    """Map each group index to the set of POLE indices the prompt occupies within it.
 
-    The negation set is the curated negation cues found; the group-id set maps each matched antonym
-    surface form to its canonical group id (the first element of its row), so ``include`` and
-    ``exclude`` collapse to the same group and a *difference* in the per-group membership signals an
-    inverted intent rather than mere wording.
+    A pole is occupied when the prompt contains any of its surface forms, so singular/plural variants
+    of the same pole collapse to one pole index — within-pole wording never registers as a change.
     """
-    word_set = set(words)
-    negations = frozenset(word_set & _NEGATION_CUES)
-    groups: set[str] = set()
-    for group in _POLARITY_GROUPS:
-        group_id = group[0]
-        present = [form for form in group if form in word_set]
-        if present:
-            # Record the specific member(s) so we can detect a *within-group swap* (include↔exclude),
-            # not just presence. Encode as "group_id:member".
-            for form in present:
-                groups.add(f"{group_id}:{form}")
-    return negations, frozenset(groups)
+    out: dict[int, set[int]] = {}
+    for gi, group in enumerate(groups):
+        for pi, pole in enumerate(group):
+            if any(form in word_set for form in pole):
+                out.setdefault(gi, set()).add(pi)
+    return out
+
+
+def _opposite_pole_flip(words_new: list[str], words_cached: list[str], groups: tuple[tuple[tuple[str, ...], ...], ...]) -> bool:
+    """True when the two prompts occupy DIFFERENT poles of the same group — the only real inversion.
+
+    Both prompts must name a pole of the group AND the named poles must differ; one prompt naming a
+    pole while the other is silent is not a flip (so common words like ``with`` don't trip on mere
+    presence), and within-pole surface variation is not a flip (the poles match).
+    """
+    poles_new = _poles_present(set(words_new), groups)
+    poles_cached = _poles_present(set(words_cached), groups)
+    return any(poles_new[gi] != poles_cached[gi] for gi in set(poles_new) & set(poles_cached))
 
 
 def _polarity_flip(words_new: list[str], words_cached: list[str]) -> bool:
-    """True when negation cues differ OR a polarity group's member differs between the prompts.
+    """True when negation cues differ OR the prompts sit on opposite poles of a polarity group.
 
-    Two cases count as a flip:
-      1. A negation cue present in exactly one prompt (``without X`` vs ``X``).
-      2. A polarity group where the two prompts use *different members* of the same group
-         (``include`` vs ``exclude``) or one prompt names a group member the other omits while the
-         other names its antonym. Implemented as: the symmetric difference of the per-group
-         "group_id:member" sets contains two entries that share a group_id but differ in member, OR
-         a group is represented in one prompt by a member and in the other by a *different* member.
+    Negation: a curated cue present in exactly one prompt (``without X`` vs ``X``) inverts intent.
+    Polarity: a flip is the two prompts naming DIFFERENT poles of the same group (``include`` vs
+    ``exclude``); a singular/plural surface change within one pole, or a pole present on only one
+    side, is not a flip.
     """
-    neg_new, grp_new = _polarity_fingerprint(words_new)
-    neg_cached, grp_cached = _polarity_fingerprint(words_cached)
-
+    neg_new = frozenset(set(words_new) & _NEGATION_CUES)
+    neg_cached = frozenset(set(words_cached) & _NEGATION_CUES)
     if neg_new != neg_cached:
         return True
-
-    if grp_new == grp_cached:
-        return False
-
-    # Compare per group id: a flip is a group whose *member set* differs between the two prompts.
-    def by_group(tagged: frozenset[str]) -> dict[str, set[str]]:
-        out: dict[str, set[str]] = {}
-        for item in tagged:
-            gid, _, member = item.partition(":")
-            out.setdefault(gid, set()).add(member)
-        return out
-
-    groups_new = by_group(grp_new)
-    groups_cached = by_group(grp_cached)
-    return any(
-        groups_new.get(gid, set()) != groups_cached.get(gid, set())
-        for gid in set(groups_new) | set(groups_cached)
-    )
-
-
-def _group_member_diff(words_new: list[str], words_cached: list[str], groups: tuple[tuple[str, ...], ...]) -> bool:
-    """True when any group's MEMBER SET differs between the two prompts."""
-    new_set = set(words_new)
-    cached_set = set(words_cached)
-    for group in groups:
-        members_new = {form for form in group if form in new_set}
-        members_cached = {form for form in group if form in cached_set}
-        if members_new != members_cached:
-            return True
-    return False
+    return _opposite_pole_flip(words_new, words_cached, _POLARITY_GROUPS)
 
 
 def _attribute_flip(words_new: list[str], words_cached: list[str]) -> bool:
     """P2-4 (D16): an audience/tone/format/language/unit/temporal attribute changed —
-    "explain X" vs "explain X in French" / "as a table" / "for beginners" shares all
-    its topic tokens yet demands a different answer."""
-    return _group_member_diff(words_new, words_cached, _ATTRIBUTE_GROUPS)
+    "explain X" vs "explain X in French" / "as a table" / "for beginners" shares all its topic
+    tokens yet demands a different answer. A flip is opposite poles of the same group (beginner vs
+    expert); beginner vs beginners is the same pole, not a flip."""
+    return _opposite_pole_flip(words_new, words_cached, _ATTRIBUTE_GROUPS)
 
 
 def _entities(text: str) -> set[str]:

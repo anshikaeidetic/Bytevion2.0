@@ -15,6 +15,7 @@ _INPUT_SEPARATOR = "\x1e"
 _INTENT_FIELD = "intent"
 _INPUTS_FIELD = "inputs"
 _MODEL_FIELD = "model"
+_ORG_FIELD = "org"
 _HOUR_SECONDS = 3600.0
 _DAY_SECONDS = 86400.0
 
@@ -51,13 +52,18 @@ def _field(name: str, payload: str) -> str:
     return f"{name}{_FIELD_SEPARATOR}{payload}"
 
 
-def work_fingerprint(*, task_intent: str, inputs: list[str], model_ref: str) -> str:
+def work_fingerprint(*, task_intent: str, inputs: list[str], model_ref: str, org_id: int = 0) -> str:
+    # org_id is a FIRST-CLASS field of the fingerprint so the tenant boundary is in the key itself,
+    # not in caller partitioning — one org can never match another org's stored work. The store is
+    # shadow-only today (services._apply_computation_ledger never serves), so the default 0 keeps the
+    # current shadow fingerprints stable; the serve path must pass the real org_id before it goes live.
     intent = _normalize(task_intent)
     normalized_inputs = sorted(_normalize(item) for item in (inputs or []) if _normalize(item))
     if not intent or not normalized_inputs:
         return ""
     canonical = _FIELD_SEPARATOR.join(
         (
+            _field(_ORG_FIELD, str(int(org_id))),
             _field(_INTENT_FIELD, intent),
             _field(_INPUTS_FIELD, _INPUT_SEPARATOR.join(normalized_inputs)),
             _field(_MODEL_FIELD, str(model_ref or "")),
@@ -81,10 +87,10 @@ def extract_work(messages: list[dict]) -> WorkClaim:
     return WorkClaim(intent=intent, inputs=inputs, servable=bool(intent) and bool(inputs))
 
 
-def ledger_key(claim: WorkClaim, model_ref: str) -> str:
+def ledger_key(claim: WorkClaim, model_ref: str, *, org_id: int = 0) -> str:
     if not isinstance(claim, WorkClaim) or not claim.servable:
         return ""
-    return work_fingerprint(task_intent=claim.intent, inputs=list(claim.inputs), model_ref=model_ref)
+    return work_fingerprint(task_intent=claim.intent, inputs=list(claim.inputs), model_ref=model_ref, org_id=org_id)
 
 
 def should_store(*, completion_tokens: int, verified: bool, finish_reason: str) -> bool:

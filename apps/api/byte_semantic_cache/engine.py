@@ -630,7 +630,10 @@ def _entry_key(prompt: str) -> str:
     return hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
 
 
-_TAIL_WORD_RE = re.compile(r"[a-z0-9]+")
+# Unicode word semantics: an ASCII-only [a-z0-9]+ matched nothing in CJK/Cyrillic/Arabic/
+# Devanagari prompts, leaving both tails empty so the guard auto-passed (1.0) and disabled
+# the discriminator-flip protection for an entire class of non-Latin traffic.
+_TAIL_WORD_RE = re.compile(r"\w+", re.UNICODE)
 
 
 def _tail_agreement(stored: str, query: str) -> float:
@@ -639,6 +642,11 @@ def _tail_agreement(stored: str, query: str) -> float:
     # must independently agree before a stored answer may be served.
     stored_tail = set(_TAIL_WORD_RE.findall(stored.lower())[-16:])
     query_tail = set(_TAIL_WORD_RE.findall(query.lower())[-16:])
+    if not stored_tail and not query_tail:
+        # Both tails unparseable on non-trivial prompts: cannot prove the asks agree, so be
+        # conservative (miss) rather than auto-serve. A truly empty pair (no prompt text) is
+        # already handled by the caller's similarity floor.
+        return 0.0 if (stored.strip() or query.strip()) else 1.0
     if not stored_tail or not query_tail:
         return 1.0
     return len(stored_tail & query_tail) / max(len(stored_tail | query_tail), 1)
@@ -849,10 +857,16 @@ def record_semantic_response(
         # Count this write toward the key's popularity before the admission decision so
         # a re-stored (recurring) prompt is correctly seen as frequent.
         bucket.sketch.add(cache_key)
-        replacing = bucket.index.get(cache_key) is not None
+        prior = bucket.index.get(cache_key)
+        replacing = prior is not None
         if not replacing and not _admit(bucket, cache_key):
             # Newcomer is colder than the eviction victim — drop it (keep the hot set).
             return
+        if prior is not None:
+            # Carry the accumulated serve count across a re-record (or cross-restart rewarm):
+            # the avoided-cost credit telescopes to the FIRST serve (hits <= 1), so resetting
+            # hits to 0 here would re-book the full saving on the next hit (phantom savings).
+            entry.hits = int(prior.hits or 0)
         bucket.index.add(cache_key, entry)
         bucket.recency.pop(cache_key, None)
         bucket.recency[cache_key] = None

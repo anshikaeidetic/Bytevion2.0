@@ -75,6 +75,11 @@ class GroundViolation:
     kind: str          # "unit_stripped" | "magnitude_mismatch"
     anchor: GroundAnchor
     found: str         # the corrupted span in the answer
+    # The exact character offset of ``found`` in the audited answer. Restore anchors the rewrite
+    # here, not at the first textual occurrence, so a correct earlier mention of the same span is
+    # never clobbered. -1 means unknown (restore then falls back to a single-occurrence replace).
+    start: int = -1
+    end: int = -1
 
 
 @dataclass(frozen=True)
@@ -177,13 +182,15 @@ def audit_answer(answer: str, anchors: list[GroundAnchor]) -> list[GroundViolati
             if any(_unit_adjacent(answer[m.end(): m.end() + 16], unit) for m in matches):
                 continue  # the unit survived at some occurrence — not a corruption
             found = matches[0]
-            violations.append(GroundViolation(kind="unit_stripped", anchor=anchor, found=_found_span(answer, found.start(), found.end())))
+            span = _found_span(answer, found.start(), found.end())
+            violations.append(GroundViolation(kind="unit_stripped", anchor=anchor, found=span, start=found.start(), end=found.start() + len(span)))
         else:  # money
             suffix = re.sub(r"^[$€£¥₹]\s?[\d,.]+", "", anchor.span).strip()
             if any(_money_intact(answer, m, suffix) for m in matches):
                 continue
             found = matches[0]
-            violations.append(GroundViolation(kind="magnitude_mismatch", anchor=anchor, found=_found_span(answer, found.start(), found.end())))
+            span = _found_span(answer, found.start(), found.end())
+            violations.append(GroundViolation(kind="magnitude_mismatch", anchor=anchor, found=span, start=found.start(), end=found.start() + len(span)))
     return violations
 
 
@@ -225,13 +232,19 @@ def restore_anchor_spans(answer: str, violations: list[GroundViolation]) -> tupl
     by_mantissa: dict[str, list[GroundViolation]] = {}
     for violation in violations:
         by_mantissa.setdefault(violation.anchor.mantissa, []).append(violation)
+    restorable = [group[0] for mantissa, group in by_mantissa.items() if mantissa and len(group) == 1]
     restored = answer
     count = 0
-    for mantissa, group in by_mantissa.items():
-        if len(group) != 1 or not mantissa:
-            continue  # ambiguous mantissa — never guess
-        violation = group[0]
-        if violation.found and violation.found in restored:
+    # Apply at the AUDITED offset, highest first so each replacement leaves the earlier offsets
+    # valid (replacement length differs from the corrupted span). The slice must still equal the
+    # span we audited; otherwise fall back to a unique-occurrence replace, and never guess.
+    for violation in sorted(restorable, key=lambda v: v.start, reverse=True):
+        if not violation.found:
+            continue
+        if violation.start >= 0 and restored[violation.start: violation.end] == violation.found:
+            restored = restored[: violation.start] + violation.anchor.span + restored[violation.end:]
+            count += 1
+        elif restored.count(violation.found) == 1:
             restored = restored.replace(violation.found, violation.anchor.span, 1)
             count += 1
     return restored, count

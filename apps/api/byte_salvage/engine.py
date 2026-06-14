@@ -331,10 +331,13 @@ def salvage_expected_value(
     Regeneration cost:   prompt * in_price + draft_tokens * out_price
                          (the cached/draft answer length is the best regen-length predictor)
     Attempt cost:        (prompt + draft + contract) * in_price + expected_patch * out_price
-    Failure (rewrite arrives inline in the SAME call, so a failed attempt costs the attempt's
-    extra input plus the rewrite output the regen would have paid anyway):
-                         extra_input = (draft + contract) * in_price + verdict_line * out_price
-    EV = p * (regen - attempt) - (1 - p) * extra_input
+    Failure: a REWRITE arrives inline in the SAME call. Its OUTPUT is the regeneration the request
+    would have paid anyway (same draft-length proxy as regen_cost), so it NETS against the regen
+    baseline and is not extra. The only genuine overhead over going direct is the re-sent salvage
+    framing input plus the short verdict header before the rewrite — pricing the full rewrite output
+    here too would double-count it against regen_cost:
+                         failure_extra = (draft + contract) * in_price + verdict_header * out_price
+    EV = p * (regen - attempt) - (1 - p) * failure_extra
     """
     in_price = max(0.0, float(input_price_per_million)) / 1_000_000.0
     out_price = max(0.0, float(output_price_per_million)) / 1_000_000.0

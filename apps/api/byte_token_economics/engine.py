@@ -324,11 +324,11 @@ def realized_token_economics(
     predicted_total = accepted + rejected
     acceptance_rate = (accepted / predicted_total) if predicted_total else 0.0
     completion = _usage_int(usage, "completion_tokens", "output_tokens")
-    # Output token reduction: a request that emitted N completion tokens with `accepted` of them
-    # served by the prediction would, without prediction, have generated all N at full price; the
-    # accepted fraction of the emitted output is the realized reduction.
-    denom = completion + accepted
-    output_token_reduction = (accepted / denom) if denom else 0.0
+    # Output token reduction: provider completion_tokens ALREADY includes the accepted predicted
+    # tokens, so the emitted output is `completion`, not completion+accepted. Adding accepted again
+    # double-counted the denominator and understated the reduction. The fraction of the emitted
+    # output the prediction supplied is accepted / completion.
+    output_token_reduction = (accepted / completion) if completion else 0.0
 
     return {
         "realized_savings_usd": realized,
@@ -454,7 +454,10 @@ def plan_spend(
         acc = _acceptance_for("structured_decoding", expected_acceptance, _STATIC_STRUCTURED_ACCEPTANCE)
         # Saved output framing scales with the schema size (more fields => more framing the
         # constrained decode emits deterministically rather than the model paying to generate it).
-        framing_tokens = max(1, schema_tokens // 2) if schema_tokens else 1
+        # With no schema size known we have nothing to base a saving on, so book ZERO rather than
+        # inventing one token of framing — a positive expected saving on an unknown schema is a
+        # phantom that could win the argmax over a real strategy.
+        framing_tokens = max(0, schema_tokens // 2)
         net = acc * framing_tokens * out_price_per_tok
         candidates.append(TokenEconomicsResult(
             status="structured_ready",

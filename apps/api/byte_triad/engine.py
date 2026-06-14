@@ -600,27 +600,42 @@ def estimate_triad_decision(
         ))
 
     # Composite plan (R4): distill∘output_bound — apply BOTH input-distillation and output-bounding
-    # in one plan, scored by the SUMMED predicted saving of its constituents. Only on the learned
-    # path, only when both constituents are independently eligible (already in ``candidates``). The
-    # composite's saving is additive (input + output savings are on disjoint token streams), its
-    # byte_added is the max of the two (they share the same preflight), and it inherits the weaker
-    # cache probability + a verified certificate. ≤3 search: at most this one composite is added.
+    # in one plan, scored by the SUMMED predicted saving of its constituents (disjoint token streams).
+    # Only on the learned path, only when BOTH constituents are independently CERTIFIED — the composite
+    # has no measured history of its own, so it must rest on the conjunction of its parts, never a
+    # single part's proof. Its certificate is composite-scoped: deltas are the additive combination of
+    # the two certified constituents (cost/latency/tokens summed), sample/win counts the MIN (joint
+    # evidence is bounded by the weaker leg), so the cost/latency clamp below uses composite-scoped
+    # evidence rather than one constituent's. ≤3 search: at most this one composite is added.
     if learned and value_model is not None:
         present = {c[0]: c for c in candidates}
         if "context_distill" in present and "output_bound" in present:
             dist, outc = present["context_distill"], present["output_bound"]
-            composite_saved = max(0, int(dist[2]) + int(outc[2]))
-            composite_byte = max(int(dist[1]), int(outc[1]))
-            composite_plan = {**dist[5], **outc[5]}
-            candidates.append((
-                "context_distill",  # the applied lead mode is distillation; output bound layers on
-                composite_byte,
-                composite_saved,
-                min(float(dist[3]), float(outc[3])),
-                "composite distill and output bound can stack input and output savings",
-                composite_plan,
-                dist[6] if dist[6] and getattr(dist[6], "certified", False) else outc[6],
-            ))
+            dist_cert, outc_cert = dist[6], outc[6]
+            if dist_cert and outc_cert and dist_cert.certified and outc_cert.certified:
+                composite_cert = TriadCertificate(
+                    mode="context_distill",
+                    certified=True,
+                    sample_count=min(int(dist_cert.sample_count), int(outc_cert.sample_count)),
+                    win_count=min(int(dist_cert.win_count), int(outc_cert.win_count)),
+                    accuracy_state="verified" if (dist_cert.accuracy_state == "verified" and outc_cert.accuracy_state == "verified") else "not_measured",
+                    avg_cost_delta_usd=float(dist_cert.avg_cost_delta_usd) + float(outc_cert.avg_cost_delta_usd),
+                    avg_latency_delta_ms=int(dist_cert.avg_latency_delta_ms) + int(outc_cert.avg_latency_delta_ms),
+                    avg_tokens_saved=int(dist_cert.avg_tokens_saved) + int(outc_cert.avg_tokens_saved),
+                    reason="composite distill+output_bound (additive evidence of both certified legs)",
+                    # Scope is the weaker leg's: a deterministic leg makes the composite deterministic,
+                    # else the non-scoped state propagates so consumers decay confidence accordingly.
+                    certificate_scope=dist_cert.certificate_scope if dist_cert.certificate_scope == outc_cert.certificate_scope else "alias_fallback",
+                )
+                candidates.append((
+                    "context_distill",  # the applied lead mode is distillation; output bound layers on
+                    max(int(dist[1]), int(outc[1])),
+                    max(0, int(dist[2]) + int(outc[2])),
+                    min(float(dist[3]), float(outc[3])),
+                    "composite distill and output bound can stack input and output savings",
+                    {**dist[5], **outc[5]},
+                    composite_cert,
+                ))
 
     if not candidates or prompt_tokens < 128:
         return _decision(
