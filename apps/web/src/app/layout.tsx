@@ -1,12 +1,26 @@
 import type { Metadata, Viewport } from "next";
 import { headers } from "next/headers";
-import { Inter, JetBrains_Mono } from "next/font/google";
+import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 
-// Inter for UI/body, JetBrains Mono for tabular numbers/IDs.
-const appSans = Inter({ subsets: ["latin"], variable: "--font-app-sans", display: "swap" });
-const appMono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-app-mono", display: "swap" });
+// Type identity keyed to the >b_ mark. Space Grotesk (characterful grotesque, single-story
+// a, cut terminals) carries body/UI; JetBrains Mono (terminal-native, slashed zero, tabular
+// by default) carries the display tier, eyebrows, and every font-mono surface. Both ship the
+// full weight range as one variable axis. globals.css @theme bridges the emitted vars onto
+// --font-app-sans/--font-app-mono. display:swap so a slow fetch never blanks the shell.
+// No weight= : both are variable fonts, so the full axis loads (Grotesk 300-700,
+// JetBrains Mono 100-800) and every Tailwind weight class resolves to a real instance.
+const appSans = Space_Grotesk({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-byte-sans",
+});
+const appMono = JetBrains_Mono({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-byte-mono",
+});
 
 const PUBLIC_ORIGIN =
   process.env.NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN ||

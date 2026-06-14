@@ -64,20 +64,24 @@ function measuredNumber(record: JsonRecord | null | undefined, ...keys: string[]
 // Evidence tile: the surface and value stay NEUTRAL (a value is content, not status). Direction
 // is conveyed by one small signed-delta chip — good only for a real improvement (< 0 cost/latency
 // or > 0 tokens saved), never for an unmeasured 0. An absent reading shows the em-dash, untinted.
+// `lead` lifts the headline delta (strong surface + accent edge) in place — no grid-span change,
+// so the @container reflow in the narrow rail is untouched.
 function EvidenceTile({
   label,
   value,
   detail,
   delta,
+  lead = false,
 }: {
   label: string;
   value: string;
   detail?: string;
   // direction: "good" | "bad" | null for the small signed indicator; absent when not applicable.
   delta?: { direction: "good" | "bad"; text: string } | null;
+  lead?: boolean;
 }) {
   return (
-    <div className="min-w-0 overflow-hidden rounded-[var(--radius-control)] border border-line bg-panel/72 px-3 py-2.5">
+    <div className={clsx("min-w-0 overflow-hidden rounded-[var(--radius-control)] border border-line px-3 py-2.5", lead ? "border-l-2 border-l-accent bg-panel-strong" : "bg-panel/72")}>
       <div className="flex items-center justify-between gap-2">
         <p className="truncate eyebrow">{label}</p>
         {delta ? (
@@ -86,7 +90,7 @@ function EvidenceTile({
           </span>
         ) : null}
       </div>
-      <p className="mt-1 min-w-0 truncate font-mono text-lg font-semibold leading-6 text-foreground">{value}</p>
+      <p className={clsx("mt-1 min-w-0 truncate font-mono font-semibold text-foreground", lead ? "text-xl leading-7" : "text-lg leading-6")}>{value}</p>
       {detail ? <p className="mt-1 min-w-0 truncate text-xs leading-5 text-muted">{detail}</p> : null}
     </div>
   );
@@ -295,7 +299,7 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
       ) : null}
       <div className="grid min-w-0 gap-2 @md:grid-cols-2 @3xl:grid-cols-4">
         <EvidenceTile label="Quality" value={displayState(readString(proof, "accuracy_state", readString(proof, "verifier_state", "not measured")))} detail={verifierState} />
-        <EvidenceTile label="Cost delta" value={costMeasured === null ? "—" : currency(costMovement)} detail={costMeasured === null ? "Not measured" : displayState(costState)} delta={costDelta} />
+        <EvidenceTile lead label="Cost delta" value={costMeasured === null ? "—" : currency(costMovement)} detail={costMeasured === null ? "Not measured" : displayState(costState)} delta={costDelta} />
         <EvidenceTile label="Latency delta" value={latencyMeasured === null ? "—" : ms(latencyMovement)} detail={latencyMeasured === null ? "Not measured" : displayState(latencyState)} delta={latencyDelta} />
         <EvidenceTile label="Tokens" value={tokensMeasured === null ? "—" : `${compactNumber(tokensSaved)} avoided`} detail={tokensMeasured === null ? "Not measured" : `${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} delta={tokensDelta} />
       </div>

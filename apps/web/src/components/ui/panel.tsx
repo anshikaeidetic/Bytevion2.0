@@ -40,9 +40,9 @@ export function Panel({
       className={clsx(
         "overflow-hidden rounded-[var(--radius-surface)] border border-line",
         PANEL_TIER[tier],
-        density === "compact" && "p-4",
-        density === "normal" && "p-5",
-        density === "comfortable" && "p-6",
+        density === "compact" && "p-3",
+        density === "normal" && "p-4",
+        density === "comfortable" && "p-5",
         className,
       )}
     >
@@ -50,7 +50,7 @@ export function Panel({
         <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-line/70 pb-3">
           <div className="min-w-0">
             {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
-            {title ? <h2 className="mt-1 text-sm font-semibold tracking-tight text-foreground">{title}</h2> : null}
+            {title ? <h2 className="mt-1 text-sm font-semibold tracking-tighter text-foreground">{title}</h2> : null}
           </div>
           {action ? <div className="shrink-0">{action}</div> : null}
         </div>
@@ -90,7 +90,7 @@ export function Metric({
             )}
           />
         ) : null}
-        <p className={clsx("truncate font-mono font-semibold tabular text-foreground", compact ? "text-base" : "text-lg")}>{value}</p>
+        <p className={clsx("truncate font-mono font-medium tabular text-foreground", compact ? "text-base" : "text-lg")}>{value}</p>
       </div>
       {detail ? <p className="mt-1 truncate text-xs leading-5 text-subtle">{detail}</p> : null}
     </div>

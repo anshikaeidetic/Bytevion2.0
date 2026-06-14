@@ -8,6 +8,7 @@ import type { DashboardSummary, JsonRecord, MediaDominanceSummary, MediaProbeSum
 import { EmptyState, InlineError, Metric, Panel, SignalRow, StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
 import { asText, compactNumber, currency, pricePerMtok, usd } from "@/lib/format";
 import { readNumber } from "../runtime-records";
+import { LeadStat } from "./dashboard-parts";
 export function readRevenue(block: RevenueBlock | undefined, ...keys: string[]): number {
   if (!block) return 0;
   for (const key of keys) {
@@ -103,21 +104,15 @@ export function RevenuePanel({ summary }: { summary: DashboardSummary | null }) 
   return (
     <Panel className="lg:col-span-12 xl:col-span-8" title="Revenue and BCUs" eyebrow="Billing meter" action={<StatusPill status="accrued" />}>
       <div className="grid gap-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/50 p-4">
-            <div className="flex items-center gap-2">
-              <Coins size={ICON.md} weight="duotone" className="text-muted" />
-              <p className="truncate text-xs text-muted">Byte Compute Units billed</p>
-            </div>
-            <p className="mt-1.5 truncate font-mono text-2xl font-semibold tabular text-foreground">{usd(bcuFee)}</p>
-            <p className="mt-1 truncate text-xs leading-5 text-subtle">Metered BCU fee this period. The headline meter.</p>
-          </div>
+        {/* BCU is the headline meter — lead it; the customer bill demotes to a plain tile beside it. */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1.25fr_minmax(0,1fr)]">
+          <LeadStat icon={Coins} iconWeight="duotone" label="Byte Compute Units billed" value={usd(bcuFee)} sub="Metered BCU fee this period. The headline meter." />
           <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-background/50 p-4">
             <div className="flex items-center gap-2">
               <Receipt size={ICON.md} weight="duotone" className="text-muted" />
               <p className="truncate text-xs text-muted">Customer bill</p>
             </div>
-            <p className="mt-1.5 truncate font-mono text-2xl font-semibold tabular text-foreground">{usd(customerBill)}</p>
+            <p className="mt-1.5 truncate font-mono text-xl font-semibold tabular text-foreground">{usd(customerBill)}</p>
             <p className="mt-1 truncate text-xs leading-5 text-subtle">Pass-through + BCU + premium + value share.</p>
           </div>
         </div>
@@ -189,10 +184,13 @@ export function MediaDominancePanel() {
         <EmptyState title="No media probes yet" body="Once the media pipeline runs sampled shadow comparisons, paired single-model and multi-model deltas will appear here." />
       ) : (
         <div className="grid gap-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <SignalRow label="Single-model win rate" value={_winRatePill(summary?.single_model_win_rate ?? null)} detail="Same model on both sides — Byte's pre/post-processing is the only difference." />
-            <SignalRow label="Multi-model win rate" value={_winRatePill(summary?.multi_model_win_rate ?? null)} detail="Byte's cascade vs the user's one-model default." />
-            <SignalRow label="Both-sides win rate" value={_winRatePill(summary?.both_sides_win_rate ?? null)} detail="Headline. Requires both baselines to lose." />
+          {/* Both-sides win rate is the headline — lead it; the single/multi rates demote beside it. */}
+          <div className="grid gap-3 lg:grid-cols-[1.2fr_minmax(0,1.8fr)]">
+            <LeadStat label="Both-sides win rate" value={_winRatePill(summary?.both_sides_win_rate ?? null)} sub="Headline. Requires both baselines to lose." />
+            <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2">
+              <SignalRow label="Single-model win rate" value={_winRatePill(summary?.single_model_win_rate ?? null)} detail="Same model on both sides — Byte's pre/post-processing is the only difference." />
+              <SignalRow label="Multi-model win rate" value={_winRatePill(summary?.multi_model_win_rate ?? null)} detail="Byte's cascade vs the user's one-model default." />
+            </div>
           </div>
           <TraceTable
             rows={summary?.recent ?? []}

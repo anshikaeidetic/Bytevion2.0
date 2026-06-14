@@ -15,8 +15,13 @@
   --color-positive: var(--positive);
   --color-caution: var(--caution);
   --color-negative: var(--negative);
+  /* next/font emits --font-byte-*; bridge to the app-facing names. Body = Space Grotesk,
+     display/eyebrow/mono = JetBrains Mono (the >b_ terminal voice). */
+  --font-app-sans: var(--font-byte-sans);
+  --font-app-mono: var(--font-byte-mono);
+  --font-display: var(--font-byte-mono);
   --font-sans: var(--font-app-sans), ui-sans-serif, system-ui, sans-serif;
-  --font-mono: var(--font-app-mono), ui-monospace, monospace;
+  --font-mono: var(--font-app-mono), ui-monospace, "Cascadia Code", monospace;
   /* radius scale: surface > control = chip */
   --radius: 0.5rem;
   --radius-surface: 0.625rem;
@@ -159,6 +164,12 @@ body {
   overflow-x: hidden;
   background: var(--background);
   color: var(--foreground);
+  /* Space Grotesk: contextual + standard ligatures on, proportional/lining figures for prose;
+     tabular is opted into per-surface via .tabular/code. -0.006em closes the grotesque's
+     slightly open default fit at text sizes. */
+  font-feature-settings: "calt" 1, "liga" 1, "pnum" 1, "lnum" 1;
+  letter-spacing: -0.006em;
+  text-rendering: optimizeLegibility;
 }
 
 ::selection {
@@ -189,13 +200,16 @@ pre,
   font-variant-numeric: tabular-nums lining-nums;
 }
 
-/* display tier: tighter tracking; tabular numerals so a streaming figure doesn't jitter */
+/* display tier: JetBrains Mono — the >b_ voice. Tabular by design so a streaming figure
+   never reflows; tightened tracking + zero/one disambiguation for headline metrics. The
+   mono's even rhythm carries the slight negative tracking without crowding. Callers add
+   font-semibold/700 + size on top. */
 .display {
-  font-family: var(--font-sans);
-  font-feature-settings: "ss01";
-  letter-spacing: -0.022em;
-  line-height: 1.04;
-  font-variant-numeric: tabular-nums lining-nums;
+  font-family: var(--font-display), var(--font-mono);
+  letter-spacing: -0.018em;
+  line-height: 1.16;
+  font-variant-numeric: tabular-nums lining-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1, "calt" 0;
 }
 
 .skip-link {
@@ -240,11 +254,15 @@ pre,
   scrollbar-color: var(--line) transparent;
 }
 
+/* eyebrow: uppercase JetBrains Mono reads as a terminal section marker, not a generic kicker.
+   Mono caps want more tracking than a sans; slashed-zero keeps any inline IDs legible. */
 .eyebrow {
-  font-size: 0.7rem;
+  font-family: var(--font-display), var(--font-mono);
+  font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.055em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
+  font-feature-settings: "zero" 1;
   color: var(--muted);
 }
 

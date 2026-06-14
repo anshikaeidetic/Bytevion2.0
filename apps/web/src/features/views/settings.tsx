@@ -237,7 +237,9 @@ export function SettingsView() {
 
       <div className="grid gap-4">
         <Section title="Workspace & Access" summary="Plan, model access, client keys, team, and security.">
-          <Panel className="lg:col-span-6 xl:col-span-4" title="Workspace" eyebrow="account">
+          {/* Workspace identity leads (focal, tier=lead, wider); model access + keys demote to
+              narrower context columns — a 5/4/3 split breaks the equal-weight 4/4/4 row. */}
+          <Panel tier="lead" className="lg:col-span-6 xl:col-span-5" title="Workspace" eyebrow="account">
             <SignalRow label="Workspace" value={readString(org, "name", "local workspace")} detail={readString(user, "email", "")} />
             <SignalRow label="Plan" value={readString(org, "plan", "free")} />
             <SignalRow label="API readiness" status={health?.status ?? "checking"} detail="Optional modules report their own status in Operations." />
@@ -253,7 +255,7 @@ export function SettingsView() {
             </div>
           </Panel>
 
-          <Panel className="lg:col-span-6 xl:col-span-4" title="Byte key" eyebrow="client access">
+          <Panel className="lg:col-span-6 xl:col-span-3" title="Byte key" eyebrow="client access">
             <SignalRow label="Active keys" value={compactNumber(activeKeys)} detail={activeKeys ? "Client key is ready." : "Create a Byte key before external API calls."} mono />
             <SignalRow label="Last key count" value={compactNumber(keys.length)} mono />
             <Button className="mt-4" variant="outline" onClick={() => (window.location.href = "/keys")}>

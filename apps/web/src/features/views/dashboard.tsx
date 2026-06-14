@@ -9,7 +9,7 @@ import { ChartBlock, TrendChart } from "@/components/ui/charts";
 import { asText, compactNumber, currency, ms, percent, pricePerMtok } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { displayState, readNumber, readRecord, readString } from "../runtime-records";
-import { ErrorRetry, HeroValue, LiveBadge, RefreshButton, SavingsChannels, StatTile } from "./dashboard-parts";
+import { ErrorRetry, HeroValue, LeadStat, LiveBadge, RefreshButton, SavingsChannels, StatTile } from "./dashboard-parts";
 import { MediaDominancePanel, RevenuePanel, SectionGrid, pageTitle, usePolledLoad, valueOf } from "./shared";
 
 export function DashboardView() {
@@ -126,12 +126,16 @@ export function DashboardView() {
         loading={initialLoading}
       />
 
-      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-5">
-        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(summary?.total_requests)} sub="Total routed traffic" loading={initialLoading} />
-        <StatTile icon={Gauge} label="Avg latency" value={ms(summary?.avg_latency_ms)} sub={`p95 ${ms(metrics?.p95_latency_ms)}`} loading={initialLoading} />
-        <StatTile icon={Lightning} label="Cache hit" value={percent((summary?.cache_hit_rate ?? 0) / 100)} sub="Served from Byte cache" loading={initialLoading} />
-        <StatTile icon={Scissors} label="Tokens avoided" value={compactNumber(readNumber(optSummary, "triad_tokens_saved"))} sub="Measured work removed" loading={initialLoading} />
-        <StatTile icon={Faders} label="Optimizations" value={compactNumber(activeLayers)} sub="Active canonical controls" loading={initialLoading} />
+      {/* Asymmetric KPI band: Requests leads (the volume every other figure is measured against);
+          the remaining four are demoted to a tighter 2/4-up track. */}
+      <div className="mt-3 grid gap-3 lg:grid-cols-[1.4fr_minmax(0,2.6fr)]">
+        <LeadStat icon={PaperPlaneTilt} label="Requests" value={compactNumber(summary?.total_requests)} sub="Total routed traffic" loading={initialLoading} />
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatTile icon={Gauge} label="Avg latency" value={ms(summary?.avg_latency_ms)} sub={`p95 ${ms(metrics?.p95_latency_ms)}`} loading={initialLoading} />
+          <StatTile icon={Lightning} label="Cache hit" value={percent((summary?.cache_hit_rate ?? 0) / 100)} sub="Served from Byte cache" loading={initialLoading} />
+          <StatTile icon={Scissors} label="Tokens avoided" value={compactNumber(readNumber(optSummary, "triad_tokens_saved"))} sub="Measured work removed" loading={initialLoading} />
+          <StatTile icon={Faders} label="Optimizations" value={compactNumber(activeLayers)} sub="Active canonical controls" loading={initialLoading} />
+        </div>
       </div>
 
       {trend.length >= 2 ? (
@@ -168,7 +172,7 @@ export function DashboardView() {
       ) : null}
 
       <SectionGrid className="mt-4">
-        <Panel className="lg:col-span-12 xl:col-span-8" title="Where the savings come from" eyebrow="Same-model channels">
+        <Panel tier="lead" className="lg:col-span-12 xl:col-span-8" title="Where the savings come from" eyebrow="Same-model channels">
           <SavingsChannels channels={channels} />
         </Panel>
 

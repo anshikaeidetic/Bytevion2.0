@@ -6,7 +6,7 @@ import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, OptimizationLayer, OptimizationsResponse } from "@/lib/types";
 import { asText, compactNumber } from "@/lib/format";
 import { useState } from "react";
-import { CockpitHero, ErrorRetry, LiveBadge, RefreshButton, StatTile } from "./views/dashboard-parts";
+import { CockpitHero, ErrorRetry, LeadStat, LiveBadge, RefreshButton, StatTile } from "./views/dashboard-parts";
 import { SectionGrid, pageTitle, usePolledLoad, valueOf } from "./views/shared";
 
 const ADD_COMMAND = "bytevion mcp add <name> --url https://your-server.example/mcp";
@@ -96,17 +96,21 @@ export function McpView() {
           </>
         }
         aside={
-          <div className="grid min-w-0 grid-cols-2 gap-3">
-            <StatTile icon={PlugsConnected} label="Servers" value={compactNumber(servers.length)} sub="Byte-hosted endpoints" loading={initialLoading} />
-            <StatTile icon={Circuitry} label="Enabled" value={compactNumber(enabledServers)} sub="Reachable for traffic" loading={initialLoading} />
-            <StatTile icon={Faders} label="Tool layers on" value={compactNumber(toolLayersOn)} sub={`of ${toolLayers.length} tool/MCP layers`} loading={initialLoading} />
-            <ModeTile value={mode} loading={initialLoading} />
+          // Servers leads the cluster (matches the hero headline count); enabled, tool layers, and
+          // the gateway mode demote to the narrower column.
+          <div className="grid min-w-0 gap-3 sm:grid-cols-[1.3fr_minmax(0,1fr)]">
+            <LeadStat icon={PlugsConnected} label="Servers" value={compactNumber(servers.length)} sub="Byte-hosted endpoints" loading={initialLoading} />
+            <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-3 sm:grid-cols-1">
+              <StatTile icon={Circuitry} label="Enabled" value={compactNumber(enabledServers)} sub="Reachable for traffic" loading={initialLoading} />
+              <StatTile icon={Faders} label="Tool layers on" value={compactNumber(toolLayersOn)} sub={`of ${toolLayers.length} tool/MCP layers`} loading={initialLoading} />
+              <ModeTile value={mode} loading={initialLoading} />
+            </div>
           </div>
         }
       />
 
       <SectionGrid className="mt-4">
-        <Panel className="lg:col-span-12 xl:col-span-12" title="MCP servers" eyebrow="Byte-hosted">
+        <Panel tier="lead" className="lg:col-span-12 xl:col-span-12" title="MCP servers" eyebrow="Byte-hosted">
           {noServers ? (
             <EmptyState
               title="No MCP servers registered yet"

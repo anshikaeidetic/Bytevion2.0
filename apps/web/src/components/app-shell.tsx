@@ -35,7 +35,8 @@ const navItems = navGroups.flat();
 // under-lg bottom bar shows these four; the rest open via the Menu sheet
 const primaryMobile = ["/dashboard", "/chat", "/requests", "/operations"];
 
-// shared active-state classes for rail, mobile bar, and sheet
+// shared nav classes for rail, mobile bar, and sheet. active = neutral fill + foreground text
+// (icon stays foreground at the call site; the only accent is a thin left tick on rail/sheet).
 function navItemClass(active: boolean, layout: "rail" | "bar" | "sheet"): string {
   return clsx(
     "focus-ring relative transition-colors duration-150",
@@ -45,6 +46,10 @@ function navItemClass(active: boolean, layout: "rail" | "bar" | "sheet"): string
     active ? "bg-panel-strong text-foreground" : "text-muted hover:bg-panel-strong hover:text-foreground",
   );
 }
+
+// Thin, vertically-inset accent tick marking the current item. Inset clears the rounded
+// corners so it reads as a deliberate marker, not a bar pinned to the fill's edge.
+const NAV_TICK = "absolute left-0 inset-y-2.5 w-0.5 rounded-full bg-accent/60";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -145,15 +150,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       return (
         <div className="min-h-[100dvh] overflow-x-hidden bg-background">
           <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel lg:flex" aria-hidden>
-            <span className="mx-4 mt-4 h-11 rounded-[var(--radius-control)] shimmer" />
-            <div className="mt-6 grid gap-2 px-3">
+            <span className="mx-3 mt-4 h-11 rounded-[var(--radius-control)] shimmer" />
+            <div className="mt-6 grid gap-1 px-3">
               {navItems.map((item) => (
                 <span key={item.href} className="h-12 rounded-[var(--radius-control)] shimmer" />
               ))}
             </div>
           </aside>
           <header className="sticky top-0 z-30 border-b border-line bg-panel lg:ml-[88px]" aria-hidden>
-            <div className="mx-auto flex max-w-[1500px] items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+            <div className="mx-auto flex max-w-[1500px] items-center justify-between gap-3 px-4 py-3 sm:px-6">
               <span className="h-5 w-28 rounded-[var(--radius-chip)] shimmer" />
               <span className="h-8 w-40 rounded-[var(--radius-chip)] shimmer" />
             </div>
@@ -195,9 +200,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background text-foreground">
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel lg:flex">
+        {/* mx-3 matches nav px-3 so the brand chip and item fills share left/right edges */}
         <Link
           href="/dashboard"
-          className="focus-ring mx-4 mt-4 flex h-11 items-center justify-center rounded-[var(--radius-control)] bg-foreground font-mono text-sm font-semibold text-background"
+          className="focus-ring mx-3 mt-4 flex h-11 items-center justify-center rounded-[var(--radius-control)] bg-foreground font-mono text-sm font-semibold text-background"
         >
           &gt;b_
         </Link>
@@ -218,8 +224,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     aria-current={active ? "page" : undefined}
                     className={navItemClass(active, "rail")}
                   >
-                    {active ? <span className="absolute left-0 inset-y-2 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                    <Icon size={ICON.nav} weight="regular" className={clsx(active && "text-accent")} />
+                    {active ? <span className={NAV_TICK} aria-hidden /> : null}
+                    <Icon size={ICON.nav} weight="regular" />
                     <span>{item.label}</span>
                   </Link>
                 );
@@ -227,28 +233,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           ))}
         </nav>
-        <div className="mt-auto grid gap-2 p-3">
-          <ThemeToggle />
+        <div className="mt-auto p-3">
+          <ThemeToggle className="focus-ring flex h-9 w-full items-center justify-center rounded-[var(--radius-control)] border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent" />
         </div>
       </aside>
 
       <header className="sticky top-0 z-30 border-b border-line bg-panel lg:ml-[88px]">
-        <div className="mx-auto grid max-w-[1500px] gap-3 px-4 py-3.5 sm:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="truncate text-xs font-semibold uppercase tracking-wider text-muted">{activeLabel}</span>
-            </div>
-            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+        {/* single items-center row; right cluster controls all share h-8 for a flush baseline */}
+        <div className="mx-auto flex max-w-[1500px] items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <span className="min-w-0 truncate text-xs font-semibold uppercase tracking-wider text-muted">{activeLabel}</span>
+          <div className="flex min-w-0 items-center justify-end gap-2">
+            <span className="inline-flex h-8 items-center">
               <StatusPill status={health?.status ?? "checking"} />
-              <div className="flex min-w-0 max-w-[20rem] items-center gap-1 rounded-[var(--radius-control)] border border-line bg-background/55 px-3 py-2 text-xs text-muted">
-                <span className="truncate font-medium text-foreground">{org?.name ?? (user ? "Local workspace" : "Signed out")}</span>
-                {user ? <span className="hidden truncate text-subtle sm:inline"> · {user.email}</span> : null}
-              </div>
-              <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-[var(--radius-control)] border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden" />
-              <Button variant="quiet" onClick={user ? logout : () => router.push("/login")}>
-                {user ? "Sign out" : "Sign in"}
-              </Button>
+            </span>
+            <div className="flex h-8 min-w-0 max-w-[20rem] items-center gap-1 rounded-[var(--radius-control)] border border-line bg-background/55 px-3 text-xs text-muted">
+              <span className="truncate font-medium text-foreground">{org?.name ?? (user ? "Local workspace" : "Signed out")}</span>
+              {user ? <span className="hidden truncate text-subtle sm:inline"> · {user.email}</span> : null}
             </div>
+            <ThemeToggle className="focus-ring flex h-8 w-8 items-center justify-center rounded-[var(--radius-control)] border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden" />
+            <Button variant="quiet" onClick={user ? logout : () => router.push("/login")}>
+              {user ? "Sign out" : "Sign in"}
+            </Button>
           </div>
         </div>
         {mobileOpen ? (
@@ -264,8 +269,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   aria-current={active ? "page" : undefined}
                   className={navItemClass(active, "sheet")}
                 >
-                  {active ? <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                  <Icon className={clsx("shrink-0", active && "text-accent")} size={ICON.lg} />
+                  {active ? <span className={NAV_TICK} aria-hidden /> : null}
+                  <Icon className="shrink-0" size={ICON.lg} />
                   <span>{item.label}</span>
                 </Link>
               );
@@ -298,7 +303,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 onClick={() => setMobileOpen(false)}
                 className={navItemClass(active, "bar")}
               >
-                <Icon size={ICON.nav} className={clsx(active && "text-accent")} />
+                <Icon size={ICON.nav} />
                 <span>{item.label}</span>
               </Link>
             );

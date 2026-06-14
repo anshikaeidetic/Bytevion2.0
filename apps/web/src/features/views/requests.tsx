@@ -1,19 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Coins, Gauge, MagnifyingGlass, PaperPlaneTilt, ShieldCheck } from "@/components/ui/icon";
+import { Coins, MagnifyingGlass } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, RequestListResponse, RequestSummary } from "@/lib/types";
 import { BUTTON_ICON, Button, EmptyState, EvidenceRail, Field, Metric, Panel, SelectField, StatusPill, TraceTable, WorkbenchShell } from "@/components/ui/primitives";
-import { asText, compactNumber, currency, ms, percent } from "@/lib/format";
+import { asText, compactNumber, currency, dateTime, ms, percent } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, proofStatusLabel } from "../runtime-evidence-panel";
 import { displayState, readNumber, readString } from "../runtime-records";
-import { ErrorRetry, LiveBadge, RefreshButton, StatTile } from "./dashboard-parts";
+import { ErrorRetry, LiveBadge, RefreshButton } from "./dashboard-parts";
 import { TraceNav, pageTitle } from "./shared";
 
-// Log-grade timestamp: a latency log needs unambiguous ordering, so include the year, seconds,
-// and an explicit timezone (viewer-local, named) — the default dateTime drops all three. Rendered
-// monospace + tabular + nowrap by the column so rows hold a single consistent height.
+// Full ordering stamp (year + seconds + named tz) for the row tooltip only — the column itself
+// shows the compact dateTime so rows stay one line. A latency log still needs the unambiguous
+// form somewhere, so it lives in title=.
 function logTimestamp(value: string | null | undefined): string {
   if (!value) return "never";
   const date = new Date(value);
@@ -42,6 +42,36 @@ function rowSavings(row: RequestSummary): number {
 // Cost is unbilled until the row settles — render an em dash rather than a misleading $0.0000.
 function rowCost(row: RequestSummary): string {
   return typeof row.cost_usd === "number" && row.cost_usd > 0 ? currency(row.cost_usd) : "—";
+}
+
+// Cost cell: settled cost as the primary figure, with the signed saving as a quiet sub-line only
+// when there is one (green when we saved, negative tone when above baseline). Keeps cost + savings
+// grouped in one column instead of two competing money columns.
+function CostCell({ row }: { row: RequestSummary }) {
+  const saved = rowSavings(row);
+  return (
+    <span className="block leading-tight">
+      <span className="block text-foreground">{rowCost(row)}</span>
+      {saved !== 0 ? (
+        <span className={saved > 0 ? "block text-[0.7rem] text-positive" : "block text-[0.7rem] text-negative"}>
+          {saved > 0 ? "+" : ""}
+          {currency(saved, Math.abs(saved) < 1 ? 4 : 2)}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+// One demoted KPI: label over a mono figure, no card chrome. The lead metric carries the cards;
+// these three sit quiet beside it.
+function MiniStat({ label, value, sub, tone }: { label: string; value: string; sub: string; tone?: "good" | "bad" }) {
+  return (
+    <div className="min-w-0">
+      <p className="truncate text-xs text-muted">{label}</p>
+      <p className={`mt-0.5 truncate font-mono text-sm font-medium tabular ${tone === "good" ? "text-positive" : tone === "bad" ? "text-negative" : "text-foreground"}`}>{value}</p>
+      <p className="mt-0.5 truncate text-[0.7rem] tabular text-subtle">{sub}</p>
+    </div>
+  );
 }
 
 export function RequestsView() {
@@ -128,6 +158,7 @@ export function RequestsView() {
   const wins = rows.filter((row) => Boolean(row.triad_win)).length;
   const winRate = opportunities.length ? wins / opportunities.length : null;
   const hasRows = rows.length > 0;
+  const savedTone = totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : undefined;
 
   const rail = selected ? (
     <EvidenceRail title="Selected request" status={proofStatusLabel(selected)}>
@@ -138,20 +169,38 @@ export function RequestsView() {
         const latency = (selected.latency ?? {}) as JsonRecord;
         const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
         const savingsPct = readNumber(cost, "savings_pct");
+        const rawUsd = readNumber(cost, "raw_usd");
+        const byteUsd = readNumber(cost, "byte_usd");
+        const verdict = readString(selected, "dominance_status") || "—";
+        const verdictDetail = readString(selected, "quality_gate_state") || readString(selected, "routed_model");
         return (
-          <div className="mb-4 grid gap-3">
-            <div className="grid grid-cols-2 gap-3">
-              <Metric label="Savings" value={`${savingsPct.toFixed(1)}%`} detail={`${currency(readNumber(cost, "raw_usd"))} -> ${currency(readNumber(cost, "byte_usd"))}`} tone={savingsPct > 0 ? "good" : "neutral"} />
-              <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
-              <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
-              <Metric label="Verdict" value={readString(selected, "dominance_status") || "—"} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
+          <div className="mb-4 grid gap-4">
+            {/* Lead block: the cost/savings outcome carries the panel. Saved % is the headline,
+                the raw -> byte split sits under it; everything else is demoted below. */}
+            <div className="rounded-[var(--radius-control)] border border-line bg-background/50 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-muted">Saved</p>
+                <StatusPill status={verdict} />
+              </div>
+              <p className={`mt-1.5 font-mono text-2xl font-medium tabular tracking-tight ${savingsPct > 0 ? "text-positive" : "text-foreground"}`}>{savingsPct.toFixed(1)}%</p>
+              <p className="mt-1 text-xs tabular text-subtle">
+                {currency(rawUsd)} <span aria-hidden>→</span> {currency(byteUsd)}
+                {verdictDetail ? <> · {displayState(verdictDetail)}</> : null}
+              </p>
+            </div>
+            {/* Secondary metrics: smaller, grouped, no pills. */}
+            <div className="grid grid-cols-3 gap-2">
+              <Metric compact label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in · ${readNumber(tokens, "out")} out`} />
+              <Metric compact label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
+              <Metric compact label="Win rate" value={percent(winRate)} detail={winRate === null ? "no opportunity" : `${wins} of ${opportunities.length}`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
             </div>
             {layers.length ? (
-              <div className="flex flex-wrap gap-2">
+              <div className="grid gap-px overflow-hidden rounded-[var(--radius-control)] border border-line bg-line">
                 {layers.map((layer, index) => (
-                  <span key={`${readString(layer, "layer")}-${index}`} className="rounded-[var(--radius-chip)] border border-line bg-background/60 px-2 py-1 text-xs text-muted">
-                    {readString(layer, "layer")} <span className="font-mono tabular text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
-                  </span>
+                  <div key={`${readString(layer, "layer")}-${index}`} className="flex items-center justify-between gap-3 bg-background/52 px-3 py-1.5 text-xs">
+                    <span className="truncate text-muted">{displayState(readString(layer, "layer"))}</span>
+                    <span className="shrink-0 font-mono tabular text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
+                  </div>
                 ))}
               </div>
             ) : null}
@@ -168,12 +217,14 @@ export function RequestsView() {
   );
 
   const main = (
-    <div className="grid gap-4">
-      <Panel title="Filters" eyebrow="Request log" density="compact">
-        {/* Real form: Enter applies the filter (matches every other input surface), not only the
-            Apply button. */}
+    <Panel
+      title="Requests"
+      eyebrow={`${compactNumber(data?.total ?? 0)} total`}
+      action={
+        // Filters live on one tidy row in the panel header instead of a second bordered panel
+        // competing with the page title. Enter applies (matches every other input surface).
         <form
-          className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+          className="flex flex-wrap items-end gap-2"
           onSubmit={(event) => {
             event.preventDefault();
             void load(1);
@@ -183,41 +234,37 @@ export function RequestsView() {
             <option value="">all</option>
             {["pending", "running", "success", "error", "timeout"].map((item) => <option key={item} value={item}>{item}</option>)}
           </SelectField>
-          <Field label="Model contains" value={model} onChange={(event) => setModel(event.target.value)} />
-          <Button type="submit">
+          <Field label="Model" value={model} onChange={(event) => setModel(event.target.value)} />
+          <Button type="submit" size="minor" variant="outline">
             Apply
             <MagnifyingGlass size={BUTTON_ICON} />
           </Button>
         </form>
-        <ErrorRetry message={error} onRetry={() => void load(page)} />
-      </Panel>
-
-      <Panel title="Requests" eyebrow={`${compactNumber(data?.total ?? 0)} total`}>
-        <TraceTable
-          rows={rows}
-          loading={initialLoading}
-          empty="Traffic appears after chat, compare, code, or compatible API requests run."
-          emptyTitle="No requests logged yet"
-          rowKey={(row) => row.id}
-          selectedKey={readString(selected, "id")}
-          onRowClick={(row) => void detail(row.id)}
-          columns={[
-            { key: "id", header: "ID", render: (row: RequestSummary) => <span className="font-mono text-xs text-foreground">{row.id.slice(0, 12)}</span> },
-            { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
-            { key: "model", header: "Model", render: (row) => <span className="block max-w-[12rem] truncate text-foreground" title={row.model ?? undefined}>{row.model ?? "not recorded"}</span> },
-            { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
-            { key: "method", header: "Method", render: (row) => <span className="block max-w-[12rem] truncate" title={row.method_family ? displayState(row.method_family) : undefined}>{row.method_family ? displayState(row.method_family) : "not measured"}</span> },
-            { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : "—" },
-            { key: "cost", header: "Cost", align: "right", render: (row) => rowCost(row) },
-            { key: "time", header: "Time", align: "right", render: (row) => <span className="whitespace-nowrap" title={row.created_at ?? undefined}>{logTimestamp(row.created_at)}</span> },
-          ]}
-        />
-        <div className="mt-4 flex gap-3">
-          <Button variant="outline" disabled={page <= 1 || loading} onClick={() => void load(page - 1)}>Previous</Button>
-          <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0) || loading} onClick={() => void load(page + 1)}>Next</Button>
-        </div>
-      </Panel>
-    </div>
+      }
+    >
+      <ErrorRetry message={error} onRetry={() => void load(page)} />
+      <TraceTable
+        rows={rows}
+        loading={initialLoading}
+        empty="Traffic appears after chat, compare, code, or compatible API requests run."
+        emptyTitle="No requests logged yet"
+        rowKey={(row) => row.id}
+        selectedKey={readString(selected, "id")}
+        onRowClick={(row) => void detail(row.id)}
+        columns={[
+          { key: "id", header: "ID", render: (row: RequestSummary) => <span className="font-mono text-xs text-subtle">{row.id.slice(0, 8)}</span> },
+          { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
+          { key: "model", header: "Model", render: (row) => <span className="block max-w-[14rem] truncate text-foreground" title={row.model ?? undefined}>{row.model ?? "not recorded"}</span> },
+          { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : "—" },
+          { key: "cost", header: "Cost", align: "right", render: (row) => <CostCell row={row} /> },
+          { key: "time", header: "Time", align: "right", render: (row) => <span className="whitespace-nowrap font-normal text-muted" title={logTimestamp(row.created_at)}>{dateTime(row.created_at)}</span> },
+        ]}
+      />
+      <div className="mt-4 flex gap-2">
+        <Button variant="outline" size="minor" disabled={page <= 1 || loading} onClick={() => void load(page - 1)}>Previous</Button>
+        <Button variant="outline" size="minor" disabled={page * 20 >= (data?.total ?? 0) || loading} onClick={() => void load(page + 1)}>Next</Button>
+      </div>
+    </Panel>
   );
 
   return (
@@ -231,13 +278,29 @@ export function RequestsView() {
         </div>,
       )}
 
-      {/* The Requests count is a global total; the other three are computed over the rows in view.
-          Each page-scoped tile says so in its sub-line, and a divider separates the global count. */}
-      <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged (all pages)" loading={initialLoading} />
-        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? "—" : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} loading={initialLoading} />
-        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : "—"} sub={hasRows ? `over ${compactNumber(rows.length)} shown` : "signed, proof only"} tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} loading={initialLoading} />
-        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? "—" : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} loading={initialLoading} />
+      {/* Asymmetric KPI strip: signed savings (the product's whole point) is the one focal card;
+          requests / latency / win rate sit demoted beside it. All four scope to the rows in view
+          except the global Requests count, which says so. */}
+      <div className="mb-4 grid gap-3 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,2fr)]">
+        <div className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-4 shadow-[var(--shadow-1)]">
+          <div className="flex items-center gap-2 text-subtle">
+            <Coins size={18} weight="regular" className="shrink-0" />
+            <p className="text-xs font-medium text-muted">Saved (shown)</p>
+          </div>
+          {initialLoading ? (
+            <div className="mt-2 h-8 w-28 rounded-[var(--radius-chip)] shimmer" />
+          ) : (
+            <p className={`mt-2 truncate font-mono text-2xl font-medium tabular tracking-tight ${savedTone === "good" ? "text-positive" : savedTone === "bad" ? "text-negative" : "text-foreground"}`}>
+              {hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : "—"}
+            </p>
+          )}
+          <p className="mt-1 truncate text-xs tabular text-subtle">{hasRows ? `signed over ${compactNumber(rows.length)} shown · proof only` : "signed, proof only"}</p>
+        </div>
+        <div className="grid grid-cols-3 items-center gap-4 overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel px-4 py-4 shadow-[var(--shadow-1)]">
+          <MiniStat label="Requests" value={compactNumber(data?.total ?? 0)} sub="all pages" />
+          <MiniStat label="Avg latency" value={avgLatency === null ? "—" : ms(avgLatency)} sub={hasRows ? `${compactNumber(latencyRows.length)} shown` : "no traffic"} />
+          <MiniStat label="Win rate" value={winRate === null ? "—" : percent(winRate)} sub={winRate === null ? "no opportunities" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)}`} tone={winRate !== null && winRate >= 0.5 ? "good" : undefined} />
+        </div>
       </div>
 
       <WorkbenchShell main={main} rail={rail} />

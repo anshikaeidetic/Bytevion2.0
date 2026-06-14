@@ -162,11 +162,11 @@ export function AuthView() {
           className="w-full max-w-sm rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-3)]"
         >
           {/* Compact wordmark + value line above the form for <lg, where the hero column is hidden. */}
-          <div className="mb-6 lg:hidden">
+          <div className="mb-5 lg:hidden">
             <Wordmark />
             <p className="mt-3 text-sm leading-6 text-muted">Runtime control for every model request.</p>
           </div>
-          <div className="mb-6">
+          <div className="mb-5">
             <p className="eyebrow">{mode === "login" ? "Returning workspace" : "New workspace"}</p>
             <h2 className="mt-1.5 text-xl font-semibold tracking-tight text-foreground">
               {mode === "login" ? "Sign in" : "Create workspace"}
@@ -179,7 +179,7 @@ export function AuthView() {
           </div>
           {/* login/signup toggle; collapses when signup is disabled */}
           {!signupDisabled ? (
-            <div className="mb-6 grid grid-cols-2 gap-1 rounded-[var(--radius-control)] border border-line bg-panel-strong p-1">
+            <div className="mb-5 grid grid-cols-2 gap-1 rounded-[var(--radius-control)] border border-line bg-panel-strong p-1">
               <button
                 type="button"
                 onClick={() => setMode("login")}
@@ -202,7 +202,7 @@ export function AuthView() {
               </button>
             </div>
           ) : null}
-          <div className="grid gap-5">
+          <div className="grid gap-4">
             <Field
               label="Email"
               type="email"
@@ -265,7 +265,7 @@ export function AuthView() {
                   type="button"
                   onClick={continueWithGoogle}
                   disabled={googleBusy}
-                  className="focus-ring flex h-9 w-full items-center justify-center gap-2.5 rounded-[var(--radius-control)] border border-line bg-background/72 text-sm font-medium text-foreground transition-colors duration-150 hover:border-accent/70 disabled:cursor-not-allowed disabled:opacity-[var(--disabled-opacity)]"
+                  className="focus-ring flex h-8 w-full items-center justify-center gap-2.5 rounded-[var(--radius-control)] border border-line bg-background/72 text-xs font-medium text-foreground transition-colors duration-150 hover:border-accent/70 disabled:cursor-not-allowed disabled:opacity-[var(--disabled-opacity)]"
                 >
                   <GoogleMark />
                   {googleBusy ? "Redirecting…" : "Continue with Google"}

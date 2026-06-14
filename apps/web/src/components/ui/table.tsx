@@ -26,7 +26,7 @@ function TableSkeleton({ columnCount, rows = 5 }: { columnCount: number; rows?: 
       {Array.from({ length: rows }).map((_, rowIndex) => (
         <tr key={rowIndex}>
           {Array.from({ length: columnCount }).map((__, colIndex) => (
-            <td key={colIndex} className="px-3 py-2.5">
+            <td key={colIndex} className="px-3 py-2">
               <span className={clsx("block h-3.5 rounded-[var(--radius-chip)] shimmer", colIndex === 0 ? "w-32" : "w-16")} />
             </td>
           ))}
@@ -78,7 +78,7 @@ export function DataTable<T>({
           <thead className="bg-background/65 text-xs text-muted">
             <tr>
               {columns.map((column) => (
-                <th key={column.key} className={clsx("border-b border-line px-3 py-2.5 font-medium", column.align === "right" && "text-right")}>
+                <th key={column.key} className={clsx("border-b border-line px-3 py-2 font-medium", column.align === "right" && "text-right")}>
                   {column.header}
                 </th>
               ))}
@@ -109,7 +109,7 @@ export function DataTable<T>({
                       <td
                         key={column.key}
                         className={clsx(
-                          "max-w-[24rem] px-3 py-2.5 align-top text-muted",
+                          "max-w-[24rem] px-3 py-2 align-top text-muted",
                           column.align === "right" && "text-right font-mono tabular",
                           // Accent left-rule on the selected row's first cell (border, not a pseudo,
                           // so it is robust across table layout quirks).
@@ -159,7 +159,7 @@ export function SignalRow({
       </div>
       <div className="flex flex-wrap items-center gap-2 sm:justify-end">
         {value ? (
-          <span className={clsx("text-right text-sm font-semibold text-foreground", mono ? "font-mono tabular" : "tracking-tight")}>{value}</span>
+          <span className={clsx("text-right text-sm font-medium text-foreground", mono ? "font-mono tabular" : "tracking-tight")}>{value}</span>
         ) : null}
         {status !== undefined ? <StatusPill status={status} /> : null}
         {action}

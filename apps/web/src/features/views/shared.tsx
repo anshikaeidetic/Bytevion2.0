@@ -82,7 +82,7 @@ export function pageTitle(title: string, body: string, action?: ReactNode) {
   return (
     <div className="mb-5 grid gap-3 border-b border-line pb-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
       <div className="min-w-0">
-        <h1 className="max-w-3xl text-xl font-semibold leading-tight tracking-tight text-foreground sm:text-2xl sm:text-balance">
+        <h1 className="max-w-3xl text-xl font-bold leading-tight tracking-tight text-foreground sm:text-balance">
           {title}
         </h1>
         <p className="mt-2 max-w-[64ch] text-pretty text-sm leading-6 text-muted">{body}</p>
@@ -96,7 +96,7 @@ export function SectionGrid({ children, className }: { children: ReactNode; clas
   // Densify progressively instead of snapping straight from one column to twelve at xl. The 12-col
   // track opens at lg; panels carry lg:col-span-* (mirroring their xl span) so the wide mid-band
   // fills 2-up rather than stacking full-width across ~768-1280px.
-  return <div className={`grid grid-cols-1 gap-4 lg:grid-cols-12 ${className ?? ""}`}>{children}</div>;
+  return <div className={`grid grid-cols-1 gap-3 lg:grid-cols-12 ${className ?? ""}`}>{children}</div>;
 }
 
 // One pager control for every paged/stepped surface (TraceNav, PagedTable). One height, radius,

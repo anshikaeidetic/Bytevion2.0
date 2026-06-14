@@ -11,39 +11,59 @@ import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, 
 
 type SetupStep = { label: string; detail: string; count: string; complete: boolean; href: string };
 
-// Horizontal readiness hero: the accent rests on exactly one step — the current task (first
-// incomplete one). Done steps read positive-quiet with a check; future steps stay neutral. The
-// connector cards under "Compatible endpoint"/"Alias mapping" are advanced, so step 1 here is
-// always "connect a provider", the clear primary action. Each card carries its own count, so
-// there is a single readiness row (no redundant duplicate KPI strip below it).
+// Asymmetric readiness: the current task (first incomplete step) is the single lead card — it
+// carries the accent, the big count, and the action affordance. The other three steps demote to
+// a thin progress rail (check / number + label + count), so one focal next-action stands out
+// instead of four equal-weight cards. Step 1 is always "connect a provider" (the advanced
+// endpoint/alias cards live below), so the lead is the clear primary action on first load.
 function SetupStepper({ steps }: { steps: SetupStep[] }) {
-  const currentIndex = steps.findIndex((step) => !step.complete);
+  const currentIndex = Math.max(0, steps.findIndex((step) => !step.complete));
+  const lead = steps[currentIndex];
   return (
-    <section className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-5 shadow-[var(--shadow-1)] sm:p-6">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+    <section className="grid gap-3 overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-4 shadow-[var(--shadow-1)] lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-stretch">
+      <a
+        href={lead.href}
+        className="focus-ring group grid content-between gap-3 rounded-[var(--radius-control)] border border-accent bg-accent-soft p-4 transition-colors duration-150"
+      >
+        <div className="flex items-center gap-2">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-accent bg-panel text-xs font-semibold tabular text-accent">
+            {lead.complete ? <CheckCircle size={ICON.sm} weight="fill" /> : currentIndex + 1}
+          </span>
+          <span className="eyebrow text-accent">{lead.complete ? "All set" : "Next step"}</span>
+        </div>
+        <div>
+          <p className="text-sm font-semibold text-accent">{lead.label}</p>
+          <p className="mt-1 flex items-baseline gap-2">
+            <span className="font-mono text-2xl font-semibold tabular leading-none tracking-tight text-foreground">{lead.count}</span>
+            <span className="truncate text-xs text-muted">{lead.detail}</span>
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1 text-xs font-medium text-accent">
+          Go <CaretRight size={ICON.sm} weight="bold" className="transition-transform duration-150 group-hover:translate-x-0.5" />
+        </span>
+      </a>
+      <div className="grid gap-px overflow-hidden rounded-[var(--radius-control)] border border-line bg-line">
         {steps.map((step, index) => {
-          const active = index === currentIndex;
+          if (index === currentIndex) return null;
           const done = step.complete;
           return (
             <a
               key={step.label}
               href={step.href}
-              className={`focus-ring group grid gap-2 rounded-[var(--radius-control)] border p-4 transition-colors duration-150 ${
-                active ? "border-accent bg-accent-soft" : "border-line bg-background/45 hover:border-line/60 hover:bg-panel-strong"
-              }`}
+              className="focus-ring group grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 bg-background/52 px-3.5 py-2.5 transition-colors duration-150 hover:bg-panel-strong"
             >
-              <div className="flex items-center gap-2">
-                <span
-                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs font-semibold tabular ${
-                    done ? "border-positive bg-positive/10 text-positive" : active ? "border-accent bg-panel text-accent" : "border-line bg-background text-muted"
-                  }`}
-                >
-                  {done ? <CheckCircle size={ICON.sm} weight="fill" /> : index + 1}
-                </span>
-                <span className={`truncate text-sm font-semibold ${active ? "text-accent" : "text-foreground"}`}>{step.label}</span>
-              </div>
-              <span className="font-mono text-2xl font-semibold tabular tracking-tight text-foreground">{step.count}</span>
-              <span className="text-xs leading-5 text-muted">{step.detail}</span>
+              <span
+                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[0.7rem] font-semibold tabular ${
+                  done ? "border-positive bg-positive/10 text-positive" : "border-line bg-background text-muted"
+                }`}
+              >
+                {done ? <CheckCircle size={ICON.sm} weight="fill" /> : index + 1}
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-medium text-foreground">{step.label}</span>
+                <span className="block truncate text-xs text-muted">{step.detail}</span>
+              </span>
+              <span className="font-mono text-sm font-semibold tabular text-foreground">{step.count}</span>
             </a>
           );
         })}
@@ -226,7 +246,7 @@ export function SetupView() {
       <SetupStepper steps={steps} />
 
       <SectionGrid className="mt-4">
-        <Panel id="model-intake" className="lg:col-span-12 xl:col-span-12" title="Connect a provider" eyebrow="model intake">
+        <Panel id="model-intake" tier="lead" className="lg:col-span-12 xl:col-span-12" title="Connect a provider" eyebrow="model intake">
           <form onSubmit={createConnection} className="grid gap-4">
             <div className="grid min-w-0 gap-4">
               <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.78fr)]">
@@ -359,7 +379,7 @@ export function SetupView() {
           </details>
         </Panel>
       </SectionGrid>
-      <div className="mt-5 grid gap-3">
+      <div className="mt-4 grid gap-3">
         <InlineError message={error} />
         <SuccessNote message={success} />
       </div>

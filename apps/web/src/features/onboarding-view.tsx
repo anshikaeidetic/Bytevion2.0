@@ -88,10 +88,10 @@ const PRESETS: { name: string; desc: string }[] = [
 
 function CodeReveal({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-[var(--radius-control)] border border-line bg-background/45 p-4">
+    <div className="rounded-[var(--radius-control)] border border-line bg-background/45 p-3.5">
       <p className="eyebrow">{label}</p>
-      <code className="mt-3 block break-all rounded-[var(--radius-control)] border border-line bg-panel-strong p-3 font-mono text-sm text-foreground">{value}</code>
-      <CopyButton className="mt-3" text={value} />
+      <code className="mt-2.5 block break-all rounded-[var(--radius-control)] border border-line bg-panel-strong p-3 font-mono text-sm text-foreground">{value}</code>
+      <CopyButton className="mt-2.5" text={value} />
     </div>
   );
 }
@@ -157,7 +157,7 @@ export function OnboardingView() {
 
   return (
     <div>
-      <div className="mb-5 border-b border-line pb-5">
+      <div className="mb-4 border-b border-line pb-4">
         <h1 className="display max-w-3xl text-2xl font-semibold text-foreground sm:text-balance">
           Connect your terminal.
         </h1>
@@ -169,11 +169,11 @@ export function OnboardingView() {
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <Panel className="lg:col-span-6 xl:col-span-5" title="Install" eyebrow="one command">
-          <div className="grid gap-4">
+          <div className="grid gap-3">
             <CodeReveal label="Install the CLI" value={INSTALL_CMD} />
             <CodeReveal label="Sign in" value={LOGIN_CMD} />
           </div>
-          <p className="mt-4 text-xs leading-5 text-muted">
+          <p className="mt-3 text-xs leading-5 text-muted">
             Requires Node.js 20+. <code className="font-mono">bytevion login</code> prints a verification code and opens this
             page to approve. Every command also runs as the short alias <code className="font-mono">byte</code>; use{" "}
             <code className="font-mono">bytevion</code> if <code className="font-mono">byte</code> is already taken on your

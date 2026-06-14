@@ -11,16 +11,16 @@ const QUICK_LINKS = [
 export default function NotFound() {
   return (
     <main className="flex min-h-[100dvh] items-center justify-center px-6 py-16">
-      <section className="grid w-full max-w-5xl gap-8 rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-2)] md:grid-cols-[1.1fr_0.9fr] md:p-10">
+      <section className="grid w-full max-w-3xl gap-6 rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-2)] md:grid-cols-[1.1fr_0.9fr] md:p-8">
         <div>
-          <p className="font-mono text-sm text-muted">404 · route missing</p>
-          <h1 className="display mt-5 max-w-3xl text-balance text-4xl font-semibold text-foreground md:text-5xl">
+          <p className="font-mono text-xs text-muted">404 · route missing</p>
+          <h1 className="display mt-4 max-w-xl text-balance text-3xl font-semibold text-foreground md:text-4xl">
             This route isn&apos;t on the map.
           </h1>
-          <p className="mt-5 max-w-[52ch] text-pretty text-sm leading-6 text-muted">
+          <p className="mt-3 max-w-[48ch] text-pretty text-sm leading-6 text-muted">
             The path you followed is outside the portal route map. Head back to the dashboard or jump straight to a section.
           </p>
-          <Link href="/dashboard" className={buttonClassName("solid", "default", "mt-8")}>
+          <Link href="/dashboard" className={buttonClassName("solid", "default", "mt-6")}>
             <ArrowLeft size={16} weight="bold" />
             Back to dashboard
           </Link>
@@ -30,7 +30,7 @@ export default function NotFound() {
             <Link
               key={link.href}
               href={link.href}
-              className="focus-ring group flex items-center gap-3 rounded-[var(--radius-control)] px-3 py-3 transition-colors duration-150 hover:bg-panel-strong"
+              className="focus-ring group flex items-center gap-3 rounded-[var(--radius-control)] px-3 py-2.5 transition-colors duration-150 hover:bg-panel-strong"
             >
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium text-foreground">{link.label}</p>

@@ -1,24 +1,21 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
-import { ICON, Key, ShieldCheck, Trash, WarningCircle } from "@/components/ui/icon";
+import { ICON, Key, Trash, WarningCircle } from "@/components/ui/icon";
 import { API_PREFIX, ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord } from "@/lib/types";
 import { BUTTON_ICON, Button, CopyButton, DataTable, Field, InlineError, Panel, StatusPill, useConfirm } from "@/components/ui/primitives";
 import { EMPTY, asText, compactNumber, dateTime } from "@/lib/format";
-import { StatTile } from "./dashboard-parts";
 import { SectionGrid, pageTitle } from "./shared";
 
-// A recency readout is a timestamp, not a counted figure: it shares the StatTile surface but
-// renders the value in the body sans face at a smaller size (mono-tabular is for column-aligned
-// digits) and carries no glyph, since a date needs no decoration. Absence reads as the em dash.
-function RecencyTile({ label, value, sub }: { label: string; value: string; sub: string }) {
-  const empty = value === EMPTY;
+// One demoted figure in the access header — the issued-keys table is the focal element, so the
+// counts/recency read as context beside it (em dash when absent, never $0.00-style zeros).
+function AccessStat({ label, value, sub, empty = false }: { label: string; value: string; sub: string; empty?: boolean }) {
   return (
-    <div className="rounded-[var(--radius-control)] border border-line bg-panel p-4">
-      <p className="truncate text-xs font-medium text-muted">{label}</p>
-      <p className={empty ? "mt-2 truncate text-lg font-semibold tracking-tight text-subtle" : "mt-2 truncate text-lg font-semibold tracking-tight text-foreground"}>{value}</p>
-      <p className="mt-1 truncate text-xs text-subtle">{sub}</p>
+    <div className="min-w-0">
+      <p className="truncate text-[0.7rem] font-medium text-muted">{label}</p>
+      <p className={empty ? "mt-0.5 truncate font-mono text-sm font-semibold tabular text-subtle" : "mt-0.5 truncate font-mono text-sm font-semibold tabular text-foreground"}>{value}</p>
+      <p className="truncate text-[0.7rem] text-subtle">{sub}</p>
     </div>
   );
 }
@@ -101,39 +98,26 @@ export function KeysView() {
       {dialog}
       {pageTitle("Byte keys", "Client-facing access, source secrets hidden.")}
 
-      <div className="grid grid-cols-3 gap-3">
-        <StatTile icon={Key} label="Issued keys" value={compactNumber(keys.length)} sub="Total client keys" />
-        <StatTile icon={ShieldCheck} label="Active" value={compactNumber(activeKeys)} sub={activeKeys ? "Accepting client traffic" : "None accepting traffic"} />
-        <RecencyTile label="Last used" value={lastUsed ? dateTime(lastUsed) : EMPTY} sub="Most recent client call" />
-      </div>
-
+      {/* Asymmetric: the issued-key inventory leads (focal, wide, tier=lead) with counts inline in
+          its header; the create-key action demotes to the narrow secondary column. */}
       <SectionGrid className="mt-4">
-        <Panel className="lg:col-span-6 xl:col-span-5" title="Create key" eyebrow="one-time reveal">
-          <form onSubmit={create} className="grid gap-4">
-            <Field label="Key name" value={name} onChange={(event) => setName(event.target.value)} helper="A label to recognize this key in the issued list." />
-            <Button type="submit" busy={busy} disabled={!name}>
-              Create key
-              <Key size={BUTTON_ICON} />
-            </Button>
-          </form>
-          {revealed ? (
-            <div className="mt-5 rounded-[var(--radius-surface)] border border-line bg-panel-strong p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-sm font-semibold text-foreground">Copy this key now</p>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-caution/40 bg-caution/10 px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wide text-caution">
-                  <WarningCircle size={ICON.xs} weight="bold" />
-                  Shown once
-                </span>
+        <Panel
+          tier="lead"
+          className="lg:col-span-12 xl:col-span-7"
+          title="Issued keys"
+          eyebrow="client access"
+          action={
+            <div className="flex items-end gap-5">
+              <div className="min-w-0">
+                <p className="truncate text-[0.7rem] font-medium text-muted">Active</p>
+                <p className="font-mono text-2xl font-semibold tabular leading-none tracking-tight text-foreground">
+                  {compactNumber(activeKeys)}<span className="text-base text-subtle">/{compactNumber(keys.length)}</span>
+                </p>
               </div>
-              <p className="mt-1.5 text-xs leading-5 text-muted">Byte stores only a hash. If you lose it, delete the key and create a new one.</p>
-              <code className="mt-3 block break-all rounded-[var(--radius-control)] border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{revealed}</code>
-              <CopyButton className="mt-3" text={revealed} label="Copy key" />
+              <AccessStat label="Last used" value={lastUsed ? dateTime(lastUsed) : EMPTY} sub="recent call" empty={!lastUsed} />
             </div>
-          ) : null}
-          <InlineError message={error} />
-        </Panel>
-
-        <Panel className="lg:col-span-12 xl:col-span-7" title="Issued keys" eyebrow="client access">
+          }
+        >
           <DataTable
             rows={keys}
             empty="Create a key before wiring client applications."
@@ -155,6 +139,31 @@ export function KeysView() {
               },
             ]}
           />
+        </Panel>
+
+        <Panel className="lg:col-span-12 xl:col-span-5" title="Create key" eyebrow="one-time reveal">
+          <form onSubmit={create} className="grid gap-4">
+            <Field label="Key name" value={name} onChange={(event) => setName(event.target.value)} helper="A label to recognize this key in the issued list." />
+            <Button type="submit" busy={busy} disabled={!name}>
+              Create key
+              <Key size={BUTTON_ICON} />
+            </Button>
+          </form>
+          {revealed ? (
+            <div className="mt-4 rounded-[var(--radius-surface)] border border-line bg-panel-strong p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-foreground">Copy this key now</p>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-caution/40 bg-caution/10 px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wide text-caution">
+                  <WarningCircle size={ICON.xs} weight="bold" />
+                  Shown once
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs leading-5 text-muted">Byte stores only a hash. If you lose it, delete the key and create a new one.</p>
+              <code className="mt-3 block break-all rounded-[var(--radius-control)] border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{revealed}</code>
+              <CopyButton className="mt-3" text={revealed} label="Copy key" />
+            </div>
+          ) : null}
+          <InlineError message={error} />
         </Panel>
 
         <Panel className="lg:col-span-12 xl:col-span-12" title="Use your key" eyebrow="client surface">

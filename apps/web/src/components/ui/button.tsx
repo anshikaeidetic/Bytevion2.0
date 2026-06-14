@@ -28,7 +28,7 @@ const DISABLED = "disabled:border-line disabled:bg-panel-strong disabled:text-su
 export function buttonClassName(variant: ButtonVariant = "solid", size: ButtonSize = "default", className?: string): string {
   return clsx(
     "focus-ring inline-flex min-w-0 max-w-full items-center justify-center gap-2 overflow-hidden rounded-[var(--radius-control)] text-center font-semibold whitespace-nowrap transition-colors duration-150",
-    size === "default" && "h-9 px-3.5 text-xs",
+    size === "default" && "h-8 px-3.5 text-xs",
     size === "minor" && "h-8 px-3 text-xs",
     // The one resting primary action carries the accent fill (AA-verified on-accent text).
     variant === "solid" && "bg-accent-strong text-on-accent shadow-[var(--shadow-1)] hover:bg-accent",

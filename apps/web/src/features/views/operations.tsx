@@ -9,7 +9,7 @@ import { Button, DataTable, EmptyState, Field, Metric, Panel, SignalRow, StatusP
 import { asText, compactNumber, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { measuredNumber, readNumber, readString } from "../runtime-records";
-import { CockpitHero, ErrorRetry, LiveBadge, MetricSkeleton, RefreshButton, StatTile } from "./dashboard-parts";
+import { CockpitHero, ErrorRetry, LeadStat, LiveBadge, MetricSkeleton, RefreshButton, StatTile } from "./dashboard-parts";
 import { SectionGrid, StatusRows, layerDetail, layerStatusLabel, pageTitle, usePolledLoad, valueOf } from "./shared";
 import type { OptimizationLayerState } from "./shared";
 
@@ -252,11 +252,15 @@ export function OperationsView() {
           </>
         }
         aside={
-          <div className="grid min-w-0 grid-cols-2 gap-3">
-            <StatTile icon={WarningCircle} label="Health issues" value={settled ? compactNumber(healthIssues) : "—"} sub="Non-ready checks" tone={healthIssues ? "warn" : "good"} loading={initialLoading} />
-            <StatTile icon={WarningCircle} label="Failed jobs" value={settled ? compactNumber(failedJobs) : "—"} sub="Need operator action" tone={failedJobs ? "bad" : "neutral"} loading={initialLoading} />
-            <StatTile icon={Receipt} label="Queued" value={settled ? compactNumber(queuedJobs) : "—"} sub={`${compactNumber(batchJobs.length)} total jobs`} tone={queuedJobs ? "warn" : "neutral"} loading={initialLoading} />
-            <StatTile icon={Lightning} label="Runtime modules" value={settled ? compactNumber((runtime?.modules ?? []).length) : "—"} sub="Loaded inventory" loading={initialLoading} />
+          // Health issues leads the cluster (the blocker count the verdict summarizes); the other
+          // three demote to a tighter column.
+          <div className="grid min-w-0 gap-3 sm:grid-cols-[1.3fr_minmax(0,1fr)]">
+            <LeadStat icon={WarningCircle} label="Health issues" value={settled ? compactNumber(healthIssues) : "—"} sub="Non-ready checks" tone={healthIssues ? "warn" : "good"} loading={initialLoading} />
+            <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-3 sm:grid-cols-1">
+              <StatTile icon={WarningCircle} label="Failed jobs" value={settled ? compactNumber(failedJobs) : "—"} sub="Need operator action" tone={failedJobs ? "bad" : "neutral"} loading={initialLoading} />
+              <StatTile icon={Receipt} label="Queued" value={settled ? compactNumber(queuedJobs) : "—"} sub={`${compactNumber(batchJobs.length)} total jobs`} tone={queuedJobs ? "warn" : "neutral"} loading={initialLoading} />
+              <StatTile icon={Lightning} label="Runtime modules" value={settled ? compactNumber((runtime?.modules ?? []).length) : "—"} sub="Loaded inventory" loading={initialLoading} />
+            </div>
           </div>
         }
       />
@@ -294,7 +298,9 @@ export function OperationsView() {
       <div id={`ops-panel-${activeTab}`} role="tabpanel" aria-labelledby={`ops-tab-${activeTab}`} tabIndex={0} className="focus:outline-none mt-4">
       {activeTab === "readiness" ? (
         <SectionGrid>
-          <Panel className="lg:col-span-6 xl:col-span-4" title="System health" eyebrow="Readiness">
+          {/* System health leads readiness (the verdict derives from it): raised + the widest track;
+              live evidence and the module inventory demote to the narrower columns. */}
+          <Panel tier="raised" className="lg:col-span-7 xl:col-span-5" title="System health" eyebrow="Readiness">
             <StatusRows
               rows={["status", "database", "gateway", "engine_status", "kv_cache_status"].map((key) => ({
                 label: key === "engine_status" ? "execution" : key.replace("_status", "").replace("_", " "),
@@ -302,7 +308,7 @@ export function OperationsView() {
               }))}
             />
           </Panel>
-          <Panel className="lg:col-span-6 xl:col-span-4" title="Live evidence" eyebrow="From recent traffic">
+          <Panel className="lg:col-span-5 xl:col-span-4" title="Live evidence" eyebrow="From recent traffic">
             {/* One loading vocabulary across the viewport: while the hero tiles shimmer, these
                 metrics shimmer too (structure-matched) instead of showing a misleading dash/zero. */}
             <div className="grid grid-cols-2 gap-3">
@@ -323,7 +329,7 @@ export function OperationsView() {
               )}
             </div>
           </Panel>
-          <Panel className="lg:col-span-6 xl:col-span-4" title="Runtime modules" eyebrow="Loaded inventory">
+          <Panel className="lg:col-span-12 xl:col-span-3" title="Runtime modules" eyebrow="Loaded inventory">
             {initialLoading ? (
               // Chip skeletons match the loaded module chips — no dashed "Loading" empty state.
               <div className="flex flex-wrap gap-1.5">
@@ -345,7 +351,7 @@ export function OperationsView() {
       ) : null}
       {activeTab === "optimization" ? (
         <SectionGrid>
-          <Panel className="lg:col-span-12 xl:col-span-8" title="Evidence groups" eyebrow="Byte path">
+          <Panel tier="lead" className="lg:col-span-12 xl:col-span-8" title="Evidence groups" eyebrow="Byte path">
             <div className="grid gap-3">
               {(overview?.groups ?? []).map((group) => (
                 <div key={group.key} className="rounded-[var(--radius-control)] border border-line bg-background/45 p-4">

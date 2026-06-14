@@ -1,13 +1,24 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Coins, Cpu, ICON, Lightning, PlugsConnected, ShieldCheck } from "@/components/ui/icon";
+import { ICON, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ModelConnection, ProviderModel } from "@/lib/types";
 import { Button, InlineError, Metric, Panel, Switch } from "@/components/ui/primitives";
 import { asText, compactNumber, usd } from "@/lib/format";
-import { StatTile } from "./dashboard-parts";
 import { PagedTable, SectionGrid, nativeModelName, pageTitle, valueOf } from "./shared";
+
+// Inline context figure: one demoted stat in the lead header. The enabled count is the focal
+// figure (rendered larger in the table header); these are the surrounding context.
+function ContextStat({ label, value, sub }: { label: string; value: string; sub: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="truncate text-[0.7rem] font-medium text-muted">{label}</p>
+      <p className="mt-0.5 truncate font-mono text-sm font-semibold tabular text-foreground">{value}</p>
+      <p className="truncate text-[0.7rem] text-subtle">{sub}</p>
+    </div>
+  );
+}
 
 // Pricing "Verified" is a data attribute, not health: render neutral (check + muted label),
 // never green — green is reserved for true pass/fail.
@@ -106,15 +117,31 @@ export function ModelsView() {
         </Button>,
       )}
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <StatTile icon={PlugsConnected} label="Models" value={compactNumber(models.length)} sub={`${connections.length} connected source${connections.length === 1 ? "" : "s"}`} />
-        <StatTile icon={Cpu} label="Enabled" value={compactNumber(enabledModels)} sub="Routable on the client surface" />
-        <StatTile icon={Lightning} label="Compare ready" value={compactNumber(compareReady)} sub="Eligible for direct-vs-Byte runs" />
-        <StatTile icon={Coins} label="Priced" value={compactNumber(pricedModels)} sub="Verified per-million rates" />
-      </div>
-
+      {/* Asymmetric: the routing-candidate table leads (focal, wide, tier=lead); the enabled
+          figure is the headline in its header. Capability/pricing demotes to a narrow rail. */}
       <SectionGrid className="mt-4">
-        <Panel className="lg:col-span-12 xl:col-span-12" title="Models" eyebrow="routing candidates">
+        <Panel
+          tier="lead"
+          className="lg:col-span-12 xl:col-span-8"
+          title="Routing candidates"
+          eyebrow="model inventory"
+          action={
+            <div className="flex items-end gap-5">
+              <div className="min-w-0">
+                <p className="truncate text-[0.7rem] font-medium text-muted">Enabled</p>
+                <p className="font-mono text-2xl font-semibold tabular leading-none tracking-tight text-foreground">
+                  {compactNumber(enabledModels)}<span className="text-base text-subtle">/{compactNumber(models.length)}</span>
+                </p>
+              </div>
+              {/* Context figures hide on narrow widths so the headline stays uncrowded. */}
+              <div className="hidden items-end gap-5 sm:flex">
+                <ContextStat label="Sources" value={compactNumber(connections.length)} sub={`connected provider${connections.length === 1 ? "" : "s"}`} />
+                <ContextStat label="Compare" value={compactNumber(compareReady)} sub="direct-vs-Byte" />
+                <ContextStat label="Priced" value={compactNumber(pricedModels)} sub="verified rates" />
+              </div>
+            </div>
+          }
+        >
           <PagedTable
             rows={models}
             searchText={(row) => `${nativeModelName(row)} ${row.model_id} ${row.byte_alias ?? ""}`}
@@ -155,29 +182,33 @@ export function ModelsView() {
           <InlineError message={error} />
         </Panel>
 
-        <Panel className="lg:col-span-12 xl:col-span-12" title="Capability and pricing" eyebrow="inventory summary">
+        <Panel className="lg:col-span-12 xl:col-span-4" title="Capability and pricing" eyebrow="inventory summary">
           {summary.count === 0 ? (
             <p className="text-sm leading-6 text-muted">
               No verified pricing yet. Run <span className="font-medium text-foreground">Refresh pricing</span> to pull per-million rates, then a price range and the cheapest model appear here.
             </p>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid gap-2.5">
               <Metric
+                compact
                 label="Blended rate range"
                 value={summary.minRate !== null && summary.maxRate !== null ? `${usd(summary.minRate)}–${usd(summary.maxRate)}` : "—"}
                 detail={`Per 1M tokens across ${summary.count} priced model${summary.count === 1 ? "" : "s"}`}
               />
               <Metric
+                compact
                 label="Cheapest model"
                 value={summary.cheapest ? usd(summary.cheapest.blended) : "—"}
                 detail={summary.cheapest ? `${nativeModelName(summary.cheapest.model)} · blended /1M` : "Per 1M blended"}
               />
               <Metric
+                compact
                 label="Widest context"
                 value={summary.maxWindow ? `${compactNumber(summary.maxWindow)} tok` : "—"}
                 detail={`${summary.withWindow} of ${models.length} report a window`}
               />
               <Metric
+                compact
                 label="Compare coverage"
                 value={`${compareReady}/${models.length}`}
                 detail={compareReady > 1 ? "Routed evidence ready" : compareReady === 1 ? "Same-model evidence ready" : "Enable compare to baseline"}

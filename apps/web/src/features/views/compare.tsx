@@ -38,9 +38,9 @@ function LaneTypingSkeleton() {
   );
 }
 
-// Primary delta uses the headline size (text-2xl); value stays neutral, tone goes green/red by
-// the sign only (lower cost/latency = good), 0/absent neutral. `numeric` = mono+tabular; word
-// values (e.g. verifier label) use the sans body face.
+// Delta value stays neutral; tone goes green/red by the sign only (lower cost/latency = good),
+// 0/absent neutral. `numeric` = mono+tabular; word values (e.g. verifier label) use the sans body
+// face. `lead` is the focal Cost tile: panel-strong surface + accent edge + a larger figure.
 function DeltaTile({
   label,
   value,
@@ -48,6 +48,7 @@ function DeltaTile({
   hint,
   numeric = true,
   loading = false,
+  lead = false,
 }: {
   label: string;
   value: string;
@@ -55,6 +56,7 @@ function DeltaTile({
   hint: string;
   numeric?: boolean;
   loading?: boolean;
+  lead?: boolean;
 }) {
   const valueClass =
     tone === "good"
@@ -65,14 +67,18 @@ function DeltaTile({
           ? "text-subtle"
           : "text-foreground";
   return (
-    <div className="min-w-0 rounded-[var(--radius-control)] border border-line bg-background/50 px-3 py-2.5">
+    <div
+      className={`min-w-0 rounded-[var(--radius-control)] border px-3 py-2.5 ${
+        lead ? "border-l-2 border-l-accent border-y-line border-r-line bg-panel-strong" : "border-line bg-background/50"
+      }`}
+    >
       <p className="truncate text-xs text-muted">{label}</p>
       {loading ? (
-        <span className="mt-1.5 block h-7 w-20 rounded-[var(--radius-chip)] shimmer" />
+        <span className={`mt-1.5 block ${lead ? "h-8 w-24" : "h-7 w-20"} rounded-[var(--radius-chip)] shimmer`} />
       ) : (
-        <p className={`mt-1 truncate text-2xl font-semibold tracking-tight ${numeric ? "font-mono tabular" : ""} ${valueClass}`}>{value}</p>
+        <p className={`mt-1 truncate font-semibold tracking-tight ${lead ? "text-[2rem] leading-none" : "text-2xl"} ${numeric ? "font-mono tabular" : ""} ${valueClass}`}>{value}</p>
       )}
-      <p className="mt-0.5 truncate text-[0.7rem] leading-4 text-subtle">{hint}</p>
+      <p className={`truncate text-[0.7rem] leading-4 text-subtle ${lead ? "mt-1" : "mt-0.5"}`}>{hint}</p>
     </div>
   );
 }
@@ -306,8 +312,11 @@ export function CompareView() {
             </Panel>
           </div>
           <div className="min-w-0">
-            <div className="mb-3 grid grid-cols-3 gap-3">
+            {/* Cost Δ is the headline delta (Byte's core claim) — it leads wide; latency + quality
+                demote to the narrower companion column. */}
+            <div className="mb-3 grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)]">
               <DeltaTile
+                lead
                 label="Cost Δ"
                 value={costDelta === null ? "—" : currency(costDelta)}
                 tone={costDelta === null || costDelta === 0 ? "neutral" : costDelta < 0 ? "good" : "bad"}

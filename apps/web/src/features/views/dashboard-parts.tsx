@@ -23,7 +23,7 @@ export function ErrorRetry({ message, onRetry }: { message: string | null; onRet
 }
 
 // shared headline size for dashboard / operations / mcp hero
-const HERO_DISPLAY = "display text-[2.5rem] font-semibold leading-none sm:text-[3.25rem]";
+const HERO_DISPLAY = "display text-[1.625rem] font-bold leading-tight tracking-tight sm:text-[1.75rem]";
 
 // self-ticking freshness badge; dot animates only while a refresh is in flight, aria-hidden
 export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null; loading: boolean }) {
@@ -65,8 +65,8 @@ export function RefreshButton({ onClick, loading }: { onClick: () => void; loadi
 // shared hero shell for dashboard / operations / mcp; items-start so headline and metrics share a baseline
 export function CockpitHero({ eyebrow, lead, aside }: { eyebrow: string; lead: ReactNode; aside: ReactNode }) {
   return (
-    <section className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-6 shadow-[var(--shadow-1)] sm:p-7">
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-start lg:gap-10">
+    <section className="overflow-hidden rounded-[var(--radius-surface)] border border-line bg-panel p-4 shadow-[var(--shadow-1)] sm:p-5">
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-start lg:gap-6">
         <div className="min-w-0">
           <p className="eyebrow">{eyebrow}</p>
           {lead}
@@ -125,7 +125,7 @@ export function HeroValue({
         {noTraffic ? null : <ProofChip verified={verified} />}
       </div>
       {loading ? (
-        <div className="mt-3 h-12 w-44 rounded-[var(--radius-control)] shimmer" />
+        <div className="mt-3 h-9 w-32 rounded-[var(--radius-control)] shimmer" />
       ) : noTraffic ? (
         <p aria-live="polite" className={clsx("mt-2 truncate tracking-tight text-subtle", HERO_DISPLAY)}>—</p>
       ) : (
@@ -210,17 +210,17 @@ export function StatTile({
   loading?: boolean;
 }) {
   return (
-    <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-panel p-4">
+    <div className="overflow-hidden rounded-[var(--radius-control)] border border-line bg-panel p-3">
       <div className="flex items-center gap-2 text-subtle">
         <Icon size={ICON.sm} weight="regular" className="shrink-0" />
         <p className="truncate text-xs font-medium text-muted">{label}</p>
       </div>
       {loading ? (
-        <div className="mt-2.5 h-7 w-20 rounded-[var(--radius-chip)] shimmer" />
+        <div className="mt-2 h-6 w-20 rounded-[var(--radius-chip)] shimmer" />
       ) : (
         <p
           className={clsx(
-            "mt-2 truncate font-mono text-2xl font-semibold tabular tracking-tight",
+            "mt-2 truncate font-mono text-lg font-medium tabular tracking-tight",
             tone === "good" && "text-positive",
             tone === "warn" && "text-caution",
             tone === "bad" && "text-negative",
@@ -231,6 +231,55 @@ export function StatTile({
         </p>
       )}
       {/* sub-line is tabular so digit figures stay column-stable on each poll */}
+      {sub ? <p className="mt-1 truncate text-xs tabular text-subtle">{sub}</p> : null}
+    </div>
+  );
+}
+
+// Focal counterpart to StatTile: the one lead metric per cluster carries weight via the strong
+// surface + accent left edge + a larger figure, so its peers read as demoted. Icon optional
+// (a duotone glyph for billing tiles, none for a label-only headline); `sub` takes a node so a
+// detail line can wrap. The single lead-tile shell for dashboard, ops, mcp, revenue, and media.
+export function LeadStat({
+  icon: Icon,
+  iconWeight = "regular",
+  label,
+  value,
+  sub,
+  tone = "neutral",
+  loading = false,
+  className,
+}: {
+  icon?: ComponentType<IconProps>;
+  iconWeight?: IconProps["weight"];
+  label: string;
+  value: string;
+  sub?: ReactNode;
+  tone?: "neutral" | "good" | "warn" | "bad";
+  loading?: boolean;
+  className?: string;
+}) {
+  return (
+    <div className={clsx("overflow-hidden rounded-[var(--radius-control)] border border-line border-l-2 border-l-accent bg-panel-strong p-3.5", className)}>
+      <div className="flex items-center gap-2 text-muted">
+        {Icon ? <Icon size={ICON.sm} weight={iconWeight} className="shrink-0" /> : null}
+        <p className="truncate text-xs font-medium">{label}</p>
+      </div>
+      {loading ? (
+        <div className="mt-2.5 h-8 w-28 rounded-[var(--radius-chip)] shimmer" />
+      ) : (
+        <p
+          className={clsx(
+            "mt-2 truncate font-mono text-2xl font-semibold tabular tracking-tight sm:text-[1.625rem]",
+            tone === "good" && "text-positive",
+            tone === "warn" && "text-caution",
+            tone === "bad" && "text-negative",
+            tone === "neutral" && "text-foreground",
+          )}
+        >
+          {value}
+        </p>
+      )}
       {sub ? <p className="mt-1 truncate text-xs tabular text-subtle">{sub}</p> : null}
     </div>
   );
@@ -262,7 +311,7 @@ export function SavingsChannels({
           <div key={channel.label} className="grid gap-1.5">
             <div className="flex items-baseline justify-between gap-3">
               <span className="truncate text-sm font-medium text-foreground">{channel.label}</span>
-              <span className={clsx("shrink-0 font-mono text-sm tabular font-semibold", positive ? "text-foreground" : "text-negative")}>
+              <span className={clsx("shrink-0 font-mono text-sm tabular font-medium", positive ? "text-foreground" : "text-negative")}>
                 {currency(channel.value, Math.abs(channel.value) < 1 ? 4 : 2)}
               </span>
             </div>
