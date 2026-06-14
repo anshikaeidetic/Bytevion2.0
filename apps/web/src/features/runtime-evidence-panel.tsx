@@ -40,9 +40,9 @@ export function proofStatusLabel(value: JsonRecord | null | undefined): string {
 
 export function Diagnostics({ value, label = "Diagnostics" }: { value: unknown; label?: string }) {
   return (
-    <details className="min-w-0 overflow-hidden border border-line bg-background/45 p-3">
-      <summary className="cursor-pointer break-words eyebrow text-muted">{label}</summary>
-      <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border border-line bg-panel p-3 font-mono text-xs leading-5 text-muted scrollbar-thin">
+    <details className="min-w-0 overflow-hidden rounded-md border border-line bg-background/45 p-3">
+      <summary className="cursor-pointer break-words eyebrow">{label}</summary>
+      <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-panel p-3 font-mono text-xs leading-5 text-muted scrollbar-thin">
         {stringify(value)}
       </pre>
     </details>
@@ -67,8 +67,8 @@ function EvidenceTile({
         ? "border-caution/35 bg-caution/5 text-caution"
         : "border-line bg-panel/72 text-foreground";
   return (
-    <div className={`min-w-0 overflow-hidden border px-3 py-2.5 ${toneClass}`}>
-      <p className="truncate eyebrow text-muted">{label}</p>
+    <div className={`min-w-0 overflow-hidden rounded-md border px-3 py-2.5 ${toneClass}`}>
+      <p className="truncate eyebrow">{label}</p>
       <p className="mt-1 min-w-0 truncate font-mono text-lg font-semibold leading-6">{value}</p>
       {detail ? <p className="mt-1 min-w-0 truncate text-xs leading-5 text-muted">{detail}</p> : null}
     </div>
@@ -79,7 +79,7 @@ function EvidenceGroup({ title, description, rows }: { title: string; descriptio
   if (!rows.length) return null;
   return (
     <div className="min-w-0 border-t border-line/70 pt-3">
-      <p className="eyebrow text-muted">{title}</p>
+      <p className="eyebrow">{title}</p>
       {description ? <p className="mt-0.5 text-xs font-normal text-muted">{description}</p> : null}
       <div className="mt-2 overflow-hidden border-y border-line/70">
         {rows.map((row) => (
@@ -88,7 +88,7 @@ function EvidenceGroup({ title, description, rows }: { title: string; descriptio
           // least ~24rem of room (sm+), lay the value out on the right with a
           // shrink-to-fit label, no min-width on either side.
           <div key={`${title}-${row.label}`} className="flex min-w-0 flex-col gap-1 border-b border-line/60 py-2 last:border-b-0 sm:flex-row sm:items-baseline sm:justify-between sm:gap-x-3">
-            <span className="min-w-0 shrink-0 whitespace-normal eyebrow text-muted">{row.label}</span>
+            <span className="min-w-0 shrink-0 whitespace-normal eyebrow">{row.label}</span>
             <span className="min-w-0 whitespace-normal text-sm leading-5 text-foreground [overflow-wrap:anywhere] sm:text-right">{row.value}</span>
             {row.detail ? <span className="min-w-0 whitespace-normal text-xs leading-5 text-muted [overflow-wrap:anywhere] sm:text-right">{row.detail}</span> : null}
           </div>
@@ -237,10 +237,10 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
     ...(repairAttempts || repairStatus !== "not needed" ? [{ label: "Repair", value: repairStatus, detail: `${compactNumber(repairAttempts)} attempt${repairAttempts === 1 ? "" : "s"}` }] : []),
   ];
   return (
-    <div className="grid gap-3 overflow-hidden border-t border-line/80 bg-background/20 pt-3">
+    <div className="grid gap-3 overflow-hidden border-t border-line/70 bg-background/20 pt-3">
       <div className="grid min-w-0 gap-2 border-b border-line/70 pb-3">
         <div className="min-w-0">
-          <p className="eyebrow text-muted">Outcome</p>
+          <p className="eyebrow">Outcome</p>
           <p className="mt-1 max-w-[72ch] break-words text-xs leading-5 text-muted">{reason ? displayState(reason) : status}</p>
         </div>
       </div>
@@ -297,9 +297,9 @@ export function RequestMetricsSection({
   emptyBody: string;
 }) {
   return (
-    <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
+    <div className="mt-4 grid min-w-0 gap-3 overflow-hidden rounded-lg border border-line bg-background/38 p-3">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-        <p className="eyebrow text-muted">Request metrics</p>
+        <p className="eyebrow">Request metrics</p>
         <StatusPill status={proof ? proofStatusLabel(proof) : "waiting"} />
       </div>
       {proof ? <ByteProofPanel proof={proof} diagnostics={diagnostics} /> : <EmptyState title="No request metrics" body={emptyBody} />}

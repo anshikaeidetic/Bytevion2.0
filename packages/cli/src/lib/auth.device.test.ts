@@ -238,7 +238,7 @@ test('approved payload with NO expiry info persists undefined (never invents a l
 
 test('renewLogin exchanges the stored token via cli/refresh and persists the new token + expiry', async () => {
   storedToken = 'old-token'
-  fetchScript = [{ status: 200, body: { access_token: 'fresh-token', token_expires_at: '2026-12-01T00:00:00Z', user: { email: 'h@test' }, org: { name: 'NewOrg' } } }]
+  fetchScript = [{ status: 200, body: { token: 'fresh-token', expires_at: '2026-12-01T00:00:00Z', user: { email: 'h@test' }, org: { name: 'NewOrg' } } }]
   const { renewLogin } = loadAuth()
   const res = await renewLogin({ baseUrl: 'https://api.test', profile: 'pq' })
   assert.equal(res.email, 'h@test')
@@ -260,7 +260,7 @@ test('renewLogin without a stored token throws BYTE_AUTH_REQUIRED', async () => 
 
 test('silentRefresh exchanges the stored token, persists it, and returns the fresh token', async () => {
   storedToken = 'stale-token'
-  fetchScript = [{ status: 200, body: { access_token: 'renewed-token', token_expires_at: '2026-12-01T00:00:00Z' } }]
+  fetchScript = [{ status: 200, body: { token: 'renewed-token', expires_at: '2026-12-01T00:00:00Z' } }]
   const { silentRefresh } = loadAuth()
   const tok = await silentRefresh({ baseUrl: 'https://api.test', profile: 'pk' })
   assert.equal(tok, 'renewed-token')

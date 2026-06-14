@@ -1,14 +1,31 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { MagnifyingGlass } from "@phosphor-icons/react";
+import { Coins, Gauge, MagnifyingGlass, PaperPlaneTilt, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, RequestListResponse, RequestSummary } from "@/lib/types";
-import { Button, CommandBar, EmptyState, EvidenceRail, Field, InlineError, Metric, Panel, SelectField, StatusPill, TraceTable } from "@/components/ui/primitives";
-import { asText, compactNumber, currency, dateTime, ms } from "@/lib/format";
+import { BUTTON_ICON, Button, EmptyState, EvidenceRail, Field, InlineError, Metric, Panel, SelectField, StatusPill, TraceTable, WorkbenchShell } from "@/components/ui/primitives";
+import { asText, compactNumber, currency, dateTime, ms, percent } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, proofStatusLabel } from "../runtime-evidence-panel";
 import { displayState, readNumber, readString } from "../runtime-records";
-import { SectionGrid, TraceNav, pageTitle } from "./shared";
+import { StatTile } from "./dashboard-parts";
+import { TraceNav, pageTitle } from "./shared";
+
+// Signed savings for one row: prefer the explicit same/routed split; fall back to the negated
+// actual cost delta (a cost reduction is a positive saving). Used only to total the rows in
+// view — proof, never billed — so an absent figure contributes nothing.
+function rowSavings(row: RequestSummary): number {
+  const split = (row.same_model_savings_usd ?? row.single_model_savings_usd ?? 0) + (row.multi_model_savings_usd ?? 0);
+  if (split !== 0) return split;
+  if (typeof row.actual_cost_delta_usd === "number") return -row.actual_cost_delta_usd;
+  return 0;
+}
+
+// Cost is unbilled until the row settles — render an em dash rather than a misleading $0.0000.
+function rowCost(row: RequestSummary): string {
+  return typeof row.cost_usd === "number" && row.cost_usd > 0 ? currency(row.cost_usd) : "—";
+}
+
 export function RequestsView() {
   const [data, setData] = useState<RequestListResponse | null>(null);
   const [selected, setSelected] = useState<JsonRecord | null>(null);
@@ -57,93 +74,113 @@ export function RequestsView() {
   };
 
   const rows = data?.requests ?? [];
+  // KPI strip from the rows in view: latency averages over rows that recorded one; the win rate
+  // is wins over the rows that actually had a savings opportunity (passthrough / no-opportunity
+  // rows are not eligible, so they neither help nor hurt the rate).
+  const latencyRows = rows.filter((row) => typeof row.latency_ms === "number");
+  const avgLatency = latencyRows.length ? latencyRows.reduce((sum, row) => sum + (row.latency_ms ?? 0), 0) / latencyRows.length : null;
+  const totalSaved = rows.reduce((sum, row) => sum + rowSavings(row), 0);
+  const opportunities = rows.filter((row) => {
+    const state = (row.opportunity_state || row.triad_state || "").toLowerCase();
+    return Boolean(row.triad_win) || (state !== "" && state !== "no_opportunity" && state !== "passthrough" && state !== "baseline");
+  });
+  const wins = rows.filter((row) => Boolean(row.triad_win)).length;
+  const winRate = opportunities.length ? wins / opportunities.length : null;
+  const hasRows = rows.length > 0;
+
+  const rail = selected ? (
+    <EvidenceRail title="Selected request" status={proofStatusLabel(selected)}>
+      <TraceNav rows={rows} selected={selected} onJump={(id) => void detail(id)} />
+      {(() => {
+        const cost = (selected.cost ?? {}) as JsonRecord;
+        const tokens = (selected.tokens ?? {}) as JsonRecord;
+        const latency = (selected.latency ?? {}) as JsonRecord;
+        const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
+        const savingsPct = readNumber(cost, "savings_pct");
+        return (
+          <div className="mb-4 grid gap-3">
+            <div className="grid grid-cols-2 gap-3">
+              <Metric label="Savings" value={`${savingsPct.toFixed(1)}%`} detail={`${currency(readNumber(cost, "raw_usd"))} -> ${currency(readNumber(cost, "byte_usd"))}`} tone={savingsPct > 0 ? "good" : "neutral"} />
+              <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
+              <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
+              <Metric label="Verdict" value={readString(selected, "dominance_status") || "—"} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
+            </div>
+            {layers.length ? (
+              <div className="flex flex-wrap gap-2">
+                {layers.map((layer, index) => (
+                  <span key={`${readString(layer, "layer")}-${index}`} className="rounded-md border border-line bg-background/60 px-2 py-1 text-xs text-muted">
+                    {readString(layer, "layer")} <span className="font-mono tabular text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <ByteProofPanel proof={selected} diagnostics={selected} />
+            <Diagnostics value={selected} label="Raw trace" />
+          </div>
+        );
+      })()}
+    </EvidenceRail>
+  ) : (
+    <EvidenceRail title="Selected request">
+      <EmptyState title="No request selected" body="Pick a row to inspect its route evidence, verification state, and raw trace here." />
+    </EvidenceRail>
+  );
+
+  const main = (
+    <div className="grid gap-4">
+      <Panel title="Filters" eyebrow="Request log" density="compact">
+        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+          <SelectField label="Status" value={status} onChange={(event) => setStatus(event.target.value)}>
+            <option value="">all</option>
+            {["pending", "running", "success", "error", "timeout"].map((item) => <option key={item} value={item}>{item}</option>)}
+          </SelectField>
+          <Field label="Model contains" value={model} onChange={(event) => setModel(event.target.value)} />
+          <Button onClick={() => void load(1)}>
+            Apply
+            <MagnifyingGlass size={BUTTON_ICON} />
+          </Button>
+        </div>
+        <InlineError message={error} />
+      </Panel>
+
+      <Panel title="Requests" eyebrow={`${compactNumber(data?.total ?? 0)} total`}>
+        <TraceTable
+          rows={rows}
+          empty="Traffic appears after chat, compare, code, or compatible API requests run."
+          rowKey={(row) => row.id}
+          selectedKey={readString(selected, "id")}
+          onRowClick={(row) => void detail(row.id)}
+          columns={[
+            { key: "id", header: "ID", render: (row: RequestSummary) => <span className="font-mono text-xs text-foreground">{row.id.slice(0, 12)}</span> },
+            { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
+            { key: "model", header: "Model", render: (row) => <span className="text-foreground">{row.model ?? "not recorded"}</span> },
+            { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
+            { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
+            { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : "—" },
+            { key: "cost", header: "Cost", align: "right", render: (row) => rowCost(row) },
+            { key: "time", header: "Time", render: (row) => dateTime(row.created_at) },
+          ]}
+        />
+        <div className="mt-4 flex gap-3">
+          <Button variant="outline" disabled={page <= 1} onClick={() => void load(page - 1)}>Previous</Button>
+          <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0)} onClick={() => void load(page + 1)}>Next</Button>
+        </div>
+      </Panel>
+    </div>
+  );
 
   return (
     <div>
-      {pageTitle("Request log", "Traffic, payloads, runtime states.")}
-      <CommandBar label="Trace explorer">
-        <span className="text-xs font-medium text-foreground">{compactNumber(data?.total ?? 0)} requests</span>
-        <span className="text-xs text-muted">Select a row to inspect route evidence and diagnostics.</span>
-      </CommandBar>
-      <SectionGrid>
-        <Panel className="xl:col-span-3" title="Filters" eyebrow="request log">
-          <div className="grid gap-4">
-            <SelectField label="Status" value={status} onChange={(event) => setStatus(event.target.value)}>
-              <option value="">all</option>
-              {["pending", "running", "success", "error", "timeout"].map((item) => <option key={item} value={item}>{item}</option>)}
-            </SelectField>
-            <Field label="Model contains" value={model} onChange={(event) => setModel(event.target.value)} />
-            <Button onClick={() => void load(1)}>
-              Apply filters
-              <MagnifyingGlass size={18} weight="bold" />
-            </Button>
-            <InlineError message={error} />
-          </div>
-        </Panel>
-        <Panel className="xl:col-span-9" title="Requests" eyebrow={`${data?.total ?? 0} total`}>
-          <TraceTable
-            rows={rows}
-            empty="Traffic appears after chat, compare, code, or compatible API requests run."
-            rowKey={(row) => row.id}
-            selectedKey={readString(selected, "id")}
-            onRowClick={(row) => void detail(row.id)}
-            columns={[
-              { key: "id", header: "ID", render: (row: RequestSummary) => <button className="font-mono text-xs text-accent" onClick={() => void detail(row.id)}>{row.id.slice(0, 12)}</button> },
-              { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
-              { key: "model", header: "Model", render: (row) => row.model ?? "not recorded" },
-              { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
-              { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
-              { key: "latency", header: "Latency", align: "right", render: (row) => ms(row.latency_ms) },
-              { key: "cost", header: "Cost", align: "right", render: (row) => currency(row.cost_usd) },
-              { key: "time", header: "Time", render: (row) => dateTime(row.created_at) },
-            ]}
-          />
-          <div className="mt-4 flex gap-3">
-            <Button variant="outline" disabled={page <= 1} onClick={() => void load(page - 1)}>Previous</Button>
-            <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0)} onClick={() => void load(page + 1)}>Next</Button>
-          </div>
-        </Panel>
-        <Panel className="xl:col-span-12" title="Selected request" eyebrow="trace">
-          {selected ? (
-            <>
-              <TraceNav rows={rows} selected={selected} onJump={(id) => void detail(id)} />
-              {(() => {
-                const cost = (selected.cost ?? {}) as JsonRecord;
-                const tokens = (selected.tokens ?? {}) as JsonRecord;
-                const latency = (selected.latency ?? {}) as JsonRecord;
-                const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
-                return (
-                  <div className="mb-4 grid gap-3">
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                      <Metric label="Savings" value={`${readNumber(cost, "savings_pct").toFixed(1)}%`} detail={`${currency(readNumber(cost, "raw_usd"))} â†’ ${currency(readNumber(cost, "byte_usd"))}`} />
-                      <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
-                      <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
-                      <Metric label="Verdict" value={readString(selected, "dominance_status") || "â€”"} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
-                    </div>
-                    {layers.length ? (
-                      <div className="flex flex-wrap gap-2">
-                        {layers.map((layer, index) => (
-                          <span key={`${readString(layer, "layer")}-${index}`} className="border border-line bg-background/60 px-2 py-1 text-xs text-muted">
-                            {readString(layer, "layer")} <span className="font-mono text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })()}
-              <div className="grid gap-4 xl:grid-cols-[0.7fr_1.3fr]">
-                <EvidenceRail title="Request metrics" status={proofStatusLabel(selected)}>
-                  <ByteProofPanel proof={selected} diagnostics={selected} />
-                </EvidenceRail>
-                <Diagnostics value={selected} label="Raw trace" />
-              </div>
-            </>
-          ) : (
-            <EmptyState title="Select a request" body="Open a request to inspect evidence, verification state, and diagnostics." />
-          )}
-        </Panel>
-      </SectionGrid>
+      {pageTitle("Request log", "Traffic, payloads, and the route evidence behind every request.")}
+
+      <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged traffic" />
+        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? "—" : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
+        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : "—"} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
+        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? "—" : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
+      </div>
+
+      <WorkbenchShell main={main} rail={rail} />
     </div>
   );
 }

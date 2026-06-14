@@ -15,26 +15,36 @@ import {
   PlugsConnected,
   SquaresFour,
   Terminal,
-} from "@phosphor-icons/react";
+} from "@/components/ui/icon";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import { ThemeToggle } from "@/components/theme-toggle";
-import type { HealthResponse, LiveStats, User, Organization } from "@/lib/types";
+import type { HealthResponse, User, Organization } from "@/lib/types";
 import { Button, StatusPill } from "@/components/ui/primitives";
-import { asText, ms, percent, runtimeStatus } from "@/lib/format";
+import { asText } from "@/lib/format";
 
-const navItems = [
-  { href: "/dashboard", label: "Dashboard", icon: SquaresFour },
-  { href: "/setup", label: "Setup", icon: PlugsConnected },
-  { href: "/onboarding", label: "CLI", icon: Terminal },
-  { href: "/models", label: "Models", icon: Circuitry },
-  { href: "/keys", label: "Keys", icon: Key },
-  { href: "/chat", label: "Chat", icon: ChatCircleText },
-  { href: "/compare", label: "Compare", icon: GitBranch },
-  { href: "/requests", label: "Requests", icon: ListMagnifyingGlass },
-  { href: "/operations", label: "Operations", icon: Database },
-  { href: "/mcp", label: "MCP", icon: PlugsConnected },
-  { href: "/settings", label: "Settings", icon: GearSix },
+// Grouped Build / Run / Operate so the eleven destinations read as three intents, not a flat
+// stack. Dashboard leads on its own; thin dividers carry the grouping (no labels in the 88px
+// rail — the divider is the rhythm).
+const navGroups = [
+  [{ href: "/dashboard", label: "Dashboard", icon: SquaresFour }],
+  [
+    { href: "/setup", label: "Setup", icon: PlugsConnected },
+    { href: "/onboarding", label: "CLI", icon: Terminal },
+    { href: "/models", label: "Models", icon: Circuitry },
+    { href: "/keys", label: "Keys", icon: Key },
+  ],
+  [
+    { href: "/chat", label: "Chat", icon: ChatCircleText },
+    { href: "/compare", label: "Compare", icon: GitBranch },
+    { href: "/requests", label: "Requests", icon: ListMagnifyingGlass },
+  ],
+  [
+    { href: "/operations", label: "Operations", icon: Database },
+    { href: "/mcp", label: "MCP", icon: PlugsConnected },
+    { href: "/settings", label: "Settings", icon: GearSix },
+  ],
 ];
+const navItems = navGroups.flat();
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -46,7 +56,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [liveStats, setLiveStats] = useState<LiveStats | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -111,22 +120,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       } catch (err) {
         if (!cancelled) setError(asText(err));
       }
-      const sessionReady = await syncSession();
-      if (!sessionReady) return;
-      try {
-        const metrics = await ByteAPI.health.metrics();
-        if (!cancelled) {
-          setLiveStats({
-            rps: 0,
-            cache_hit_rate: metrics.cache_hit_rate,
-            avg_latency_ms: metrics.avg_latency_ms,
-            tokens_per_sec: 0,
-            active_requests: 0,
-          });
-        }
-      } catch {
-        if (!cancelled) setLiveStats(null);
-      }
+      await syncSession();
     };
     void load();
     const interval = window.setInterval(() => void load(), 24000);
@@ -147,7 +141,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   if (authState !== "authenticated") {
     return (
       <main className="grid min-h-[100dvh] place-items-center bg-background px-4">
-        <section className="w-full max-w-md rounded-lg border border-line bg-panel/92 p-6 shadow-[0_28px_70px_-54px_hsl(var(--shadow-hue))] backdrop-blur-xl">
+        <section className="w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-sm">
           <span className="inline-flex h-9 items-center rounded-md bg-foreground px-2.5 font-mono text-sm font-semibold text-background">&gt;b_</span>
           <h1 className="mt-4 text-lg font-semibold tracking-tight text-foreground">
             {authState === "checking" ? "Checking your session" : "Sign in required"}
@@ -176,30 +170,37 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         >
           &gt;b_
         </Link>
-        <nav className="mt-6 flex flex-col gap-1.5 px-3">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = pathname === item.href;
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                title={item.label}
-                className={clsx(
-                  "focus-ring relative flex h-11 flex-col items-center justify-center gap-1 rounded-md border text-[0.6rem] font-medium transition duration-200",
-                  active
-                    ? "border-accent/40 bg-accent-soft text-accent"
-                    : "border-transparent text-subtle hover:bg-panel-strong hover:text-foreground",
-                )}
-              >
-                <Icon size={19} weight={active ? "fill" : "regular"} />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
+        <nav className="mt-6 flex flex-col px-3">
+          {navGroups.map((group, groupIndex) => (
+            <div
+              key={group[0].href}
+              className={clsx("flex flex-col gap-1", groupIndex > 0 && "mt-3 border-t border-line/70 pt-3")}
+            >
+              {group.map((item) => {
+                const Icon = item.icon;
+                const active = pathname === item.href;
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    title={item.label}
+                    aria-current={active ? "page" : undefined}
+                    className={clsx(
+                      "focus-ring relative flex h-11 flex-col items-center justify-center gap-1 rounded-md text-[0.6rem] font-medium transition-colors duration-150",
+                      active ? "bg-panel-strong text-foreground" : "text-subtle hover:bg-panel-strong hover:text-foreground",
+                    )}
+                  >
+                    {active ? <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
+                    <Icon size={19} weight="regular" className={clsx(active && "text-accent")} />
+                    <span>{item.label}</span>
+                  </Link>
+                );
+              })}
+            </div>
+          ))}
         </nav>
         <div className="mt-auto grid gap-2 p-3">
-          <ThemeToggle className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-muted hover:text-accent" />
+          <ThemeToggle className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent" />
         </div>
       </aside>
 
@@ -209,13 +210,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="flex items-center gap-3">
               <button
                 type="button"
-                className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-foreground lg:hidden"
+                className="focus-ring flex h-10 w-10 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden"
                 aria-label="Toggle navigation"
                 onClick={() => setMobileOpen((value) => !value)}
               >
-                <SquaresFour size={20} />
+                <SquaresFour size={19} />
               </button>
-              <h1 className="truncate text-base font-semibold tracking-tight text-foreground">{activeLabel}</h1>
+              <span className="truncate text-xs font-semibold uppercase tracking-wider text-subtle">{activeLabel}</span>
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">
               <StatusPill status={health?.status ?? "checking"} />
@@ -223,17 +224,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {org?.name ?? (user ? "Local workspace" : "Signed out")}
                 {user ? <span className="text-subtle"> · {user.email}</span> : null}
               </div>
-              <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted hover:text-accent lg:hidden" />
+              <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden" />
               <Button variant="quiet" onClick={user ? logout : () => router.push("/login")}>
                 {user ? "Sign out" : "Sign in"}
               </Button>
             </div>
-          </div>
-          <div className="hidden grid-cols-4 gap-2 sm:grid">
-            <RuntimeCell label="Database" value={runtimeStatus(health?.database)} />
-            <RuntimeCell label="Gateway" value={runtimeStatus(health?.gateway)} />
-            <RuntimeCell label="Latency" value={ms(liveStats?.avg_latency_ms)} />
-            <RuntimeCell label="Cache hit" value={percent(liveStats?.cache_hit_rate)} />
           </div>
         </div>
         {error ? (
@@ -249,12 +244,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   key={item.href}
                   href={item.href}
                   onClick={() => setMobileOpen(false)}
+                  aria-current={active ? "page" : undefined}
                   className={clsx(
-                    "focus-ring flex items-center gap-2 rounded-md border px-3 py-3 text-xs font-medium",
-                    active ? "border-accent/40 bg-accent-soft text-accent" : "border-line bg-panel text-muted",
+                    "focus-ring relative flex items-center gap-2 overflow-hidden rounded-md border px-3 py-3 text-xs font-medium transition-colors duration-150",
+                    active ? "border-line bg-panel-strong text-foreground" : "border-line bg-panel text-muted",
                   )}
                 >
-                  <Icon className="shrink-0" size={18} />
+                  {active ? <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
+                  <Icon className={clsx("shrink-0", active && "text-accent")} size={19} />
                   <span>{item.label}</span>
                 </Link>
               );
@@ -268,15 +265,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
-    </div>
-  );
-}
-
-function RuntimeCell({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-md border border-line bg-background/55 px-3 py-2">
-      <p className="truncate text-xs text-subtle">{label}</p>
-      <p className="mt-0.5 truncate font-mono text-sm text-foreground">{value}</p>
     </div>
   );
 }

@@ -3348,6 +3348,14 @@ def register_product_routes(app: FastAPI) -> None:
         # real + non-zero whenever there is billed traffic; the client renders "—" at zero tokens.
         _summary_tokens = int(tokens_in) + int(tokens_out)
         effective_price_per_mtok = round(byte_cost / (_summary_tokens / 1_000_000), 4) if _summary_tokens else 0.0
+        # Total BCUs metered (Byte Compute Units): sum the per-request micro-BCU ledger so the CLI
+        # dash/stats BCU headline is real instead of 0 (revenue_rollup carries only the dollar fee).
+        _bcu_micro = (
+            await session.execute(
+                select(func.coalesce(func.sum(case((ByteRequest.is_comparison.is_(False), ByteRequest.bcu_total_micro), else_=0)), 0)).where(ByteRequest.org_id == current.org_id)
+            )
+        ).scalar_one()
+        bcu_total = round(int(_bcu_micro or 0) / 1_000_000, 6)
         return {
             "period": "all",
             "total_requests": total,
@@ -3384,6 +3392,7 @@ def register_product_routes(app: FastAPI) -> None:
             "sampled_savings_requests": sampled_savings_requests,
             "estimated_savings_requests": estimated_savings_requests,
             "effective_price_per_mtok": effective_price_per_mtok,
+            "bcu_total": bcu_total,
         }
 
     @app.get("/api/v1/usage/timeseries")

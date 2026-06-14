@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, Dispatch, DragEvent, SetStateAction } from "react";
 import Image from "next/image";
 import clsx from "clsx";
-import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
+import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import { asText } from "@/lib/format";
 import type { AttachmentRecord, ImageOcr, ImagePreflight, VideoChapter, VideoKeyframe, VoiceTranscriptSummary } from "@/lib/types";

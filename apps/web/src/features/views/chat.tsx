@@ -1,15 +1,35 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Lightning } from "@phosphor-icons/react";
+import { Lightning, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type { AttachmentRecord, ChatMessage, ChatSession, JsonRecord, ProviderModel } from "@/lib/types";
 import { AttachmentBar } from "../attachment-bar";
-import { Button, EmptyState, InlineError, Metric, Panel, RichText, SelectField, SignalRow, StatusPill, TextareaField, WorkbenchShell } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, InlineError, Metric, Panel, RichText, SelectField, StatusPill, TextareaField, WorkbenchShell } from "@/components/ui/primitives";
 import { asText, compactNumber, currency } from "@/lib/format";
 import { ByteProofPanel, proofStatusLabel } from "../runtime-evidence-panel";
 import { isRecord, readNumber, readRecord, readString } from "../runtime-records";
 import { AnswerSource, AttachmentChips, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta, valueOf } from "./shared";
+
+const EXAMPLE_PROMPTS = [
+  "Summarize this quarter's support tickets into three themes with counts.",
+  "Review this function for correctness and suggest a tighter version.",
+  "Turn these requirements into a normalized table with types and constraints.",
+];
+
+// Compact rail KPI: muted label over a neutral tabular figure. Values stay foreground —
+// a measurement is not a status — and an absent figure reads as an em dash, never $0.00.
+function RailStat({ label, value, empty }: { label: string; value: string; empty: boolean }) {
+  return (
+    <div className="min-w-0 rounded-md border border-line bg-background/50 px-2.5 py-2">
+      <p className="truncate text-[0.7rem] font-medium text-muted">{label}</p>
+      <p className={empty ? "mt-0.5 truncate font-mono text-sm tabular text-subtle" : "mt-0.5 truncate font-mono text-sm font-semibold tabular text-foreground"}>
+        {empty ? "—" : value}
+      </p>
+    </div>
+  );
+}
+
 export function ChatView() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [sessionId, setSessionId] = useState("");
@@ -48,6 +68,9 @@ export function ChatView() {
       totalTokensSaved: metrics.reduce((sum, item) => sum + readNumber(item, "prompt_tokens_saved") + readNumber(item, "context_tokens_saved") + readNumber(item, "output_tokens_avoided"), 0),
     };
   }, [messages]);
+  // Only lead with a money headline once there is a real saving to claim — never a $0.00.
+  const hasProof = sessionEvidence.requests > 0;
+  const savingsShown = sessionEvidence.signedSavings > 0;
 
   useEffect(() => {
     let cancelled = false;
@@ -111,6 +134,13 @@ export function ChatView() {
       setError(asText(err));
     } finally {
       setHistoryBusy(false);
+    }
+  };
+
+  const applyExample = (text: string) => {
+    setPrompt(text);
+    if (typeof document !== "undefined") {
+      (document.getElementById("chat-prompt") as HTMLTextAreaElement | null)?.focus();
     }
   };
 
@@ -195,21 +225,25 @@ export function ChatView() {
                   key={session.id}
                   type="button"
                   onClick={() => setSessionId(session.id)}
-                  className={session.id === sessionId ? "border border-accent bg-accent-soft px-3 py-2 text-left text-xs font-medium text-accent" : "border border-line bg-background/45 px-3 py-2 text-left text-xs text-muted hover:border-accent/50 hover:text-foreground"}
+                  className={
+                    session.id === sessionId
+                      ? "focus-ring rounded-md border border-accent bg-accent-soft px-3 py-2 text-left text-xs font-medium text-accent transition-colors duration-150"
+                      : "focus-ring rounded-md border border-line bg-background/45 px-3 py-2 text-left text-xs text-muted transition-colors duration-150 hover:border-accent/40 hover:text-foreground"
+                  }
                 >
                   {session.title}
                 </button>
               ))}
             </div>
             <div className="mt-4 border-t border-line pt-3">
-              <p className="mb-2 eyebrow text-muted">Session evidence</p>
-              <div className="grid gap-2">
-                <SignalRow label="Requests" value={compactNumber(sessionEvidence.requests)} />
-                <SignalRow label="Cache hits" value={compactNumber(sessionEvidence.cacheHits)} />
-                <SignalRow label="Raw cost" value={currency(sessionEvidence.rawCost)} detail="without Byte" />
-                <SignalRow label="Byte cost" value={currency(sessionEvidence.byteCost)} />
-                <SignalRow label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}%`} />
-                <SignalRow label="Tokens saved" value={compactNumber(sessionEvidence.kvTokens + sessionEvidence.contextSaved)} />
+              <p className="mb-2 eyebrow">Session evidence</p>
+              <div className="grid grid-cols-2 gap-2">
+                <RailStat label="Requests" value={compactNumber(sessionEvidence.requests)} empty={!hasProof} />
+                <RailStat label="Cache hits" value={compactNumber(sessionEvidence.cacheHits)} empty={!hasProof} />
+                <RailStat label="Raw cost" value={currency(sessionEvidence.rawCost)} empty={!hasProof} />
+                <RailStat label="Byte cost" value={currency(sessionEvidence.byteCost)} empty={!hasProof} />
+                <RailStat label="Savings" value={`${currency(sessionEvidence.signedSavings)} · ${sessionEvidence.savingsPct.toFixed(1)}%`} empty={!hasProof} />
+                <RailStat label="Tokens saved" value={compactNumber(sessionEvidence.kvTokens + sessionEvidence.contextSaved)} empty={!hasProof} />
               </div>
             </div>
           </Panel>
@@ -217,12 +251,36 @@ export function ChatView() {
         main={
           <Panel title="Chat workbench" eyebrow="conversation">
             <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-              <span className="eyebrow text-muted">Run state</span>
+              <span className="eyebrow">Run state</span>
               <StatusPill status={streaming ? "running" : "ready"} />
             </div>
-            <div className="mb-4 max-h-[64dvh] min-h-[34rem] overflow-auto border-y border-line bg-background/35 p-3 scrollbar-thin">
+            {savingsShown ? (
+              <div className="mb-3 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-positive-soft px-2.5 py-1 text-xs font-semibold text-positive">
+                  <ShieldCheck size={13} weight="fill" />
+                  Saved {currency(sessionEvidence.signedSavings)} ({sessionEvidence.savingsPct.toFixed(1)}%)
+                </span>
+                <span className="text-xs text-subtle">across {sessionEvidence.requests} request{sessionEvidence.requests === 1 ? "" : "s"} this session</span>
+              </div>
+            ) : null}
+            <div className="mb-4 flex max-h-[64dvh] min-h-[34rem] flex-col overflow-auto rounded-lg border border-line bg-background/35 p-3 scrollbar-thin">
               {messages.length === 0 ? (
-                <EmptyState title="No messages" body="Send a prompt to inspect output and request metrics." />
+                <div className="flex flex-1 flex-col items-center justify-center px-4 py-10 text-center">
+                  <p className="text-sm font-semibold text-foreground">Start a conversation</p>
+                  <p className="mt-1.5 max-w-[42ch] text-sm leading-6 text-muted">Send a prompt to inspect output and per-request cost, latency, and savings.</p>
+                  <div className="mt-5 grid w-full max-w-md gap-2">
+                    {EXAMPLE_PROMPTS.map((example) => (
+                      <button
+                        key={example}
+                        type="button"
+                        onClick={() => applyExample(example)}
+                        className="focus-ring rounded-lg border border-line bg-panel px-3.5 py-2.5 text-left text-xs leading-5 text-muted transition-colors duration-150 hover:border-accent/40 hover:bg-panel-strong hover:text-foreground"
+                      >
+                        {example}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               ) : (
                 <div className="grid gap-4">
                   {messages.map((message) => (
@@ -230,11 +288,11 @@ export function ChatView() {
                       key={message.id}
                       className={
                         message.role === "user"
-                          ? "ml-auto min-w-0 max-w-[94%] overflow-hidden border-l-2 border-accent bg-accent-soft/55 px-4 py-3 text-foreground"
-                          : "min-w-0 max-w-full overflow-hidden border-l-2 border-line bg-panel/85 px-4 py-3 text-foreground"
+                          ? "ml-auto min-w-0 max-w-[88%] overflow-hidden rounded-lg border border-line bg-panel-strong px-4 py-3 text-foreground"
+                          : "min-w-0 max-w-full overflow-hidden rounded-lg border border-line/70 bg-panel/70 px-4 py-3 text-foreground"
                       }
                     >
-                      <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">{message.role === "user" ? "Input" : "Output"}</p>
+                      <p className="mb-2 eyebrow">{message.role === "user" ? "Input" : "Output"}</p>
                       {message.role === "user" && message.attachments?.length ? <AttachmentChips items={message.attachments} /> : null}
                       <RichText content={message.content} />
                       {message.role === "assistant" ? <AnswerSource metrics={message.byte_metrics} /> : null}
@@ -244,24 +302,24 @@ export function ChatView() {
               )}
             </div>
             <form onSubmit={send} className="sticky bottom-0 grid gap-3 border-t border-line bg-panel/95 pt-3">
-              <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask for an answer, code review, table, formula, or operational summary." />
+              <TextareaField id="chat-prompt" label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Ask for an answer, code review, table, formula, or operational summary." />
               <AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={streaming} onPendingChange={setAttachmentsPending} />
               <Button type="submit" busy={streaming} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
                 Send
-                <Lightning size={18} weight="bold" />
+                <Lightning size={BUTTON_ICON} />
               </Button>
             </form>
             <InlineError message={error} />
             {latestProof ? (
-              <div className="mt-4 grid min-w-0 gap-3 overflow-hidden border border-line bg-background/38 p-3">
+              <div className="mt-4 grid min-w-0 gap-3 overflow-hidden rounded-lg border border-line bg-background/38 p-3">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-2">
-                  <p className="eyebrow text-muted">Request metrics</p>
+                  <p className="eyebrow">Request metrics</p>
                   <StatusPill status={proofStatusLabel(latestProof)} />
                 </div>
                 <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
                   <Metric label="Without Byte" value={currency(sessionEvidence.rawCost)} detail="cumulative" />
                   <Metric label="Byte cost" value={currency(sessionEvidence.byteCost)} detail="cumulative" />
-                  <Metric label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}% saved`} tone={sessionEvidence.signedSavings >= 0 ? "good" : "bad"} />
+                  <Metric label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}% saved`} tone={sessionEvidence.signedSavings > 0 ? "good" : sessionEvidence.signedSavings < 0 ? "bad" : "neutral"} />
                   <Metric label="Tokens avoided" value={compactNumber(sessionEvidence.totalTokensSaved)} detail={`${sessionEvidence.requests} request${sessionEvidence.requests === 1 ? "" : "s"}`} />
                 </div>
                 <ByteProofPanel proof={latestProof} diagnostics={readRecord(latestProof, "triad_evidence") ?? latestProof} />

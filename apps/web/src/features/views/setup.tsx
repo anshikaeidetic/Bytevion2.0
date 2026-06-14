@@ -1,12 +1,56 @@
 "use client";
 
 import { FormEvent, useState } from "react";
+import { CaretRight, CheckCircle, Cpu, GitBranch, PlugsConnected } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, ModelConnection, ProviderModel } from "@/lib/types";
-import { Button, CommandBar, Field, InlineError, Panel, ReadinessStepper, SelectField, StatusPill, SuccessNote, TraceTable } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, CommandBar, Field, InlineError, Panel, SelectField, StatusPill, SuccessNote, TraceTable } from "@/components/ui/primitives";
 import { asText, compactNumber } from "@/lib/format";
+import { StatTile } from "./dashboard-parts";
 import { readString } from "../runtime-records";
 import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, useLoadEffect, valueOf } from "./shared";
+
+type SetupStep = { label: string; detail: string; complete: boolean; href: string };
+
+// Horizontal readiness hero: the accent rests on exactly one step — the current task (first
+// incomplete one). Done steps read positive-quiet with a check; future steps stay neutral. The
+// connector cards under "Compatible endpoint"/"Alias mapping" are advanced, so step 1 here is
+// always "connect a provider", the clear primary action.
+function SetupStepper({ steps }: { steps: SetupStep[] }) {
+  const currentIndex = steps.findIndex((step) => !step.complete);
+  return (
+    <section className="surface-in overflow-hidden rounded-2xl border border-line bg-panel p-5 shadow-sm sm:p-6">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {steps.map((step, index) => {
+          const active = index === currentIndex;
+          const done = step.complete;
+          return (
+            <a
+              key={step.label}
+              href={step.href}
+              className={`group grid gap-2 rounded-xl border p-4 transition-colors duration-150 ${
+                active ? "border-accent bg-accent-soft" : "border-line bg-background/45 hover:border-line/60 hover:bg-panel-strong"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs font-semibold tabular ${
+                    done ? "border-positive bg-positive/10 text-positive" : active ? "border-accent bg-panel text-accent" : "border-line bg-background text-muted"
+                  }`}
+                >
+                  {done ? <CheckCircle size={14} weight="fill" /> : index + 1}
+                </span>
+                <span className={`truncate text-sm font-semibold ${active ? "text-accent" : "text-foreground"}`}>{step.label}</span>
+              </div>
+              <span className="text-xs leading-5 text-muted">{step.detail}</span>
+            </a>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export function SetupView() {
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
@@ -157,7 +201,15 @@ export function SetupView() {
       setBusy(null);
     }
   };
+
   const enabledFetchedModels = models.filter((model) => model.enabled).length;
+
+  const steps: SetupStep[] = [
+    { label: "Connect a provider", detail: `${connections.length} connection${connections.length === 1 ? "" : "s"} saved`, complete: connections.length > 0, href: "#model-intake" },
+    { label: "Fetch inventory", detail: `${models.length} native model${models.length === 1 ? "" : "s"} discovered`, complete: models.length > 0, href: "#connection-inventory" },
+    { label: "Enable a route", detail: `${enabledFetchedModels} enabled model${enabledFetchedModels === 1 ? "" : "s"}`, complete: enabledFetchedModels > 0, href: "/models" },
+    { label: "Client surface", detail: `${aliases.length} alias${aliases.length === 1 ? "" : "es"} mapped`, complete: aliases.length > 0, href: "#client-surface" },
+  ];
 
   return (
     <div>
@@ -167,19 +219,18 @@ export function SetupView() {
         <a href="#connection-inventory" className="text-xs font-medium text-foreground hover:text-accent">Inventory</a>
         <a href="#client-surface" className="text-xs font-medium text-foreground hover:text-accent">Client surface</a>
       </CommandBar>
-      <SectionGrid>
-        <Panel className="xl:col-span-4" title="Readiness" eyebrow="setup status">
-          <ReadinessStepper
-            steps={[
-              { label: "Access source", detail: `${connections.length} connection${connections.length === 1 ? "" : "s"} saved`, complete: connections.length > 0, href: "#model-intake" },
-              { label: "Fetch inventory", detail: `${models.length} native model${models.length === 1 ? "" : "s"} discovered`, complete: models.length > 0, href: "#connection-inventory" },
-              { label: "Enable route", detail: `${enabledFetchedModels} enabled model${enabledFetchedModels === 1 ? "" : "s"}`, complete: enabledFetchedModels > 0, href: "/models" },
-              { label: "Client route", detail: `${aliases.length} alias${aliases.length === 1 ? "" : "es"} mapped`, complete: aliases.length > 0, href: "#client-surface" },
-            ]}
-          />
-        </Panel>
 
-        <Panel id="model-intake" className="xl:col-span-8" title="Model intake" eyebrow="connection">
+      <SetupStepper steps={steps} />
+
+      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <StatTile icon={PlugsConnected} label="Connections" value={compactNumber(connections.length)} sub="Saved provider sources" />
+        <StatTile icon={Cpu} label="Models" value={compactNumber(models.length)} sub="Discovered native inventory" />
+        <StatTile icon={CheckCircle} label="Enabled" value={compactNumber(enabledFetchedModels)} sub="Routable on the client" />
+        <StatTile icon={GitBranch} label="Aliases" value={compactNumber(aliases.length)} sub="Mapped client model names" />
+      </div>
+
+      <SectionGrid className="mt-4">
+        <Panel id="model-intake" className="xl:col-span-12" title="Connect a provider" eyebrow="model intake">
           <form onSubmit={createConnection} className="grid gap-4">
             <div className="grid min-w-0 gap-4">
               <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.78fr)]">
@@ -207,6 +258,7 @@ export function SetupView() {
             </div>
             <Button type="submit" busy={busy === "connection"} disabled={!apiKey || !label}>
               Save and fetch models
+              <PlugsConnected size={BUTTON_ICON} />
             </Button>
           </form>
         </Panel>
@@ -238,34 +290,6 @@ export function SetupView() {
           />
         </Panel>
 
-        <Panel className="xl:col-span-6" title="Compatible endpoint" eyebrow="advanced">
-          <form onSubmit={createEndpoint} className="grid gap-4">
-            <Field label="Endpoint URL" value={endpointUrl} onChange={(event) => setEndpointUrl(event.target.value)} />
-            <Field label="Endpoint secret" type="password" value={endpointSecret} onChange={(event) => setEndpointSecret(event.target.value)} />
-            <Button type="submit" variant="outline" busy={busy === "endpoint"} disabled={!endpointUrl || !endpointSecret}>
-              Save endpoint
-            </Button>
-          </form>
-        </Panel>
-
-        <Panel className="xl:col-span-6" title="Alias mapping" eyebrow="client model name">
-          <form onSubmit={createAlias} className="grid gap-4">
-            <SelectField label="Endpoint" value={endpointId} onChange={(event) => setEndpointId(event.target.value)}>
-              <option value="">Select endpoint</option>
-              {endpoints.map((item) => (
-                <option key={String(item.id)} value={String(item.id)}>
-                  {readString(item, "label", `endpoint ${String(item.id)}`)}
-                </option>
-              ))}
-            </SelectField>
-            <Field label="Byte alias" value={aliasName} onChange={(event) => setAliasName(event.target.value)} />
-            <Field label="Model reference" value={aliasModel} onChange={(event) => setAliasModel(event.target.value)} />
-            <Button type="submit" variant="outline" busy={busy === "alias"} disabled={!endpointId || !aliasName || !aliasModel}>
-              Map alias
-            </Button>
-          </form>
-        </Panel>
-
         <Panel id="client-surface" className="xl:col-span-12" title="Fetched models and aliases" eyebrow="client surface">
           <div className="grid min-w-0 gap-5 lg:grid-cols-2">
             <PagedTable
@@ -290,6 +314,51 @@ export function SetupView() {
               ]}
             />
           </div>
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Advanced" eyebrow="self-hosted gateway">
+          <details className="group overflow-hidden rounded-lg border border-line bg-background/45">
+            <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3">
+              <span className="grid gap-0.5">
+                <span className="text-sm font-medium text-foreground">Compatible endpoint and alias mapping</span>
+                <span className="text-xs leading-5 text-muted">Only needed when routing through a self-hosted Byte gateway. Most workspaces connect a provider above and stop there.</span>
+              </span>
+              <span className="flex items-center gap-2 text-xs font-medium text-muted">
+                <span className="hidden sm:inline">{endpoints.length} endpoint{endpoints.length === 1 ? "" : "s"}</span>
+                <CaretRight className="shrink-0 transition-transform duration-150 group-open:rotate-90" size={16} />
+              </span>
+            </summary>
+            <div className="grid gap-4 border-t border-line/70 p-4 lg:grid-cols-2">
+              <div className="grid gap-3">
+                <p className="eyebrow">Compatible endpoint</p>
+                <form onSubmit={createEndpoint} className="grid gap-4">
+                  <Field label="Endpoint URL" value={endpointUrl} onChange={(event) => setEndpointUrl(event.target.value)} />
+                  <Field label="Endpoint secret" type="password" value={endpointSecret} onChange={(event) => setEndpointSecret(event.target.value)} />
+                  <Button type="submit" variant="outline" busy={busy === "endpoint"} disabled={!endpointUrl || !endpointSecret}>
+                    Save endpoint
+                  </Button>
+                </form>
+              </div>
+              <div className="grid gap-3">
+                <p className="eyebrow">Alias mapping</p>
+                <form onSubmit={createAlias} className="grid gap-4">
+                  <SelectField label="Endpoint" value={endpointId} onChange={(event) => setEndpointId(event.target.value)}>
+                    <option value="">Select endpoint</option>
+                    {endpoints.map((item) => (
+                      <option key={String(item.id)} value={String(item.id)}>
+                        {readString(item, "label", `endpoint ${String(item.id)}`)}
+                      </option>
+                    ))}
+                  </SelectField>
+                  <Field label="Byte alias" value={aliasName} onChange={(event) => setAliasName(event.target.value)} />
+                  <Field label="Model reference" value={aliasModel} onChange={(event) => setAliasModel(event.target.value)} />
+                  <Button type="submit" variant="outline" busy={busy === "alias"} disabled={!endpointId || !aliasName || !aliasModel}>
+                    Map alias
+                  </Button>
+                </form>
+              </div>
+            </div>
+          </details>
         </Panel>
       </SectionGrid>
       <div className="mt-5 grid gap-3">

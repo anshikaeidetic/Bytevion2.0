@@ -3,10 +3,10 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import clsx from "clsx";
-import { ArrowRight, Eye, EyeSlash } from "@phosphor-icons/react";
+import { ArrowRight, Eye, EyeSlash } from "@/components/ui/icon";
 import { ByteAPI, setToken } from "@/lib/api";
 import { asText } from "@/lib/format";
-import { Button, Field, InlineError } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, Field, InlineError } from "@/components/ui/primitives";
 
 type Mode = "login" | "signup";
 
@@ -214,14 +214,14 @@ export function AuthView() {
                   onClick={() => setShowPassword((value) => !value)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
                 >
-                  {showPassword ? <EyeSlash size={18} /> : <Eye size={18} />}
+                  {showPassword ? <EyeSlash size={16} /> : <Eye size={16} />}
                 </button>
               </span>
             </label>
             <InlineError message={error} />
             <Button type="submit" busy={busy} disabled={!canSubmit} className="w-full">
               Continue
-              <ArrowRight size={18} weight="bold" />
+              <ArrowRight size={BUTTON_ICON} />
             </Button>
             {googleEnabled ? (
               <>

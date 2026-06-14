@@ -1,9 +1,13 @@
 import type { Metadata, Viewport } from "next";
 import { headers } from "next/headers";
-import { GeistSans } from "geist/font/sans";
-import { GeistMono } from "geist/font/mono";
+import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
+
+// Premium type pairing: Inter for UI/body (the professional SaaS standard) + JetBrains Mono for the
+// tabular numbers/IDs a metrics cockpit leans on. Replaces Geist, which read as a generic default.
+const appSans = Inter({ subsets: ["latin"], variable: "--font-app-sans", display: "swap" });
+const appMono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-app-mono", display: "swap" });
 
 const PUBLIC_ORIGIN =
   process.env.NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN ||
@@ -34,7 +38,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // script so it survives a script-src that no longer allows 'unsafe-inline'.
   const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
-    <html lang="en" suppressHydrationWarning className={`${GeistSans.variable} ${GeistMono.variable}`}>
+    <html lang="en" suppressHydrationWarning className={`${appSans.variable} ${appMono.variable}`}>
       <body className="min-h-[100dvh] font-sans antialiased">
         <a href="#main-content" className="skip-link">
           Skip to content

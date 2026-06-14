@@ -19,7 +19,8 @@ export interface LoginResult {
 // and returns undefined when the server reports none, never inventing a lifetime.
 export function expiryFromPayload(payload: any, now: number = Date.now()): number | undefined {
   if (!payload || typeof payload !== 'object') return undefined
-  const raw = payload.token_expires_at
+  // cli/refresh sends `expires_at` (ISO); login payloads use `token_expires_at`/`expires_in`.
+  const raw = payload.token_expires_at ?? payload.expires_at
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     // Heuristic: 10-digit values are epoch seconds; larger are already ms.
     return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
@@ -109,7 +110,10 @@ export async function renewLogin(opts: { baseUrl: string; profile: string }): Pr
   }
   const api = new ByteApi(opts.baseUrl, token)
   const res: any = await api.cliRefresh()
-  const newToken: string = res.access_token || token
+  // cli/refresh returns {token, expires_at} and REVOKES the old token; read `token` first so the
+  // session actually rotates. The old `res.access_token || token` kept the now-revoked token, so
+  // the next request 401'd and the user was locked out until a manual `bytevion login`.
+  const newToken: string = res.token || res.access_token || token
   const expiresAt = expiryFromPayload(res)
   setToken(opts.profile, newToken, expiresAt)
   const profile = getProfile(opts.profile)
@@ -127,7 +131,7 @@ export async function silentRefresh(opts: { baseUrl: string; profile: string }):
   if (!token) return undefined
   const api = new ByteApi(opts.baseUrl, token)
   const res: any = await api.cliRefresh()
-  const newToken: string = res.access_token || token
+  const newToken: string = res.token || res.access_token || token
   setToken(opts.profile, newToken, expiryFromPayload(res))
   return newToken
 }

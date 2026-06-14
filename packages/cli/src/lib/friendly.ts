@@ -133,8 +133,15 @@ export function friendlyError(err: ByteError): Friendly {
   if (status === 0) {
     return { issue: 'Could not reach the Byte service.', why: 'You may be offline.', next: 'bytevion doctor' }
   }
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     return { issue: 'Your session or key was rejected.', why: 'It may have expired, been revoked, or be missing a scope.', next: 'bytevion login' }
+  }
+  if (status === 403) {
+    return {
+      issue: 'You do not have permission for that action.',
+      why: 'Your role lacks the required scope — some commands (e.g. bill, certificate) need the billing or admin role.',
+      next: 'Ask your workspace owner to grant the role, or run a command your role allows.',
+    }
   }
   if (status === 404) {
     return {

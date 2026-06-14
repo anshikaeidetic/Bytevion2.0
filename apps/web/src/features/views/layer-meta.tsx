@@ -79,7 +79,7 @@ export const OPTIMIZATION_PRESETS = [
   {
     key: "maximum",
     title: "Maximum",
-    body: "Every production-safe optimization on â€” full savings and quality on every request.",
+    body: "Every production-safe optimization on — full savings and quality on every request.",
     payload: {
       default_mode: "maximum",
       cache_mode: "hybrid",

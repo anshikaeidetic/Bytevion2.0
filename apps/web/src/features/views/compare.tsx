@@ -1,18 +1,49 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { GitBranch } from "@phosphor-icons/react";
+import { GitBranch } from "@/components/ui/icon";
 import { ByteAPI, getToken, streamSSE } from "@/lib/api";
-import type { AttachmentRecord, CompareStreamRequest, CompareTurnMessage, HealthResponse, ProviderModel, RuntimeResponse } from "@/lib/types";
+import type { AttachmentRecord, CompareStreamRequest, CompareTurnMessage, HealthResponse, JsonRecord, ProviderModel, RuntimeResponse } from "@/lib/types";
 import { AttachmentBar } from "../attachment-bar";
-import { Button, EmptyState, InlineError, Panel, RichText, SelectField, StatusPill, TextareaField } from "@/components/ui/primitives";
-import { asText, runtimeStatus } from "@/lib/format";
+import { BUTTON_ICON, Button, InlineError, Panel, RichText, SelectField, SignalRow, TextareaField } from "@/components/ui/primitives";
+import { asText, currency, ms, runtimeStatus } from "@/lib/format";
 import { RequestMetricsSection } from "../runtime-evidence-panel";
+import { displayState, readString } from "../runtime-records";
 import { AttachmentChips, compareDiagnosticsValue, comparePanelKey, compareProofMetrics, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta } from "./shared";
 import type { CompareMetricState } from "./shared";
+
+// A finite measured number or null — proof fields arrive as "not measured" strings until a
+// pair completes, so the delta header reads them honestly (em dash) rather than as 0.
+function measured(record: JsonRecord | null, key: string): number | null {
+  const value = record?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+// A signed delta tile: value is neutral foreground; tone lifts to green/red ONLY by the
+// meaning of the sign (lower cost/latency is good). Em dash when the pair has no number yet.
+function DeltaTile({ label, value, tone, hint }: { label: string; value: string; tone: "neutral" | "good" | "bad"; hint: string }) {
+  const valueClass =
+    tone === "good"
+      ? "text-positive"
+      : tone === "bad"
+        ? "text-negative"
+        : value === "—"
+          ? "text-subtle"
+          : "text-foreground";
+  return (
+    <div className="min-w-0 rounded-md border border-line bg-background/50 px-3 py-2.5">
+      <p className="truncate text-xs text-muted">{label}</p>
+      <p className={`mt-1 truncate font-mono text-base font-semibold tabular ${valueClass}`}>{value}</p>
+      <p className="mt-0.5 truncate text-[0.7rem] leading-4 text-subtle">{hint}</p>
+    </div>
+  );
+}
+
 export function CompareView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
-  const [model, setModel] = useState("byte-default");
+  // Initialize to a value that is always rendered as an <option> (the auto-route sentinel),
+  // so the select's first paint matches an option before models load and getModelChoice runs.
+  const [model, setModel] = useState("byte-router/auto");
   const [systemPrompt, setSystemPrompt] = useState("You are precise and concise.");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
@@ -26,12 +57,19 @@ export function CompareView() {
   const [error, setError] = useState<string | null>(null);
   const [laneErrors, setLaneErrors] = useState<{ direct?: string; byte?: string }>({});
   const [laneRunning, setLaneRunning] = useState<{ direct: boolean; byte: boolean }>({ direct: false, byte: false });
+  const [modulesOpen, setModulesOpen] = useState(false);
   const proofMetrics = useMemo(() => compareProofMetrics(compareMetrics), [compareMetrics]);
   const compareDiagnostics = useMemo(() => compareDiagnosticsValue(compareMetrics, proofMetrics), [compareMetrics, proofMetrics]);
   const directScrollRef = useRef<HTMLDivElement>(null);
   const byteScrollRef = useRef<HTMLDivElement>(null);
   const [compareHealth, setCompareHealth] = useState<HealthResponse | null>(null);
   const [compareRuntime, setCompareRuntime] = useState<RuntimeResponse | null>(null);
+
+  // Signed deltas for the lane header. Negative cost/latency = Byte was cheaper/faster (good).
+  const costDelta = measured(proofMetrics, "cost_movement_usd");
+  const latencyDelta = measured(proofMetrics, "latency_movement_ms");
+  const qualityState = proofMetrics ? displayState(readString(proofMetrics, "verifier_state", "not measured")) : "not measured";
+  const qualityMeasured = qualityState !== "not measured";
 
   useEffect(() => {
     let c = false;
@@ -103,26 +141,33 @@ export function CompareView() {
   };
 
   const chatLane = (key: "direct" | "byte") => {
-    const accent = key === "byte";
+    const isByte = key === "byte";
     return (
-      <div className={`min-w-0 overflow-hidden border bg-background/72 ${accent ? "border-accent/35 shadow-[inset_2px_0_0_hsl(var(--accent))]" : "border-line shadow-[inset_2px_0_0_hsl(var(--muted))]"}`}>
-        <div className="flex min-w-0 items-center justify-between gap-3 border-b border-line/70 bg-panel/78 px-3 py-2">
-          <p className={`eyebrow ${accent ? "text-accent" : "text-muted"}`}>{accent ? "Byte" : "Direct"}</p>
-          {laneRunning[key] ? <span className={`h-2 w-2 shrink-0 rounded-full breathe ${accent ? "bg-accent" : "bg-muted"}`} /> : null}
+      <div className={`min-w-0 overflow-hidden rounded-lg border ${isByte ? "border-positive/30 bg-positive/[0.03]" : "border-line bg-background/60"}`}>
+        <div className="flex min-w-0 items-center justify-between gap-3 border-b border-line/70 bg-panel/80 px-3 py-2">
+          <p className="eyebrow">{isByte ? "Byte" : "Direct"}</p>
+          {laneRunning[key] ? <span className={`h-1.5 w-1.5 shrink-0 rounded-full breathe ${isByte ? "bg-positive" : "bg-subtle"}`} /> : null}
         </div>
-        <div ref={accent ? byteScrollRef : directScrollRef} className="max-h-[56dvh] min-h-[34rem] overflow-auto p-3 scrollbar-thin">
-          {turns.length === 0 ? <EmptyState title="No messages" body="Send a prompt to compare responses side by side." /> : (
+        <div ref={isByte ? byteScrollRef : directScrollRef} className="flex max-h-[56dvh] min-h-[34rem] flex-col overflow-auto p-3 scrollbar-thin">
+          {turns.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center px-4 py-10 text-center">
+              <p className="text-sm font-semibold text-foreground">{isByte ? "Byte lane" : "Direct lane"}</p>
+              <p className="mt-1.5 max-w-[34ch] text-sm leading-6 text-muted">
+                {isByte ? "Byte-optimized output with the same prompt." : "The provider baseline, unoptimized."}
+              </p>
+            </div>
+          ) : (
             <div className="grid gap-4">
               {turns.map((turn) => (
                 <div key={`${turn.id}-${key[0]}`} className="grid gap-3">
-                  <div className={`ml-auto min-w-0 max-w-[94%] overflow-hidden border-l-2 px-4 py-3 ${accent ? "border-accent bg-accent-soft/55" : "border-muted bg-panel/55"}`}>
-                    <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">Input</p>
+                  <div className="ml-auto min-w-0 max-w-[88%] overflow-hidden rounded-lg border border-line bg-panel-strong px-4 py-3">
+                    <p className="mb-2 eyebrow">Input</p>
                     {turn.attachments?.length ? <AttachmentChips items={turn.attachments} /> : null}
                     <RichText content={turn.userContent} />
                   </div>
-                  <div className="min-w-0 max-w-full overflow-hidden border-l-2 border-line bg-panel/85 px-4 py-3">
-                    <p className="mb-3 border-b border-line/60 pb-2 eyebrow text-muted">Output</p>
-                    <RichText content={accent ? turn.byteContent : turn.directContent} placeholder="Generating response..." />
+                  <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-line/70 bg-panel/70 px-4 py-3">
+                    <p className="mb-2 eyebrow">Output</p>
+                    <RichText content={isByte ? turn.byteContent : turn.directContent} placeholder="Generating response..." />
                   </div>
                 </div>
               ))}
@@ -134,12 +179,14 @@ export function CompareView() {
     );
   };
 
+  const modules = compareRuntime?.modules ?? [];
+
   return (
     <div>
       {pageTitle("Compare", "Side-by-side comparison with context.")}
       <div className="grid gap-4">
         <div className="grid min-w-0 gap-3 xl:grid-cols-[260px_minmax(0,1fr)] 2xl:grid-cols-[280px_minmax(0,1fr)]">
-          <div className="min-w-0 xl:sticky xl:top-24 xl:self-start">
+          <div className="grid min-w-0 gap-3 xl:sticky xl:top-24 xl:self-start">
             <Panel title="Controls" eyebrow="setup">
               <div className="grid gap-4">
                 <SelectField label="Model" helper="Auto uses the routed comparison path." value={model} onChange={(event) => setModel(event.target.value)}>
@@ -152,37 +199,69 @@ export function CompareView() {
                 </Button>
               </div>
             </Panel>
-            <section className="mt-3 border border-line bg-panel/90 p-3">
-              <p className="mb-2 eyebrow text-muted">runtime</p>
-              <div className="grid gap-2 text-sm">
-                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">database</span><StatusPill status={runtimeStatus(compareHealth?.database)} /></div>
-                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">gateway</span><StatusPill status={runtimeStatus(compareHealth?.gateway)} /></div>
-                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">execution</span><StatusPill status={runtimeStatus(compareHealth?.engine)} /></div>
-                <div className="flex min-w-0 items-center justify-between gap-3"><span className="text-muted">cache</span><StatusPill status={runtimeStatus(compareHealth?.kv_cache)} /></div>
+            <Panel title="Runtime" eyebrow="state">
+              <div className="grid gap-1">
+                <SignalRow label="Database" status={runtimeStatus(compareHealth?.database)} />
+                <SignalRow label="Gateway" status={runtimeStatus(compareHealth?.gateway)} />
+                <SignalRow label="Execution" status={runtimeStatus(compareHealth?.engine)} />
+                <SignalRow label="Cache" status={runtimeStatus(compareHealth?.kv_cache)} />
+                {modules.length ? (
+                  <SignalRow
+                    label="Modules"
+                    status={`${modules.length} active`}
+                    action={
+                      <button
+                        type="button"
+                        onClick={() => setModulesOpen((open) => !open)}
+                        aria-expanded={modulesOpen}
+                        className="focus-ring rounded-md border border-line px-2 py-1 text-xs font-medium text-muted transition-colors duration-150 hover:border-accent/40 hover:text-accent"
+                      >
+                        {modulesOpen ? "Hide" : "View"}
+                      </button>
+                    }
+                  />
+                ) : null}
+                {modules.length && modulesOpen ? (
+                  <div className="flex flex-wrap gap-1.5 px-1 pt-2">
+                    {modules.map((mod) => (
+                      <span key={mod} className="rounded-md border border-line bg-background/55 px-2 py-1 text-[0.7rem] leading-4 text-muted">{mod}</span>
+                    ))}
+                  </div>
+                ) : null}
               </div>
-            </section>
-            {compareRuntime?.modules?.length ? (
-              <section className="mt-3 border border-line bg-panel/90 p-3">
-                <p className="mb-2 eyebrow text-muted">modules</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {compareRuntime.modules.slice(0, 8).map((mod) => (
-                    <span key={mod} className="border border-line bg-background/55 px-2 py-1 eyebrow text-muted">{mod}</span>
-                  ))}
-                </div>
-              </section>
-            ) : null}
+            </Panel>
           </div>
           <div className="min-w-0">
+            <div className="mb-3 grid grid-cols-3 gap-3">
+              <DeltaTile
+                label="Cost Δ"
+                value={costDelta === null ? "—" : currency(costDelta)}
+                tone={costDelta === null || costDelta === 0 ? "neutral" : costDelta < 0 ? "good" : "bad"}
+                hint={costDelta === null ? "no pair yet" : costDelta <= 0 ? "vs direct" : "above direct"}
+              />
+              <DeltaTile
+                label="Latency Δ"
+                value={latencyDelta === null ? "—" : ms(latencyDelta)}
+                tone={latencyDelta === null || latencyDelta === 0 ? "neutral" : latencyDelta < 0 ? "good" : "bad"}
+                hint={latencyDelta === null ? "no pair yet" : latencyDelta <= 0 ? "vs direct" : "above direct"}
+              />
+              <DeltaTile
+                label="Quality"
+                value={qualityMeasured ? qualityState : "—"}
+                tone="neutral"
+                hint={qualityMeasured ? "verifier state" : "no pair yet"}
+              />
+            </div>
             <div className="mb-3 grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
               {chatLane("direct")}
               {chatLane("byte")}
             </div>
-            <form onSubmit={run} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-3 border border-line bg-panel/95 p-3">
+            <form onSubmit={run} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-3 rounded-lg border border-line bg-panel/95 p-3 shadow-sm">
               <div className="col-span-2"><AttachmentBar attachments={attachments} setAttachments={setAttachments} disabled={running} onPendingChange={setAttachmentsPending} /></div>
               <TextareaField label="Prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Type a message to compare responses..." rows={2} />
               <Button type="submit" busy={running} disabled={!prompt.trim() || attachmentsPending} title={attachmentsPending ? "Wait for attachment upload to finish" : undefined}>
                 Send
-                <GitBranch size={18} weight="bold" />
+                <GitBranch size={BUTTON_ICON} />
               </Button>
             </form>
             <InlineError message={error} />

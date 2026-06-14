@@ -38,8 +38,8 @@ export function inPrimaryFlag(enabled: boolean, key: KeyState): boolean | null {
 export function pricingStatus(m: any): string {
   const explicit = String(m?.pricing_status ?? '').toLowerCase()
   if (explicit) return explicit
-  const inP = m?.input_price_per_million ?? m?.input_price ?? null
-  const outP = m?.output_price_per_million ?? m?.output_price ?? null
+  const inP = m?.input_price_per_million ?? null
+  const outP = m?.output_price_per_million ?? null
   const has = (v: unknown): boolean => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0
   return has(inP) && has(outP) ? 'priced' : 'unpriced'
 }

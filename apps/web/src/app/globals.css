@@ -13,8 +13,8 @@
   --color-positive: var(--positive);
   --color-caution: var(--caution);
   --color-negative: var(--negative);
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
-  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+  --font-sans: var(--font-app-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-app-mono), ui-monospace, monospace;
   --radius: 0.5rem;
   /* Semantic surface/text ladders + chart ramp (C20). The legacy names above stay
      mapped so existing views keep rendering while they migrate. */
@@ -38,60 +38,65 @@
 }
 
 :root {
-  --background: #f5f8fb;
-  --foreground: #08111d;
-  --muted: #526273;
-  --subtle: #7b8b9b;
-  --panel: #fbfdff;
-  --panel-strong: #edf3f8;
-  --line: #d7e2eb;
-  --accent: #087ea4;
-  --accent-soft: rgba(8, 126, 164, 0.12);
-  --positive: #147a5b;
-  --positive-soft: rgba(20, 122, 91, 0.12);
-  --caution: #9b6500;
-  --caution-soft: rgba(155, 101, 0, 0.12);
-  --negative: #bd3d4a;
-  --negative-soft: rgba(189, 61, 74, 0.12);
-  --shadow-hue: 205 34% 56%;
+  /* OKLCH tokens (perceptually uniform). Restraint: a near-neutral ladder (chroma kept very
+     low so it reads grayscale) + ONE confident azure-cobalt accent reserved for meaning.
+     Accent hue 245 is unmistakably blue, cooler than indigo, not the default tailwind blue. */
+  --background: oklch(0.985 0.002 250);
+  --foreground: oklch(0.20 0.012 250);
+  --muted: oklch(0.50 0.012 250);
+  --subtle: oklch(0.64 0.01 250);
+  --panel: oklch(1 0 0);
+  --panel-strong: oklch(0.97 0.004 250);
+  --line: oklch(0.915 0.006 250);
+  --accent: oklch(0.52 0.17 245);
+  --accent-soft: oklch(0.52 0.17 245 / 0.10);
+  --positive: oklch(0.58 0.13 162);
+  --positive-soft: oklch(0.58 0.13 162 / 0.12);
+  --caution: oklch(0.70 0.13 72);
+  --caution-soft: oklch(0.70 0.13 72 / 0.12);
+  --negative: oklch(0.57 0.20 22);
+  --negative-soft: oklch(0.57 0.20 22 / 0.12);
+  --shadow-hue: 250 18% 50%;
   /* Surface ladder: page bg -> raised card -> strong card -> overlay. */
-  --surface-1: #fbfdff;
-  --surface-2: #edf3f8;
-  --surface-3: #e2ebf2;
-  --chart-1: #087ea4;
-  --chart-2: #147a5b;
-  --chart-3: #7c5cd6;
-  --chart-4: #9b6500;
-  --chart-5: #bd3d4a;
-  --chart-6: #4b7099;
+  --surface-1: oklch(1 0 0);
+  --surface-2: oklch(0.975 0.004 250);
+  --surface-3: oklch(0.955 0.005 250);
+  --chart-1: oklch(0.52 0.17 245);
+  --chart-2: oklch(0.60 0.13 162);
+  --chart-3: oklch(0.66 0.10 235);
+  --chart-4: oklch(0.72 0.13 72);
+  --chart-5: oklch(0.62 0.19 20);
+  --chart-6: oklch(0.62 0.02 250);
 }
 
 .dark {
-  --background: #080d13;
-  --foreground: #eaf2f8;
-  --muted: #93a6b8;
-  --subtle: #607181;
-  --panel: #0e151d;
-  --panel-strong: #14202b;
-  --line: #223241;
-  --accent: #27b3d2;
-  --accent-soft: rgba(39, 179, 210, 0.13);
-  --positive: #5dd39e;
-  --positive-soft: rgba(93, 211, 158, 0.14);
-  --caution: #d19a35;
-  --caution-soft: rgba(209, 154, 53, 0.14);
-  --negative: #f06f7f;
-  --negative-soft: rgba(240, 111, 127, 0.14);
-  --shadow-hue: 208 44% 5%;
-  --surface-1: #0e151d;
-  --surface-2: #14202b;
-  --surface-3: #1a2937;
-  --chart-1: #27b3d2;
-  --chart-2: #5dd39e;
-  --chart-3: #a78bfa;
-  --chart-4: #d19a35;
-  --chart-5: #f06f7f;
-  --chart-6: #7ea4c9;
+  /* Near-black with a faint blue undertone (premium, never pure black). The neutral ladder
+     stays low-chroma; a brighter azure accent lifts off the dark for contrast and meaning. */
+  --background: oklch(0.175 0.012 250);
+  --foreground: oklch(0.96 0.005 250);
+  --muted: oklch(0.71 0.012 250);
+  --subtle: oklch(0.56 0.013 250);
+  --panel: oklch(0.21 0.014 250);
+  --panel-strong: oklch(0.255 0.016 250);
+  --line: oklch(0.31 0.016 250);
+  --accent: oklch(0.70 0.155 245);
+  --accent-soft: oklch(0.70 0.155 245 / 0.16);
+  --positive: oklch(0.78 0.15 162);
+  --positive-soft: oklch(0.78 0.15 162 / 0.14);
+  --caution: oklch(0.82 0.13 78);
+  --caution-soft: oklch(0.82 0.13 78 / 0.14);
+  --negative: oklch(0.71 0.18 20);
+  --negative-soft: oklch(0.71 0.18 20 / 0.14);
+  --shadow-hue: 250 45% 3%;
+  --surface-1: oklch(0.21 0.014 250);
+  --surface-2: oklch(0.255 0.016 250);
+  --surface-3: oklch(0.30 0.018 250);
+  --chart-1: oklch(0.70 0.155 245);
+  --chart-2: oklch(0.78 0.15 162);
+  --chart-3: oklch(0.72 0.10 235);
+  --chart-4: oklch(0.82 0.13 78);
+  --chart-5: oklch(0.73 0.18 20);
+  --chart-6: oklch(0.66 0.018 250);
 }
 
 * {
@@ -203,7 +208,8 @@ pre,
 
 .focus-ring:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 3px;
+  outline-offset: 2px;
+  border-radius: var(--radius);
 }
 
 .text-balance {

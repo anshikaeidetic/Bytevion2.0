@@ -227,8 +227,8 @@ export function summaryRevenue(summary: Record<string, unknown> | undefined): Su
   const rev = (s.revenue && typeof s.revenue === 'object' ? s.revenue : {}) as Record<string, unknown>
   return {
     passThroughUsd: num(rev.pass_through_usd),
-    platformFeeUsd: num(rev.platform_fee_usd),
-    bcuFeeUsd: num(rev.bcu_fee_usd),
+    platformFeeUsd: num(rev.platform_usd ?? rev.platform_fee_usd),
+    bcuFeeUsd: num(rev.bcu_usd ?? rev.bcu_fee_usd),
     premiumUsd: num(rev.premium_usd),
     valueShareUsd: num(rev.value_share_usd),
     customerBillUsd: num(rev.customer_bill_usd),

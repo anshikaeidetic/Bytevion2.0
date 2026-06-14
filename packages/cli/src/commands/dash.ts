@@ -113,8 +113,10 @@ export default class Dash extends BaseCommand {
     const s: any = summary ?? {}
     out.requests = Number(s.total_requests ?? s.requests ?? 0)
     out.savedTotal = Number(s.total_savings_usd ?? s.savings_usd ?? 0)
-    out.costTotal = Number(s.byte_cost_usd ?? s.cost_usd ?? 0)
-    out.tokensTotal = Number(s.total_tokens ?? s.tokens ?? 0)
+    // Dashboard summary emits cost_byte_usd + tokens_in/tokens_out (no byte_cost_usd/total_tokens);
+    // reading the wrong keys made dash show $0 cost and 0 tokens over real traffic.
+    out.costTotal = Number(s.cost_byte_usd ?? s.byte_cost_usd ?? s.cost_usd ?? 0)
+    out.tokensTotal = Number(s.tokens_in ?? 0) + Number(s.tokens_out ?? 0) || Number(s.total_tokens ?? s.tokens ?? 0)
     out.providers = Number(s.providers ?? s.connections ?? 0)
     out.models = Number(s.models ?? s.enabled_models ?? 0)
     // Capture the Wave-4 revenue block + confidence split for the text render. Defensive: an OLD

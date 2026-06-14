@@ -30,7 +30,7 @@ export default class ProvidersCompare extends BaseCommand {
     const list: any[] = Array.isArray(res) ? res : res?.models ?? []
 
     let targets: any[]
-    if (flags.all) targets = list.filter((m) => m.pricing_status === 'verified' || m.input_price_per_million)
+    if (flags.all) targets = list.filter((m) => m.pricing_status === 'verified')
     else if (args.alias) targets = list.filter((m) => m.byte_alias === args.alias)
     else return this.error('Pass a model alias or --all. See `bytevion providers list`.', { exit: 2 })
 
@@ -38,19 +38,28 @@ export default class ProvidersCompare extends BaseCommand {
       return this.error(args.alias ? `No model with alias "${args.alias}".` : 'No priced models found to enable.', { exit: 2 })
     }
 
+    // Per-item so a single rejection (e.g. a model whose pricing flipped to pending between the
+    // list and this call → 400 BYTE_MODEL_PRICE_PENDING) is reported, not fatal — `--all` used to
+    // abort mid-loop on the first such model, leaving the rest in a half-applied state.
+    const enabled: string[] = []
+    const failed: string[] = []
     for (const model of targets) {
-      // sequential keeps ordering stable and surfaces the first failure clearly
       // eslint-disable-next-line no-await-in-loop
-      await api.modelCompare(model.id, on)
+      try {
+        await api.modelCompare(model.id, on)
+        enabled.push(model.byte_alias)
+      } catch (err) {
+        failed.push(`${model.byte_alias} (${err instanceof Error ? err.message : 'failed'})`)
+      }
     }
 
     const verb = on ? 'enabled' : 'disabled'
-    const aliases = targets.map((m) => m.byte_alias)
-    if (this.jsonEnabled()) return { compare: verb, models: aliases }
-    this.log(`Comparison ${verb} on: ${aliases.join(', ')}`)
-    if (on && targets.length < 2 && !flags.all) {
+    if (this.jsonEnabled()) return { compare: verb, models: enabled, failed }
+    if (enabled.length) this.log(`Comparison ${verb} on: ${enabled.join(', ')}`)
+    if (failed.length) this.warn(`Skipped ${failed.length} model${failed.length === 1 ? '' : 's'}: ${failed.join('; ')}`)
+    if (on && enabled.length < 2 && !flags.all) {
       this.log('Tip: `bytevion compare` (auto) needs 2+ models with comparison enabled - re-run with --all.')
     }
-    return { compare: verb, models: aliases }
+    return { compare: verb, models: enabled, failed }
   }
 }

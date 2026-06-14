@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import clsx from "clsx";
-import { CheckCircle } from "@phosphor-icons/react";
+import { CheckCircle } from "@/components/ui/icon";
 import { StatusPill, type StatusValue } from "./status";
 
 export function CommandBar({
@@ -15,7 +15,7 @@ export function CommandBar({
   className?: string;
 }) {
   return (
-    <div className={clsx("mb-4 overflow-hidden rounded-lg border border-line bg-panel/90 p-2.5 shadow-[0_18px_60px_-50px_hsl(var(--shadow-hue))]", className)}>
+    <div className={clsx("mb-4 overflow-hidden rounded-lg border border-line bg-panel p-2.5 shadow-sm", className)}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="mr-1 shrink-0 border-r border-line pr-3 eyebrow">{label}</span>
         {children}

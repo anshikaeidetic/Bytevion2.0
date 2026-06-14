@@ -189,25 +189,23 @@ test('maskKey elides the middle of a real key but passes through placeholders/sh
   assert.equal(maskKey('short'), 'short', 'too short to usefully mask')
 })
 
-test('no instruction line leaks the full Byte key for any integration', () => {
-  for (const i of listIntegrations()) {
-    const r = i.build(CTX)
-    for (const line of r.instructions) {
-      assert.ok(
-        !line.includes(CTX.byteKey),
-        `${i.key}: an instruction line leaks the full key: ${line}`,
-      )
-    }
+test('GUI/manual-paste integrations show the FULL key so the integration is usable', () => {
+  // `integrate` exists to hand the user a working config. GUI/config-field harnesses have no env
+  // block to carry the key, so the instruction line MUST show the real key (the user pastes it into
+  // an app field, not a shell). Masking it made the integration impossible (the Cline report).
+  for (const key of ['cline', 'cursor', 'roo', 'windsurf', 'kilo', 'tabby', 'cody']) {
+    const integ = findIntegration(key)
+    if (!integ) continue
+    const joined = integ.build(CTX).instructions.join('\n')
+    assert.ok(joined.includes(CTX.byteKey), `${key}: instructions must show the full usable key`)
+    assert.ok(!joined.includes(maskKey(CTX.byteKey)), `${key}: instructions must not show the masked key`)
   }
 })
 
-test('an integration that shows the key on-screen shows the MASKED form', () => {
-  // open-interpreter prints a full command line with --api_key; it must be masked.
+test('open-interpreter shows the full key in its command, and the env block carries it too', () => {
   const oi = findIntegration('open-interpreter')!.build(CTX)
   const joined = oi.instructions.join('\n')
-  assert.ok(joined.includes(maskKey(CTX.byteKey)), 'the masked key is shown')
-  assert.ok(!joined.includes(CTX.byteKey), 'the full key is not shown')
-  // The full key is still available in the env block for actual use.
+  assert.ok(joined.includes(CTX.byteKey), 'the runnable command shows the full, usable key')
   assert.ok(oi.env.some(([, v]) => v === CTX.byteKey), 'the env block carries the full key')
 })
 

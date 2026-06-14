@@ -1,18 +1,19 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
-import { Copy, Key, Trash } from "@phosphor-icons/react";
-import { ByteAPI } from "@/lib/api";
+import { FormEvent, useEffect, useMemo, useState } from "react";
+import { Copy, Key, ShieldCheck, Trash, WarningCircle } from "@/components/ui/icon";
+import { API_PREFIX, ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord } from "@/lib/types";
-import { Button, DataTable, Field, InlineError, Panel, StatusPill } from "@/components/ui/primitives";
-import { asText, dateTime } from "@/lib/format";
+import { BUTTON_ICON, Button, CopyButton, DataTable, Field, InlineError, Panel, StatusPill } from "@/components/ui/primitives";
+import { asText, compactNumber, dateTime } from "@/lib/format";
+import { StatTile } from "./dashboard-parts";
 import { SectionGrid, pageTitle } from "./shared";
+
 export function KeysView() {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [name, setName] = useState("production client");
   const [revealed, setRevealed] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
@@ -51,13 +52,6 @@ export function KeysView() {
     }
   };
 
-  const copyKey = async () => {
-    if (!revealed) return;
-    await navigator.clipboard.writeText(revealed);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
-  };
-
   const remove = async (id: string) => {
     if (!window.confirm("Remove this key? Any application using it will immediately stop working.")) return;
     setError(null);
@@ -69,30 +63,56 @@ export function KeysView() {
     }
   };
 
+  const activeKeys = keys.filter((key) => key.active).length;
+  const lastUsed = useMemo(() => {
+    const stamps = keys.map((key) => key.last_used_at).filter((value): value is string => Boolean(value));
+    if (!stamps.length) return null;
+    return stamps.reduce((latest, value) => (value > latest ? value : latest));
+  }, [keys]);
+
+  // The token in a snippet is illustrative; the secret is shown only once at create time.
+  const sampleToken = revealed ?? keys[0]?.key_prefix ?? "byte_xxx";
+  const curlSnippet = `curl ${API_PREFIX}/chat/completions \\
+  -H "Authorization: Bearer ${sampleToken}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"byte-default","messages":[{"role":"user","content":"Hello"}]}'`;
+
   return (
     <div>
-      {pageTitle("Byte keys.", "Client-facing access, source secrets hidden.")}
-      <SectionGrid>
+      {pageTitle("Byte keys", "Client-facing access, source secrets hidden.")}
+
+      <div className="grid grid-cols-3 gap-3">
+        <StatTile icon={Key} label="Issued keys" value={compactNumber(keys.length)} sub="Total client keys" />
+        <StatTile icon={ShieldCheck} label="Active" value={compactNumber(activeKeys)} sub={activeKeys ? "Accepting client traffic" : "None accepting traffic"} />
+        <StatTile icon={Copy} label="Last used" value={lastUsed ? dateTime(lastUsed) : "—"} sub="Most recent client call" />
+      </div>
+
+      <SectionGrid className="mt-4">
         <Panel className="xl:col-span-5" title="Create key" eyebrow="one-time reveal">
           <form onSubmit={create} className="grid gap-4">
-            <Field label="Key name" value={name} onChange={(event) => setName(event.target.value)} />
+            <Field label="Key name" value={name} onChange={(event) => setName(event.target.value)} helper="A label to recognize this key in the issued list." />
             <Button type="submit" busy={busy} disabled={!name}>
               Create key
-              <Key size={18} weight="bold" />
+              <Key size={BUTTON_ICON} />
             </Button>
           </form>
           {revealed ? (
-            <div className="mt-5 border border-accent/40 bg-accent-soft p-3">
-              <p className="text-xs font-semibold text-accent">Copy now</p>
-              <code className="mt-3 block break-all border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{revealed}</code>
-              <Button className="mt-3" variant="outline" onClick={() => void copyKey()}>
-                <Copy size={18} />
-                {copied ? "Copied" : "Copy key"}
-              </Button>
+            <div className="mt-5 rounded-lg border border-line bg-panel-strong p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-foreground">Copy this key now</p>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-caution/40 bg-caution/10 px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wide text-caution">
+                  <WarningCircle size={11} weight="bold" />
+                  Shown once
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs leading-5 text-muted">Byte stores only a hash. If you lose it, delete the key and create a new one.</p>
+              <code className="mt-3 block break-all rounded-md border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{revealed}</code>
+              <CopyButton className="mt-3" text={revealed} label="Copy key" />
             </div>
           ) : null}
           <InlineError message={error} />
         </Panel>
+
         <Panel className="xl:col-span-7" title="Issued keys" eyebrow="client access">
           <DataTable
             rows={keys}
@@ -106,19 +126,40 @@ export function KeysView() {
                 key: "actions",
                 header: "",
                 render: (row) => (
-                  <button
-                    type="button"
-                    onClick={() => void remove(row.id)}
-                    aria-label={`Remove ${row.name}`}
-                    className="focus-ring inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-xs font-medium text-muted transition duration-200 hover:border-negative/50 hover:text-negative"
-                  >
-                    <Trash size={13} />
+                  <Button size="minor" variant="danger" onClick={() => void remove(row.id)} aria-label={`Remove ${row.name}`}>
+                    <Trash size={BUTTON_ICON} />
                     Remove
-                  </button>
+                  </Button>
                 ),
               },
             ]}
           />
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Use your key" eyebrow="client surface">
+          <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-start">
+            <div className="grid gap-3">
+              <div className="grid gap-1">
+                <p className="text-xs font-medium text-muted">Base URL</p>
+                <code className="block break-all rounded-md border border-line bg-background/70 px-3 py-2 font-mono text-sm text-foreground">{API_PREFIX}</code>
+              </div>
+              <div className="grid gap-1">
+                <p className="text-xs font-medium text-muted">Authorization header</p>
+                <code className="block break-all rounded-md border border-line bg-background/70 px-3 py-2 font-mono text-sm text-foreground">Authorization: Bearer &lt;your-key&gt;</code>
+              </div>
+              <p className="text-xs leading-5 text-muted">
+                Point any OpenAI-compatible client at this base URL with your Byte key. Use a model route ID from
+                <span className="font-medium text-foreground"> Models</span>, or <span className="font-mono text-xs">byte-default</span>.
+              </p>
+            </div>
+            <div className="grid min-w-0 gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="eyebrow">cURL</p>
+                <CopyButton text={curlSnippet} label="Copy snippet" />
+              </div>
+              <pre className="overflow-x-auto scrollbar-thin rounded-lg border border-line bg-background/70 p-3 font-mono text-xs leading-6 text-foreground">{curlSnippet}</pre>
+            </div>
+          </div>
         </Panel>
       </SectionGrid>
     </div>

@@ -155,7 +155,7 @@ export default class Metrics extends BaseCommand {
     // BV-020: the cache label is reconciled from the authoritative cache_hit field, never from the
     // probed layer alone, so this never reads "hit" on a request the `requests` view shows as a miss.
     this.log(`  ${pad('Cache')}${cacheLabel(d)}  · quality=${d.quality_gate_state || 'n/a'}`)
-    if (layers.length) this.log(`  ${pad('Layers')}${layers.map((l: any) => `${l.layer}(${fmtUsd(l.savings_usd)})`).join('  ')}`)
+    if (layers.length) this.log(`  ${pad('Layers')}${layers.map((l: any) => `${l.label ?? l.layer}(${fmtUsd(l.cost_delta_usd ?? l.savings_usd)})`).join('  ')}`)
     this.log(`  ${pad('Verdict')}${d.dominance_status || '-'}`)
     this.log('')
     return metricsJson(d)

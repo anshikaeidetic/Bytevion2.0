@@ -7,8 +7,8 @@ import { getTokenExpiry } from '../lib/credentials'
 // We pull out only the documented identity fields and the locally-derived session block, so
 // the --json contract is stable and nothing unexpected ever rides along.
 export interface WhoamiJson {
-  user: { id?: number | string; email?: string; name?: string } | null
-  org: { id?: number | string; name?: string; role?: string } | null
+  user: { id?: number | string; email?: string; role?: string } | null
+  org: { id?: number | string; name?: string; plan?: string } | null
   profile: string
   base_url: string
   session?: { expires_at: number; days_remaining?: number }
@@ -17,13 +17,13 @@ export interface WhoamiJson {
 // Project the documented user fields, or null when the server returned no user object.
 function projectUser(user: any): WhoamiJson['user'] {
   if (!user || typeof user !== 'object') return null
-  return { id: user.id, email: user.email, name: user.name }
+  return { id: user.id, email: user.email, role: user.role }
 }
 
 // Project the documented org fields, or null when the server returned no org object.
 function projectOrg(org: any): WhoamiJson['org'] {
   if (!org || typeof org !== 'object') return null
-  return { id: org.id, name: org.name, role: org.role }
+  return { id: org.id, name: org.name, plan: org.plan }
 }
 
 export default class Whoami extends BaseCommand {

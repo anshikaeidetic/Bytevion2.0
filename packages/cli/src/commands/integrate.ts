@@ -323,7 +323,7 @@ export default class Integrate extends BaseCommand {
   // key too. The idempotency key is derived from the scope so a retried integrate returns
   // the same key instead of minting duplicates for the same tool + repo.
   private async mintScopedKey(flags: Record<string, any>, tool: string, modelAlias: string): Promise<MintedScopedKey> {
-    this.requireToken(flags)
+    await this.requireToken(flags)
     const scope = deriveScope(tool)
     const name = `${tool}@${scope.workspace}`
     const idem = createHash('sha256').update(`scoped-key:${this.profileFrom(flags)}:${name}`).digest('hex')

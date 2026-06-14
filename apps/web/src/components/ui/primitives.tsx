@@ -1,5 +1,5 @@
 // Barrel: the UI primitives live in per-family modules (split from the old monolith).
-export { Button } from "./button";
+export { Button, IconButton, CopyButton, BUTTON_ICON } from "./button";
 export { Field, TextareaField, SelectField, Switch } from "./field";
 export { StatusPill, InlineError, SuccessNote, type StatusValue } from "./status";
 export { Panel, Metric, EmptyState, CommandPanel } from "./panel";

@@ -13,6 +13,8 @@ def test_native_provider_product_scan_passes() -> None:
         cwd=ROOT,
         text=True,
         capture_output=True,
-        timeout=60,
+        # Generous budget: under parallel coverage runs (xdist across every core) the scan
+        # subprocess is CPU-starved and a tight 60s budget flakes even though the scan passes.
+        timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr

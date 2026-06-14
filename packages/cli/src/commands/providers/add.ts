@@ -161,8 +161,9 @@ export default class ProvidersAdd extends BaseCommand {
 
     const res: any = await connectProviderRequest(api, req, idempotencyKey)
     const out = interpretProviderAddResponse(res)
-    // Enable the first imported model so the gateway is usable right away.
-    const firstModel = out.models[0]
+    // Enable the first CHAT model so the gateway is usable right away — an embeddings/image-first
+    // catalog must not auto-wire a non-chat default (matches the interactive path's isChatModel pick).
+    const firstModel = out.models.find((m: any) => isChatModel(m)) ?? out.models[0]
     if (firstModel?.id) await api.modelEnable(firstModel.id).catch(() => undefined)
     if (this.jsonEnabled()) return res
     this.log(`Provider connection added (id ${out.connId}). Models imported: ${out.imported}.${firstModel?.byte_alias ? ` Enabled ${firstModel.byte_alias}.` : ''}`)

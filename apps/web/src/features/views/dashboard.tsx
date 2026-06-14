@@ -1,10 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { ArrowRight, Faders, Gauge, Lightning, PaperPlaneTilt, Scissors } from "@phosphor-icons/react";
+import { ArrowRight, Faders, Gauge, Lightning, PaperPlaneTilt, Scissors } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord, DashboardSummary, HealthResponse, JsonRecord, MetricsSummary, ModelConnection, OptimizationsResponse, ProviderModel, UsageBucket } from "@/lib/types";
-import { Button, CommandPanel, InlineError, Panel, ReadinessStepper, SignalRow } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, CommandPanel, InlineError, Panel, ReadinessStepper, SignalRow } from "@/components/ui/primitives";
 import { ChartBlock, TrendChart } from "@/components/ui/charts";
 import { asText, compactNumber, currency, ms, percent } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
@@ -103,7 +103,7 @@ export function DashboardView() {
           <RefreshButton onClick={refresh} loading={loading} />
           <Button onClick={() => (window.location.href = nextAction.href)}>
             {nextAction.label}
-            <ArrowRight size={18} weight="bold" />
+            <ArrowRight size={BUTTON_ICON} />
           </Button>
         </div>,
       )}
@@ -122,8 +122,8 @@ export function DashboardView() {
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(summary?.total_requests)} sub="Total routed traffic" loading={initialLoading} />
         <StatTile icon={Gauge} label="Avg latency" value={ms(summary?.avg_latency_ms)} sub={`p95 ${ms(metrics?.p95_latency_ms)}`} loading={initialLoading} />
-        <StatTile icon={Lightning} label="Cache hit" value={percent((summary?.cache_hit_rate ?? 0) / 100)} sub="Served from Byte cache" tone="accent" loading={initialLoading} />
-        <StatTile icon={Scissors} label="Tokens avoided" value={compactNumber(readNumber(optSummary, "triad_tokens_saved"))} sub="Measured work removed" tone="good" loading={initialLoading} />
+        <StatTile icon={Lightning} label="Cache hit" value={percent((summary?.cache_hit_rate ?? 0) / 100)} sub="Served from Byte cache" loading={initialLoading} />
+        <StatTile icon={Scissors} label="Tokens avoided" value={compactNumber(readNumber(optSummary, "triad_tokens_saved"))} sub="Measured work removed" loading={initialLoading} />
         <StatTile icon={Faders} label="Optimizations" value={compactNumber(activeLayers)} sub="Active canonical controls" loading={initialLoading} />
       </div>
 

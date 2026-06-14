@@ -52,8 +52,8 @@ test('whoami --json projects an explicit field allow-list and drops unexpected s
   globalThis.fetch = (async () =>
     new Response(
       JSON.stringify({
-        user: { id: 7, email: 'a@acme.test', name: 'Abhiraj', password_hash: 'LEAK', internal_flag: true },
-        org: { id: 3, name: 'Acme', role: 'owner', billing_secret: 'LEAK' },
+        user: { id: 7, email: 'a@acme.test', role: 'owner', org_id: 3, password_hash: 'LEAK', internal_flag: true },
+        org: { id: 3, name: 'Acme', slug: 'acme', plan: 'pro', billing_secret: 'LEAK' },
         // a brand-new top-level field a future server might add
         impersonation_token: 'LEAK',
       }),
@@ -64,10 +64,11 @@ test('whoami --json projects an explicit field allow-list and drops unexpected s
   // The documented fields are present and correct.
   assert.equal(out.user.id, 7)
   assert.equal(out.user.email, 'a@acme.test')
-  assert.equal(out.user.name, 'Abhiraj')
+  assert.equal(out.user.role, 'owner')
+  assert.equal(out.user.name, undefined)
   assert.equal(out.org.id, 3)
   assert.equal(out.org.name, 'Acme')
-  assert.equal(out.org.role, 'owner')
+  assert.equal(out.org.plan, 'pro')
   assert.equal(out.profile, 'default')
   assert.equal(out.base_url, 'https://gw.example.test')
 

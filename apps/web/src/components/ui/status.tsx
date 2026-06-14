@@ -1,7 +1,7 @@
 "use client";
 
 import clsx from "clsx";
-import { CheckCircle, WarningCircle } from "@phosphor-icons/react";
+import { CheckCircle, WarningCircle } from "@/components/ui/icon";
 
 export type StatusValue = string | number | boolean | null | undefined | { status?: unknown; state?: unknown; ready?: unknown };
 

@@ -310,7 +310,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Cursor → Settings → Models → "Override OpenAI Base URL":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Cursor → Settings → Models → "Override OpenAI Base URL":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -320,7 +320,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Cline → API Provider "OpenAI Compatible":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Cline → API Provider "OpenAI Compatible":', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -392,7 +392,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Roo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Roo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -402,7 +402,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: openaiEnv(ctx),
-      instructions: ['Windsurf → custom/OpenAI-compatible model settings:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`],
+      instructions: ['Windsurf → custom/OpenAI-compatible model settings:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`],
     }),
   },
   {
@@ -469,7 +469,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Kilo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${maskKey(ctx.byteKey)}`, `  Model:    ${ctx.modelAlias}`],
+      instructions: ['Kilo Code → OpenAI Compatible provider:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -479,7 +479,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: openaiEnv(ctx),
-      instructions: [`Run: interpreter --api_base ${ctx.baseUrl}/v1 --api_key ${maskKey(ctx.byteKey)} --model ${ctx.modelAlias}`],
+      instructions: [`Run: interpreter --api_base ${ctx.baseUrl}/v1 --api_key ${ctx.byteKey} --model ${ctx.modelAlias}`],
     }),
   },
   {
@@ -489,7 +489,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Tabby → HTTP model connector (OpenAI-compatible):', `  kind: openai/chat, model: ${ctx.modelAlias}`, `  api_endpoint: ${ctx.baseUrl}/v1, api_key: ${maskKey(ctx.byteKey)}`],
+      instructions: ['Tabby → HTTP model connector (OpenAI-compatible):', `  kind: openai/chat, model: ${ctx.modelAlias}`, `  api_endpoint: ${ctx.baseUrl}/v1, api_key: ${ctx.byteKey}`],
     }),
   },
   {
@@ -499,7 +499,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: [],
-      instructions: ['Cody (enterprise) → model config, openaicompatible endpoint:', `  url: ${ctx.baseUrl}/v1, accessToken: ${maskKey(ctx.byteKey)}`],
+      instructions: ['Cody (enterprise) → model config, openaicompatible endpoint:', `  url: ${ctx.baseUrl}/v1, accessToken: ${ctx.byteKey}`],
     }),
   },
   {
@@ -561,9 +561,9 @@ const INTEGRATIONS: Integration[] = [
       env: openaiEnv(ctx),
       instructions: [
         'Python:',
-        `  client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="${maskKey(ctx.byteKey)}")`,
+        `  client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="${ctx.byteKey}")`,
         'JavaScript:',
-        `  new OpenAI({ baseURL: "${ctx.baseUrl}/v1", apiKey: "${maskKey(ctx.byteKey)}" })`,
+        `  new OpenAI({ baseURL: "${ctx.baseUrl}/v1", apiKey: "${ctx.byteKey}" })`,
       ],
     }),
   },
@@ -576,9 +576,9 @@ const INTEGRATIONS: Integration[] = [
       env: anthropicEnv(ctx),
       instructions: [
         'Python:',
-        `  client = Anthropic(base_url="${ctx.baseUrl}", auth_token="${maskKey(ctx.byteKey)}")`,
+        `  client = Anthropic(base_url="${ctx.baseUrl}", auth_token="${ctx.byteKey}")`,
         'JavaScript:',
-        `  new Anthropic({ baseURL: "${ctx.baseUrl}", authToken: "${maskKey(ctx.byteKey)}" })`,
+        `  new Anthropic({ baseURL: "${ctx.baseUrl}", authToken: "${ctx.byteKey}" })`,
       ],
     }),
   },
@@ -637,7 +637,7 @@ const INTEGRATIONS: Integration[] = [
       instructions: [
         `Shell GPT reads ${xdgJoin('shell_gpt', '.sgptrc')}. Set:`,
         `  API_BASE_URL=${ctx.baseUrl}/v1`,
-        `  OPENAI_API_KEY=${maskKey(ctx.byteKey)}`,
+        `  OPENAI_API_KEY=${ctx.byteKey}`,
         `  DEFAULT_MODEL=${ctx.modelAlias}`,
         'or export the env vars below before running sgpt.',
       ],
@@ -705,7 +705,7 @@ const INTEGRATIONS: Integration[] = [
       instructions: [
         `Fabric reads ${xdgJoin('fabric', '.env')}. Set OPENAI_API_KEY and OPENAI_BASE_URL there,`,
         `  OPENAI_BASE_URL=${ctx.baseUrl}/v1`,
-        `  OPENAI_API_KEY=${maskKey(ctx.byteKey)}`,
+        `  OPENAI_API_KEY=${ctx.byteKey}`,
         'or export the env vars below, then run e.g. fabric -m ' + ctx.modelAlias,
       ],
     }),
@@ -729,7 +729,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Cody CLI (enterprise) → site config modelConfiguration with an openaicompatible provider:',
-        `  serverSideConfig endpoint: ${ctx.baseUrl}/v1, accessToken: ${maskKey(ctx.byteKey)}`,
+        `  serverSideConfig endpoint: ${ctx.baseUrl}/v1, accessToken: ${ctx.byteKey}`,
       ],
     }),
   },
@@ -742,7 +742,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Tabnine (Enterprise BYOM) → Settings → Models → OpenAI-compatible endpoint:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -755,7 +755,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Refact → Settings → add a custom OpenAI-compatible provider:',
-        `  endpoint: ${ctx.baseUrl}/v1, api key: ${maskKey(ctx.byteKey)}, model: ${ctx.modelAlias}`,
+        `  endpoint: ${ctx.baseUrl}/v1, api key: ${ctx.byteKey}, model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -768,7 +768,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Pieces → Copilot → Custom model (OpenAI-compatible):',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -801,7 +801,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Amazon Q CLI custom-model support is limited; where a BYOM/OpenAI-compatible endpoint is offered use:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -814,7 +814,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'JetBrains AI Assistant → Settings → Models → add a custom OpenAI-compatible connection:',
-        `  URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -827,7 +827,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Void → Settings → Providers → "OpenAI Compatible":',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -871,7 +871,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'Melty → Settings → custom OpenAI-compatible provider:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -918,7 +918,7 @@ const INTEGRATIONS: Integration[] = [
       instructions: [
         'LibreChat → add a custom endpoint in librechat.yaml under endpoints.custom:',
         '  - name: "Byte"',
-        `    apiKey: "${maskKey(ctx.byteKey)}"`,
+        `    apiKey: "${ctx.byteKey}"`,
         `    baseURL: "${ctx.baseUrl}/v1"`,
         '    models:',
         '      default: ["' + ctx.modelAlias + '"]',
@@ -939,7 +939,7 @@ const INTEGRATIONS: Integration[] = [
         '    litellm_params:',
         `      model: openai/${ctx.modelAlias}`,
         `      api_base: ${ctx.baseUrl}/v1`,
-        `      api_key: ${maskKey(ctx.byteKey)}`,
+        `      api_key: ${ctx.byteKey}`,
       ],
     }),
   },
@@ -987,7 +987,7 @@ const INTEGRATIONS: Integration[] = [
       env: [['OPENAI_API_KEY', ctx.byteKey]],
       instructions: [
         'gen.nvim targets an Ollama-style host; point it at a local proxy or use an OpenAI-compatible fork:',
-        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${maskKey(ctx.byteKey)}, Model: ${ctx.modelAlias}`,
+        `  Base URL: ${ctx.baseUrl}/v1, API Key: ${ctx.byteKey}, Model: ${ctx.modelAlias}`,
       ],
     }),
   },
@@ -1029,7 +1029,7 @@ const INTEGRATIONS: Integration[] = [
       env: [],
       instructions: [
         'tgpt → use the openai provider with a custom URL:',
-        `  tgpt --provider openai --url ${ctx.baseUrl}/v1/chat/completions --key ${maskKey(ctx.byteKey)} --model ${ctx.modelAlias} "..."`,
+        `  tgpt --provider openai --url ${ctx.baseUrl}/v1/chat/completions --key ${ctx.byteKey} --model ${ctx.modelAlias} "..."`,
       ],
     }),
   },

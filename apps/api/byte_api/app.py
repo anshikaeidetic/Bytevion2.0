@@ -1569,14 +1569,22 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/runs", response_model=None)
     async def list_run_bundles(
         limit: int = 50,
+        label: str | None = None,
         session: AsyncSession = Depends(get_session),
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> dict[str, Any]:
         """F-proof recorder: list the org's recorded run bundles (newest first). The recorder
         is ON by default, so this returns the bundles teed from the org's agentic / streamed
-        sessions. Each entry is the rendered bundle contract the CLI lists from."""
+        sessions. Each entry is the rendered bundle contract the CLI lists from. ``label`` filters
+        to bundles recorded under that session label (the CLI's `runs --label` was previously a
+        dead flag because this route ignored it)."""
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
-        bundles = await byte_recorder.list_bundles(session, int(org_id), limit=max(1, min(int(limit or 50), 200)))
+        cap = max(1, min(int(limit or 50), 200))
+        # When filtering by label, scan a wider window before capping so a sparse label is not
+        # limited away by the page size.
+        bundles = await byte_recorder.list_bundles(session, int(org_id), limit=200 if label else cap)
+        if label:
+            bundles = [b for b in bundles if str((b or {}).get("label") or "") == label][:cap]
         return {"object": "list", "data": bundles}
 
     @app.get("/api/v1/runs/{bundle_id}", response_model=None)

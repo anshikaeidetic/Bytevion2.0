@@ -1,11 +1,10 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { Copy } from "@phosphor-icons/react";
 
 import { ByteAPI } from "@/lib/api";
 import { asText } from "@/lib/format";
-import { Button, Field, InlineError, Panel, ReadinessStepper, StatusPill, SuccessNote } from "@/components/ui/primitives";
+import { Button, CopyButton, Field, InlineError, Panel, ReadinessStepper, StatusPill, SuccessNote } from "@/components/ui/primitives";
 
 const INSTALL_CMD = "npm i -g @bytevion/cli";
 const LOGIN_CMD = "bytevion login";
@@ -87,25 +86,22 @@ const PRESETS: { name: string; desc: string }[] = [
   { name: "maximum", desc: "Every optimization layer on for the deepest savings." },
 ];
 
-function CodeReveal({ label, value, copied, onCopy }: { label: string; value: string; copied: boolean; onCopy: () => void }) {
+function CodeReveal({ label, value }: { label: string; value: string }) {
   return (
-    <div className="border border-accent/40 bg-accent-soft p-3">
-      <p className="text-xs font-semibold text-accent">{label}</p>
-      <code className="mt-3 block break-all border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{value}</code>
-      <Button className="mt-3" variant="outline" onClick={onCopy}>
-        <Copy size={18} />
-        {copied ? "Copied" : "Copy"}
-      </Button>
+    <div className="rounded-lg border border-line bg-background/45 p-4">
+      <p className="eyebrow">{label}</p>
+      <code className="mt-3 block break-all rounded-md border border-line bg-background/70 p-3 font-mono text-sm text-foreground">{value}</code>
+      <CopyButton className="mt-3" text={value} />
     </div>
   );
 }
 
 function CommandRow({ cmd, desc, copied, onCopy }: { cmd: string; desc: string; copied: boolean; onCopy: () => void }) {
   return (
-    <li className="group border border-line bg-background/60 p-3 transition-colors hover:border-accent/40">
+    <li className="group rounded-lg border border-line bg-background/45 p-4 transition-colors duration-150 hover:border-accent/40">
       <button type="button" onClick={onCopy} className="flex w-full items-start justify-between gap-3 text-left" title="Click to copy">
         <code className="block break-all font-mono text-sm text-foreground">{cmd}</code>
-        <span className="mt-0.5 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-accent opacity-0 transition-opacity group-hover:opacity-100">
+        <span className="mt-0.5 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-muted opacity-0 transition-opacity group-hover:opacity-100 group-hover:text-accent">
           {copied ? "copied" : "copy"}
         </span>
       </button>
@@ -164,8 +160,8 @@ export function OnboardingView() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         <Panel className="xl:col-span-5" title="Install" eyebrow="one command">
           <div className="grid gap-4">
-            <CodeReveal label="Install the CLI" value={INSTALL_CMD} copied={copied === "install"} onCopy={() => void copy(INSTALL_CMD, "install")} />
-            <CodeReveal label="Sign in" value={LOGIN_CMD} copied={copied === "login"} onCopy={() => void copy(LOGIN_CMD, "login")} />
+            <CodeReveal label="Install the CLI" value={INSTALL_CMD} />
+            <CodeReveal label="Sign in" value={LOGIN_CMD} />
           </div>
           <p className="mt-4 text-xs leading-5 text-muted">
             Requires Node.js 20+. <code className="font-mono">bytevion login</code> prints a verification code and opens this
@@ -252,8 +248,8 @@ export function OnboardingView() {
         <Panel className="xl:col-span-12" title="Optimization presets" eyebrow="bytevion keys create --preset … · bytevion opt preset …">
           <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
             {PRESETS.map((preset) => (
-              <li key={preset.name} className="border border-line bg-background/60 p-3">
-                <code className="block font-mono text-sm text-accent">{preset.name}</code>
+              <li key={preset.name} className="rounded-lg border border-line bg-background/45 p-4">
+                <code className="block font-mono text-sm text-foreground">{preset.name}</code>
                 <p className="mt-1 text-xs leading-5 text-muted">{preset.desc}</p>
               </li>
             ))}

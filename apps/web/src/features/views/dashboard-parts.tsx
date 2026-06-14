@@ -2,7 +2,8 @@
 
 import { type ComponentType, useEffect, useState } from "react";
 import clsx from "clsx";
-import { ArrowsClockwise, ShieldCheck, TrendDown, type IconProps } from "@phosphor-icons/react";
+import { ArrowsClockwise, ShieldCheck, TrendDown, type IconProps } from "@/components/ui/icon";
+import { IconButton } from "@/components/ui/primitives";
 import { currency, percent } from "@/lib/format";
 
 // "Live · updated 4s ago" — a self-ticking freshness badge. The dot breathes while a
@@ -28,32 +29,29 @@ export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null
             ? `${seconds}s ago`
             : `${Math.round(seconds / 60)}m ago`;
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel/80 px-2.5 py-1 text-xs font-medium text-muted">
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel px-2.5 py-1 text-xs font-medium text-muted">
       <span className={clsx("h-1.5 w-1.5 rounded-full breathe", loading ? "bg-caution" : "bg-positive")} />
-      Live<span className="text-subtle">· {label}</span>
+      Live <span className="text-subtle">· {label}</span>
     </span>
   );
 }
 
 export function RefreshButton({ onClick, loading }: { onClick: () => void; loading: boolean }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label="Refresh now"
-      className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted transition duration-200 hover:border-accent/60 hover:text-accent"
-    >
+    <IconButton onClick={onClick} aria-label="Refresh now">
       <ArrowsClockwise size={16} weight="bold" className={clsx(loading && "animate-spin")} />
-    </button>
+    </IconButton>
   );
 }
 
+// Confidence label, not decoration: green once savings are verified, neutral while still
+// only measured. Never blue — blue is reserved for actions and navigation.
 function ProofChip({ verified }: { verified: boolean }) {
   return (
     <span
       className={clsx(
         "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wide",
-        verified ? "bg-positive-soft text-positive" : "bg-accent-soft text-accent",
+        verified ? "bg-positive-soft text-positive" : "bg-panel-strong text-muted",
       )}
     >
       <ShieldCheck size={11} weight="fill" />
@@ -62,9 +60,9 @@ function ProofChip({ verified }: { verified: boolean }) {
   );
 }
 
-// The hero money story: signed savings as the focal number, with the reconciliation
-// invariant (Byte cost + savings == would-have-paid) drawn as one bar so the proof is
-// visual, not just a row of figures.
+// The hero money story: signed savings as the focal number (green when it's a real saving,
+// neutral when there is nothing to claim yet), with the reconciliation invariant
+// (Byte cost + savings == would-have-paid) drawn as one bar so the proof is visual.
 export function HeroValue({
   raw,
   byte,
@@ -84,36 +82,52 @@ export function HeroValue({
 }) {
   const bytePct = raw > 0 ? Math.min(100, Math.max(0, (byte / raw) * 100)) : 100;
   const savePct = raw > 0 ? Math.min(100, Math.max(0, (savings / raw) * 100)) : 0;
-  const positive = savings >= 0;
+  const positive = savings > 0;
+  // Honest zero: no traffic means no figure to show, not a misleading $0.00.
+  const noTraffic = raw <= 0 && requests <= 0;
 
   return (
-    <section className="surface-in relative overflow-hidden rounded-2xl border border-line bg-gradient-to-br from-panel via-panel to-accent-soft/40 p-6 shadow-[0_30px_80px_-60px_hsl(var(--shadow-hue))] sm:p-7">
-      <div className="pointer-events-none absolute -right-20 -top-24 h-64 w-64 rounded-full bg-accent/10 blur-3xl" aria-hidden />
-      <div className="relative grid gap-7 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
+    <section className="surface-in rounded-2xl border border-line bg-panel p-6 shadow-sm sm:p-7">
+      <div className="grid gap-7 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <p className="eyebrow">Signed savings</p>
-            <ProofChip verified={verified} />
+            {noTraffic ? null : <ProofChip verified={verified} />}
           </div>
           {loading ? (
             <div className="mt-3 h-12 w-44 rounded-md shimmer" />
+          ) : noTraffic ? (
+            <p className="mt-2 font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-subtle sm:text-5xl">—</p>
           ) : (
-            <p className="mt-2 truncate font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-foreground sm:text-5xl">
+            <p
+              className={clsx(
+                "mt-2 truncate font-mono text-[2.6rem] font-semibold leading-none tracking-tight sm:text-5xl",
+                positive ? "text-positive" : "text-foreground",
+              )}
+            >
               {currency(savings, savings !== 0 && Math.abs(savings) < 1 ? 4 : 2)}
             </p>
           )}
-          <p
-            className={clsx(
-              "mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold",
-              positive ? "bg-positive-soft text-positive" : "bg-negative-soft text-negative",
-            )}
-          >
-            <TrendDown size={13} weight="bold" className={clsx(!positive && "rotate-180")} />
-            {percent(Math.abs(savingsPct) / 100)} {positive ? "below would-have-paid" : "above baseline"}
-          </p>
-          <p className="mt-4 max-w-[42ch] text-sm leading-6 text-muted">
-            Direct-baseline counterfactual across {requests.toLocaleString()} requests. Proof only — never billed.
-          </p>
+          {noTraffic ? (
+            <p className="mt-4 max-w-[44ch] text-sm leading-6 text-muted">
+              No traffic yet. Run a compare or send a request and signed savings appear here — proof only, never billed.
+            </p>
+          ) : (
+            <>
+              <p
+                className={clsx(
+                  "mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold",
+                  positive ? "bg-positive-soft text-positive" : savings < 0 ? "bg-negative-soft text-negative" : "bg-panel-strong text-muted",
+                )}
+              >
+                <TrendDown size={13} weight="bold" className={clsx(savings < 0 && "rotate-180")} />
+                {percent(Math.abs(savingsPct) / 100)} {savings < 0 ? "above baseline" : "below would-have-paid"}
+              </p>
+              <p className="mt-4 max-w-[42ch] text-sm leading-6 text-muted">
+                Direct-baseline counterfactual across {requests.toLocaleString()} requests. Proof only — never billed.
+              </p>
+            </>
+          )}
         </div>
 
         <div className="grid min-w-0 gap-4">
@@ -122,13 +136,13 @@ export function HeroValue({
               <span>What you actually paid</span>
               <span className="font-mono tabular text-foreground">would have paid {currency(raw, 2)}</span>
             </div>
-            <div className="flex h-3.5 w-full overflow-hidden rounded-full bg-surface-3">
-              <div className="h-full bg-accent transition-[width] duration-700 ease-out" style={{ width: `${bytePct}%` }} />
+            <div className="flex h-3 w-full overflow-hidden rounded-full bg-surface-3">
+              <div className="h-full bg-foreground/55 transition-[width] duration-700 ease-out" style={{ width: `${bytePct}%` }} />
               <div className="h-full bg-positive transition-[width] duration-700 ease-out" style={{ width: `${savePct}%` }} />
             </div>
             <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1 text-xs">
               <span className="inline-flex items-center gap-1.5 text-muted">
-                <span className="h-2 w-2 rounded-full bg-accent" /> Byte cost
+                <span className="h-2 w-2 rounded-full bg-foreground/55" /> Byte cost
                 <span className="font-mono tabular font-medium text-foreground">{currency(byte, 2)}</span>
               </span>
               <span className="inline-flex items-center gap-1.5 text-muted">
@@ -143,7 +157,9 @@ export function HeroValue({
   );
 }
 
-// A primary KPI tile: icon + label + a large monospace figure + one supporting line.
+// A primary KPI tile: icon + label + a large monospace figure + one supporting line. The
+// figure stays neutral foreground (a value is not a status); tone lifts to green/amber/red
+// only when the number itself carries good/caution/bad meaning. The icon is quiet neutral.
 export function StatTile({
   icon: Icon,
   label,
@@ -156,14 +172,14 @@ export function StatTile({
   label: string;
   value: string;
   sub?: string;
-  tone?: "neutral" | "good" | "warn" | "bad" | "accent";
+  tone?: "neutral" | "good" | "warn" | "bad";
   loading?: boolean;
 }) {
   return (
-    <div className="surface-in rounded-xl border border-line bg-panel/90 p-4 transition duration-200 hover:border-accent/40">
-      <div className="flex items-center gap-2 text-muted">
-        <Icon size={15} weight="duotone" className="shrink-0 text-accent" />
-        <p className="truncate text-xs font-medium">{label}</p>
+    <div className="surface-in rounded-xl border border-line bg-panel p-4 transition-colors duration-150 hover:border-line/60 hover:bg-panel-strong">
+      <div className="flex items-center gap-2 text-subtle">
+        <Icon size={15} weight="regular" className="shrink-0" />
+        <p className="truncate text-xs font-medium text-muted">{label}</p>
       </div>
       {loading ? (
         <div className="mt-2.5 h-7 w-20 rounded shimmer" />
@@ -174,7 +190,6 @@ export function StatTile({
             tone === "good" && "text-positive",
             tone === "warn" && "text-caution",
             tone === "bad" && "text-negative",
-            tone === "accent" && "text-accent",
             tone === "neutral" && "text-foreground",
           )}
         >
@@ -187,7 +202,8 @@ export function StatTile({
 }
 
 // Where the savings come from: each same-model channel as a proportional bar against the
-// largest absolute channel, signed (a negative channel reads honestly in the negative tone).
+// largest absolute channel. A saving reads green (the outcome), a negative channel reads
+// honestly in the negative tone — meaning, not ornament.
 export function SavingsChannels({
   channels,
 }: {
@@ -209,7 +225,7 @@ export function SavingsChannels({
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
               <div
-                className={clsx("h-full rounded-full transition-[width] duration-700 ease-out", positive ? "bg-accent" : "bg-negative")}
+                className={clsx("h-full rounded-full transition-[width] duration-700 ease-out", positive ? "bg-positive" : "bg-negative")}
                 style={{ width: `${width}%` }}
               />
             </div>

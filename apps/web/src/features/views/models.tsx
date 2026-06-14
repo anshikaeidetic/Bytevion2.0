@@ -1,11 +1,22 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Coins, Cpu, Lightning, PlugsConnected } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ModelConnection, ProviderModel } from "@/lib/types";
-import { Button, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
-import { asText, compactNumber } from "@/lib/format";
+import { Button, InlineError, Metric, Panel, StatusPill, Switch } from "@/components/ui/primitives";
+import { asText, compactNumber, usd } from "@/lib/format";
+import { StatTile } from "./dashboard-parts";
 import { PagedTable, SectionGrid, nativeModelName, pageTitle, valueOf } from "./shared";
+
+// A model carries usable pricing once both per-million rates are present and finite.
+function modelPrice(model: ProviderModel): { input: number; output: number } | null {
+  const input = model.input_price_per_million;
+  const output = model.output_price_per_million;
+  if (typeof input !== "number" || typeof output !== "number" || !Number.isFinite(input) || !Number.isFinite(output)) return null;
+  return { input, output };
+}
+
 export function ModelsView() {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [connections, setConnections] = useState<ModelConnection[]>([]);
@@ -46,16 +57,48 @@ export function ModelsView() {
     }
   };
 
+  const enabledModels = models.filter((model) => model.enabled).length;
+  const compareReady = models.filter((model) => model.compare_enabled).length;
+  const pricedModels = models.filter((model) => model.pricing_status === "verified").length;
+
+  // Capability + pricing rollup for the summary panel: blended-rate range across priced
+  // models, the cheapest blended model, and how much of the inventory reports a context
+  // window. Memoized so the table re-renders on a toggle do not recompute the sweep.
+  const summary = useMemo(() => {
+    const priced = models
+      .map((model) => {
+        const price = modelPrice(model);
+        return price ? { model, blended: (price.input + price.output) / 2, ...price } : null;
+      })
+      .filter((entry): entry is { model: ProviderModel; blended: number; input: number; output: number } => entry !== null);
+    const blendedRates = priced.map((entry) => entry.blended);
+    const minRate = blendedRates.length ? Math.min(...blendedRates) : null;
+    const maxRate = blendedRates.length ? Math.max(...blendedRates) : null;
+    const cheapest = priced.length ? priced.reduce((best, entry) => (entry.blended < best.blended ? entry : best)) : null;
+    const windows = models.map((model) => model.context_window).filter((value): value is number => typeof value === "number" && value > 0);
+    const maxWindow = windows.length ? Math.max(...windows) : null;
+    return { count: priced.length, minRate, maxRate, cheapest, withWindow: windows.length, maxWindow };
+  }, [models]);
+
   return (
     <div>
-      {pageTitle("Model inventory", "Native models, pricing, compare eligibility.", <Button variant="outline" onClick={() => void ByteAPI.models.refreshPricing().then(load).catch((err) => setError(asText(err)))}>Refresh pricing</Button>)}
-      <SectionGrid>
-        <Panel className="xl:col-span-4" title="Connection coverage" eyebrow="sources">
-          <SignalRow label="Connections" value={compactNumber(connections.length)} detail="Configured model sources." />
-          <SignalRow label="Models" value={compactNumber(models.length)} detail="Fetched provider inventory." />
-          <SignalRow label="Compare ready" value={compactNumber(models.filter((model) => model.compare_enabled).length)} detail="Eligible for direct-vs-Byte runs." />
-        </Panel>
-        <Panel className="xl:col-span-8" title="Models" eyebrow="routing candidates">
+      {pageTitle(
+        "Model inventory",
+        "Native models, pricing, compare eligibility.",
+        <Button variant="outline" onClick={() => void ByteAPI.models.refreshPricing().then(load).catch((err) => setError(asText(err)))}>
+          Refresh pricing
+        </Button>,
+      )}
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <StatTile icon={PlugsConnected} label="Models" value={compactNumber(models.length)} sub={`${connections.length} connected source${connections.length === 1 ? "" : "s"}`} />
+        <StatTile icon={Cpu} label="Enabled" value={compactNumber(enabledModels)} sub="Routable on the client surface" />
+        <StatTile icon={Lightning} label="Compare ready" value={compactNumber(compareReady)} sub="Eligible for direct-vs-Byte runs" />
+        <StatTile icon={Coins} label="Priced" value={compactNumber(pricedModels)} sub="Verified per-million rates" />
+      </div>
+
+      <SectionGrid className="mt-4">
+        <Panel className="xl:col-span-12" title="Models" eyebrow="routing candidates">
           <PagedTable
             rows={models}
             searchText={(row) => `${nativeModelName(row)} ${row.model_id} ${row.byte_alias ?? ""}`}
@@ -64,22 +107,53 @@ export function ModelsView() {
             columns={[
               { key: "label", header: "Model", render: (row) => <span className="font-medium text-foreground">{nativeModelName(row)}</span> },
               { key: "model", header: "Provider ID", render: (row) => <span className="font-mono text-xs">{row.model_id}</span> },
-              { key: "alias", header: "Route ID", render: (row) => <span className="font-mono text-xs text-accent">{row.byte_alias ?? "not assigned"}</span> },
+              { key: "alias", header: "Route ID", render: (row) => <span className="font-mono text-xs text-muted">{row.byte_alias ?? "not assigned"}</span> },
               {
                 key: "enabled",
                 header: "Enabled",
-                render: (row) => <Switch checked={row.enabled} label="" onChange={(checked) => void patch(row, { enabled: checked })} />,
+                render: (row) => <Switch checked={row.enabled} label={row.enabled ? "on" : "off"} onChange={(checked) => void patch(row, { enabled: checked })} />,
               },
               {
                 key: "compare",
                 header: "Compare",
-                render: (row) => <Switch checked={row.compare_enabled} label="" onChange={(checked) => void patch(row, { compare_enabled: checked })} />,
+                render: (row) => <Switch checked={row.compare_enabled} label={row.compare_enabled ? "on" : "off"} onChange={(checked) => void patch(row, { compare_enabled: checked })} />,
               },
               { key: "price", header: "Pricing", render: (row) => <StatusPill status={row.pricing_status ?? "pricing pending"} /> },
               { key: "busy", header: "State", render: (row) => (busy === row.id ? <StatusPill status="saving" /> : <StatusPill status="ready" />) },
             ]}
           />
           <InlineError message={error} />
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Capability and pricing" eyebrow="inventory summary">
+          {summary.count === 0 ? (
+            <p className="text-sm leading-6 text-muted">
+              No verified pricing yet. Run <span className="font-medium text-foreground">Refresh pricing</span> to pull per-million rates, then a price range and the cheapest model appear here.
+            </p>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <Metric
+                label="Blended rate range"
+                value={summary.minRate !== null && summary.maxRate !== null ? `${usd(summary.minRate)}–${usd(summary.maxRate)}` : "—"}
+                detail={`Per 1M tokens across ${summary.count} priced model${summary.count === 1 ? "" : "s"}`}
+              />
+              <Metric
+                label="Cheapest model"
+                value={summary.cheapest ? usd(summary.cheapest.blended) : "—"}
+                detail={summary.cheapest ? `${nativeModelName(summary.cheapest.model)} · blended /1M` : "Per 1M blended"}
+              />
+              <Metric
+                label="Widest context"
+                value={summary.maxWindow ? `${compactNumber(summary.maxWindow)} tok` : "—"}
+                detail={`${summary.withWindow} of ${models.length} report a window`}
+              />
+              <Metric
+                label="Compare coverage"
+                value={`${compareReady}/${models.length}`}
+                detail={compareReady > 1 ? "Routed evidence ready" : compareReady === 1 ? "Same-model evidence ready" : "Enable compare to baseline"}
+              />
+            </div>
+          )}
         </Panel>
       </SectionGrid>
     </div>

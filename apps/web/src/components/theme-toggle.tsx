@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import { useTheme } from "next-themes";
-import { Desktop, Moon, Sun } from "@phosphor-icons/react";
+import { Desktop, Moon, Sun } from "@/components/ui/icon";
 
 const subscribeNoop = () => () => undefined;
 // True after hydration only - SSR markup must not depend on the stored theme.
@@ -32,7 +32,7 @@ export function ThemeToggle({ className }: { className?: string }) {
       type="button"
       className={
         className ??
-        "focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted hover:text-accent"
+        "focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent"
       }
       aria-label={LABELS[mode]}
       title={LABELS[mode]}
