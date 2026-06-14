@@ -104,6 +104,7 @@ from .services import (
     create_kv_cache_policy,
     create_router_profile,
     decide_route,
+    enforce_usage_quota,
     engine_profile_launch_plan,
     engine_profile_public,
     engine_runtime_status,
@@ -252,6 +253,7 @@ _BYTE_ERROR_STATUS: dict[str, int] = {
     # not masked as a transient 503 the client would retry forever.
     "BYTE_INTERNAL_ERROR": 500,
     "BYTE_NATIVE_RATE_LIMITED": 429,
+    "BYTE_USAGE_QUOTA_EXCEEDED": 429,
     "BYTE_MODEL_KEY_REJECTED": 401,
     "BYTE_MODEL_KEY_INVALID": 401,
     "BYTE_NATIVE_ROUTE_UNAVAILABLE": 404,
@@ -1775,6 +1777,10 @@ def create_app() -> FastAPI:
     @app.post("/v1/chat/completions", response_model=None)
     async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
         _apply_key_profile(payload, api_key)
+        try:
+            await enforce_usage_quota(session, api_key.org_id)
+        except ValueError as exc:
+            return _openai_error(str(exc), 429)
         if payload.stream:
             return StreamingResponse(execute_chat_stream(session, payload, "byte_compatible", org_id=api_key.org_id), media_type="text/event-stream")
         try:
@@ -1820,6 +1826,10 @@ def create_app() -> FastAPI:
             stream=False,
         )
         _apply_key_profile(request, api_key)
+        try:
+            await enforce_usage_quota(session, api_key.org_id)
+        except ValueError as exc:
+            return _openai_error(str(exc), 429)
         try:
             content, metrics = await execute_chat(session, request, "byte_completion", org_id=api_key.org_id)
         except LookupError as exc:
