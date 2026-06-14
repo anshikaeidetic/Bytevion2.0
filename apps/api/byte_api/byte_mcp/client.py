@@ -81,6 +81,17 @@ def _args_hash(name: str, arguments: Any) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _tenant_key(server: McpServer) -> str:
+    """Cache key that binds a server to the CALLER's identity, not just its URL. server.headers
+    carries the resolved per-org MCP auth (the manager builds one McpServer per org with that org's
+    own credentials), so hashing url + auth headers gives one namespace per (org, server) pair. Two
+    orgs on the same URL never share a negotiated session or tool catalog, and a credential rotation
+    forces a fresh initialize. Tenant isolation must not rest on URL alone (P0)."""
+    auth = sorted((k.lower(), v) for k, v in (server.headers or {}).items())
+    blob = json.dumps({"u": server.url, "h": auth}, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 # MCP tool annotation hints we propagate for the cache layer. Only these keys are
 # carried through; anything else a server attaches is ignored so the emitted tool
 # stays a stable, minimal shape.
@@ -188,7 +199,8 @@ class McpClient:
         A server that rejects initialize (HTTP error, JSON-RPC error, or garbage) is
         recorded sessionless and served exactly as before the handshake existed; an
         UNREACHABLE server propagates loudly (down is not the same as pre-protocol)."""
-        existing = self._sessions.get(server.url)
+        tenant = _tenant_key(server)
+        existing = self._sessions.get(tenant)
         if existing is not None:
             return existing
         request_id = next(self._ids)
@@ -219,7 +231,7 @@ class McpClient:
                 result = data.get("result") if isinstance(data.get("result"), dict) else {}
                 session.protocol_version = str(result.get("protocolVersion") or _PROTOCOL_VERSION)
                 session.session_id = resp.headers.get("mcp-session-id", "")
-        self._sessions[server.url] = session
+        self._sessions[tenant] = session
         if not session.sessionless:
             # Handshake confirmation (a JSON-RPC notification: no id, no reply expected).
             # Best-effort: a server that dislikes it still has a valid negotiated session.
@@ -235,7 +247,7 @@ class McpClient:
         if resp.status_code in (401, 404) and not session.sessionless and _reinit_allowed:
             # An expired/revoked session commonly answers 404 (or 401). Drop the session,
             # re-initialize once, and replay the call; a second failure surfaces normally.
-            self._sessions.pop(server.url, None)
+            self._sessions.pop(_tenant_key(server), None)
             return await self._rpc(server, method, params, _reinit_allowed=False)
         if resp.status_code >= 400:
             raise McpError("BYTE_MCP_REQUEST_FAILED", resp.text[:300])
@@ -247,7 +259,10 @@ class McpClient:
     # --- tool discovery --------------------------------------------------------------
     async def list_tools_raw(self, server: McpServer, *, use_cache: bool = True) -> list[dict[str, Any]]:
         now = time.time()
-        cached = self._tools.get(server.url)
+        # Org-scope the tools/list cache (tenant_key folds the per-org auth headers in): a server can
+        # return a principal-scoped catalog, so org B must never read org A's cached tool set.
+        tenant = _tenant_key(server)
+        cached = self._tools.get(tenant)
         if use_cache and cached and cached.expires_at > now:
             self.stats["tools_list_hits"] += 1
             return cached.value
@@ -264,7 +279,7 @@ class McpClient:
             cursor = result.get("nextCursor") if isinstance(result, dict) else None
             if not cursor:
                 break
-        self._tools[server.url] = _Cached(tools, now + self._tools_ttl)
+        self._tools[tenant] = _Cached(tools, now + self._tools_ttl)
         return tools
 
     async def list_tools_openai(self, server: McpServer, *, use_cache: bool = True) -> list[dict[str, Any]]:
@@ -297,9 +312,10 @@ class McpClient:
 
     # --- tool execution --------------------------------------------------------------
     async def call_tool(self, server: McpServer, tool: str, arguments: Any, *, use_cache: bool = True, org_id: Any = 0) -> str:
-        # Org-scope the per-process result cache so one tenant can never read
-        # another tenant's cached tool output. org_id defaults to 0 for back-compat.
-        key = f"{org_id}::{server.url}::{_args_hash(tool, arguments)}"
+        # Org-scope the per-process result cache so one tenant can never read another tenant's
+        # cached tool output. tenant_key folds the per-org auth in (a credential rotation gets a
+        # fresh entry); org_id stays in the key as belt-and-suspenders. Defaults to 0 for back-compat.
+        key = f"{org_id}::{_tenant_key(server)}::{_args_hash(tool, arguments)}"
         now = time.time()
         cached = self._results.get(key)
         if use_cache and cached and cached.expires_at > now:

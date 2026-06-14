@@ -961,15 +961,15 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         body["stop_sequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
     if stream:
         body["stream"] = True
-    if generation.get("adaptive_effort"):
+    if generation.get("adaptive_effort") and os.getenv("BYTE_ANTHROPIC_ADAPTIVE_THINKING", "0") == "1":
+        # Adaptive extended thinking + an effort hint, gated as ONE unit. output_config must stay inside
+        # the gate: it is rejected as an unknown body param by older Anthropic models (and `effort` 400s
+        # on models that don't support it), so emitting it by default would break every uncapped Anthropic
+        # request. Flag off == no Anthropic-specific reasoning field at all == byte-identical to today
+        # (never-worse). The governor only sets adaptive_effort to low/medium/high for the opus/sonnet/
+        # haiku messages family, where this shape is valid. Flip BYTE_ANTHROPIC_ADAPTIVE_THINKING=1 to arm.
+        body["thinking"] = {"type": "adaptive"}
         body["output_config"] = {"effort": generation["adaptive_effort"]}
-        # The effort hint only binds when adaptive extended thinking is explicitly enabled on current
-        # Anthropic models; without it the request runs at the provider default (today's silent no-op).
-        # Env-gated (default off) until the exact field shape is verified against the deployed model's
-        # live API — a wrong shape 400s the request, so the default stays today's behaviour
-        # (never-worse). Flip BYTE_ANTHROPIC_ADAPTIVE_THINKING=1 after verification to activate.
-        if os.getenv("BYTE_ANTHROPIC_ADAPTIVE_THINKING", "0") == "1":
-            body["thinking"] = {"type": "adaptive"}
     converted_tools: list[dict[str, Any]] = []
     for tool in _openai_tool_defs(generation):
         if isinstance(tool.get("input_schema"), dict):
@@ -1525,18 +1525,27 @@ def _generate_usage(payload: dict[str, Any]) -> dict[str, Any]:
     input_tokens = usage.get("promptTokenCount")
     output_tokens = usage.get("candidatesTokenCount")
     total = usage.get("totalTokenCount")
+    # On Gemini 2.5 thinking models candidatesTokenCount is the VISIBLE answer only; thoughtsTokenCount
+    # is billed at the output rate but excluded from it. Byte's per-token math reads output_tokens, so
+    # fold thoughts into the billed output (mirrors the Anthropic adapter, where output_tokens already
+    # includes thinking) and keep reasoning_tokens as the informational sub-count. Absent/zero thoughts
+    # leaves output byte-identical (never-worse); total stays the provider's authoritative count.
+    thoughts = usage.get("thoughtsTokenCount")
+    billed_output = output_tokens
+    if isinstance(output_tokens, int) and isinstance(thoughts, int) and thoughts > 0:
+        billed_output = output_tokens + thoughts
     return _merge_usage(
         dict(usage),
         {
             "prompt_tokens": input_tokens,
-            "completion_tokens": output_tokens,
+            "completion_tokens": billed_output,
             "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
+            "output_tokens": billed_output,
             "tokens_in": input_tokens,
-            "tokens_out": output_tokens,
+            "tokens_out": billed_output,
             "total_tokens": total,
             "cached_tokens": usage.get("cachedContentTokenCount"),
-            "reasoning_tokens": usage.get("thoughtsTokenCount"),
+            "reasoning_tokens": thoughts,
         },
     )
 
@@ -1662,13 +1671,20 @@ def _extract_tool_calls(payload: dict[str, Any], profile: str) -> list[dict[str,
     if profile == BYTE_MESSAGES:
         blocks = payload.get("content") if isinstance(payload.get("content"), list) else []
         calls: list[dict[str, Any]] = []
+        position = 0
         for index, block in enumerate(blocks):
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 calls.append({
+                    # index is the OpenAI streaming contract's reassembly key for parallel calls; a
+                    # buffered turn forwarded onto an SSE delta must carry it or clients fold every call
+                    # onto index 0 and concatenate their arguments. Position over enumerate-index so it's
+                    # dense across non-tool_use blocks (text/thinking).
+                    "index": position,
                     "id": str(block.get("id") or f"call_{index}"),
                     "type": "function",
                     "function": {"name": str(block.get("name") or ""), "arguments": json.dumps(block.get("input") or {})},
                 })
+                position += 1
         return calls
     if profile == BYTE_GENERATIVE:
         candidates = payload.get("candidates") if isinstance(payload.get("candidates"), list) else []
@@ -1676,14 +1692,18 @@ def _extract_tool_calls(payload: dict[str, Any], profile: str) -> list[dict[str,
         if candidates and isinstance(candidates[0], dict):
             content = candidates[0].get("content") if isinstance(candidates[0].get("content"), dict) else {}
             parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+            position = 0
             for index, part in enumerate(parts):
                 fc = part.get("functionCall") if isinstance(part, dict) else None
                 if isinstance(fc, dict):
                     calls.append({
+                        # Dense reassembly index for parallel Gemini calls (see the messages branch above).
+                        "index": position,
                         "id": f"call_{index}",
                         "type": "function",
                         "function": {"name": str(fc.get("name") or ""), "arguments": json.dumps(fc.get("args") or {})},
                     })
+                    position += 1
         return calls
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
     if choices and isinstance(choices[0], dict):
@@ -1853,7 +1873,9 @@ class _MessagesStreamState:
                     "index": index,
                     "id": recorded["id"],
                     "type": "function",
-                    "function": {"name": recorded["name"], "arguments": recorded["partial_json"]},
+                    # No-arg tools emit no input_json_delta, so partial_json is "" — clients parse
+                    # arguments as JSON, so default the empty case to "{}" (matches non-streaming).
+                    "function": {"name": recorded["name"], "arguments": recorded["partial_json"] or "{}"},
                 }
                 return ByteNativeDelta(usage=usage, tool_calls=[tool_call])
             return ByteNativeDelta(usage=usage)
@@ -2197,6 +2219,12 @@ def _parse_embedding_vectors(payload: Any, count: int) -> list[list[float]]:
             ordered[slot] = vector
         else:
             overflow.append(vector)
+    # A missing slot inside the expected window means a vector was dropped (non-list embedding, bad
+    # float). Compacting the hole would slide every later vector one position earlier — callers zip
+    # inputs to vectors by index, so that silently mis-assigns embeddings and corrupts RAG/cache.
+    # Fail loud instead: a clean error beats returning misaligned vectors (never-worse).
+    if count > 0 and any(ordered[i] is None for i in range(min(count, len(ordered)))):
+        raise ByteNativeError("BYTE_EMBEDDINGS_RESPONSE_INVALID")
     vectors = [vec for vec in ordered if vec is not None] + overflow
     if not vectors:
         raise ByteNativeError("BYTE_EMBEDDINGS_RESPONSE_INVALID")

@@ -424,7 +424,12 @@ async def _store_async_attachment(
         session.add(record)
     await session.commit()
     _spawn_background(_transcribe_background(record.id, filename, data))
-    if record.file_kind == "video":
+    # One owner for the video scene/keyframe/chapter index. When the new pipeline is
+    # on, _transcribe_background already runs byte_video_intake.ingest (which DELETEs
+    # then re-INSERTs the derived rows); spawning _video_index_background too would
+    # ingest the same attachment twice on separate sessions and race the unique
+    # constraints. Only run the standalone indexer on the legacy path (pipeline off).
+    if record.file_kind == "video" and not get_settings().media_pipeline_enabled:
         _spawn_background(_video_index_background(record.id, data))
     return record
 

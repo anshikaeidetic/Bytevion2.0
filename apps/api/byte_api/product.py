@@ -42,6 +42,7 @@ from .auth import (
     device_authorization_info,
     find_or_create_google_user,
     google_authorize_url,
+    google_email_verified,
     google_exchange_code,
     google_fetch_userinfo,
     google_oauth_enabled,
@@ -2804,6 +2805,7 @@ def register_product_routes(app: FastAPI) -> None:
                 sub=str(profile.get("sub") or ""),
                 email=str(profile.get("email") or ""),
                 name=str(profile.get("name") or ""),
+                email_verified=google_email_verified(profile),
             )
         except ValueError as exc:
             await audit(session, "byte.auth.google", "", request=request, status="failure", error_code=str(exc))

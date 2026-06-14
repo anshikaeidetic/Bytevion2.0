@@ -51,6 +51,10 @@ class QuotaState:
     remaining_ratio: float
     throttled: bool
     detail: str
+    # Provider-stated Retry-After translated to ms (0 = none parsed). Carried off the
+    # rate-limit headers so pacing honors the real wait the provider asked for instead
+    # of guessing from a local backoff constant.
+    retry_after_ms: int = 0
 
 
 def _lower_headers(headers: Any) -> dict[str, str]:
@@ -155,18 +159,21 @@ def quota_pressure(headers: dict) -> QuotaState:
     status = _to_float(_first_present(lowered, _STATUS_KEYS))
     retry_after = _to_float(_first_present(lowered, _RETRY_AFTER_KEYS))
     throttled = status == 429.0 or (retry_after is not None and retry_after > 0.0)
+    # Retry-After / reset is provider seconds-to-wait -> ms. Carried so pacing waits the
+    # magnitude the provider asked for, not a fixed local guess. Bad/absent value -> 0.
+    retry_after_ms = int(retry_after * 1000) if retry_after is not None and retry_after > 0.0 else 0
     remaining = _to_float(_first_present(lowered, _REMAINING_TOKEN_KEYS))
     limit = _to_float(_first_present(lowered, _LIMIT_TOKEN_KEYS))
     if remaining is None:
         ratio = 0.0 if throttled else 1.0
         detail = "throttled_no_remaining" if throttled else "unknown_remaining"
-        return QuotaState(remaining_ratio=ratio, throttled=throttled, detail=detail)
+        return QuotaState(remaining_ratio=ratio, throttled=throttled, detail=detail, retry_after_ms=retry_after_ms)
     if limit is not None and limit > 0:
         ratio = _clamp_ratio(remaining / limit)
-        return QuotaState(remaining_ratio=ratio, throttled=throttled, detail="ratio_from_limit")
+        return QuotaState(remaining_ratio=ratio, throttled=throttled, detail="ratio_from_limit", retry_after_ms=retry_after_ms)
     if remaining <= 0:
-        return QuotaState(remaining_ratio=0.0, throttled=throttled, detail="remaining_exhausted")
-    return QuotaState(remaining_ratio=1.0, throttled=throttled, detail="remaining_only")
+        return QuotaState(remaining_ratio=0.0, throttled=throttled, detail="remaining_exhausted", retry_after_ms=retry_after_ms)
+    return QuotaState(remaining_ratio=1.0, throttled=throttled, detail="remaining_only", retry_after_ms=retry_after_ms)
 
 
 def pacing_delay_ms(*, quota: QuotaState, base_delay_ms: int = 0) -> int:
@@ -176,7 +183,10 @@ def pacing_delay_ms(*, quota: QuotaState, base_delay_ms: int = 0) -> int:
     base = _to_float(base_delay_ms)
     base = 0 if base is None or base < 0 else int(base)
     if quota.throttled:
-        retry = base if base > 0 else _DEFAULT_BACKOFF_MS
+        # Honor the provider's stated Retry-After magnitude first; only fall back to the
+        # caller's backoff (then the default) when the provider sent no usable value.
+        stated = int(getattr(quota, "retry_after_ms", 0) or 0)
+        retry = stated if stated > 0 else (base if base > 0 else _DEFAULT_BACKOFF_MS)
         return min(_MAX_RETRY_AFTER_MS, max(retry, _DEFAULT_BACKOFF_MS))
     ratio = _clamp_ratio(_to_float(quota.remaining_ratio) or 0.0)
     if ratio >= _LOW_QUOTA_RATIO:

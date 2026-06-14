@@ -599,12 +599,24 @@ async def google_fetch_userinfo(access_token: str) -> dict[str, Any]:
     return resp.json()
 
 
+def google_email_verified(profile: dict[str, Any]) -> bool:
+    # Google returns email_verified as a JSON bool; some proxies/legacy flows stringify it. Anything
+    # that is not an explicit true is treated as unverified.
+    claim = profile.get("email_verified")
+    return claim is True or (isinstance(claim, str) and claim.strip().lower() == "true")
+
+
 async def find_or_create_google_user(
-    session: AsyncSession, *, sub: str, email: str, name: str = ""
+    session: AsyncSession, *, sub: str, email: str, name: str = "", email_verified: bool = False
 ) -> tuple[ByteUser, Organization]:
     normalized = (email or "").lower().strip()
     if not sub or not normalized:
         raise ValueError("BYTE_GOOGLE_PROFILE_INVALID")
+    # An unverified Google email must never be trusted to identify a user: without this an attacker
+    # whose Google account merely asserts a victim's address would be linked to (or create) that
+    # account and take it over. Reject before any lookup or link.
+    if not email_verified:
+        raise ValueError("BYTE_GOOGLE_EMAIL_UNVERIFIED")
     result = await session.execute(select(ByteUser).where(ByteUser.google_sub == sub))
     user = result.scalar_one_or_none()
     if user is None:

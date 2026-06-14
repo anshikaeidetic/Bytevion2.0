@@ -484,6 +484,52 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
 
     outcome = voice_rescorer.apply_corrections(segments, flagged_seqs, native_result.content or "")
 
+    # Never-worse gate: only a genuinely parsed rescore is allowed to mark the flagged
+    # windows verified. An unparseable / corrections-missing response leaves the original
+    # segments untouched (parsed=False), so flooring their confidence and clearing
+    # needs_rescore here would launder a FAILED pass into a "verified" transcript that can
+    # never be escalated again. On failure: do NOT mutate the transcript, keep the windows
+    # flagged, and report the honest reason. The provider call still happened, so it is
+    # still billed (honest accounting) on the flagged-window prompt actually sent.
+    if not outcome.parsed:
+        price = float(getattr(choice, "input_price_per_million", 0.0) or 0.0)
+        byte_cost_usd = approx_tokens(prompt) / 1_000_000.0 * price
+        session.add(ByteVoiceRouteDecision(
+            request_id=None,
+            attachment_id=attachment_id,
+            tier_chosen=3,
+            tier_escalated_from=int(transcript.transcript_version),
+            escalation_reason=outcome.reason[:60],
+            provider_chosen=str(choice.provider_alias or "")[:80],
+            provider_latency_ms=provider_latency_ms,
+            byte_overhead_ms=max(0, int(_time.perf_counter() * 1000) - started_ms - provider_latency_ms),
+            direct_cost_estimate_usd=byte_cost_usd,
+            byte_cost_usd=byte_cost_usd,
+            cost_delta_usd=0.0,
+            latency_delta_ms=0,
+            dominance_status="neutral",
+        ))
+        await session.commit()
+        reviewed_span_ms = sum(max(0, segment.end_ms - segment.start_ms) for segment in segments if segment.seq in set(flagged_seqs))
+        await _record_media_usage(
+            session, org_id=org_id, surface="byte_media_voice", modality="audio",
+            alias=choice.provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
+            duration_ms=reviewed_span_ms, multi_candidate=False, latency_ms=provider_latency_ms,
+        )
+        return {
+            "transcript_id": transcript.id,
+            "previous_transcript_id": transcript.id,
+            "transcript_version": int(transcript.transcript_version),
+            "status": "rescore_failed",
+            "reason": outcome.reason,
+            "segments_reviewed": len(flagged_seqs),
+            "segments_changed": 0,
+            "provider_alias": choice.provider_alias,
+            "provider_latency_ms": provider_latency_ms,
+            "cost_usd": byte_cost_usd,
+            "confidence_mean": float(transcript.confidence_mean or 0.0),
+        }
+
     # Reviewed segments were verified by the stronger pass: floor their confidence at tau_1 so the
     # confidence gate stops flagging them, then recompute the transcript-level stats.
     reviewed = set(flagged_seqs)
@@ -543,13 +589,15 @@ async def _voice_escalate_impl(session: AsyncSession, *, org_id: int, attachment
         attachment.voice_tier_last = 3
 
     # Cost attribution: byte cost = the flagged-window prompt actually sent; the
-    # direct estimate is rescoring the FULL transcript at the same rate.
+    # direct estimate is rescoring the FULL transcript at the same rate. The full-transcript
+    # baseline was never actually run, so the delta is an ESTIMATE — it must not claim a
+    # measured "win" (matching the video Q&A path). Estimated, non-trivial delta -> "estimate".
     price = float(getattr(choice, "input_price_per_million", 0.0) or 0.0)
     full_text = decrypt_text(transcript.transcript_text_cipher) if transcript.transcript_text_cipher else new_text
     byte_cost_usd = approx_tokens(prompt) / 1_000_000.0 * price
     direct_cost_estimate_usd = approx_tokens(full_text) / 1_000_000.0 * price
     cost_delta_usd = direct_cost_estimate_usd - byte_cost_usd
-    dominance_status = "win" if cost_delta_usd > 1e-9 else ("loss" if cost_delta_usd < -1e-9 else "neutral")
+    dominance_status = "estimate" if abs(cost_delta_usd) > 1e-9 else "neutral"
     overhead_ms = max(0, int(_time.perf_counter() * 1000) - started_ms - provider_latency_ms)
     session.add(ByteVoiceRouteDecision(
         request_id=None,
@@ -1333,16 +1381,34 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
 
     from byte_api.native_adapters import complete as _native_complete
 
-    # Tier 0: semantic cache — zero provider cost on repeat questions.
-    qhash = byte_media_cache.question_hash(question)
-    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=attachment_id, qhash=qhash, session=session)
-    if cache_result is not None:
-        return {**cache_result.payload, "cache_hit": True, "tier": 0}
-
     # Load transcript metrics.
     transcript = await _latest_transcript(session, org_id=org_id, attachment_id=attachment_id)
     transcript_confidence = float(transcript.confidence_mean) if transcript else 0.0
     transcript_text = decrypt_text(transcript.transcript_text_cipher) if transcript and transcript.transcript_text_cipher else ""
+
+    # Tier 0: semantic cache — zero provider cost on repeat questions.
+    # The attachment_id is STABLE across re-ingest (extractor bump, re-transcribe, the
+    # copy-on-write refresh that keeps the same row id), so keying on it alone would
+    # serve a stale answer for up to the TTL after the video's content changed. Fold the
+    # content version (extractor + latest transcript version) into the fingerprint so a
+    # re-index naturally rolls the key and the old Q&A rows age out instead of being served.
+    content_version = f"{attachment.extractor_version}:{int(transcript.transcript_version) if transcript else 0}"
+    fingerprint = byte_media_cache.composite_fingerprint(attachment_id, content_version)
+    qhash = byte_media_cache.question_hash(question)
+    cache_result = await byte_media_cache.lookup(org_id=org_id, fingerprint=fingerprint, qhash=qhash, session=session)
+    if cache_result is not None:
+        # Nothing was spent on a hit: don't re-surface the original run's cost/dominance as if
+        # this turn proved a win. Zero the spend fields and mark the basis a cache hit.
+        return {
+            **cache_result.payload,
+            "cache_hit": True,
+            "tier": 0,
+            "byte_cost_usd": 0.0,
+            "direct_cost_estimate_usd": 0.0,
+            "cost_delta_usd": 0.0,
+            "cost_basis": "cache_hit",
+            "dominance_status": "cache_hit",
+        }
 
     # Scene metrics for router input.
     scene_rows = list((await session.execute(
@@ -1359,13 +1425,14 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
     )).scalar_one_or_none()
     ocr_density = float(probe_row.ocr_density) if probe_row else 0.0
 
+    scene_span_ms = sum(max(0, s.end_ms - s.start_ms) for s in scene_rows) if scene_rows else 0
     plan = video_router.select_tier(
         question=question,
         transcript_confidence=transcript_confidence,
         ocr_density=ocr_density,
         motion_density=mean_motion,
         scene_count=max(1, scene_count),
-        scene_span_ms=sum(max(0, s.end_ms - s.start_ms) for s in scene_rows) if scene_rows else 0,
+        scene_span_ms=scene_span_ms,
     )
 
     answer_text = ""
@@ -1467,10 +1534,16 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
     await session.commit()
     # Wave 2: mint the billable media (video) BCU row - metered on the frames actually uploaded (the
     # processed units), server-recomputed from byte_cost_usd, never the caller-supplied media cost.
+    # Transcript-only answers (Tier 1, or a vision tier that fell back to text) upload no frames but
+    # still make a real, paid provider call over the transcript. Meter that work on the answered scene
+    # span so it bills non-zero units instead of $0; frame uploads already meter on frame_units, so
+    # only feed a duration when no frames were sent (never both -> no double count).
+    _video_duration_ms = scene_span_ms if (not frames_uploaded and _byte_tokens > 0) else 0
     await _record_media_usage(
         session, org_id=org_id, surface="byte_media_video", modality="video",
         alias=provider_alias, attachment_id=attachment_id, byte_cost_usd=byte_cost_usd,
-        frames=int(frames_uploaded or 0), multi_candidate=False, latency_ms=int(elapsed_ms or 0),
+        duration_ms=int(_video_duration_ms), frames=int(frames_uploaded or 0),
+        multi_candidate=False, latency_ms=int(elapsed_ms or 0),
     )
 
     response = {
@@ -1490,7 +1563,7 @@ async def _video_question_impl(session: AsyncSession, *, org_id: int, attachment
         "dominance_status": dominance_status,
         "reason": plan.reason,
     }
-    await byte_media_cache.remember(org_id=org_id, fingerprint=attachment_id, qhash=qhash, payload=response, session=session)
+    await byte_media_cache.remember(org_id=org_id, fingerprint=fingerprint, qhash=qhash, payload=response, session=session)
     return response
 
 
