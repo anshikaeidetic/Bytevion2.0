@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from byte_api.native_adapters import provider_request_body
 from byte_api.single_model_governor import (
     _clamp_reasoning_effort_to_family,
@@ -50,7 +51,8 @@ def test_single_model_governor_compiles_prompt_cache_and_minimal_reasoning() -> 
     assert body["reasoning_effort"] == "medium"
 
 
-def test_gateway_native_payload_shapes_preserve_provider_specific_controls() -> None:
+def test_gateway_native_payload_shapes_preserve_provider_specific_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BYTE_ANTHROPIC_ADAPTIVE_THINKING", "1")
     messages = [
         {"role": "system", "content": "Stable workspace instructions."},
         {"role": "user", "content": "Answer from the retained evidence."},

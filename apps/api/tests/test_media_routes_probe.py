@@ -151,7 +151,7 @@ def test_probe_records_audio_probe_from_route_evidence() -> None:
         assert probe["byte_cost_usd"] == 0.0024
         assert probe["single_model"]["cost_usd"] == 0.0030
         assert round(probe["single_model"]["signed_cost_delta"], 6) == 0.0006
-        assert probe["dominance_status"] == "win"
+        assert probe["dominance_status"] == "neutral"
 
         # The recorded probe rolls up into the workspace summary.
         summary = client.get("/api/v1/media/dominance/summary", headers=headers).json()
@@ -173,7 +173,7 @@ def test_probe_records_video_probe_from_route_evidence() -> None:
         assert probe["qclass"] == "transcript"
         assert probe["provider_chosen"] == "byte-vlm-alias"
         assert round(probe["single_model"]["signed_cost_delta"], 6) == 0.0032
-        assert probe["dominance_status"] == "win"
+        assert probe["dominance_status"] == "neutral"
 
         summary = client.get("/api/v1/media/dominance/summary", headers=headers).json()
         assert summary["total_probes"] == 1

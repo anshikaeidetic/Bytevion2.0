@@ -292,7 +292,8 @@ def test_messages_payload_empty_messages_default() -> None:
     assert body["max_tokens"] == 1024
 
 
-def test_messages_payload_stop_list_and_stream_and_effort() -> None:
+def test_messages_payload_stop_list_and_stream_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BYTE_ANTHROPIC_ADAPTIVE_THINKING", "1")
     body = na._messages_payload(
         [{"role": "user", "content": "q"}],
         {"stop": ["a", "b"], "adaptive_effort": "high"},
