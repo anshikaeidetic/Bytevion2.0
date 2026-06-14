@@ -308,6 +308,7 @@ async def round2_fold_outcome(
             ).scalar_one_or_none()
             motifs = _read_motifs(row.motifs_json) if row else []
             offered_bodies = optimizations.get("lexicon_offered") or []
+            mine_text = content
             # Compliance folds ONLY for offers the model actually received: a shadow
             # would-offer was never in the prompt, so used=False there would delist
             # motifs before the layer ever activates. Credit goes per expanded marker.
@@ -323,7 +324,12 @@ async def round2_fold_outcome(
                     live = by_id.get(offered_motif.motif_id)
                     if live is not None:
                         fold_compliance(live, used=offered_motif.motif_id in used_ids)
-            motifs = mine_motifs([content], existing=motifs)
+                    # Mine the PRE-expansion answer: a just-expanded marker injects the
+                    # motif's OWN text back into content, which would re-inflate that
+                    # motif's count off gateway-authored output, not organic regeneration.
+                    if offered_motif.motif_id in used_ids and offered_motif.text:
+                        mine_text = mine_text.replace(offered_motif.text, " ")
+            motifs = mine_motifs([mine_text], existing=motifs)
             if row is None:
                 row = ByteLexiconMotif(org_id=org_id, scope=scope)
                 session.add(row)

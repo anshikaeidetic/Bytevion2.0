@@ -422,6 +422,10 @@ def _dt_to_epoch(value: Any) -> float:
     if value is None:
         return 0.0
     try:
+        # created_at is stored UTC-naive (see _as_naive_dt); stamp UTC before
+        # .timestamp() or it would be read as local-tz and skew the cutoff window.
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
         return float(value.timestamp())
     except Exception:
         return 0.0

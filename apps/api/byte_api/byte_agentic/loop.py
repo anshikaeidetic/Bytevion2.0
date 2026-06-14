@@ -107,8 +107,10 @@ async def run_agentic_loop(
         started = time.monotonic()
         try:
             result = await tool_exec(name, args)
-        except Exception as exc:
-            return call_id, name, f"tool error: {exc}", False, False
+        except Exception:
+            # Don't fold the raw exception (paths/creds/urls) into the model context or
+            # the persisted transcript; a fixed, name-scoped string is enough for the model.
+            return call_id, name, f"tool error: {name} failed", False, False
         latency_ms = (time.monotonic() - started) * 1000.0
         if tool_cache_put is not None:
             # Caching is best-effort; a put failure must never fail the call.

@@ -254,6 +254,9 @@ _BYTE_ERROR_STATUS: dict[str, int] = {
     "BYTE_INTERNAL_ERROR": 500,
     "BYTE_NATIVE_RATE_LIMITED": 429,
     "BYTE_USAGE_QUOTA_EXCEEDED": 429,
+    # Internal billing-attribution guard (the principal org could not be resolved): a 500 with a
+    # generic message, NOT a 400 echoing the internal code as if the client sent a bad request.
+    "BYTE_BILLABLE_ORG_UNRESOLVED": 500,
     "BYTE_MODEL_KEY_REJECTED": 401,
     "BYTE_MODEL_KEY_INVALID": 401,
     "BYTE_NATIVE_ROUTE_UNAVAILABLE": 404,
@@ -290,6 +293,19 @@ def _openai_error(code: str, status_code: int, *, message: str = "", upstream_st
     if upstream_status:
         error_obj["param"] = f"upstream_status={upstream_status}"
     return JSONResponse(status_code=status_code, content={"error": error_obj, "detail": code})
+
+
+def _value_error_response(exc: ValueError, *, anthropic: bool = False) -> JSONResponse:
+    """Map a request-path ValueError to its HTTP envelope. A code in the status map (e.g. an internal
+    billing-attribution guard) takes its mapped status; a 5xx is returned with a generic message so an
+    internal code is never echoed to the client as if it were a bad-request reason. Everything else stays
+    a 400 (the historical default for a genuine client input error)."""
+    code = str(exc) or "BYTE_BAD_REQUEST"
+    status_code = _BYTE_ERROR_STATUS.get(code, 400)
+    message = "internal error" if status_code >= 500 else code
+    if anthropic:
+        return _anthropic_error(code, status_code, message=message)
+    return _openai_error(code, status_code, message=message)
 
 
 def _anthropic_error(code: str, status_code: int, *, message: str = "", upstream_status: int = 0) -> JSONResponse:
@@ -1792,7 +1808,7 @@ def create_app() -> FastAPI:
         except LookupError as exc:
             return _lookup_error_response(exc)
         except ValueError as exc:
-            return _openai_error(str(exc), 400)
+            return _value_error_response(exc)
         if metrics.get("status") == "error":
             return _chat_error_response(metrics)
         tool_calls = metrics.get("tool_calls") or []
@@ -1835,7 +1851,7 @@ def create_app() -> FastAPI:
         except LookupError as exc:
             return _lookup_error_response(exc)
         except ValueError as exc:
-            return _openai_error(str(exc), 400)
+            return _value_error_response(exc)
         if metrics.get("status") == "error":
             return _chat_error_response(metrics)
         finish_reason = _normalize_finish_reason_openai(metrics, [])
@@ -1865,7 +1881,7 @@ def create_app() -> FastAPI:
         except LookupError as exc:
             return _lookup_error_response(exc, anthropic=True)
         except ValueError as exc:
-            return _anthropic_error(str(exc), 400)
+            return _value_error_response(exc, anthropic=True)
         if metrics.get("status") == "error":
             return _chat_error_response(metrics, anthropic=True)
         tool_calls = metrics.get("tool_calls") or []

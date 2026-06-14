@@ -2320,7 +2320,8 @@ class ByteRunTurn(Base):
     recursion never double-records a nested call. The request, response, and ORDERED streaming deltas
     (each carrying its wall-clock arrival offset in ms so replay reconstructs the timing from data) are
     encrypted at rest with the Byte data key, exactly like ``ByteChatMessage.content``. ``tool_calls``
-    and ``tool_results`` capture the agent's observed environment for the pinned-tool replay."""
+    and ``tool_results`` capture the agent's observed environment for the pinned-tool replay and are
+    encrypted too — the pinned tool output is often the most sensitive payload in the bundle."""
 
     __tablename__ = "byte_run_turns"
     __table_args__ = (UniqueConstraint("bundle_id", "turn_index", name="uq_byte_run_turns_bundle_turn"),)
@@ -2332,8 +2333,11 @@ class ByteRunTurn(Base):
     request_json_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
     response_json_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
     deltas_json_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
-    tool_calls_json: Mapped[str] = mapped_column(Text, default="[]")
-    tool_results_json: Mapped[str] = mapped_column(Text, default="[]")
+    # Tool I/O is the most sensitive part of an agentic bundle (retrieved docs, DB rows,
+    # file content), so encrypt at rest like the request/response/delta ciphers above.
+    # EncryptedText keeps impl=Text and tolerates legacy plaintext rows, so no migration.
+    tool_calls_json: Mapped[str] = mapped_column(EncryptedText, default="[]")
+    tool_results_json: Mapped[str] = mapped_column(EncryptedText, default="[]")
     request_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
     finish_reason: Mapped[str] = mapped_column(String(40), default="")
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)

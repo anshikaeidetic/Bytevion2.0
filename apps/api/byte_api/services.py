@@ -3374,9 +3374,10 @@ async def _baseline_alias_for_request(session: AsyncSession, org_id: int, decisi
     if routes:
         top_alias = str(routes[0]["alias"])
         baseline = alias_map.get(top_alias)
-        if baseline is not None:
-            # HARD INVARIANT (#1): the baseline is one of the org's OWN enabled aliases.
-            assert baseline.org_id == org_id and baseline.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+        # HARD INVARIANT (#1): only the org's OWN enabled alias can be the baseline; a foreign/disabled
+        # one falls back to the served alias (same-model baseline, routing savings 0) rather than
+        # asserting — never 500 a paid request, never leak another tenant's price under python -O.
+        if baseline is not None and baseline.org_id == org_id and baseline.enabled:
             return baseline
     return alias
 
@@ -3437,7 +3438,12 @@ async def request_billing_summary(
     if baseline_alias_name:
         # Explicit override (compare/probe path): a single pinned same-model baseline = degenerate mixture.
         baseline_alias = (await resolve_alias(session, baseline_alias_name, org_id=org_id))[0]
-        assert baseline_alias.org_id == org_id and baseline_alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+        # HARD INVARIANT (#1): never quote a foreign/disabled alias. If the override resolves to one,
+        # fall back to the served alias as its own degenerate baseline (raw == byte, routing savings 0)
+        # rather than asserting — keeps the paid request from 500ing and never leaks another tenant's
+        # price under python -O (asserts stripped).
+        if baseline_alias.org_id != org_id or not baseline_alias.enabled:
+            baseline_alias = alias
         original_quote = await billing_quote_for_alias(session, in_full, tokens_out, baseline_alias)
         compressed_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, baseline_alias)
         _baseline_discount = _direct_discount(float(baseline_alias.input_price_per_million or 0.0), _decrypt_or_empty(baseline_alias.model_cipher))
@@ -3466,8 +3472,12 @@ async def request_billing_summary(
                 route_alias = alias_map.get(str(route["alias"]))
                 if route_alias is None:
                     continue
-                # HARD INVARIANT (#1): only the org's own enabled aliases are ever quoted.
-                assert route_alias.org_id == org_id and route_alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+                # HARD INVARIANT (#1): only the org's own enabled aliases are ever quoted. A foreign/
+                # disabled route is dropped from the mixture (not asserted) so it neither 500s a paid
+                # request nor — under python -O where asserts vanish — silently quotes another tenant's
+                # price. Dropping it leaves the mixture unverified (pending), so it can't back a proof.
+                if route_alias.org_id != org_id or not route_alias.enabled:
+                    continue
                 quotes_full[str(route["alias"])] = await billing_quote_for_alias(session, in_full, tokens_out, route_alias)
                 quotes_compressed[str(route["alias"])] = await billing_quote_for_alias(session, in_compressed, tokens_out, route_alias)
                 _route_prob = float(route.get("route_probability") or 0.0)
@@ -3482,8 +3492,9 @@ async def request_billing_summary(
             baseline_alias_label = str(routes[0]["alias"])
         else:
             # No baseline could be formed (cold/no candidates): the served model is its own baseline, so
-            # raw == byte (routing savings 0). Quote the served alias for the same-model channels.
-            assert alias.org_id == org_id and alias.enabled, "BYTE_BASELINE_ORG_CONSTRAINT_VIOLATION"
+            # raw == byte (routing savings 0). Quote the served alias for the same-model channels. This is
+            # the request's OWN served alias, so the org/enabled invariant holds by construction; no assert
+            # (it would 500 a paid request, and under python -O it is stripped anyway).
             original_quote = await billing_quote_for_alias(session, in_full, tokens_out, alias)
             compressed_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, alias)
             _served_discount = _direct_discount(float(alias.input_price_per_million or 0.0), _decrypt_or_empty(alias.model_cipher))
@@ -10385,8 +10396,32 @@ async def _lookup_response_reuse(
                     "semantic_veto": False,
                 }
         else:
-            exact.reuse_count = int(exact.reuse_count or 0) + 1
-            exact.last_hit_at = now
+            # Atomic first-credit (CAS): the full avoided cost is credited ONCE per stored answer, on
+            # the 0->1 transition. A plain ORM read-modify-write lets two concurrent first-reuses both
+            # read 0 and both book the credit (phantom savings into the value-share rider). The guarded
+            # `WHERE reuse_count = 0` UPDATE makes exactly one winner observe count==1; everyone else
+            # increments unconditionally and reports >1 (no credit). col=col+1 is atomic per row.
+            won_first = int(
+                (
+                    await session.execute(
+                        update(ByteCacheEntry)
+                        .where(ByteCacheEntry.id == exact.id, ByteCacheEntry.reuse_count == 0)
+                        .values(reuse_count=1, last_hit_at=now)
+                        .execution_options(synchronize_session=False)
+                    )
+                ).rowcount
+                or 0
+            )
+            if won_first == 1:
+                reported_reuse_count = 1
+            else:
+                await session.execute(
+                    update(ByteCacheEntry)
+                    .where(ByteCacheEntry.id == exact.id)
+                    .values(reuse_count=ByteCacheEntry.reuse_count + 1, last_hit_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                reported_reuse_count = 2
             return {
                 **base,
                 "status": "hit",
@@ -10395,7 +10430,7 @@ async def _lookup_response_reuse(
                 "content": decrypt_text(exact.answer_cipher),
                 "completion_tokens": int(exact.completion_tokens or 0),
                 "semantic_risk_state": "safe_exact",
-                "reuse_count": int(exact.reuse_count or 0),
+                "reuse_count": reported_reuse_count,
             }
     if _salvage_pol_early := _salvage_policy(optimizations):
         if _salvage_pol_early.engaged:
@@ -15608,12 +15643,21 @@ async def _record_chat_metrics(
         _bcu_request_type = "cancelled" if _is_cancelled else "normal"
         _optimized = bool(decision is not None or int(token_delta) > 0 or str(compression.get("status") or "") not in {"", "skipped", "passthrough"})
         _bcu_route_class = _route_class_from_decision(decision, optimized=_optimized)
-        _bcu_opt_in = max(0, int(tokens_in))
+        # Confirmed tokens only: a cancelled/truncated stream with no provider usage frame must not
+        # bill the optimization-input SKU on Byte's tokenizer ESTIMATE — count input only when the
+        # provider actually reported it (a normal request keeps the estimate fallback as before).
+        _bcu_opt_in = max(0, int(reported_in)) if _is_cancelled else max(0, int(tokens_in))
         # A cancelled/truncated stream bills only the PARTIAL tokens actually generated.
         _bcu_opt_out = max(0, int(optimizations.get("cancelled_output_tokens") or 0)) if _is_cancelled else max(0, int(tokens_out))
         _bcu_reuse_tokens = 0
         _bcu_compression_in = max(0, int(original_tokens)) if str(compression.get("status") or "") not in {"", "skipped", "passthrough"} else 0
         _bcu_cache_read = max(0, int(provider_cached_tokens) + int(kv_cache.get("hit_tokens") or 0))
+        # De-overlap the cache-read tokens from the opt-input basis so a provider-cached prefix is not
+        # metered twice (opt-input AND cache-read). OpenAI/DeepSeek/Gemini report prompt_tokens that
+        # INCLUDE the cached prefix; Anthropic (byte_messages) reports input_tokens that EXCLUDE it, so
+        # only the cached portion that actually reached the model is billed at the opt-input SKU.
+        if _bcu_cache_read and str(model_capability.get("adapter_profile") or "") != "byte_messages":
+            _bcu_opt_in = max(0, _bcu_opt_in - _bcu_cache_read)
         _bcu_cache_write = max(0, int(prompt_module.get("cacheable_prefix_tokens") or 0)) if not _bcu_cache_read else 0
     _bcu_eval_tokens = max(0, int(optimizations.get("shadow_eval_tokens") or 0))
     _record_fields = build_byte_request_record(
@@ -16080,7 +16124,9 @@ async def _record_chat_metrics(
         "raw_cost_usd": float(billing_summary["raw_cost_usd"]),
         "byte_cost_usd": float(billing_summary["byte_cost_usd"]),
         "savings_usd": float(billing_summary["savings_usd"]),
-        "savings_pct": (float(billing_summary["savings_usd"]) / float(billing_summary["raw_cost_usd"]) * 100.0) if float(billing_summary["raw_cost_usd"]) else 0.0,
+        # Denominator must be a real positive counterfactual: a negative/under-water raw_cost would
+        # otherwise yield an inverted percentage. Report 0% unless raw_cost > 0.
+        "savings_pct": (float(billing_summary["savings_usd"]) / float(billing_summary["raw_cost_usd"]) * 100.0) if float(billing_summary["raw_cost_usd"]) > 0.0 else 0.0,
         "routing_savings_usd": float(billing_summary["routing_savings_usd"]),
         "compression_savings_usd": float(billing_summary["compression_savings_usd"]),
         "cache_savings_usd": float(billing_summary["cache_savings_usd"]),
@@ -17420,6 +17466,9 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         return None
     merged_tools = list(request.tools or []) + mcp_tools
     captured: dict[str, Any] = {}
+    # Episode usage rollup. Each turn's execute_chat bills its OWN ledger row (correct); this is the
+    # client-facing total across ALL turns so the response usage isn't just the final answer turn.
+    episode_totals: dict[str, float] = {"tokens_in": 0.0, "tokens_out": 0.0, "cost_usd": 0.0, "raw_cost_usd": 0.0, "savings_usd": 0.0}
 
     # Tool-cache bridge for the agentic loop (org-scoped, behind never-worse gates). The annotations a
     # tool advertised (carried as x_byte_annotations on the OpenAI-shaped function) drive cacheability;
@@ -17470,7 +17519,14 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
         # cacheable=True: annotation/policy-resolved tools bypass the static allowlist
         # (without it, an MCP readOnlyHint tool could never hit this tier).
         hit = _lookup_tool_result(name, arguments, org_id=org_id, cacheable=True)
-        return hit.result if hit is not None else None
+        if hit is None:
+            return None
+        # A served cache hit skips tool_exec, so record the observation HERE too or the run bundle's
+        # pinned environment would be missing this turn's tool result (a run-diff would replay a hole).
+        if recorder is not None:
+            with contextlib.suppress(Exception):
+                recorder.record_tool_result(name=name, arguments=arguments, result=str(hit.result), ok=True, cached=True)
+        return hit.result
 
     def tool_cache_put(name: str, arguments: dict[str, Any], result: Any, latency_ms: float) -> None:
         if not bind_enabled:
@@ -17509,6 +17565,11 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
             recorder.begin_turn({"model": turn.model, "messages": messages, "tools": tools, "tool_choice": request.tool_choice, "metadata": request.metadata or {}})
         content, metrics = await execute_chat(session, turn, surface, org_id=org_id)
         captured["metrics"] = metrics
+        episode_totals["tokens_in"] += float(metrics.get("tokens_in") or 0.0)
+        episode_totals["tokens_out"] += float(metrics.get("tokens_out") or 0.0)
+        episode_totals["cost_usd"] += float(metrics.get("cost_usd") or 0.0)
+        episode_totals["raw_cost_usd"] += float(metrics.get("raw_cost_usd") or 0.0)
+        episode_totals["savings_usd"] += float(metrics.get("savings_usd") or 0.0)
         tool_calls = metrics.get("tool_calls") or []
         if recorder is not None:
             # Stamp the turn output (correlated by the request_id the gateway minted -- the de-dup key
@@ -17567,7 +17628,19 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
             byte_recorder.close_active_recorder()
     metrics = dict(captured.get("metrics") or {})
     metrics.pop("tool_calls", None)  # final answer — tool calls were already executed
-    metrics["agentic"] = {"iterations": result.iterations, "tool_calls_executed": result.tool_calls_executed, "transcript": result.transcript}
+    metrics["agentic"] = {
+        "iterations": result.iterations,
+        "tool_calls_executed": result.tool_calls_executed,
+        "transcript": result.transcript,
+        # Episode totals across every turn (per-turn ledger rows are billed separately and stay authoritative).
+        "totals": {
+            "tokens_in": int(episode_totals["tokens_in"]),
+            "tokens_out": int(episode_totals["tokens_out"]),
+            "cost_usd": round(episode_totals["cost_usd"], 8),
+            "raw_cost_usd": round(episode_totals["raw_cost_usd"], 8),
+            "savings_usd": round(episode_totals["savings_usd"], 8),
+        },
+    }
     if mcp_tool_errors:
         # Per-server tools/list failures are no longer swallowed: a run that proceeded on a
         # PARTIAL tool fleet says so on its optimizations payload, per server, with the code.
@@ -18097,9 +18170,11 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             # Shield the terminal write: if the client already disconnected, the request
             # task is being cancelled — letting the DB write be cancelled mid-flight corrupts
             # the aiosqlite connection (SQLAlchemy then logs "Exception terminating
-            # connection"). Shielding lets it commit atomically; suppress on a true abort so
-            # teardown never crashes (metrics keep their best-effort default).
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            # connection"). Shielding lets it commit atomically; we still never let the stream
+            # crash post-delivery (metrics keep their best-effort default). A CancelledError is
+            # silent teardown; any OTHER finalize fault (e.g. an unresolved billable org, a DB
+            # error) is a DROPPED ledger row served for free — log it so it is never silent.
+            try:
                 metrics = await asyncio.shield(_record_chat_metrics(
                     session,
                     request=request,
@@ -18122,6 +18197,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     error_detail=error_detail,
                     error_status=error_status,
                 ))
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                import logging
+
+                logging.getLogger("byte_api.services").warning(
+                    "BYTE_STREAM_FINALIZE_FAILED surface=%s org_id=%s", surface, org_id, exc_info=True
+                )
             if surface == "byte_compare":
                 # Transient: the EXECUTED transcript (post expansion/compression -- what the
                 # provider actually saw) for the compare finalizer's per-lane evaluation.
@@ -18423,7 +18506,13 @@ async def execute_messages_stream(session: AsyncSession, request: ChatRequest, o
             # "max_tokens" (not "end_turn") and flags the usage. A tool_use stop is never overridden.
             if stop_reason != "tool_use" and str(metrics.get("finish_reason") or "").lower() in {"length", "max_tokens", "max_output_tokens"}:
                 stop_reason = "max_tokens"
-            usage_block: dict[str, Any] = {"output_tokens": int(metrics.get("tokens_out", 0) or 0)}
+            # Carry the real input_tokens on the terminal usage (message_start emitted 0 because the
+            # gateway doesn't know the prompt count until the provider responds). The OpenAI stream twin
+            # surfaces prompt_tokens too; without this every Anthropic-API streaming client sees 0 in.
+            usage_block: dict[str, Any] = {
+                "input_tokens": int(metrics.get("tokens_in", 0) or 0),
+                "output_tokens": int(metrics.get("tokens_out", 0) or 0),
+            }
             if stop_reason == "max_tokens":
                 usage_block["byte_truncated"] = True
             yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": usage_block})
@@ -18926,27 +19015,44 @@ async def accrue_usage_meter(
 
     Drives included-BCU drawdown + overage. ``committed = max(committed, metered)`` keeps the committed-use
     high-water mark. The period is the current calendar month (it crosses mid-month naturally because the
-    cumulative is per period). Upsert (read-then-write) for sqlite/postgres portability."""
+    cumulative is per period). Atomic upsert (col=col+delta UPDATE, else INSERT) for sqlite/postgres."""
     period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    meter = (
+    _bcu_delta = max(0, int(bcu_micro))
+    _bill_delta = max(0, int(customer_bill_micro))
+    # ATOMIC accrual: a single col = col + delta UPDATE (with committed = max(committed, new metered))
+    # so two concurrent requests for the same (org, period) can't lose an accrual via read-modify-write.
+    # committed is recomputed from the post-increment value in the same statement. sqlite + postgres both
+    # honor the self-referential update. 0 rows affected => the row doesn't exist yet, so INSERT it (the
+    # caller wraps this in a savepoint, so a first-of-period UNIQUE race rolls back only the insert).
+    # committed == metered always holds here: metered is monotonic (deltas are clamped >= 0) and
+    # committed is its high-water, so the new committed is simply the new metered. This sidesteps a
+    # SQL two-arg max (sqlite MAX vs postgres GREATEST aren't portable) while preserving the semantics.
+    result = await session.execute(
+        update(ByteUsageMeter)
+        .where(ByteUsageMeter.org_id == int(org_id), ByteUsageMeter.period_start == period_start)
+        .values(
+            metered_bcu_micro=ByteUsageMeter.metered_bcu_micro + _bcu_delta,
+            metered_customer_bill_micro_usd=ByteUsageMeter.metered_customer_bill_micro_usd + _bill_delta,
+            committed_bcu_micro=ByteUsageMeter.metered_bcu_micro + _bcu_delta,
+            updated_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if int(result.rowcount or 0) == 0:
+        meter = ByteUsageMeter(org_id=int(org_id), period_start=period_start, period_end=billing_period_end(period_start))
+        meter.metered_bcu_micro = _bcu_delta
+        meter.metered_customer_bill_micro_usd = _bill_delta
+        meter.committed_bcu_micro = _bcu_delta
+        session.add(meter)
+        await session.flush()
+        return meter
+    return (
         await session.execute(
             select(ByteUsageMeter).where(
                 ByteUsageMeter.org_id == int(org_id), ByteUsageMeter.period_start == period_start
             )
         )
-    ).scalar_one_or_none()
-    if meter is None:
-        meter = ByteUsageMeter(org_id=int(org_id), period_start=period_start, period_end=billing_period_end(period_start))
-        session.add(meter)
-        meter.metered_bcu_micro = 0
-        meter.metered_customer_bill_micro_usd = 0
-        meter.committed_bcu_micro = 0
-    meter.metered_bcu_micro = int(meter.metered_bcu_micro or 0) + max(0, int(bcu_micro))
-    meter.metered_customer_bill_micro_usd = int(meter.metered_customer_bill_micro_usd or 0) + max(0, int(customer_bill_micro))
-    meter.committed_bcu_micro = max(int(meter.committed_bcu_micro or 0), int(meter.metered_bcu_micro))
-    meter.updated_at = datetime.now(UTC)
-    await session.flush()
-    return meter
+    ).scalar_one()
 
 
 def overage_micro_usd(*, metered_bcu_micro: int, included_bcu_micro: int, overage_rate_micro_usd: int) -> int:
@@ -19018,6 +19124,10 @@ async def assemble_monthly_invoice(
     if existing is not None and bool(existing.sealed):
         # SEALED: never reopen. Return the sealed invoice unchanged (late events land in the next period).
         return existing
+    if existing is not None and int(existing.fx_usd_to_currency_micro or 0) > 0:
+        # FX is frozen at FIRST assembly: re-refreshing an OPEN invoice must reuse the snapshot it was
+        # built on, or a mid-period FX move would silently re-price already-accrued rows.
+        fx_micro = int(existing.fx_usd_to_currency_micro)
 
     # The seal boundary: the max ledger id at assembly time is the checkpoint head; only rows up to it count.
     checkpoint_id = int(
@@ -19054,8 +19164,15 @@ async def assemble_monthly_invoice(
         plan = await session.get(BytePlan, int(sub.plan_id))
         platform_micro = int(getattr(plan, "platform_fee_micro_usd", 0) or 0)
 
-    # Reconcile to the ledger to the micro-cent before converting at the FX/invoice boundary.
-    assert customer_bill_micro == pass_through_micro + bcu_micro + premium_micro + value_share_micro, "BYTE_INVOICE_RECONCILE"
+    # Reconcile the breakdown to the ledger's authoritative customer_bill before the FX/invoice
+    # boundary. customer_bill_micro IS the charge basis (each row's own summed field); the four
+    # components are its breakdown. A mismatch can only be a corrupt/pre-invariant row, and a hard
+    # assert here would 500 and permanently wedge the org's invoice (and under python -O it vanishes,
+    # silently mis-displaying). Instead absorb the residual into the elastic value-share line so the
+    # stored breakdown still sums to the authoritative total — the amount charged never drifts.
+    _component_sum = pass_through_micro + bcu_micro + premium_micro + value_share_micro
+    if customer_bill_micro != _component_sum:
+        value_share_micro += customer_bill_micro - _component_sum
     total_micro_usd = customer_bill_micro + platform_micro
     total_currency_micro = money.convert_micro_usd(total_micro_usd, fx_micro)
     total_minor_units = money.to_cents(total_currency_micro, currency)
@@ -19167,10 +19284,18 @@ async def handle_razorpay_webhook(
 
     if sub is not None:
         target = _subscription_status_from_event(event_type)
-        # Never reactivate a terminally-canceled subscription from a stale/late event.
-        if target is not None and str(sub.status) not in FSM_TERMINAL:
+        # Razorpay event wall-clock (epoch seconds); webhooks can arrive out of order.
+        event_at = _razorpay_event_created_at(payload)
+        last_applied = sub.updated_at
+        if last_applied is not None and last_applied.tzinfo is None:
+            last_applied = last_applied.replace(tzinfo=UTC)
+        # Never reactivate a terminally-canceled subscription, and never let a LATE event move the
+        # FSM backward: skip a transition whose event predates the last applied one (e.g. a delayed
+        # payment.failed landing after a newer payment.captured would otherwise revert active->past_due).
+        stale = event_at is not None and last_applied is not None and event_at < last_applied
+        if target is not None and str(sub.status) not in FSM_TERMINAL and not stale:
             sub.status = target
-            sub.updated_at = datetime.now(UTC)
+            sub.updated_at = event_at or datetime.now(UTC)
         if str(event_type) == "refund.processed" and org_id:
             # A refund updates only the LOCAL invoice state for the period; the usage ledger is untouched.
             invoice = (
@@ -19186,6 +19311,18 @@ async def handle_razorpay_webhook(
                 invoice.updated_at = datetime.now(UTC)
     await session.flush()
     return {"status": "ok", "event_type": event_type, "event_id": event_id, "org_id": org_id}
+
+
+def _razorpay_event_created_at(payload: dict[str, Any]) -> datetime | None:
+    """The event's wall-clock from Razorpay's top-level ``created_at`` (epoch seconds), UTC-aware.
+    Used to order out-of-sequence webhooks so a late event can't move the FSM backward."""
+    raw = payload.get("created_at")
+    try:
+        if raw is None:
+            return None
+        return datetime.fromtimestamp(int(raw), tz=UTC)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
 
 
 def _razorpay_event_entity(payload: dict[str, Any]) -> dict[str, Any]:

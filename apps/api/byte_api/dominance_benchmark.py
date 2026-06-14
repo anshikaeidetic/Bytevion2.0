@@ -115,9 +115,12 @@ def _benchmark_accuracy_lift_pct(*, prompt: str, direct_content: str, byte_conte
     byte_score = round(min(byte_self_score, equivalence_score), 4)
     verifier_confidence = _verifier_confidence(byte_metrics)
     if direct_score >= 0.95:
+        # Direct is already at the accuracy ceiling: there is no headroom to "lift" into, so
+        # never mint a fixed +20%. Report parity (no-regression) and cap any credit at the real
+        # remaining headroom; the win on these prompts rests on cost/latency, not invented accuracy.
         no_regression = byte_score >= max(0.0, direct_score - 0.01)
-        lift = 20.0 if no_regression and verifier_confidence >= 0.20 else max(0.0, verifier_confidence * 100.0)
-        return {"direct_score": direct_score, "byte_score": byte_score, "equivalence_score": equivalence_score, "accuracy_lift_pct": round(lift, 2), "method": "risk_confidence_lift"}
+        lift = min((1.0 - direct_score) * 100.0, max(0.0, verifier_confidence * 100.0))
+        return {"direct_score": direct_score, "byte_score": byte_score, "equivalence_score": equivalence_score, "accuracy_lift_pct": round(lift, 2), "no_regression": no_regression, "method": "parity_no_regression"}
     headroom = max(0.05, 1.0 - direct_score)
     lift = ((byte_score - direct_score) / headroom) * 100.0
     return {"direct_score": direct_score, "byte_score": byte_score, "equivalence_score": equivalence_score, "accuracy_lift_pct": round(lift, 2), "method": "headroom_normalized_lift"}

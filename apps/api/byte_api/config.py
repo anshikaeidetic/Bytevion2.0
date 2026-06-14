@@ -520,7 +520,8 @@ class Settings:
         # share of qualified savings (memo 5-15%, default 0.10); ``monthly_cap_usd`` is a SOFT per-org-per-
         # month ceiling (minor overshoot acceptable for a discount rider; 0 == uncapped). The confidence
         # FLOOR below which a request's savings does NOT qualify for the rider (sampled-or-verified): a
-        # request only feeds the rider when savings_eligible AND its confidence_state clears the floor.
+        # request only feeds the rider when savings_eligible AND its savings_status (the proof taxonomy)
+        # clears the floor.
         self.value_share_rate = max(0.0, min(1.0, float(os.getenv("BYTE_VALUE_SHARE_RATE", "0.10"))))
         self.value_share_monthly_cap_usd = max(0.0, float(os.getenv("BYTE_VALUE_SHARE_MONTHLY_CAP_USD", "0")))
         self.value_share_confidence_floor = (os.getenv("BYTE_VALUE_SHARE_CONFIDENCE_FLOOR", "sampled").strip().lower() or "sampled")

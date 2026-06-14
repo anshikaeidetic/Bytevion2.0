@@ -433,6 +433,10 @@ def meter_media(
         duration_units = int(round(seconds * MEDIA_UNITS_PER_AUDIO_SECOND))
     else:
         duration_units = 0
+    # A real sub-second clip must never round to 0 units (it would meter as no-provider-work
+    # and bill nothing for a paid call); floor a positive duration to at least the gateway unit.
+    if duration_ms > 0 and duration_units == 0 and modality in {"video", "audio", "voice"}:
+        duration_units = 1
     frame_units = max(0, frames) * MEDIA_UNITS_PER_FRAME
     processed_units = duration_units + frame_units
     return meter_request(
