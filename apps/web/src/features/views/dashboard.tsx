@@ -25,7 +25,7 @@ export function DashboardView() {
   const [trend, setTrend] = useState<UsageBucket[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  // Live cockpit: refetch on an interval and on tab focus so newly-run traffic shows
+  // Live view: refetch on an interval and on tab focus so newly-run traffic shows
   // without a manual reload (the old mount-only load was the "not updating" report).
   const { lastUpdated, loading, refresh } = usePolledLoad(async (alive) => {
     const [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult, trendResult] =
@@ -63,11 +63,11 @@ export function DashboardView() {
   const activeKeys = keys.filter((key) => key.active).length;
   const optSummary = optimizations?.summary as JsonRecord | undefined;
   const summaryRec = summary as unknown as JsonRecord | undefined;
-  // Enabled controls = every layer the gate is not reporting as disabled (live statuses are
-  // measured/ready/needs-calibration — none literally "active", which always counted 0).
+  // Enabled controls = every layer the gate is not reporting as disabled. Live statuses are
+  // measured/ready/needs-calibration; none literally "active", which always counted 0.
   const activeLayers = optimizations?.layers.filter((layer) => layer.status !== "disabled").length ?? 0;
   // Skeletons only on the very first load (no data yet) so re-polls never flash a misleading
-  // $0.00 over real figures — the "zero savings shown while loading" report.
+  // $0.00 over real figures. This was the "zero savings shown while loading" report.
   const initialLoading = loading && lastUpdated === null;
 
   const raw = readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd"));
@@ -76,9 +76,10 @@ export function DashboardView() {
   const savingsPct = readNumber(costs, "savings_pct");
   const breakdown = readRecord(costs, "breakdown");
   const verified = readNumber(summaryRec, "verified_savings_requests") > 0;
+  const hasCostBasis = raw > 0 || byteCost > 0 || (summary?.total_requests ?? 0) > 0;
 
   const channels = [
-    { label: "Compression", value: readNumber(breakdown, "compression_savings_usd"), hint: "Context engine crush, distill, and trim" },
+    { label: "Compression", value: readNumber(breakdown, "compression_savings_usd"), hint: "Context compression, distillation, and trimming." },
     { label: "Cache reuse", value: readNumber(breakdown, "cache_savings_usd"), hint: "Verified response and prefix reuse" },
     { label: "Routing", value: readNumber(breakdown, "routing_savings_usd"), hint: "Same-model surface arbitrage" },
     { label: "Runtime", value: readNumber(breakdown, "runtime_savings_usd"), hint: "Output and reasoning governor" },
@@ -96,8 +97,8 @@ export function DashboardView() {
   return (
     <div>
       {pageTitle(
-        "Value cockpit",
-        "Real cost, latency, and signed savings on your own traffic — refreshed live.",
+        "Overview",
+        "Real cost, latency, and signed savings on your own traffic, refreshed live.",
         <div className="flex flex-wrap items-center gap-2">
           <LiveBadge lastUpdated={lastUpdated} loading={loading} />
           <RefreshButton onClick={refresh} loading={loading} />
@@ -119,12 +120,12 @@ export function DashboardView() {
         loading={initialLoading}
       />
 
-      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+      <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
         <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(summary?.total_requests)} sub="Total routed traffic" loading={initialLoading} />
         <StatTile icon={Gauge} label="Avg latency" value={ms(summary?.avg_latency_ms)} sub={`p95 ${ms(metrics?.p95_latency_ms)}`} loading={initialLoading} />
         <StatTile icon={Lightning} label="Cache hit" value={percent((summary?.cache_hit_rate ?? 0) / 100)} sub="Served from Byte cache" loading={initialLoading} />
         <StatTile icon={Scissors} label="Tokens avoided" value={compactNumber(readNumber(optSummary, "triad_tokens_saved"))} sub="Measured work removed" loading={initialLoading} />
-        <StatTile icon={Faders} label="Optimizations" value={compactNumber(activeLayers)} sub="Active canonical controls" loading={initialLoading} />
+        <StatTile icon={Faders} label="Optimizations" value={compactNumber(activeLayers)} sub="Active canonical controls" loading={initialLoading} className="col-span-2 lg:col-span-1" />
       </div>
 
       {trend.length >= 2 ? (
@@ -161,7 +162,7 @@ export function DashboardView() {
 
       <SectionGrid className="mt-4">
         <Panel className="xl:col-span-8" title="Where the savings come from" eyebrow="Same-model channels">
-          <SavingsChannels channels={channels} />
+          <SavingsChannels channels={channels} loading={initialLoading} hasData={hasCostBasis} />
         </Panel>
 
         <Panel className="xl:col-span-4" title="Proof" eyebrow="Confidence-labeled">

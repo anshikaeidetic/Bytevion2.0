@@ -6,28 +6,28 @@ import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type { AttachmentRecord, CompareStreamRequest, CompareTurnMessage, HealthResponse, JsonRecord, ProviderModel, RuntimeResponse } from "@/lib/types";
 import { AttachmentBar } from "../attachment-bar";
 import { BUTTON_ICON, Button, InlineError, Panel, RichText, SelectField, SignalRow, TextareaField } from "@/components/ui/primitives";
-import { asText, currency, ms, runtimeStatus } from "@/lib/format";
+import { EMPTY, asText, currency, ms, runtimeStatus } from "@/lib/format";
 import { RequestMetricsSection } from "../runtime-evidence-panel";
 import { displayState, readString } from "../runtime-records";
 import { AttachmentChips, compareDiagnosticsValue, comparePanelKey, compareProofMetrics, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta } from "./shared";
 import type { CompareMetricState } from "./shared";
 
-// A finite measured number or null — proof fields arrive as "not measured" strings until a
-// pair completes, so the delta header reads them honestly (em dash) rather than as 0.
+// A finite measured number or null. Proof fields arrive as "not measured" strings until a
+// pair completes, so the delta header reads them honestly (placeholder) rather than as 0.
 function measured(record: JsonRecord | null, key: string): number | null {
   const value = record?.[key];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 // A signed delta tile: value is neutral foreground; tone lifts to green/red ONLY by the
-// meaning of the sign (lower cost/latency is good). Em dash when the pair has no number yet.
+// meaning of the sign (lower cost/latency is good). Placeholder when the pair has no number yet.
 function DeltaTile({ label, value, tone, hint }: { label: string; value: string; tone: "neutral" | "good" | "bad"; hint: string }) {
   const valueClass =
     tone === "good"
       ? "text-positive"
       : tone === "bad"
         ? "text-negative"
-        : value === "—"
+        : value === EMPTY
           ? "text-subtle"
           : "text-foreground";
   return (
@@ -235,19 +235,19 @@ export function CompareView() {
             <div className="mb-3 grid grid-cols-3 gap-3">
               <DeltaTile
                 label="Cost Δ"
-                value={costDelta === null ? "—" : currency(costDelta)}
+                value={costDelta === null ? EMPTY : currency(costDelta)}
                 tone={costDelta === null || costDelta === 0 ? "neutral" : costDelta < 0 ? "good" : "bad"}
                 hint={costDelta === null ? "no pair yet" : costDelta <= 0 ? "vs direct" : "above direct"}
               />
               <DeltaTile
                 label="Latency Δ"
-                value={latencyDelta === null ? "—" : ms(latencyDelta)}
+                value={latencyDelta === null ? EMPTY : ms(latencyDelta)}
                 tone={latencyDelta === null || latencyDelta === 0 ? "neutral" : latencyDelta < 0 ? "good" : "bad"}
                 hint={latencyDelta === null ? "no pair yet" : latencyDelta <= 0 ? "vs direct" : "above direct"}
               />
               <DeltaTile
                 label="Quality"
-                value={qualityMeasured ? qualityState : "—"}
+                value={qualityMeasured ? qualityState : EMPTY}
                 tone="neutral"
                 hint={qualityMeasured ? "verifier state" : "no pair yet"}
               />

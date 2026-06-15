@@ -6,7 +6,8 @@ import { ByteAPI, getToken, streamSSE } from "@/lib/api";
 import type { AttachmentRecord, ChatMessage, ChatSession, JsonRecord, ProviderModel } from "@/lib/types";
 import { AttachmentBar } from "../attachment-bar";
 import { BUTTON_ICON, Button, InlineError, Metric, Panel, RichText, SelectField, StatusPill, TextareaField, WorkbenchShell } from "@/components/ui/primitives";
-import { asText, compactNumber, currency } from "@/lib/format";
+import { useConfirm } from "@/components/ui/confirm";
+import { EMPTY, asText, compactNumber, currency } from "@/lib/format";
 import { ByteProofPanel, proofStatusLabel } from "../runtime-evidence-panel";
 import { isRecord, readNumber, readRecord, readString } from "../runtime-records";
 import { AnswerSource, AttachmentChips, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta, valueOf } from "./shared";
@@ -17,14 +18,14 @@ const EXAMPLE_PROMPTS = [
   "Turn these requirements into a normalized table with types and constraints.",
 ];
 
-// Compact rail KPI: muted label over a neutral tabular figure. Values stay foreground —
-// a measurement is not a status — and an absent figure reads as an em dash, never $0.00.
+// Compact rail KPI: muted label over a neutral tabular figure. Values stay foreground (a
+// measurement is not a status) and an absent figure reads as the placeholder, never a fake zero.
 function RailStat({ label, value, empty }: { label: string; value: string; empty: boolean }) {
   return (
     <div className="min-w-0 rounded-md border border-line bg-background/50 px-2.5 py-2">
       <p className="truncate text-[0.7rem] font-medium text-muted">{label}</p>
       <p className={empty ? "mt-0.5 truncate font-mono text-sm tabular text-subtle" : "mt-0.5 truncate font-mono text-sm font-semibold tabular text-foreground"}>
-        {empty ? "—" : value}
+        {empty ? EMPTY : value}
       </p>
     </div>
   );
@@ -42,6 +43,7 @@ export function ChatView() {
   const [streaming, setStreaming] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDialog, confirm] = useConfirm();
   const loadedSessionRef = useRef<string>("");
   const latestProof = useMemo(() => {
     for (const message of [...messages].reverse()) {
@@ -68,7 +70,7 @@ export function ChatView() {
       totalTokensSaved: metrics.reduce((sum, item) => sum + readNumber(item, "prompt_tokens_saved") + readNumber(item, "context_tokens_saved") + readNumber(item, "output_tokens_avoided"), 0),
     };
   }, [messages]);
-  // Only lead with a money headline once there is a real saving to claim — never a $0.00.
+  // Only lead with a money headline once there is a real saving to claim, never a fake zero.
   const hasProof = sessionEvidence.requests > 0;
   const savingsShown = sessionEvidence.signedSavings > 0;
 
@@ -122,7 +124,7 @@ export function ChatView() {
   };
 
   const clearHistory = async () => {
-    if (!window.confirm("Clear all chat sessions and stored chat evidence for this account?")) return;
+    if (!(await confirm({ title: "Clear chat history?", body: "This clears all chat sessions and stored chat evidence for this account.", danger: true, confirmLabel: "Clear history" }))) return;
     setHistoryBusy(true);
     setError(null);
     try {
@@ -202,6 +204,7 @@ export function ChatView() {
 
   return (
     <div>
+      {confirmDialog}
       {pageTitle("Chat", "Prompt, output, request metrics.")}
       <WorkbenchShell
         sidebar={

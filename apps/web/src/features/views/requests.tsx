@@ -5,7 +5,7 @@ import { Coins, Gauge, MagnifyingGlass, PaperPlaneTilt, ShieldCheck } from "@/co
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, RequestListResponse, RequestSummary } from "@/lib/types";
 import { BUTTON_ICON, Button, EmptyState, EvidenceRail, Field, InlineError, Metric, Panel, SelectField, StatusPill, TraceTable, WorkbenchShell } from "@/components/ui/primitives";
-import { asText, compactNumber, currency, dateTime, ms, percent } from "@/lib/format";
+import { EMPTY, asText, compactNumber, currency, currencyOr, dateTime, ms, percent } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, proofStatusLabel } from "../runtime-evidence-panel";
 import { displayState, readNumber, readString } from "../runtime-records";
 import { StatTile } from "./dashboard-parts";
@@ -13,7 +13,7 @@ import { TraceNav, pageTitle } from "./shared";
 
 // Signed savings for one row: prefer the explicit same/routed split; fall back to the negated
 // actual cost delta (a cost reduction is a positive saving). Used only to total the rows in
-// view — proof, never billed — so an absent figure contributes nothing.
+// view (proof, never billed), so an absent figure contributes nothing.
 function rowSavings(row: RequestSummary): number {
   const split = (row.same_model_savings_usd ?? row.single_model_savings_usd ?? 0) + (row.multi_model_savings_usd ?? 0);
   if (split !== 0) return split;
@@ -21,9 +21,9 @@ function rowSavings(row: RequestSummary): number {
   return 0;
 }
 
-// Cost is unbilled until the row settles — render an em dash rather than a misleading $0.0000.
+// Cost is unbilled until the row settles: render the placeholder rather than a misleading $0.0000.
 function rowCost(row: RequestSummary): string {
-  return typeof row.cost_usd === "number" && row.cost_usd > 0 ? currency(row.cost_usd) : "—";
+  return typeof row.cost_usd === "number" && row.cost_usd > 0 ? currency(row.cost_usd) : EMPTY;
 }
 
 export function RequestsView() {
@@ -97,13 +97,17 @@ export function RequestsView() {
         const latency = (selected.latency ?? {}) as JsonRecord;
         const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
         const savingsPct = readNumber(cost, "savings_pct");
+        const savingsMeasured = typeof cost.savings_pct === "number" && Number.isFinite(cost.savings_pct);
+        const rawCost = typeof cost.raw_usd === "number" && Number.isFinite(cost.raw_usd) ? cost.raw_usd : null;
+        const byteCost = typeof cost.byte_usd === "number" && Number.isFinite(cost.byte_usd) ? cost.byte_usd : null;
+        const costDetail = rawCost === null && byteCost === null ? EMPTY : `${currencyOr(rawCost)} to ${currencyOr(byteCost)}`;
         return (
           <div className="mb-4 grid gap-3">
             <div className="grid grid-cols-2 gap-3">
-              <Metric label="Savings" value={`${savingsPct.toFixed(1)}%`} detail={`${currency(readNumber(cost, "raw_usd"))} -> ${currency(readNumber(cost, "byte_usd"))}`} tone={savingsPct > 0 ? "good" : "neutral"} />
+              <Metric label="Savings" value={savingsMeasured ? `${savingsPct.toFixed(1)}%` : EMPTY} detail={costDetail} tone={savingsPct > 0 ? "good" : "neutral"} />
               <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
               <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
-              <Metric label="Verdict" value={readString(selected, "dominance_status") || "—"} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
+              <Metric label="Verdict" value={readString(selected, "dominance_status") || EMPTY} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
             </div>
             {layers.length ? (
               <div className="flex flex-wrap gap-2">
@@ -156,9 +160,9 @@ export function RequestsView() {
             { key: "model", header: "Model", render: (row) => <span className="text-foreground">{row.model ?? "not recorded"}</span> },
             { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
             { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
-            { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : "—" },
+            { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : EMPTY },
             { key: "cost", header: "Cost", align: "right", render: (row) => rowCost(row) },
-            { key: "time", header: "Time", render: (row) => dateTime(row.created_at) },
+            { key: "time", header: "Time", render: (row) => <span className="font-mono text-xs tabular text-muted">{dateTime(row.created_at)}</span> },
           ]}
         />
         <div className="mt-4 flex gap-3">
@@ -175,9 +179,9 @@ export function RequestsView() {
 
       <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged traffic" />
-        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? "—" : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
-        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : "—"} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
-        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? "—" : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
+        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? EMPTY : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
+        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : EMPTY} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
+        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? EMPTY : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
       </div>
 
       <WorkbenchShell main={main} rail={rail} />

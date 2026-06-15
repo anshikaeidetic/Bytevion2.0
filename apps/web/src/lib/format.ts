@@ -1,3 +1,6 @@
+// Placeholder for an absent or unmeasured value. Not an em dash (banned as an AI tell).
+export const EMPTY = "-";
+
 export function compactNumber(value: number | null | undefined, digits = 1): string {
   if (value === null || value === undefined || Number.isNaN(value)) return "0";
   return Intl.NumberFormat("en", {
@@ -24,10 +27,10 @@ export function percent(value: number | null | undefined): string {
 
 // Effective price per million tokens. The server sends effective_price_per_mtok already
 // computed (customer_bill / (tokens/1e6)); pass that value plus the total token count so a
-// zero-token or non-finite reading renders an em dash rather than $NaN or $Infinity.
+// zero-token or non-finite reading renders the placeholder rather than $NaN or $Infinity.
 export function pricePerMtok(value: number | null | undefined, totalTokens: number | null | undefined): string {
-  if (!totalTokens || !Number.isFinite(totalTokens) || totalTokens <= 0) return "—";
-  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  if (!totalTokens || !Number.isFinite(totalTokens) || totalTokens <= 0) return EMPTY;
+  if (value === null || value === undefined || !Number.isFinite(value)) return EMPTY;
   return Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -46,6 +49,16 @@ export function usd(value: number | null | undefined): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(value);
+}
+
+// Honest variants: an absent or non-finite value renders the placeholder, not a fake zero.
+// A real 0 still formats as money (a measured zero, not a missing one).
+export function usdOr(value: number | null | undefined): string {
+  return value === null || value === undefined || !Number.isFinite(value) ? EMPTY : usd(value);
+}
+
+export function currencyOr(value: number | null | undefined, digits = 4): string {
+  return value === null || value === undefined || !Number.isFinite(value) ? EMPTY : currency(value, digits);
 }
 
 export function ms(value: number | null | undefined): string {

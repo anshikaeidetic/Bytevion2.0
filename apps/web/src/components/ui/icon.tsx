@@ -98,7 +98,7 @@ function adapt(LucideComponent: LucideIcon, name: string): Icon {
   return Wrapped as unknown as Icon;
 }
 
-// Phosphor name -> closest premium Lucide glyph.
+// Phosphor name to Lucide glyph.
 export const ArrowRight: Icon = adapt(LuArrowRight, "ArrowRight");
 export const ArrowLeft: Icon = adapt(LuArrowLeft, "ArrowLeft");
 export const CaretRight: Icon = adapt(LuChevronRight, "CaretRight");

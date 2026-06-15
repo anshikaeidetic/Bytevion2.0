@@ -5,7 +5,8 @@ import { Copy, Key, ShieldCheck, Trash, WarningCircle } from "@/components/ui/ic
 import { API_PREFIX, ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord } from "@/lib/types";
 import { BUTTON_ICON, Button, CopyButton, DataTable, Field, InlineError, Panel, StatusPill } from "@/components/ui/primitives";
-import { asText, compactNumber, dateTime } from "@/lib/format";
+import { useConfirm } from "@/components/ui/confirm";
+import { EMPTY, asText, compactNumber, dateTime } from "@/lib/format";
 import { StatTile } from "./dashboard-parts";
 import { SectionGrid, pageTitle } from "./shared";
 
@@ -14,7 +15,9 @@ export function KeysView() {
   const [name, setName] = useState("production client");
   const [revealed, setRevealed] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDialog, confirm] = useConfirm();
 
   const load = async () => {
     const items = await ByteAPI.keys.list();
@@ -29,6 +32,8 @@ export function KeysView() {
         if (!cancelled) setKeys(items);
       } catch (err) {
         if (!cancelled) setError(asText(err));
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     };
     void run();
@@ -53,7 +58,7 @@ export function KeysView() {
   };
 
   const remove = async (id: string) => {
-    if (!window.confirm("Remove this key? Any application using it will immediately stop working.")) return;
+    if (!(await confirm({ title: "Remove this key?", body: "Any application using it will immediately stop working.", danger: true, confirmLabel: "Revoke key" }))) return;
     setError(null);
     try {
       await ByteAPI.keys.remove(id);
@@ -79,19 +84,20 @@ export function KeysView() {
 
   return (
     <div>
+      {confirmDialog}
       {pageTitle("Byte keys", "Client-facing access, source secrets hidden.")}
 
       <div className="grid grid-cols-3 gap-3">
-        <StatTile icon={Key} label="Issued keys" value={compactNumber(keys.length)} sub="Total client keys" />
-        <StatTile icon={ShieldCheck} label="Active" value={compactNumber(activeKeys)} sub={activeKeys ? "Accepting client traffic" : "None accepting traffic"} />
-        <StatTile icon={Copy} label="Last used" value={lastUsed ? dateTime(lastUsed) : "—"} sub="Most recent client call" />
+        <StatTile icon={Key} label="Issued keys" value={compactNumber(keys.length)} sub="Total client keys" loading={loading} />
+        <StatTile icon={ShieldCheck} label="Active" value={compactNumber(activeKeys)} sub={activeKeys ? "Accepting client traffic" : "None accepting traffic"} loading={loading} />
+        <StatTile icon={Copy} label="Last used" value={lastUsed ? dateTime(lastUsed) : EMPTY} sub="Most recent client call" loading={loading} />
       </div>
 
       <SectionGrid className="mt-4">
         <Panel className="xl:col-span-5" title="Create key" eyebrow="one-time reveal">
           <form onSubmit={create} className="grid gap-4">
             <Field label="Key name" value={name} onChange={(event) => setName(event.target.value)} helper="A label to recognize this key in the issued list." />
-            <Button type="submit" busy={busy} disabled={!name}>
+            <Button type="submit" className="justify-self-start" busy={busy} disabled={!name}>
               Create key
               <Key size={BUTTON_ICON} />
             </Button>

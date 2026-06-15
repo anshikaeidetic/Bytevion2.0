@@ -6,7 +6,7 @@ import Image from "next/image";
 import clsx from "clsx";
 import { File, FileAudio, FileZip, Image as ImageIcon, Paperclip, X } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
-import { asText } from "@/lib/format";
+import { EMPTY, asText } from "@/lib/format";
 import type { AttachmentRecord, ImageOcr, ImagePreflight, VideoChapter, VideoKeyframe, VoiceTranscriptSummary } from "@/lib/types";
 import { InlineError } from "@/components/ui/primitives";
 
@@ -246,7 +246,7 @@ export function AttachmentBar({
           Attach files
         </button>
         {!hasItems ? (
-          <span className="text-xs text-subtle">Drop any file — Byte distills it to what your question needs.</span>
+          <span className="text-xs text-subtle">Drop any file and Byte distills it to what your question needs.</span>
         ) : null}
         {attachments.map((item) => {
           const Icon = kindIcon(item.file_kind);
@@ -365,7 +365,7 @@ function VideoSceneDrawer({ record }: { record: { chapters: VideoChapter[]; keyf
             <li key={chapter.id} className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-foreground">{formatTimestamp(chapter.start_ms)}</span>
               <span className="text-muted">{chapter.title}</span>
-              {chapter.summary ? <span className="text-subtle">— {chapter.summary}</span> : null}
+              {chapter.summary ? <span className="text-subtle">{chapter.summary}</span> : null}
             </li>
           ))}
         </ul>
@@ -408,7 +408,7 @@ function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; o
       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
         <span>
           <span className="text-subtle">class</span>{" "}
-          <span className="font-mono text-foreground">{preflight.classification || "—"}</span>
+          <span className="font-mono text-foreground">{preflight.classification || EMPTY}</span>
           {preflight.classification_confidence > 0 ? (
             <span className="text-subtle"> · {(preflight.classification_confidence * 100).toFixed(0)}%</span>
           ) : null}
@@ -471,10 +471,10 @@ function VoiceTranscriptDrawer({ record }: { record: VoiceTranscriptSummary | { 
           <span className="text-subtle">tier</span> <span className="font-mono text-foreground">{summary.model_tier}</span>
         </span>
         <span>
-          <span className="text-subtle">model</span> <span className="font-mono text-foreground">{summary.model_ref || "—"}</span>
+          <span className="text-subtle">model</span> <span className="font-mono text-foreground">{summary.model_ref || EMPTY}</span>
         </span>
         <span>
-          <span className="text-subtle">language</span> {summary.language || "—"}
+          <span className="text-subtle">language</span> {summary.language || EMPTY}
         </span>
         <span>
           <span className="text-subtle">spoken</span> {formatTimestamp(summary.spoken_ms)} / {formatTimestamp(summary.duration_ms)}

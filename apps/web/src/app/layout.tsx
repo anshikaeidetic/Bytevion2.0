@@ -1,13 +1,13 @@
 import type { Metadata, Viewport } from "next";
 import { headers } from "next/headers";
-import { Inter, JetBrains_Mono } from "next/font/google";
+import { IBM_Plex_Sans, IBM_Plex_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 
-// Premium type pairing: Inter for UI/body (the professional SaaS standard) + JetBrains Mono for the
-// tabular numbers/IDs a metrics cockpit leans on. Replaces Geist, which read as a generic default.
-const appSans = Inter({ subsets: ["latin"], variable: "--font-app-sans", display: "swap" });
-const appMono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-app-mono", display: "swap" });
+// IBM Plex Sans for UI/body, IBM Plex Mono for metrics, IDs, and mono surfaces. Emits the
+// --font-app-* names globals.css reads. Replaces Inter, which read as a generic default.
+const appSans = IBM_Plex_Sans({ subsets: ["latin"], weight: ["400", "500", "600", "700"], variable: "--font-app-sans", display: "swap" });
+const appMono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500", "600", "700"], variable: "--font-app-mono", display: "swap" });
 
 const PUBLIC_ORIGIN =
   process.env.NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN ||
@@ -30,7 +30,10 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   colorScheme: "light dark",
-  themeColor: "#080d13",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f9fafb" },
+    { media: "(prefers-color-scheme: dark)", color: "#0d1116" },
+  ],
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {

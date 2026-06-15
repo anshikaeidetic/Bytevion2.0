@@ -15,9 +15,8 @@ type ButtonProps = Omit<HTMLMotionProps<"button">, "children"> & {
   busy?: boolean;
 };
 
-// Single in-button icon size. Button labels carry the emphasis (font-semibold), so leading/
-// trailing glyphs share one neutral size across every view — never the 13/16/18 spread.
-export const BUTTON_ICON = 15;
+// One in-button icon size; labels carry the emphasis.
+export const BUTTON_ICON = 16;
 
 export function Button({
   className,
@@ -49,8 +48,7 @@ export function Button({
   );
 }
 
-// Square minor control for a single glyph (refresh, theme, mobile nav). One height, radius,
-// border, and quiet→accent hover so every icon-only affordance reads identically.
+// Square icon-only control with one shared height, radius, border, and hover.
 export function IconButton({
   className,
   children,
@@ -70,9 +68,7 @@ export function IconButton({
   );
 }
 
-// One copy-to-clipboard control for every surface (keys, onboarding, MCP). Owns its own
-// "copied" flash so two on a page never share a confirmation. Outline button by default;
-// `minor` is the compact inline form that sits inside a command row.
+// Copy-to-clipboard control with its own copied flash; minor is the inline form.
 export function CopyButton({
   text,
   label = "Copy",

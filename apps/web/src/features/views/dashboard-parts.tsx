@@ -4,10 +4,10 @@ import { type ComponentType, useEffect, useState } from "react";
 import clsx from "clsx";
 import { ArrowsClockwise, ShieldCheck, TrendDown, type IconProps } from "@/components/ui/icon";
 import { IconButton } from "@/components/ui/primitives";
-import { currency, percent } from "@/lib/format";
+import { EMPTY, currency, percent } from "@/lib/format";
 
-// "Live · updated 4s ago" — a self-ticking freshness badge. The dot breathes while a
-// refresh is in flight so the cockpit always reads as live, not a frozen snapshot.
+// Self-ticking freshness badge. The dot breathes while a refresh is in flight so the
+// view always reads as live, not a frozen snapshot.
 export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null; loading: boolean }) {
   // The clock ticks in an interval (Date.now() off the render path); seconds derive from state.
   const [now, setNow] = useState(0);
@@ -20,7 +20,7 @@ export function LiveBadge({ lastUpdated, loading }: { lastUpdated: number | null
     lastUpdated === null
       ? loading
         ? "syncing"
-        : "—"
+        : EMPTY
       : seconds === null
         ? "just now"
         : seconds < 2
@@ -45,7 +45,7 @@ export function RefreshButton({ onClick, loading }: { onClick: () => void; loadi
 }
 
 // Confidence label, not decoration: green once savings are verified, neutral while still
-// only measured. Never blue — blue is reserved for actions and navigation.
+// only measured. Never blue; blue is reserved for actions and navigation.
 function ProofChip({ verified }: { verified: boolean }) {
   return (
     <span
@@ -62,7 +62,7 @@ function ProofChip({ verified }: { verified: boolean }) {
 
 // The hero money story: signed savings as the focal number (green when it's a real saving,
 // neutral when there is nothing to claim yet), with the reconciliation invariant
-// (Byte cost + savings == would-have-paid) drawn as one bar so the proof is visual.
+// (Byte cost plus savings equals would-have-paid) drawn as one bar so the proof is visual.
 export function HeroValue({
   raw,
   byte,
@@ -97,7 +97,7 @@ export function HeroValue({
           {loading ? (
             <div className="mt-3 h-12 w-44 rounded-md shimmer" />
           ) : noTraffic ? (
-            <p className="mt-2 font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-subtle sm:text-5xl">—</p>
+            <p className="mt-2 font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-subtle sm:text-5xl">{EMPTY}</p>
           ) : (
             <p
               className={clsx(
@@ -110,7 +110,7 @@ export function HeroValue({
           )}
           {noTraffic ? (
             <p className="mt-4 max-w-[44ch] text-sm leading-6 text-muted">
-              No traffic yet. Run a compare or send a request and signed savings appear here — proof only, never billed.
+              No traffic yet. Run a compare or send a request and signed savings appear here. Proof only, never billed.
             </p>
           ) : (
             <>
@@ -124,7 +124,7 @@ export function HeroValue({
                 {percent(Math.abs(savingsPct) / 100)} {savings < 0 ? "above baseline" : "below would-have-paid"}
               </p>
               <p className="mt-4 max-w-[42ch] text-sm leading-6 text-muted">
-                Direct-baseline counterfactual across {requests.toLocaleString()} requests. Proof only — never billed.
+                Direct-baseline counterfactual across {requests.toLocaleString()} requests. Proof only, never billed.
               </p>
             </>
           )}
@@ -157,9 +157,8 @@ export function HeroValue({
   );
 }
 
-// A primary KPI tile: icon + label + a large monospace figure + one supporting line. The
-// figure stays neutral foreground (a value is not a status); tone lifts to green/amber/red
-// only when the number itself carries good/caution/bad meaning. The icon is quiet neutral.
+// A primary KPI tile: figure stays neutral; tone lifts to green/amber/red only when the
+// number itself carries good/caution/bad meaning.
 export function StatTile({
   icon: Icon,
   label,
@@ -167,6 +166,7 @@ export function StatTile({
   sub,
   tone = "neutral",
   loading = false,
+  className,
 }: {
   icon: ComponentType<IconProps>;
   label: string;
@@ -174,9 +174,10 @@ export function StatTile({
   sub?: string;
   tone?: "neutral" | "good" | "warn" | "bad";
   loading?: boolean;
+  className?: string;
 }) {
   return (
-    <div className="surface-in rounded-xl border border-line bg-panel p-4 transition-colors duration-150 hover:border-line/60 hover:bg-panel-strong">
+    <div className={clsx("surface-in rounded-xl border border-line bg-panel p-4 transition-colors duration-150 hover:border-line/60 hover:bg-panel-strong", className)}>
       <div className="flex items-center gap-2 text-subtle">
         <Icon size={15} weight="regular" className="shrink-0" />
         <p className="truncate text-xs font-medium text-muted">{label}</p>
@@ -202,26 +203,33 @@ export function StatTile({
 }
 
 // Where the savings come from: each same-model channel as a proportional bar against the
-// largest absolute channel. A saving reads green (the outcome), a negative channel reads
-// honestly in the negative tone — meaning, not ornament.
+// largest absolute channel. A saving reads green; a negative channel reads in the negative tone.
 export function SavingsChannels({
   channels,
+  loading = false,
+  hasData = true,
 }: {
   channels: { label: string; value: number; hint: string }[];
+  loading?: boolean;
+  hasData?: boolean;
 }) {
   const maxAbs = Math.max(1e-12, ...channels.map((c) => Math.abs(c.value)));
   return (
     <div className="grid gap-3">
       {channels.map((channel) => {
-        const width = Math.min(100, (Math.abs(channel.value) / maxAbs) * 100);
+        const width = hasData && !loading ? Math.min(100, (Math.abs(channel.value) / maxAbs) * 100) : 0;
         const positive = channel.value >= 0;
         return (
           <div key={channel.label} className="grid gap-1.5">
             <div className="flex items-baseline justify-between gap-3">
               <span className="truncate text-sm font-medium text-foreground">{channel.label}</span>
-              <span className={clsx("shrink-0 font-mono text-sm tabular font-semibold", positive ? "text-foreground" : "text-negative")}>
-                {currency(channel.value, Math.abs(channel.value) < 1 ? 4 : 2)}
-              </span>
+              {loading ? (
+                <span className="h-4 w-14 shrink-0 rounded shimmer" />
+              ) : (
+                <span className={clsx("shrink-0 font-mono text-sm tabular font-semibold", hasData && !positive ? "text-negative" : "text-foreground")}>
+                  {hasData ? currency(channel.value, Math.abs(channel.value) < 1 ? 4 : 2) : EMPTY}
+                </span>
+              )}
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
               <div

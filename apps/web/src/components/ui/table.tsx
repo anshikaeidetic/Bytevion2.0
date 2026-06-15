@@ -75,7 +75,7 @@ export function TraceTable<T>({
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-panel/45">
       <div className="overflow-x-auto scrollbar-thin">
-        <table className="w-full min-w-[760px] border-collapse text-left text-sm">
+        <table className="w-full min-w-[720px] border-collapse text-left text-sm">
           <thead className="bg-background/65 text-xs text-muted">
             <tr>
               {columns.map((column) => (

@@ -4,7 +4,7 @@ import { type ChangeEventHandler, ReactNode, useCallback, useEffect, useId, useM
 import { Cpu, FileText, Image as ImageIcon, Info, Lightning, MagnifyingGlass, Paperclip, Waveform } from "@/components/ui/icon";
 import type { AttachmentRecord, JsonRecord, ProviderModel, RequestSummary } from "@/lib/types";
 import { StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
-import { dateTime } from "@/lib/format";
+import { EMPTY, dateTime } from "@/lib/format";
 import { displayState, isRecord, readNumber, readString } from "../runtime-records";
 export * from "./compare-helpers";
 export * from "./layer-meta";
@@ -30,7 +30,7 @@ export function useLoadEffect(load: (alive: () => boolean) => Promise<void>): vo
 }
 
 // Live data: load on mount, refetch on an interval, and re-pull whenever the tab regains
-// focus/visibility so a cockpit left open never shows a stale snapshot. Tracks lastUpdated
+// focus/visibility so a view left open never shows a stale snapshot. Tracks lastUpdated
 // (epoch ms) and a loading flag, and exposes a manual refresh. The loader owns the state
 // writes; the alive() probe drops writes after unmount. Interval ticks pause while hidden.
 export function usePolledLoad(
@@ -110,7 +110,7 @@ export function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; s
   const position = index >= 0 ? index + 1 : 0;
   const prevId = index > 0 ? rows[index - 1].id : null;
   const nextId = index >= 0 && index < total - 1 ? rows[index + 1].id : null;
-  const requestId = selectedId || readString(selected, "request_id") || "—";
+  const requestId = selectedId || readString(selected, "request_id") || EMPTY;
   const createdAt = readString(selected, "created_at");
   const stamp = createdAt ? dateTime(createdAt) : "";
   const method = displayState(readString(selected, "method_family") || readString(selected, "triad_mode") || "");
@@ -318,7 +318,7 @@ export function PagedTable<T>({
       {filtered.length > pageSize ? (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
           <span className="text-xs text-muted">
-            {current * pageSize + 1}—{Math.min(filtered.length, (current + 1) * pageSize)} of {filtered.length}
+            {current * pageSize + 1} to {Math.min(filtered.length, (current + 1) * pageSize)} of {filtered.length}
           </span>
           <div className="flex items-center gap-2">
             <button

@@ -5,7 +5,7 @@ import { Coins, Cpu, Lightning, PlugsConnected } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ModelConnection, ProviderModel } from "@/lib/types";
 import { Button, InlineError, Metric, Panel, StatusPill, Switch } from "@/components/ui/primitives";
-import { asText, compactNumber, usd } from "@/lib/format";
+import { EMPTY, asText, compactNumber, usd, usdOr } from "@/lib/format";
 import { StatTile } from "./dashboard-parts";
 import { PagedTable, SectionGrid, nativeModelName, pageTitle, valueOf } from "./shared";
 
@@ -134,17 +134,17 @@ export function ModelsView() {
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <Metric
                 label="Blended rate range"
-                value={summary.minRate !== null && summary.maxRate !== null ? `${usd(summary.minRate)}–${usd(summary.maxRate)}` : "—"}
+                value={summary.minRate !== null && summary.maxRate !== null ? `${usdOr(summary.minRate)} to ${usdOr(summary.maxRate)}` : EMPTY}
                 detail={`Per 1M tokens across ${summary.count} priced model${summary.count === 1 ? "" : "s"}`}
               />
               <Metric
                 label="Cheapest model"
-                value={summary.cheapest ? usd(summary.cheapest.blended) : "—"}
+                value={summary.cheapest ? usd(summary.cheapest.blended) : EMPTY}
                 detail={summary.cheapest ? `${nativeModelName(summary.cheapest.model)} · blended /1M` : "Per 1M blended"}
               />
               <Metric
                 label="Widest context"
-                value={summary.maxWindow ? `${compactNumber(summary.maxWindow)} tok` : "—"}
+                value={summary.maxWindow ? `${compactNumber(summary.maxWindow)} tok` : EMPTY}
                 detail={`${summary.withWindow} of ${models.length} report a window`}
               />
               <Metric

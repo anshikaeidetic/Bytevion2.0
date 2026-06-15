@@ -127,7 +127,7 @@ export function AuthView() {
             Runtime control for every model request.
           </h1>
           <p className="mt-4 max-w-lg text-base leading-7 text-muted">
-            Model access, request evidence, and a signed savings ledger — in one workspace.
+            Model access, request evidence, and a signed savings ledger, in one workspace.
           </p>
           <div className="mt-10 grid max-w-xl grid-cols-3 gap-3">
             {["Cost", "Latency", "Quality"].map((item) => (
@@ -206,7 +206,7 @@ export function AuthView() {
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
                   placeholder="Minimum 8 characters"
-                  className="focus-ring h-10 w-full rounded-md border border-line bg-background/72 px-3 pr-12 text-sm text-foreground placeholder:text-subtle transition duration-200 focus:border-accent/70"
+                  className="focus-ring h-10 w-full min-w-0 rounded-md border border-line bg-background/72 px-3 pr-12 leading-10 text-sm text-foreground placeholder:text-subtle transition duration-200 focus:border-accent/70"
                 />
                 <button
                   type="button"

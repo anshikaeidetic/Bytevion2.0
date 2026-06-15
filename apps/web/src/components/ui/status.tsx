@@ -5,7 +5,11 @@ import { CheckCircle, WarningCircle } from "@/components/ui/icon";
 
 export type StatusValue = string | number | boolean | null | undefined | { status?: unknown; state?: unknown; ready?: unknown };
 
-function statusText(status: StatusValue): string {
+function sentenceCase(text: string): string {
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
+
+function rawStatusText(status: StatusValue): string {
   if (typeof status === "boolean") return status ? "active" : "inactive";
   if (typeof status === "string" || typeof status === "number") {
     const text = String(status).replace(/[_-]+/g, " ").trim();
@@ -17,6 +21,10 @@ function statusText(status: StatusValue): string {
     if (typeof status.ready === "boolean") return status.ready ? "ready" : "not ready";
   }
   return "checking";
+}
+
+function statusText(status: StatusValue): string {
+  return sentenceCase(rawStatusText(status));
 }
 
 export function StatusPill({ status }: { status: StatusValue }) {
@@ -33,7 +41,7 @@ export function StatusPill({ status }: { status: StatusValue }) {
   return (
     <span
       className={clsx(
-        "inline-flex max-w-full items-center gap-1.5 overflow-hidden rounded-md border px-2 py-1 text-left text-xs font-medium capitalize leading-4 whitespace-nowrap",
+        "inline-flex max-w-full items-center gap-1.5 overflow-hidden rounded-md border px-2 py-1 text-left text-xs font-medium leading-4 whitespace-nowrap",
         tone === "good" && "border-positive/40 bg-positive/10 text-positive",
         tone === "bad" && "border-negative/40 bg-negative/10 text-negative",
         tone === "warn" && "border-caution/40 bg-caution/10 text-caution",

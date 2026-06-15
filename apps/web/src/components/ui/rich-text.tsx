@@ -149,7 +149,7 @@ function renderInline(value: string, keyPrefix: string): ReactNode[] {
       );
     } else if (match[2]) {
       nodes.push(
-        <span key={`${keyPrefix}-math-${start}`} className="inline-flex max-w-full overflow-x-auto rounded-sm border border-line bg-background/70 px-1.5 py-0.5 font-mono text-[0.92em] text-accent scrollbar-thin">
+        <span key={`${keyPrefix}-math-${start}`} className="inline-flex max-w-full overflow-x-auto rounded-sm border border-line bg-background/70 px-1.5 py-0.5 font-mono text-[0.92em] text-foreground scrollbar-thin">
           {match[2]}
         </span>,
       );
@@ -232,7 +232,7 @@ export function RichText({
         }
         if (block.type === "math") {
           return (
-            <div key={index} className="overflow-x-auto rounded-md border border-line bg-background/80 p-3 font-mono text-sm leading-6 text-accent scrollbar-thin">
+            <div key={index} className="overflow-x-auto rounded-md border border-line bg-background/80 p-3 font-mono text-sm leading-6 text-foreground scrollbar-thin">
               <pre className="min-w-max whitespace-pre">{block.value}</pre>
             </div>
           );

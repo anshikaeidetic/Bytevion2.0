@@ -6,7 +6,7 @@ export default function NotFound() {
     <main className="flex min-h-[100dvh] items-center justify-center px-6 py-16">
       <section className="grid w-full max-w-5xl gap-8 rounded-lg border border-line bg-panel p-6 shadow-[0_24px_64px_-44px_hsl(var(--shadow-hue))] md:grid-cols-[1.1fr_0.9fr] md:p-10">
         <div>
-          <p className="font-mono text-sm text-accent">404 / route missing</p>
+          <p className="font-mono text-sm text-muted">404 / route missing</p>
           <h1 className="mt-5 max-w-3xl text-balance font-mono text-3xl font-semibold uppercase leading-[0.98] tracking-[0.02em] md:text-5xl">
             Route unmapped.
           </h1>
@@ -22,9 +22,9 @@ export default function NotFound() {
           </Link>
         </div>
         <div className="relative min-h-64 overflow-hidden border border-line bg-background p-6">
-          <div className="absolute inset-x-8 top-8 h-px bg-accent/60" />
-          <div className="absolute bottom-8 left-8 right-8 h-px bg-accent/20" />
-          <Compass className="absolute right-8 top-8 text-accent/70" size={56} weight="duotone" />
+          <div className="absolute inset-x-8 top-8 h-px bg-line" />
+          <div className="absolute bottom-8 left-8 right-8 h-px bg-line" />
+          <Compass className="absolute right-8 top-8 text-subtle" size={56} weight="duotone" />
           <div className="absolute bottom-8 left-8 font-mono text-xs uppercase tracking-[0.32em] text-subtle">
             &gt;b_ route index
           </div>

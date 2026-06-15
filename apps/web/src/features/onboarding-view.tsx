@@ -19,7 +19,7 @@ const GROUPS: Group[] = [
     title: "Get started",
     eyebrow: "first 60 seconds",
     commands: [
-      { cmd: "bytevion setup", desc: "Guided wizard — sign in, connect a provider, mint a Byte key, and wire a coding tool in one pass." },
+      { cmd: "bytevion setup", desc: "Guided wizard: sign in, connect a provider, mint a Byte key, and wire a coding tool in one pass." },
       { cmd: "bytevion", desc: "Interactive home dashboard: account, providers, 7-day savings, and gateway health (run with no arguments)." },
       { cmd: "bytevion doctor", desc: "One-shot check of authentication, provider connectivity, and gateway health." },
       { cmd: "bytevion whoami", desc: "Show the signed-in account, workspace, and the active profile." },
@@ -53,7 +53,7 @@ const GROUPS: Group[] = [
       { cmd: 'bytevion run "hello from byte"', desc: "Send a one-off prompt through the gateway using your Byte key." },
       { cmd: 'bytevion compare "Refactor this function"', desc: "Run a prompt direct vs through Byte and compare cost, latency, and quality side by side." },
       { cmd: "bytevion usage", desc: "Cost savings, latency, and request volume over time." },
-      { cmd: "bytevion dash", desc: "Live terminal dashboard — savings, recent requests, optimization toggles, and gateway health." },
+      { cmd: "bytevion dash", desc: "Live terminal dashboard: savings, recent requests, optimization toggles, and gateway health." },
     ],
   },
   {
@@ -82,7 +82,7 @@ const PRESETS: { name: string; desc: string }[] = [
   { name: "balanced", desc: "Best all-round cost, latency, and quality. The default." },
   { name: "max_savings", desc: "Squeeze the maximum cost reduction." },
   { name: "lowest_latency", desc: "Fastest time-to-first-token." },
-  { name: "reliability_first", desc: "Most conservative — preserve quality above all." },
+  { name: "reliability_first", desc: "Most conservative: preserve quality above all." },
   { name: "maximum", desc: "Every optimization layer on for the deepest savings." },
 ];
 
@@ -149,7 +149,7 @@ export function OnboardingView() {
           </h1>
           <p className="mt-2 max-w-[64ch] text-pretty text-sm leading-6 text-muted">
             Install the Byte CLI, sign in, and approve this device. Then connect providers, mint keys, wire your coding
-            agents, and tune optimizations entirely from your terminal — this dashboard stays here for usage and traces.
+            agents, and tune optimizations entirely from your terminal. This dashboard stays here for usage and traces.
           </p>
         </div>
         <div className="lg:justify-self-end">
@@ -196,7 +196,7 @@ export function OnboardingView() {
 
         <Panel className="xl:col-span-12" title="Approve device" eyebrow="device code">
           {status === "approved" ? (
-            <SuccessNote message="Device approved — return to your terminal. `bytevion login` will finish automatically." />
+            <SuccessNote message="Device approved. Return to your terminal and `bytevion login` will finish automatically." />
           ) : (
             <form onSubmit={approve} className="grid gap-4 sm:max-w-md">
               <Field
@@ -206,7 +206,7 @@ export function OnboardingView() {
                 onChange={(event) => setUserCode(event.target.value.toUpperCase())}
                 helper="Shown by `bytevion login` in your terminal."
               />
-              <Button type="submit" busy={status === "approving"} disabled={!userCode.trim()}>
+              <Button type="submit" className="justify-self-start" busy={status === "approving"} disabled={!userCode.trim()}>
                 Approve device
               </Button>
             </form>

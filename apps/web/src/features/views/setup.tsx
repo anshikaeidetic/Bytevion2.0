@@ -5,6 +5,7 @@ import { CaretRight, CheckCircle, Cpu, GitBranch, PlugsConnected } from "@/compo
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, ModelConnection, ProviderModel } from "@/lib/types";
 import { BUTTON_ICON, Button, CommandBar, Field, InlineError, Panel, SelectField, StatusPill, SuccessNote, TraceTable } from "@/components/ui/primitives";
+import { useConfirm } from "@/components/ui/confirm";
 import { asText, compactNumber } from "@/lib/format";
 import { StatTile } from "./dashboard-parts";
 import { readString } from "../runtime-records";
@@ -12,10 +13,9 @@ import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, 
 
 type SetupStep = { label: string; detail: string; complete: boolean; href: string };
 
-// Horizontal readiness hero: the accent rests on exactly one step — the current task (first
-// incomplete one). Done steps read positive-quiet with a check; future steps stay neutral. The
-// connector cards under "Compatible endpoint"/"Alias mapping" are advanced, so step 1 here is
-// always "connect a provider", the clear primary action.
+// Readiness hero: the accent marks exactly one step, the current task (first incomplete one).
+// Done steps show a check; future steps stay neutral. The connector cards under "Compatible
+// endpoint" and "Alias mapping" are advanced, so step 1 is always "connect a provider".
 function SetupStepper({ steps }: { steps: SetupStep[] }) {
   const currentIndex = steps.findIndex((step) => !step.complete);
   return (
@@ -61,14 +61,16 @@ export function SetupView() {
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [adapterMode, setAdapterMode] = useState("");
-  const [endpointUrl, setEndpointUrl] = useState("http://127.0.0.1:8011/model-gateway");
+  const [endpointUrl, setEndpointUrl] = useState("");
   const [endpointSecret, setEndpointSecret] = useState("");
   const [aliasName, setAliasName] = useState("byte-default");
   const [aliasModel, setAliasModel] = useState("byte-default");
   const [endpointId, setEndpointId] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [confirmDialog, confirm] = useConfirm();
 
   const reload = async () => {
     const [connectionsResult, modelsResult, endpointsResult, aliasesResult] = await Promise.allSettled([
@@ -104,6 +106,8 @@ export function SetupView() {
       setError(null);
     } catch (err) {
       if (alive()) setError(asText(err));
+    } finally {
+      if (alive()) setLoading(false);
     }
   });
 
@@ -145,7 +149,7 @@ export function SetupView() {
   };
 
   const removeConnection = async (id: string, label: string) => {
-    if (!window.confirm(`Delete the saved key for "${label}"? This also removes every model imported from this provider.`)) return;
+    if (!(await confirm({ title: `Delete the saved key for "${label}"?`, body: "This also removes every model imported from this provider.", danger: true, confirmLabel: "Remove connection" }))) return;
     setBusy(`delete:${id}`);
     setError(null);
     setSuccess(null);
@@ -213,6 +217,7 @@ export function SetupView() {
 
   return (
     <div>
+      {confirmDialog}
       {pageTitle("Gateway setup", "Guided model access, inventory, and client route setup.")}
       <CommandBar label="Setup path">
         <a href="#model-intake" className="text-xs font-medium text-foreground hover:text-accent">Model intake</a>
@@ -223,10 +228,10 @@ export function SetupView() {
       <SetupStepper steps={steps} />
 
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <StatTile icon={PlugsConnected} label="Connections" value={compactNumber(connections.length)} sub="Saved provider sources" />
-        <StatTile icon={Cpu} label="Models" value={compactNumber(models.length)} sub="Discovered native inventory" />
-        <StatTile icon={CheckCircle} label="Enabled" value={compactNumber(enabledFetchedModels)} sub="Routable on the client" />
-        <StatTile icon={GitBranch} label="Aliases" value={compactNumber(aliases.length)} sub="Mapped client model names" />
+        <StatTile icon={PlugsConnected} label="Connections" value={compactNumber(connections.length)} sub="Saved provider sources" loading={loading} />
+        <StatTile icon={Cpu} label="Models" value={compactNumber(models.length)} sub="Discovered native inventory" loading={loading} />
+        <StatTile icon={CheckCircle} label="Enabled" value={compactNumber(enabledFetchedModels)} sub="Routable on the client" loading={loading} />
+        <StatTile icon={GitBranch} label="Aliases" value={compactNumber(aliases.length)} sub="Mapped client model names" loading={loading} />
       </div>
 
       <SectionGrid className="mt-4">
@@ -256,7 +261,7 @@ export function SetupView() {
                 helper="Optional. Leave blank when the selected gateway mode already knows the provider endpoint."
               />
             </div>
-            <Button type="submit" busy={busy === "connection"} disabled={!apiKey || !label}>
+            <Button type="submit" className="justify-self-start" busy={busy === "connection"} disabled={!apiKey || !label}>
               Save and fetch models
               <PlugsConnected size={BUTTON_ICON} />
             </Button>
@@ -332,7 +337,7 @@ export function SetupView() {
               <div className="grid gap-3">
                 <p className="eyebrow">Compatible endpoint</p>
                 <form onSubmit={createEndpoint} className="grid gap-4">
-                  <Field label="Endpoint URL" value={endpointUrl} onChange={(event) => setEndpointUrl(event.target.value)} />
+                  <Field label="Endpoint URL" value={endpointUrl} onChange={(event) => setEndpointUrl(event.target.value)} inputMode="url" placeholder="http://127.0.0.1:8011/model-gateway" />
                   <Field label="Endpoint secret" type="password" value={endpointSecret} onChange={(event) => setEndpointSecret(event.target.value)} />
                   <Button type="submit" variant="outline" busy={busy === "endpoint"} disabled={!endpointUrl || !endpointSecret}>
                     Save endpoint

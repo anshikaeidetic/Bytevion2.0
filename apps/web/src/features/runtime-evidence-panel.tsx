@@ -2,7 +2,7 @@
 
 import type { JsonRecord } from "@/lib/types";
 import { EmptyState, StatusPill } from "@/components/ui/primitives";
-import { compactNumber, currency, ms, stringify } from "@/lib/format";
+import { EMPTY, compactNumber, currency, currencyOr, ms, stringify } from "@/lib/format";
 import { displayState, isRecord, readNumber, readRecord, readString } from "./runtime-records";
 
 function usefulDetail(value: string): string | undefined {
@@ -98,12 +98,21 @@ function EvidenceGroup({ title, description, rows }: { title: string; descriptio
   );
 }
 
+// True when at least one candidate key holds a finite number, so an absent metric renders the
+// placeholder while a real measured 0 still formats.
+function hasFinite(record: JsonRecord, ...keys: string[]): boolean {
+  return keys.some((key) => typeof record[key] === "number" && Number.isFinite(record[key] as number));
+}
+
 export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | null | undefined; diagnostics?: unknown }) {
   if (!proof) return null;
   const status = proofStatusLabel(proof);
   const costMovement = readNumber(proof, "actual_cost_delta_usd", readNumber(proof, "cost_movement_usd", readNumber(proof, "signed_cost_delta_usd")));
   const latencyMovement = readNumber(proof, "actual_latency_delta_ms", readNumber(proof, "latency_movement_ms", readNumber(proof, "signed_latency_delta_ms")));
   const tokensSaved = readNumber(proof, "actual_tokens_saved", readNumber(proof, "budget_reduced_tokens", readNumber(proof, "compare_tokens_avoided")));
+  const costMeasured = hasFinite(proof, "actual_cost_delta_usd", "cost_movement_usd", "signed_cost_delta_usd");
+  const latencyMeasured = hasFinite(proof, "actual_latency_delta_ms", "latency_movement_ms", "signed_latency_delta_ms");
+  const tokensMeasured = hasFinite(proof, "actual_tokens_saved", "budget_reduced_tokens", "compare_tokens_avoided");
   const reason =
     readString(proof, "discard_reason") ||
     readString(proof, "no_opportunity_reason") ||
@@ -246,13 +255,13 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
       </div>
       {contentDivergenceRisk ? (
         <p className="min-w-0 break-words border border-caution/35 bg-caution/5 px-3 py-2 text-xs font-medium leading-5 text-caution">
-          Lanes saw different content — savings withheld for this pair
+          Lanes saw different content, so savings are withheld for this pair
         </p>
       ) : null}
       {activatedActions.length ? (
         <div className="flex min-w-0 flex-wrap gap-2">
           {activatedActions.slice(0, 8).map((action) => (
-            <span key={action} className="max-w-full rounded-md border border-accent/25 bg-accent-soft px-2 py-1 text-xs font-medium leading-4 text-accent">
+            <span key={action} className="max-w-full rounded-md border border-line bg-panel-strong px-2 py-1 text-xs font-medium leading-4 text-muted">
               {displayState(action)}
             </span>
           ))}
@@ -260,9 +269,9 @@ export function ByteProofPanel({ proof, diagnostics }: { proof: JsonRecord | nul
       ) : null}
       <div className="grid min-w-0 gap-2 md:grid-cols-2 2xl:grid-cols-4">
         <EvidenceTile label="Quality" value={displayState(readString(proof, "accuracy_state", readString(proof, "verifier_state", "not measured")))} detail={verifierState} />
-        <EvidenceTile label="Cost delta" value={currency(costMovement)} detail={displayState(costState)} tone={costMovement <= 0 ? "good" : "warn"} />
-        <EvidenceTile label="Latency delta" value={ms(latencyMovement)} detail={displayState(latencyState)} tone={latencyMovement <= 0 ? "good" : "warn"} />
-        <EvidenceTile label="Tokens" value={`${compactNumber(tokensSaved)} avoided`} detail={`${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} tone={tokensSaved >= 0 ? "good" : "warn"} />
+        <EvidenceTile label="Cost delta" value={costMeasured ? currencyOr(costMovement) : EMPTY} detail={displayState(costState)} tone={costMovement <= 0 ? "good" : "warn"} />
+        <EvidenceTile label="Latency delta" value={latencyMeasured ? ms(latencyMovement) : EMPTY} detail={displayState(latencyState)} tone={latencyMovement <= 0 ? "good" : "warn"} />
+        <EvidenceTile label="Tokens" value={tokensMeasured ? `${compactNumber(tokensSaved)} avoided` : EMPTY} detail={`${compactNumber(readNumber(proof, "reused_output_tokens"))} reused output`} tone={tokensSaved >= 0 ? "good" : "warn"} />
       </div>
       <div className="grid min-w-0 gap-3 xl:grid-cols-3">
         <EvidenceGroup

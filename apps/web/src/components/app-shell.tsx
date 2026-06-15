@@ -22,9 +22,7 @@ import type { HealthResponse, User, Organization } from "@/lib/types";
 import { Button, StatusPill } from "@/components/ui/primitives";
 import { asText } from "@/lib/format";
 
-// Grouped Build / Run / Operate so the eleven destinations read as three intents, not a flat
-// stack. Dashboard leads on its own; thin dividers carry the grouping (no labels in the 88px
-// rail — the divider is the rhythm).
+// Grouped nav; a top border separates groups. Dashboard leads on its own.
 const navGroups = [
   [{ href: "/dashboard", label: "Dashboard", icon: SquaresFour }],
   [
@@ -163,7 +161,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background text-foreground">
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel/88 backdrop-blur-xl lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel/86 backdrop-blur-xl lg:flex">
         <Link
           href="/dashboard"
           className="focus-ring mx-4 mt-4 flex h-11 items-center justify-center rounded-md bg-foreground font-mono text-sm font-semibold text-background"
@@ -191,7 +189,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     )}
                   >
                     {active ? <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                    <Icon size={19} weight="regular" className={clsx(active && "text-accent")} />
+                    <Icon size={18} weight="regular" className={clsx(active && "text-accent")} />
                     <span>{item.label}</span>
                   </Link>
                 );
@@ -214,7 +212,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 aria-label="Toggle navigation"
                 onClick={() => setMobileOpen((value) => !value)}
               >
-                <SquaresFour size={19} />
+                <SquaresFour size={18} />
               </button>
               <span className="truncate text-xs font-semibold uppercase tracking-wider text-subtle">{activeLabel}</span>
             </div>
@@ -251,7 +249,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   )}
                 >
                   {active ? <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                  <Icon className={clsx("shrink-0", active && "text-accent")} size={19} />
+                  <Icon className={clsx("shrink-0", active && "text-accent")} size={18} />
                   <span>{item.label}</span>
                 </Link>
               );

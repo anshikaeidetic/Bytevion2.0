@@ -5,13 +5,14 @@ import { CaretRight, FileText, Key, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord, HealthResponse, JsonRecord, MediaOptimizationsResponse, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
 import { BUTTON_ICON, Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
-import { asText, compactNumber } from "@/lib/format";
+import { useConfirm } from "@/components/ui/confirm";
+import { EMPTY, asText, compactNumber } from "@/lib/format";
 import { displayState, isRecord, readNumber, readString } from "../runtime-records";
 import { InfoHint, OPTIMIZATION_PRESETS, SectionGrid, StatusRows, activePreset, layerDetail, layerEvidence, layerHelp, layerNeedsSetup, layerSetupAction, layerStatusLabel, layerToggleBlocked, makeOptimizationActions, pageTitle, valueOf } from "./shared";
 
 // Local collapsible grouping built on <details>: native open/close state, no effect or ref, so
 // the React-compiler rules stay satisfied. Default-open keeps every control reachable on load;
-// the marker rotates as an affordance. The body is a SectionGrid so panels keep dashboard rhythm.
+// the marker rotates as an affordance. The body is a SectionGrid so panels stay aligned.
 function Section({ title, summary, defaultOpen = true, children }: { title: string; summary: string; defaultOpen?: boolean; children: ReactNode }) {
   return (
     <details open={defaultOpen} className="group overflow-hidden rounded-xl border border-line bg-panel shadow-sm">
@@ -44,6 +45,7 @@ export function SettingsView() {
   const [mfa, setMfa] = useState<{ secret: string; otpauth_uri: string } | null>(null);
   const [mfaCode, setMfaCode] = useState("");
   const [retention, setRetention] = useState("");
+  const [confirmDialog, confirm] = useConfirm();
 
   const reloadSecurity = async () => {
     const [memberResult, sessionResult] = await Promise.allSettled([ByteAPI.users.list(), ByteAPI.security.sessions()]);
@@ -88,7 +90,7 @@ export function SettingsView() {
   });
 
   const clearChatHistory = async () => {
-    if (!window.confirm("Clear every chat session and stored chat evidence for this account?")) return;
+    if (!(await confirm({ title: "Clear chat history?", body: "This clears every chat session and stored chat evidence for this account.", danger: true, confirmLabel: "Clear history" }))) return;
     setBusy("clear-chat-history");
     setError(null);
     try {
@@ -102,7 +104,7 @@ export function SettingsView() {
   };
 
   const clearMemory = async () => {
-    if (!window.confirm("Clear persisted session memory for this account? Chat sessions and request history stay available.")) return;
+    if (!(await confirm({ title: "Clear session memory?", body: "Chat sessions and request history stay available.", danger: true, confirmLabel: "Clear memory" }))) return;
     setBusy("clear-session-memory");
     setError(null);
     try {
@@ -116,7 +118,7 @@ export function SettingsView() {
   };
 
   const resetWorkspace = async () => {
-    if (!window.confirm("Reset local workspace data for this account? Sign-in stays active, but requests, cache, keys, model setup, jobs, projects, and chat history are cleared.")) return;
+    if (!(await confirm({ title: "Reset local workspace data?", body: "Sign-in stays active, but requests, cache, keys, model setup, jobs, projects, and chat history are cleared.", danger: true, confirmLabel: "Reset workspace" }))) return;
     setBusy("reset-workspace");
     setError(null);
     try {
@@ -207,6 +209,7 @@ export function SettingsView() {
 
   return (
     <div>
+      {confirmDialog}
       {pageTitle("Settings", "Workspace, access, keys, controls.")}
       <CommandBar label="Quick access">
         <a href="/setup" className="text-xs font-medium text-foreground hover:text-accent">Setup access</a>
@@ -267,7 +270,7 @@ export function SettingsView() {
                           value={memberRole}
                           disabled={busy === `role-${memberId}`}
                           onChange={(event) => void changeMemberRole(memberId, event.target.value)}
-                          className="focus-ring h-9 rounded-md border border-line bg-background/72 px-2 text-xs text-foreground"
+                          className="focus-ring h-10 rounded-md border border-line bg-background/72 px-3 text-sm text-foreground transition duration-200 focus:border-accent/70"
                         >
                           {roleOptions.map((option) => (
                             <option key={option} value={option}>
@@ -299,10 +302,12 @@ export function SettingsView() {
                 </div>
               </div>
             ) : (
-              <Button className="mt-3" variant="outline" onClick={() => void enrollMfa()} busy={busy === "mfa-enroll"}>
-                <ShieldCheck size={BUTTON_ICON} />
-                Set up two-factor
-              </Button>
+              <div className="mt-3 flex">
+                <Button variant="outline" onClick={() => void enrollMfa()} busy={busy === "mfa-enroll"}>
+                  <ShieldCheck size={BUTTON_ICON} />
+                  Set up two-factor
+                </Button>
+              </div>
             )}
             <div className="mt-5">
               <SignalRow label="Active sessions" value={compactNumber(sessions.length)} detail="Sign-in sessions for this account." />
@@ -314,7 +319,7 @@ export function SettingsView() {
                     <div key={sessionId} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-md border border-line bg-background/45 px-3 py-2">
                       <div className="min-w-0">
                         <p className="truncate text-xs text-foreground">{readString(session, "client_name", "") || readString(session, "user_agent", "session")}</p>
-                        <p className="truncate text-xs text-muted">{readString(session, "ip_address", "—")}</p>
+                        <p className="truncate text-xs text-muted">{readString(session, "ip_address", EMPTY)}</p>
                       </div>
                       <Button variant="quiet" onClick={() => void revokeOneSession(sessionId)} busy={busy === `session-${sessionId}`}>
                         Revoke

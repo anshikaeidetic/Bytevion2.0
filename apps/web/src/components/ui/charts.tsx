@@ -39,14 +39,14 @@ function ChartTooltip({
 }) {
   if (!active || !payload?.length) return null;
   return (
-    <div className="rounded-md border border-line bg-surface-2 px-3 py-2 shadow-[0_18px_50px_-40px_hsl(var(--shadow-hue))]">
-      <p className="font-mono text-xs text-text-3">{label}</p>
+    <div className="rounded-md border border-line bg-panel-strong px-3 py-2 shadow-lg">
+      <p className="font-mono text-xs text-subtle">{label}</p>
       <div className="mt-1.5 grid gap-1">
         {payload.map((entry) => (
-          <p key={entry.name} className="flex items-center gap-2 text-xs text-text-2">
+          <p key={entry.name} className="flex items-center gap-2 text-xs text-muted">
             <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: entry.color }} />
             <span className="min-w-0 truncate">{entry.name}</span>
-            <span className="ml-auto font-mono font-semibold tabular text-text-1">
+            <span className="ml-auto font-mono font-semibold tabular text-foreground">
               {valueFormatter(Number(entry.value ?? 0))}
             </span>
           </p>

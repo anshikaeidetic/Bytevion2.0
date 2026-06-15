@@ -116,7 +116,7 @@ export function CommandPanel({
           <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
           <p className="mt-1.5 text-sm leading-6 text-muted">{body}</p>
         </div>
-        <ArrowRight className="mt-1 shrink-0 text-accent transition-transform duration-150 group-hover:translate-x-0.5" size={16} weight="bold" />
+        <ArrowRight className="mt-1 shrink-0 text-subtle transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-accent" size={16} weight="bold" />
       </div>
     </a>
   );

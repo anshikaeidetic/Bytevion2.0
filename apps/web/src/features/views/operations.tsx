@@ -6,7 +6,7 @@ import { Lightning, Receipt, WarningCircle } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { BatchJob, HealthResponse, JsonRecord, OptimizationsResponse, RuntimeResponse } from "@/lib/types";
 import { Button, DataTable, EmptyState, Field, InlineError, Metric, Panel, StatusPill, TextareaField } from "@/components/ui/primitives";
-import { asText, compactNumber, ms } from "@/lib/format";
+import { EMPTY, asText, compactNumber, ms } from "@/lib/format";
 import { Diagnostics } from "../runtime-evidence-panel";
 import { readNumber, readString } from "../runtime-records";
 import { LiveBadge, RefreshButton, StatTile } from "./dashboard-parts";
@@ -103,7 +103,7 @@ export function OperationsView() {
   };
 
   // Live monitoring view: poll + refetch on focus so queues, batch status, health, and the brand
-  // gate update without a manual reload (was mount-only useLoadEffect — the "not updating" report).
+  // gate update without a manual reload (was mount-only useLoadEffect, the "not updating" report).
   const { lastUpdated, loading, refresh } = usePolledLoad(async (alive) => {
     try {
       await reload();
@@ -174,7 +174,7 @@ export function OperationsView() {
   const queuedJobs = batchJobs.filter((job) => job.status === "queued").length;
   const failedJobs = batchJobs.filter((job) => job.status === "failed").length;
   const completedJobs = batchJobs.filter((job) => job.status === "completed").length;
-  // The brand-scan route returns {ok, findings} and cache/stats returns hit-rate/mode — neither has
+  // The brand-scan route returns {ok, findings} and cache/stats returns hit-rate/mode. Neither has
   // a `status` field, so the old readString(... "status") stuck on "checking"/"ready" falsely.
   const brandStatus = !brandScan ? "checking" : brandScan.ok === false ? "review" : "ready";
   const cacheReady = cacheStats ? "ready" : "checking";
@@ -186,18 +186,23 @@ export function OperationsView() {
   const settled = lastUpdated !== null;
   const summaryRec = overview?.summary as JsonRecord | undefined;
   // Verdict line: blockers are the non-ready checks plus any failed batch job. While the first
-  // poll is in flight we say "Checking" with a neutral dot — honest, not a premature all-clear.
+  // poll is in flight we say "Checking" with a neutral dot, not a premature all-clear.
   const blockers = healthIssues + failedJobs;
   const verdict = !settled ? "Checking system" : blockers === 0 ? "System ready" : `${blockers} blocker${blockers === 1 ? "" : "s"}`;
   const verdictTone = !settled ? "neutral" : blockers === 0 ? "good" : "warn";
-  // Live-evidence figures honest-empty to "—" until the overview lands, never a misleading 0.
-  const evidence = (key: string) => (summaryRec ? compactNumber(readNumber(summaryRec, key)) : "—");
+  // Live-evidence figures stay empty until the overview lands, never a misleading 0.
+  const evidence = (key: string) => (summaryRec ? compactNumber(readNumber(summaryRec, key)) : EMPTY);
+  // Batch profile figures default to 0 via readNumber; render EMPTY when the key is absent so an
+  // unreported metric is not shown as a measured zero. A real 0 still formats.
+  const profileHas = (key: string) => typeof profile?.[key] === "number" && Number.isFinite(profile[key] as number);
+  const profileMs = (key: string) => (profileHas(key) ? ms(readNumber(profile, key)) : EMPTY);
+  const profileNum = (key: string) => (profileHas(key) ? compactNumber(readNumber(profile, key)) : EMPTY);
 
   return (
     <div>
       {pageTitle(
         "Operations",
-        "Runtime health, the optimization path, batch lane, and live diagnostics — refreshed live.",
+        "Runtime health, the optimization path, batch lane, and live diagnostics, refreshed live.",
         <div className="flex items-center gap-2">
           <LiveBadge lastUpdated={lastUpdated} loading={loading} />
           <RefreshButton onClick={refresh} loading={loading} />
@@ -205,7 +210,7 @@ export function OperationsView() {
       )}
       <InlineError message={error} />
 
-      {/* Status hero: one neutral verdict line with a small status dot — never a blue card. The
+      {/* Status hero: one neutral verdict line with a small status dot, never a blue card. The
           dot is the only color and it is semantic (green ready / amber blockers / quiet checking). */}
       <section className="surface-in rounded-2xl border border-line bg-panel p-6 shadow-sm sm:p-7">
         <div className="grid gap-6 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
@@ -236,10 +241,10 @@ export function OperationsView() {
           </div>
 
           <div className="grid min-w-0 grid-cols-2 gap-3">
-            <StatTile icon={WarningCircle} label="Health issues" value={settled ? compactNumber(healthIssues) : "—"} sub="Non-ready checks" tone={healthIssues ? "warn" : "good"} loading={initialLoading} />
-            <StatTile icon={WarningCircle} label="Failed jobs" value={settled ? compactNumber(failedJobs) : "—"} sub="Need operator action" tone={failedJobs ? "bad" : "neutral"} loading={initialLoading} />
-            <StatTile icon={Receipt} label="Queued" value={settled ? compactNumber(queuedJobs) : "—"} sub={`${compactNumber(batchJobs.length)} total jobs`} tone={queuedJobs ? "warn" : "neutral"} loading={initialLoading} />
-            <StatTile icon={Lightning} label="Runtime modules" value={settled ? compactNumber((runtime?.modules ?? []).length) : "—"} sub="Loaded inventory" loading={initialLoading} />
+            <StatTile icon={WarningCircle} label="Health issues" value={settled ? compactNumber(healthIssues) : EMPTY} sub="Non-ready checks" tone={healthIssues ? "warn" : "good"} loading={initialLoading} />
+            <StatTile icon={WarningCircle} label="Failed jobs" value={settled ? compactNumber(failedJobs) : EMPTY} sub="Need operator action" tone={failedJobs ? "bad" : "neutral"} loading={initialLoading} />
+            <StatTile icon={Receipt} label="Queued" value={settled ? compactNumber(queuedJobs) : EMPTY} sub={`${compactNumber(batchJobs.length)} total jobs`} tone={queuedJobs ? "warn" : "neutral"} loading={initialLoading} />
+            <StatTile icon={Lightning} label="Runtime modules" value={settled ? compactNumber((runtime?.modules ?? []).length) : EMPTY} sub="Loaded inventory" loading={initialLoading} />
           </div>
         </div>
       </section>
@@ -364,7 +369,7 @@ export function OperationsView() {
               columns={[
                 { key: "id", header: "Job", render: (row) => <span className="font-mono text-xs text-foreground">{row.id.slice(0, 10)}</span> },
                 { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
-                { key: "model", header: "Model", render: (row) => <span className="text-muted">{row.model}</span> },
+                { key: "model", header: "Model", render: (row) => <span className="font-mono text-xs text-muted">{row.model}</span> },
                 { key: "request", header: "Request", render: (row) => row.request_id ? <span className="font-mono text-xs text-muted">{String(row.request_id)}</span> : "pending" },
                 { key: "latency", header: "Latency", render: (row) => ms(readNumber(row.metrics as JsonRecord | undefined, "latency_ms")) },
                 {
@@ -384,10 +389,10 @@ export function OperationsView() {
             <div className="grid min-w-0 gap-3 md:grid-cols-2 2xl:grid-cols-4">
               <Metric label="Jobs" value={compactNumber(batchJobs.length)} />
               <Metric label="Completed" value={compactNumber(completedJobs)} tone={completedJobs ? "good" : "neutral"} />
-              <Metric label="Queue wait" value={ms(readNumber(profile, "queue_wait_ms"))} />
-              <Metric label="Coalesced" value={compactNumber(readNumber(profile, "coalesced_requests"))} />
-              <Metric label="Preflight" value={ms(readNumber(profile, "shared_preflight_ms"))} />
-              <Metric label="Router overhead" value={ms(readNumber(profile, "routed_action_overhead_ms"))} />
+              <Metric label="Queue wait" value={profileMs("queue_wait_ms")} />
+              <Metric label="Coalesced" value={profileNum("coalesced_requests")} />
+              <Metric label="Preflight" value={profileMs("shared_preflight_ms")} />
+              <Metric label="Router overhead" value={profileMs("routed_action_overhead_ms")} />
             </div>
           </Panel>
         </SectionGrid>
