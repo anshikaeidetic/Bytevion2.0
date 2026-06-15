@@ -9961,9 +9961,11 @@ async def _apply_context_engine(
     # stable across turns and the model can always fetch the full original via byte_recall.
     metrics: dict[str, Any] = {"status": "inactive"}
     optimizations["context_engine_metrics"] = metrics
-    # Gate on real tool structure (decoupled from the destructive carve-out) so crush
-    # runs on every tool turn, not only auto/required ones.
-    if not _has_tool_structure(request) or not bool(optimizations.get("context_engine", True)):
+    # Gate on real tool structure (decoupled from the destructive carve-out) so crush runs on every
+    # tool turn, not only auto/required ones. Also honor the toolspace mode as the master paging
+    # switch: paging tool bodies behind recall stubs is a transcript mutation, so shadow mode (the
+    # safe-rollout / never-mutate setting) suppresses it exactly as it does the virtual toolspace.
+    if not _has_tool_structure(request) or not bool(optimizations.get("context_engine", True)) or not _toolspace_policy(optimizations).active:
         return messages, compression
     last_call_turn = -1
     for index, item in enumerate(messages):

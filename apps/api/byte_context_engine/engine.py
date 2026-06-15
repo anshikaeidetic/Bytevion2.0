@@ -41,6 +41,14 @@ _LOG_LINE_RE = re.compile(
     r"|\b(?:PASSED|FAILED|SKIPPED|XFAIL|XPASS)\b"
 )
 _CODE_DECL_RE = re.compile(r"(?:async\s+def|def|class|function|import|from\s+\S+\s+import|@\w+)\b")
+# Body lines (assignments, calls, control flow) so real code -- mostly bodies, not declarations --
+# clears the code-share threshold instead of misclassifying as prose and skipping compression.
+_CODE_BODY_RE = re.compile(
+    r"^(?:return|if|elif|else|for|while|try|except|finally|with|raise|yield|await|switch|case|break|continue|throw|const|let|var|public|private)\b"
+    r"|[;{}]\s*$"
+    r"|^[\w.\[\]\"']+\s*[-+*/|&^]?=[^=]"
+    r"|\b\w+\s*\([^)]*\)\s*[:;{]?\s*$"
+)
 _NONPY_DECL_RE = re.compile(
     r"(?:(?:export|public|private|protected|static|abstract|default|async|pub|unsafe)\s+)*"
     r"(?:function|class|struct|impl|interface|enum|trait|type|fn|func|def|const|let|var|module|namespace|package|import|from|use|#include)\b"
@@ -157,7 +165,7 @@ def _is_code_line(line: str) -> bool:
         return False
     if stripped[0] in "}{" or stripped.endswith(("{", "}", "};")):
         return True
-    return bool(_CODE_DECL_RE.match(stripped))
+    return bool(_CODE_DECL_RE.match(stripped)) or bool(_CODE_BODY_RE.search(stripped))
 
 
 def _detect_kind(text: str) -> tuple[str, Any]:
@@ -389,11 +397,31 @@ def _crush_code(text: str, keep: int) -> str:
 
 
 def _crush_text_kind(text: str, keep: int) -> str:
+    # Line-based head/tail/salient digest. Operates on LINES, not sentences, so it compresses
+    # any large body -- source files, config, freeform tool output -- not just prose with
+    # sentence delimiters (code has almost none, which made the old sentence split keep the whole
+    # body and pass through). The elided middle is recall-backed via byte_recall.
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    head_n = max(keep, 3)
+    if len(lines) > head_n * 2 + 1:
+        head = lines[:head_n]
+        tail = lines[-head_n:]
+        seen = set(head) | set(tail)
+        salient = [line.strip() for line in lines[head_n : len(lines) - head_n] if line.strip() not in seen and _SALIENT_RE.search(line)]
+        elided = len(lines) - len(head) - len(tail) - len(salient)
+        parts = list(head)
+        if salient:
+            parts.append("...")
+            parts.extend(salient)
+        parts.append(f"... ({elided} lines elided)")
+        parts.extend(tail)
+        return "\n".join(parts)
+    # Few lines: fall back to the sentence-level head/tail (short prose blocks).
     sentences = [chunk.strip() for chunk in _SENTENCE_SPLIT_RE.split(text) if chunk.strip()]
     head = sentences[:keep]
     tail = sentences[-keep:] if len(sentences) > keep * 2 else []
     seen = set(head) | set(tail)
-    salient: list[str] = []
+    salient = []
     for line in text.splitlines():
         stripped = line.strip()
         if stripped and stripped not in seen and _SALIENT_RE.search(stripped):

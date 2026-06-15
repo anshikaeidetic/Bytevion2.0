@@ -79,7 +79,10 @@ def test_toolspace_pages_and_serves_recall_without_harness_round_trip(monkeypatc
         text = "\n".join(str(m.get("content") or "") for m in payload.get("messages", []) if isinstance(m, dict))
         if DEEP_LINE in text:
             return ByteNativeResult(content=f"Reconciliation note: {DEEP_LINE}", usage={"prompt_tokens": 900, "completion_tokens": 24}, finish_reason="stop")
-        match = re.search(r"\[byte-archived:([0-9a-f]+)\]", text)
+        # Paging may be served by the virtual toolspace (hex handle) or the context engine
+        # (ctx- handle); both store the original under ByteToolspacePage and the gateway serves
+        # byte_recall for either. Accept whichever handle the active pager produced.
+        match = re.search(r"\[byte-archived:([0-9a-zA-Z_-]+)\]", text)
         assert match, "the transcript must carry the paging stub"
         return ByteNativeResult(
             content="",
