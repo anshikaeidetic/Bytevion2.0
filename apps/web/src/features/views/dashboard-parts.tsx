@@ -82,46 +82,57 @@ export function HeroValue({
 }) {
   const bytePct = raw > 0 ? Math.min(100, Math.max(0, (byte / raw) * 100)) : 100;
   const savePct = raw > 0 ? Math.min(100, Math.max(0, (savings / raw) * 100)) : 0;
-  const positive = savings > 0;
-  // Honest zero: no traffic means no figure to show, not a misleading $0.00.
-  const noTraffic = raw <= 0 && requests <= 0;
+  const noTraffic = requests <= 0 && raw <= 0;
+  const realWin = savings >= 0.005;
+  const realLoss = savings <= -0.005;
+  // Traffic exists but savings round to zero: there is no claim to make, so do not headline a
+  // hollow $0.00 at "0.0% below would-have-paid".
+  const noSavings = !noTraffic && !realWin && !realLoss;
+  const blank = noTraffic || noSavings;
+  // The reconciliation bar only means something with a real cost basis; below half a cent it
+  // reads as $0.00 across every figure.
+  const showBar = raw >= 0.005;
 
   return (
     <section className="surface-in rounded-2xl border border-line bg-panel p-6 shadow-sm sm:p-7">
-      <div className="grid gap-7 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
+      <div className={clsx("grid gap-7 lg:items-center lg:gap-10", showBar && "lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)]")}>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <p className="eyebrow">Signed savings</p>
-            {noTraffic ? null : <ProofChip verified={verified} />}
+            {blank ? null : <ProofChip verified={verified} />}
           </div>
           {loading ? (
             <div className="mt-3 h-12 w-44 rounded-md shimmer" />
-          ) : noTraffic ? (
+          ) : blank ? (
             <p className="mt-2 font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-subtle sm:text-5xl">{EMPTY}</p>
           ) : (
             <p
               className={clsx(
                 "mt-2 truncate font-mono text-[2.6rem] font-semibold leading-none tracking-tight sm:text-5xl",
-                positive ? "text-positive" : "text-foreground",
+                realWin ? "text-positive" : "text-foreground",
               )}
             >
-              {currency(savings, savings !== 0 && Math.abs(savings) < 1 ? 4 : 2)}
+              {currency(savings, Math.abs(savings) < 1 ? 4 : 2)}
             </p>
           )}
           {noTraffic ? (
             <p className="mt-4 max-w-[44ch] text-sm leading-6 text-muted">
               No traffic yet. Run a compare or send a request and signed savings appear here. Proof only, never billed.
             </p>
+          ) : noSavings ? (
+            <p className="mt-4 max-w-[46ch] text-sm leading-6 text-muted">
+              No savings to claim across {requests.toLocaleString()} requests yet. Proof only, never billed.
+            </p>
           ) : (
             <>
               <p
                 className={clsx(
                   "mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold",
-                  positive ? "bg-positive-soft text-positive" : savings < 0 ? "bg-negative-soft text-negative" : "bg-panel-strong text-muted",
+                  realWin ? "bg-positive-soft text-positive" : "bg-negative-soft text-negative",
                 )}
               >
-                <TrendDown size={13} weight="bold" className={clsx(savings < 0 && "rotate-180")} />
-                {percent(Math.abs(savingsPct) / 100)} {savings < 0 ? "above baseline" : "below would-have-paid"}
+                <TrendDown size={13} weight="bold" className={clsx(realLoss && "rotate-180")} />
+                {percent(Math.abs(savingsPct) / 100)} {realLoss ? "above baseline" : "below would-have-paid"}
               </p>
               <p className="mt-4 max-w-[42ch] text-sm leading-6 text-muted">
                 Direct-baseline counterfactual across {requests.toLocaleString()} requests. Proof only, never billed.
@@ -130,6 +141,7 @@ export function HeroValue({
           )}
         </div>
 
+        {showBar ? (
         <div className="grid min-w-0 gap-4">
           <div>
             <div className="mb-2 flex items-center justify-between text-xs text-muted">
@@ -152,6 +164,7 @@ export function HeroValue({
             </div>
           </div>
         </div>
+        ) : null}
       </div>
     </section>
   );

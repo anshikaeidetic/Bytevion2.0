@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Coins, Gauge, MagnifyingGlass, PaperPlaneTilt, ShieldCheck } from "@/components/ui/icon";
+import { Coins, Gauge, MagnifyingGlass, PaperPlaneTilt, ShieldCheck, X } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { JsonRecord, RequestListResponse, RequestSummary } from "@/lib/types";
-import { BUTTON_ICON, Button, EmptyState, EvidenceRail, Field, InlineError, Metric, Panel, SelectField, StatusPill, TraceTable, WorkbenchShell } from "@/components/ui/primitives";
+import { BUTTON_ICON, Button, IconButton, Field, InlineError, Metric, Panel, SelectField, StatusPill, TraceTable } from "@/components/ui/primitives";
 import { EMPTY, asText, compactNumber, currency, currencyOr, dateTime, ms, percent } from "@/lib/format";
 import { ByteProofPanel, Diagnostics, proofStatusLabel } from "../runtime-evidence-panel";
 import { displayState, readNumber, readString } from "../runtime-records";
@@ -64,6 +64,16 @@ export function RequestsView() {
     };
   }, []);
 
+  // Close the detail modal on Escape.
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected]);
+
   const detail = async (id: string) => {
     try {
       const response = await ByteAPI.requests.detail(id);
@@ -88,50 +98,82 @@ export function RequestsView() {
   const winRate = opportunities.length ? wins / opportunities.length : null;
   const hasRows = rows.length > 0;
 
-  const rail = selected ? (
-    <EvidenceRail title="Selected request" status={proofStatusLabel(selected)}>
-      <TraceNav rows={rows} selected={selected} onJump={(id) => void detail(id)} />
-      {(() => {
-        const cost = (selected.cost ?? {}) as JsonRecord;
-        const tokens = (selected.tokens ?? {}) as JsonRecord;
-        const latency = (selected.latency ?? {}) as JsonRecord;
-        const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
-        const savingsPct = readNumber(cost, "savings_pct");
-        const savingsMeasured = typeof cost.savings_pct === "number" && Number.isFinite(cost.savings_pct);
-        const rawCost = typeof cost.raw_usd === "number" && Number.isFinite(cost.raw_usd) ? cost.raw_usd : null;
-        const byteCost = typeof cost.byte_usd === "number" && Number.isFinite(cost.byte_usd) ? cost.byte_usd : null;
-        const costDetail = rawCost === null && byteCost === null ? EMPTY : `${currencyOr(rawCost)} to ${currencyOr(byteCost)}`;
-        return (
-          <div className="mb-4 grid gap-3">
-            <div className="grid grid-cols-2 gap-3">
-              <Metric label="Savings" value={savingsMeasured ? `${savingsPct.toFixed(1)}%` : EMPTY} detail={costDetail} tone={savingsPct > 0 ? "good" : "neutral"} />
-              <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
-              <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
-              <Metric label="Verdict" value={readString(selected, "dominance_status") || EMPTY} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
-            </div>
-            {layers.length ? (
-              <div className="flex flex-wrap gap-2">
-                {layers.map((layer, index) => (
-                  <span key={`${readString(layer, "layer")}-${index}`} className="rounded-md border border-line bg-background/60 px-2 py-1 text-xs text-muted">
-                    {readString(layer, "layer")} <span className="font-mono tabular text-foreground">{currency(readNumber(layer, "savings_usd"))}</span>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            <ByteProofPanel proof={selected} diagnostics={selected} />
-            <Diagnostics value={selected} label="Raw trace" />
+  // Selected request opens a near-full-screen modal: the route evidence is dense (work, runtime,
+  // controls, and the raw trace), so it needs the width the old side rail could not give it.
+  const detailModal = selected ? (
+    <div className="fixed inset-0 z-50 bg-foreground/40 backdrop-blur-sm" onClick={() => setSelected(null)}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="absolute inset-3 flex flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-lg sm:inset-6 lg:inset-10"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+          <div className="min-w-0">
+            <p className="truncate eyebrow">Request {readString(selected, "id").slice(0, 16)}</p>
+            <h2 className="mt-0.5 text-sm font-semibold tracking-tight text-foreground">Route evidence and raw trace</h2>
           </div>
-        );
-      })()}
-    </EvidenceRail>
-  ) : (
-    <EvidenceRail title="Selected request">
-      <EmptyState title="No request selected" body="Pick a row to inspect its route evidence, verification state, and raw trace here." />
-    </EvidenceRail>
-  );
+          <div className="flex shrink-0 items-center gap-2">
+            <StatusPill status={proofStatusLabel(selected)} />
+            <IconButton onClick={() => setSelected(null)} aria-label="Close">
+              <X size={16} />
+            </IconButton>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto scrollbar-thin px-5 py-4">
+          <TraceNav rows={rows} selected={selected} onJump={(id) => void detail(id)} />
+          {(() => {
+            const cost = (selected.cost ?? {}) as JsonRecord;
+            const tokens = (selected.tokens ?? {}) as JsonRecord;
+            const latency = (selected.latency ?? {}) as JsonRecord;
+            const layers = Array.isArray(selected.layers) ? (selected.layers as JsonRecord[]) : [];
+            const savingsPct = readNumber(cost, "savings_pct");
+            const savingsMeasured = typeof cost.savings_pct === "number" && Number.isFinite(cost.savings_pct);
+            const rawCost = typeof cost.raw_usd === "number" && Number.isFinite(cost.raw_usd) ? cost.raw_usd : null;
+            const byteCost = typeof cost.byte_usd === "number" && Number.isFinite(cost.byte_usd) ? cost.byte_usd : null;
+            const costDetail = rawCost === null && byteCost === null ? EMPTY : `${currencyOr(rawCost)} to ${currencyOr(byteCost)}`;
+            return (
+              <div className="mt-3 grid gap-3">
+                <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                  <Metric label="Savings" value={savingsMeasured ? `${savingsPct.toFixed(1)}%` : EMPTY} detail={costDetail} tone={savingsPct > 0 ? "good" : "neutral"} />
+                  <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
+                  <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
+                  <Metric label="Verdict" value={readString(selected, "dominance_status") || EMPTY} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
+                </div>
+                {layers.length ? (
+                  <div className="flex flex-wrap gap-2">
+                    {layers.map((layer, index) => {
+                      const layerSaving = readNumber(layer, "savings_usd");
+                      return (
+                        <span key={`${readString(layer, "layer")}-${index}`} className="rounded-md border border-line bg-background/60 px-2 py-1 text-xs text-muted">
+                          {displayState(readString(layer, "layer"))}
+                          {layerSaving > 0 ? <span className="font-mono tabular text-foreground"> {currency(layerSaving)}</span> : null}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <ByteProofPanel proof={selected} diagnostics={selected} />
+                <Diagnostics value={selected} label="Raw trace" />
+              </div>
+            );
+          })()}
+        </div>
+      </div>
+    </div>
+  ) : null;
 
-  const main = (
-    <div className="grid gap-4">
+  return (
+    <div>
+      {pageTitle("Request log", "Traffic, payloads, and the route evidence behind every request.")}
+
+      <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged traffic" />
+        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? EMPTY : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
+        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : EMPTY} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
+        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? EMPTY : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
+      </div>
+
       <Panel title="Filters" eyebrow="Request log" density="compact">
         <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
           <SelectField label="Status" value={status} onChange={(event) => setStatus(event.target.value)}>
@@ -147,7 +189,7 @@ export function RequestsView() {
         <InlineError message={error} />
       </Panel>
 
-      <Panel title="Requests" eyebrow={`${compactNumber(data?.total ?? 0)} total`}>
+      <Panel className="mt-4" title="Requests" eyebrow={`${compactNumber(data?.total ?? 0)} total`}>
         <TraceTable
           rows={rows}
           empty="Traffic appears after chat, compare, code, or compatible API requests run."
@@ -170,21 +212,8 @@ export function RequestsView() {
           <Button variant="outline" disabled={page * 20 >= (data?.total ?? 0)} onClick={() => void load(page + 1)}>Next</Button>
         </div>
       </Panel>
-    </div>
-  );
 
-  return (
-    <div>
-      {pageTitle("Request log", "Traffic, payloads, and the route evidence behind every request.")}
-
-      <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged traffic" />
-        <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? EMPTY : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
-        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : EMPTY} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
-        <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? EMPTY : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
-      </div>
-
-      <WorkbenchShell main={main} rail={rail} />
+      {detailModal}
     </div>
   );
 }
