@@ -47,6 +47,10 @@ SKIP_FILENAMES = {
     "package-lock.json",
     "tsconfig.tsbuildinfo",
     "oclif.manifest.json",
+    # Generated CI metric artifacts: they list internal function identifiers (protocol-adapter
+    # ingress names) by necessity and are not shipped product surface.
+    "quality_baseline.json",
+    "coverage_baseline.json",
 }
 SKIP_PREFIXES = {
     "apps/api/alembic",

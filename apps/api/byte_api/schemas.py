@@ -116,6 +116,9 @@ class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
     optimization_overrides: dict[str, Any] | None = None
+    # Per-key scope from `--scoped-key` mint: {session, tool, workspace, model}.
+    # Threaded into request.metadata so per-tool/per-session savings attribute.
+    scope: dict[str, Any] | None = None
 
 
 class KeyRotate(BaseModel):
@@ -175,6 +178,9 @@ class ByteMessage(BaseModel):
     tool_call_id: str | None = None
     name: str | None = None
     _byte_images: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    # Non-text/non-image blocks (tool_result-shaped, document arrays) kept for
+    # tool-result-cache structure instead of being silently dropped on flatten.
+    _byte_extra_blocks: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
     @model_validator(mode="after")
     def _flatten_multimodal_content(self) -> ByteMessage:
@@ -182,6 +188,7 @@ class ByteMessage(BaseModel):
             return self
         texts: list[str] = []
         images: list[dict[str, Any]] = []
+        extra: list[dict[str, Any]] = []
         for part in self.content:
             if isinstance(part, str):
                 texts.append(part)
@@ -207,8 +214,20 @@ class ByteMessage(BaseModel):
                         parsed = _parse_inline_image_ref(str(source.get("url") or ""))
                         if parsed:
                             images.append(parsed)
+            else:
+                # tool_result/document arrays: keep for tool-result-cache structure;
+                # surface their text into the flattened content so nothing is lost.
+                extra.append(part)
+                inner = part.get("content") if kind == "tool_result" else None
+                if isinstance(inner, str):
+                    texts.append(inner)
+                elif isinstance(inner, list):
+                    for sub in inner:
+                        if isinstance(sub, dict) and sub.get("type") == "text":
+                            texts.append(str(sub.get("text") or ""))
         self.content = "\n".join(text for text in texts if text).strip()
         self._byte_images = images
+        self._byte_extra_blocks = extra
         return self
 
 
@@ -259,6 +278,8 @@ class OptimizationOverrides(BaseModel):
     adaptive_calibration: bool | None = None
     capability_route_planner: bool | None = None
     output_contract_compiler: bool | None = None
+    # Per-request scope override pin; mirrors KeyCreate.scope.
+    scope: dict[str, Any] | None = None
 
 
 class AttachmentOut(BaseModel):

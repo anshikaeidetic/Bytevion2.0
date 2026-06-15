@@ -37,7 +37,9 @@ def test_developer_role_maps_to_system() -> None:
     assert roles == ["system", "user"]
 
 
-def test_tool_and_function_roles_ride_a_user_turn() -> None:
+def test_tool_and_function_roles_preserve_tool_role() -> None:
+    # tool/function turns keep role 'tool' now (was flattened to 'user', which
+    # destroyed tool structure and zeroed harness savings). function -> tool too.
     roles = _roles({
         "model": "auto", "max_tokens": 16,
         "messages": [
@@ -48,7 +50,7 @@ def test_tool_and_function_roles_ride_a_user_turn() -> None:
             {"role": "user", "content": "continue"},
         ],
     })
-    assert roles == ["user", "assistant", "user", "user", "user"]
+    assert roles == ["user", "assistant", "tool", "tool", "user"]
 
 
 def test_missing_role_defaults_to_user() -> None:
@@ -83,6 +85,8 @@ def test_genuinely_unknown_role_is_still_rejected() -> None:
 
 def test_full_agentic_turn_with_tool_blocks_translates() -> None:
     # The shape Claude Code sends mid-agentic-loop: tool_use on assistant, tool_result on user.
+    # tool_result rides its own role 'tool' turn (carries tool_call_id) instead of collapsing
+    # onto the user role -- preserves the tool_use/tool_result pairing the provider needs.
     roles = _roles({
         "model": "auto", "max_tokens": 16, "system": "you are helpful",
         "messages": [
@@ -91,4 +95,4 @@ def test_full_agentic_turn_with_tool_blocks_translates() -> None:
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
         ],
     })
-    assert roles == ["system", "user", "assistant", "user"]
+    assert roles == ["system", "user", "assistant", "tool"]

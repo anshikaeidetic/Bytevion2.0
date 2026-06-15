@@ -1,9 +1,12 @@
-"""Destroyed context is telemetry (context_trimmed_tokens), never savings.
+"""Destroyed context is telemetry (context_trimmed_tokens), never an ATTRIBUTED saving.
 
 Session-memory compaction and window trims DELETE transcript content. The old math
 quoted the would-have-paid baseline at the pre-deletion size, booking the destroyed
-region as savings. Now the deleted tokens ride context_trimmed_tokens/_source, the
-would-have-paid basis excludes them, and an honestly engaged compressor still credits.
+region as savings. Now the deleted tokens ride context_trimmed_tokens/_source and the
+would-have-paid basis excludes them, so no attributed channel (compression/single-model/
+routing/cache) credits a destructive trim; only the unattributed reconciliation bucket
+carries the estimator residual on the retained payload. An honestly engaged compressor
+still credits, and reversible recall-backed compaction is compression (covered elsewhere).
 """
 
 from __future__ import annotations
@@ -129,10 +132,15 @@ def test_session_compaction_books_zero_savings(monkeypatch: Any) -> None:
     assert str(row.session_memory_status or "") == "compacted", row.session_memory_status
     assert int(row.context_trimmed_tokens or 0) > 0
     assert str(row.context_trim_source or "") == "session_memory"
-    # The deleted region never inflates the would-have-paid side, so a single-model org
-    # books exactly zero savings for a compacted request.
-    assert float(row.savings_usd) == 0.0
+    # Destructive (non-recall-backed) compaction: the deleted region is excluded from the
+    # would-have-paid basis, so NO attributed channel books a saving — compression and the
+    # single-model figure are both zero. Any estimator residual (chars/4 basis vs the
+    # provider's confirmed count on the RETAINED payload, under a non-pass guard) is confined
+    # to the unattributed reconciliation bucket and is never a claimed saving.
     assert float(row.compression_savings_usd) == 0.0
+    assert float(row.single_model_savings_usd or 0.0) == 0.0
+    assert float(row.routing_savings_usd or 0.0) == 0.0
+    assert float(row.savings_usd) == float(row.unattributed_savings_usd or 0.0)
     assert abs(float(row.byte_cost_usd) + float(row.savings_usd) - float(row.raw_cost_usd)) < 1e-9
     assert int(dashboard["context_trimmed_tokens"]) == int(row.context_trimmed_tokens or 0)
 
@@ -170,7 +178,12 @@ def test_window_trim_is_telemetry_not_savings(monkeypatch: Any) -> None:
     row = _fetch_row(alias)
     assert int(row.context_trimmed_tokens or 0) > 0
     assert str(row.context_trim_source or "") in {"window_budget", "multiple"}
-    assert float(row.savings_usd) == 0.0
+    # Window trim is pure deletion: no attributed channel may book it. The estimator residual
+    # on the RETAINED payload lands in the unattributed bucket, never a claimed saving.
+    assert float(row.compression_savings_usd) == 0.0
+    assert float(row.single_model_savings_usd or 0.0) == 0.0
+    assert float(row.routing_savings_usd or 0.0) == 0.0
+    assert float(row.savings_usd) == float(row.unattributed_savings_usd or 0.0)
     assert abs(float(row.byte_cost_usd) + float(row.savings_usd) - float(row.raw_cost_usd)) < 1e-9
 
 

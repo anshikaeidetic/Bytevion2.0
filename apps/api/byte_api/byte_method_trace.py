@@ -297,7 +297,9 @@ def build_byte_method_trace(values: Mapping[str, Any]) -> dict[str, Any]:
         discard_reason = str(values.get("no_opportunity_reason") or values.get("triad_reason") or "No safe Byte optimization opportunity for this request.")
     primary_family = families[0]["family"] if families else "No safe Byte opportunity"
     multi_model_savings = _as_float(values.get("multi_model_savings_usd"))
-    if multi_model_savings <= 0:
+    # Routing/cascade only count as multi-model when a real multi-model baseline existed; a no_baseline
+    # single-model row keeps multi_model at 0 (honest — routing is force-zeroed there).
+    if multi_model_savings <= 0 and not bool(values.get("no_baseline")):
         multi_model_savings = _as_float(values.get("routing_savings_usd") or values.get("cascade_savings_usd"))
     attribution = {
         **active_map,
@@ -313,7 +315,8 @@ def build_byte_method_trace(values: Mapping[str, Any]) -> dict[str, Any]:
         "cost_reduction_pct": round(_as_float(cost_reduction), 2),
         "latency_reduction_pct": round(_as_float(latency_reduction), 2),
         "quality_gate_state": quality_gate_state,
-        "same_model_savings_usd": round(_as_float(values.get("same_model_savings_usd") or values.get("single_model_savings_usd")), 8),
+        # Driven by the canonical single-model column finalize writes; legacy aliases only as fallback.
+        "same_model_savings_usd": round(_as_float(values.get("single_model_savings_usd") or values.get("same_model_savings_usd") or values.get("single_model_savings")), 8),
         "multi_model_savings_usd": round(multi_model_savings, 8),
         "discard_reason": discard_reason[:240],
     }

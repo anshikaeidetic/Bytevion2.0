@@ -121,6 +121,9 @@ def test_no_tools_request_still_gates_normally() -> None:
 
 def test_carveout_disabled_reverts_to_gating() -> None:
     os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "0"
+    # Toolspace (now default 'active') supersedes the legacy narrowing gate; turn it off
+    # so the legacy gate is the path under test here.
+    os.environ["BYTE_TOOLSPACE_MODE"] = "off"
     get_settings.cache_clear()
     try:
         tools = _tools(12)
@@ -135,6 +138,7 @@ def test_carveout_disabled_reverts_to_gating() -> None:
         assert status in {"optimized", "passthrough", "preserved"}
     finally:
         os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        os.environ.pop("BYTE_TOOLSPACE_MODE", None)
         get_settings.cache_clear()
 
 

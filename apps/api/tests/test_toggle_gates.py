@@ -273,6 +273,9 @@ def test_tool_contract_patch_gates_catalog_compression(monkeypatch: Any) -> None
     captured: list[dict[str, Any]] = []
     monkeypatch.setattr(services, "native_complete", _capture_provider(captured))
     monkeypatch.setenv("BYTE_AGENTIC_TOOL_CARVEOUT", "0")
+    # Toolspace (now default 'active') defers the catalog instead of narrowing it; turn it off so the
+    # legacy tool_contract compression layer this toggle gates is the path under test.
+    monkeypatch.setenv("BYTE_TOOLSPACE_MODE", "off")
     services.get_settings.cache_clear()
     try:
         with TestClient(create_app()) as client:

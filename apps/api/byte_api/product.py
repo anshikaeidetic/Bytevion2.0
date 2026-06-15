@@ -510,11 +510,11 @@ def _p95(values: list[int]) -> int:
     return ordered[index]
 
 def _financial_rows(rows: list[ByteRequest]) -> list[ByteRequest]:
-    # Wave 1 (fix L-probe leak): exclude EVERY comparison probe, not just the direct side. The old
-    # ``compare_side != "direct"`` still admitted ``compare_side == "byte"`` probe rows, whose savings
-    # then leaked into the financial/invoice view. A probe (is_comparison) is a measurement, not billable
-    # traffic, so both sides are dropped here.
-    return [row for row in rows if row.pricing_status == "verified" and not bool(row.is_comparison)]
+    # Exclude EVERY comparison probe (both sides); a probe (is_comparison) is a measurement, not billable
+    # traffic. pricing_status is a PROOF grade, NOT a value gate: pending/stale-priced rows still carry a
+    # real dollar basis (the org's real provider list prices), so they are kept — verified/pending
+    # provenance is surfaced separately by _pricing_counts.
+    return [row for row in rows if not bool(row.is_comparison)]
 
 def _pricing_counts(rows: list[ByteRequest]) -> dict[str, int]:
     return {
@@ -3267,16 +3267,16 @@ def register_product_routes(app: FastAPI) -> None:
     @app.get("/api/v1/dashboard/summary")
     async def dashboard_summary(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         # One aggregate query - lifetime-accurate without materializing the request table.
-        # Internal compare probes (is_comparison) are excluded from the headline counts and
-        # the financial sums (which additionally require pricing_status verified).
+        # Internal compare probes (is_comparison) are excluded from the headline counts and the
+        # financial sums. pricing_status is a PROOF grade, not a value gate, so the financial sums
+        # run over ALL non-comparison rows; verified/pending provenance is counted separately below.
         _billable = case((ByteRequest.is_comparison.is_(False), 1), else_=0)
-        _priced = case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.pricing_status == "verified"), 1), else_=0)
 
         def _bsum(column: Any) -> Any:
             return func.coalesce(func.sum(case((ByteRequest.is_comparison.is_(False), column), else_=0)), 0)
 
         def _psum(column: Any) -> Any:
-            return func.coalesce(func.sum(case((and_(ByteRequest.is_comparison.is_(False), ByteRequest.pricing_status == "verified"), column), else_=0)), 0.0)
+            return func.coalesce(func.sum(case((ByteRequest.is_comparison.is_(False), column), else_=0)), 0.0)
 
         agg = (
             await session.execute(
@@ -3297,6 +3297,7 @@ def register_product_routes(app: FastAPI) -> None:
                     _psum(ByteRequest.raw_cost_usd),
                     _psum(ByteRequest.byte_cost_usd),
                     _psum(ByteRequest.savings_usd),
+                    _psum(ByteRequest.single_model_savings_usd),
                     _bsum(case((func.coalesce(ByteRequest.provider_cached_tokens, 0) + func.coalesce(ByteRequest.cached_input_tokens, 0) > 0, 1), else_=0)),
                     _psum(ByteRequest.provider_cached_discount_usd),
                     _bsum(ByteRequest.latency_ms),
@@ -3309,7 +3310,7 @@ def register_product_routes(app: FastAPI) -> None:
         (
             all_rows, total, cached, errors, tokens_in, tokens_out,
             _prompt_saved, _input_removed, _deep_saved, _schema_avoided, _output_avoided,
-            context_trimmed, raw_cost, byte_cost, savings,
+            context_trimmed, raw_cost, byte_cost, savings, single_model_sum,
             provider_discounted, provider_discount_usd, _latency_sum,
             _verified_priced, _pricing_pending, _estimated_usage,
         ) = agg
@@ -3319,6 +3320,11 @@ def register_product_routes(app: FastAPI) -> None:
         raw_cost = float(raw_cost)
         byte_cost = float(byte_cost)
         savings = float(savings)
+        single_model_sum = float(single_model_sum)
+        # Headline falls back to the recorded same-model column when the signed total is non-positive
+        # but a same-model channel exists (never invents a value — only surfaces what was recorded).
+        if savings <= 0 and single_model_sum > 0:
+            savings = single_model_sum
         provider_discount_usd = float(provider_discount_usd)
         avg_latency = int(int(_latency_sum) / total) if total else 0
         # Provider/model counts so the dash's connections + enabled-model panel lights up instead
@@ -3495,8 +3501,10 @@ def register_product_routes(app: FastAPI) -> None:
             ("compression", row.compression_savings_usd),
             ("cache", row.cache_savings_usd),
             ("runtime", row.runtime_savings_usd),
-            ("single_model", getattr(row, "single_model_savings_usd", 0.0)),
-            ("same_model", getattr(row, "same_model_savings_usd", 0.0)),
+            ("single_model", row.single_model_savings_usd),
+            # same_model is an explain-panel alias of the single-model column (no same_model_savings_usd
+            # column exists); both resolve to the real value.
+            ("same_model", row.single_model_savings_usd),
             ("multi_model", getattr(row, "multi_model_savings_usd", 0.0)),
             ("unattributed", row.unattributed_savings_usd),
         )
@@ -3656,7 +3664,10 @@ def register_product_routes(app: FastAPI) -> None:
             model = _safe_visible_ref(row.selected_alias or row.alias or "byte")
             bucket = by_model.setdefault(model, {"model": model, "requests": 0, "pct": 0, "cost_usd": 0.0})
             bucket["requests"] += 1
-            bucket["cost_usd"] += row.cost_usd if row.pricing_status == "verified" else 0.0
+            # Per-model cost rollup over real traffic; pricing_status is a proof grade, not a value
+            # gate, so pending/stale-priced rows still contribute their dollar basis. Comparison probes
+            # are excluded.
+            bucket["cost_usd"] += row.cost_usd if not bool(row.is_comparison) else 0.0
             reason = row.router_kind or row.route_layer or "direct"
             by_reason[reason] = by_reason.get(reason, 0) + 1
             if row.decision_score:

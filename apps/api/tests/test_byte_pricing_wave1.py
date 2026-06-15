@@ -707,7 +707,8 @@ def test_financial_rows_excludes_every_comparison_probe() -> None:
     assert normal in kept
     assert direct_probe not in kept
     assert byte_probe not in kept  # the leak is closed
-    assert pending not in kept
+    # pricing_status is a proof grade, not a value gate: pending-priced rows carry a real dollar basis, so kept.
+    assert pending in kept
 
 
 def test_confidence_is_log_only_route_unchanged() -> None:

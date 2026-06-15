@@ -9,9 +9,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-HANDLE_LINE = "[byte:page {handle} | full content via byte_recall]"
+# One marker shape for crush stubs AND the byte_recall tool description; toolspace imports these so
+# the format can never drift (a drift makes a crushed body unrecallable).
+HANDLE_MARKER_PREFIX = "[byte-archived:"
+HANDLE_MARKER = "[byte-archived:{handle}]"
+HANDLE_LINE = HANDLE_MARKER + " full content via byte_recall"
 
-_MIN_CRUSH_TOKENS = 600
+# Hard floor below which crushing a body can never net out; the working floor is adaptive off the
+# per-turn budget (small realistic tool results must still qualify).
+_MIN_CRUSH_TOKENS = 120
+_MIN_CRUSH_TOKENS_FLOOR = 80
 _DEFAULT_BUDGET_TOKENS = 600
 _TIGHTEN_STEPS = (5, 3, 1)
 _SINK_KEEP = 2
@@ -416,13 +423,29 @@ def _passthrough(text: Any, kind: str, tokens: int) -> CrushResult:
     return CrushResult(status="passthrough", kind=kind, text=text, original_tokens=tokens, crushed_tokens=tokens, handle_line="")
 
 
-def _crush_payload(text: str, budget_tokens: int, count_tokens: Callable[[str], int] | None) -> CrushResult:
+def _adaptive_min_crush(budget_tokens: int, min_tokens: int | None) -> int:
+    if min_tokens is not None:
+        try:
+            return max(_MIN_CRUSH_TOKENS_FLOOR, int(min_tokens))
+        except (TypeError, ValueError):
+            return _MIN_CRUSH_TOKENS
+    try:
+        budget = int(budget_tokens)
+    except (TypeError, ValueError):
+        budget = _DEFAULT_BUDGET_TOKENS
+    # Floor scales with the per-turn budget; a body only needs to clear the budget to be worth crushing.
+    return max(_MIN_CRUSH_TOKENS_FLOOR, min(_MIN_CRUSH_TOKENS, budget // 4))
+
+
+def _crush_payload(
+    text: str, budget_tokens: int, count_tokens: Callable[[str], int] | None, min_tokens: int | None = None
+) -> CrushResult:
     if not isinstance(text, str) or not text.strip():
         return _passthrough(text, "text", _approx_tokens(text if isinstance(text, str) else ""))
     counter = _resolve_counter(count_tokens)
     original_tokens = counter(text)
     kind, parsed = _detect_kind(text)
-    if original_tokens < _MIN_CRUSH_TOKENS:
+    if original_tokens < _adaptive_min_crush(budget_tokens, min_tokens):
         return _passthrough(text, kind, original_tokens)
     try:
         budget = int(budget_tokens)
@@ -446,12 +469,36 @@ def _crush_payload(text: str, budget_tokens: int, count_tokens: Callable[[str], 
     return CrushResult(status="crushed", kind=kind, text=crushed, original_tokens=original_tokens, crushed_tokens=crushed_tokens, handle_line=HANDLE_LINE)
 
 
-def crush_payload(text: str, *, budget_tokens: int = 600, count_tokens: Callable[[str], int] | None = None) -> CrushResult:
+def crush_payload(
+    text: str,
+    *,
+    budget_tokens: int = 600,
+    count_tokens: Callable[[str], int] | None = None,
+    min_tokens: int | None = None,
+) -> CrushResult:
     try:
-        return _crush_payload(text, budget_tokens, count_tokens)
+        return _crush_payload(text, budget_tokens, count_tokens, min_tokens)
     except Exception:
         tokens = _approx_tokens(text) if isinstance(text, str) else 0
         return _passthrough(text, "text", tokens)
+
+
+def crush_messages(
+    messages: list[dict[str, Any]],
+    *,
+    budget_tokens: int = 600,
+    count_tokens: Callable[[str], int] | None = None,
+    min_tokens: int | None = None,
+) -> list[CrushResult]:
+    """Crush each tool-result body with one consistent provider counter; non-tool messages pass through."""
+    out: list[CrushResult] = []
+    for message in messages if isinstance(messages, list) else []:
+        text = _message_text(message)
+        if isinstance(message, dict) and str(message.get("role") or "") == "tool" and text.strip():
+            out.append(crush_payload(text, budget_tokens=budget_tokens, count_tokens=count_tokens, min_tokens=min_tokens))
+        else:
+            out.append(_passthrough(text, "text", _resolve_counter(count_tokens)(text)))
+    return out
 
 
 def _tool_units(items: list[Any]) -> list[tuple[int, ...]]:

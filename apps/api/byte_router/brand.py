@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 from typing import Any
 
-_SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp", "worktrees"}
-_SKIP_SUFFIXES = {".pyc", ".db", ".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".exe", ".exe~", ".dll", ".pack", ".gz", ".mod", ".sum"}
-_SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo", "oclif.manifest.json", ".gitignore"}
+# .claude = agent working dir (plans/notes); both it and *.log are git-ignored local scratch, never shipped.
+_SKIP_DIRS = {"node_modules", ".next", "__pycache__", ".pytest_cache", ".git", ".claude", ".runtime", ".tools", ".venv", "build", "dist", "out", "temp", "tmp", "worktrees"}
+_SKIP_SUFFIXES = {".pyc", ".db", ".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".exe", ".exe~", ".dll", ".pack", ".gz", ".log", ".mod", ".sum"}
+# Generated CI metric artifacts list internal function identifiers (protocol-adapter ingress names) by necessity; not shipped surface.
+_SKIP_FILENAMES = {"coverage.json", "package-lock.json", "tsconfig.tsbuildinfo", "oclif.manifest.json", ".gitignore", "quality_baseline.json", "coverage_baseline.json"}
 _LEGAL_ALLOWLIST = {
     "legal/THIRD_PARTY_NOTICES.md",
     "legal/ENGINE_SOURCE_MANIFEST.md",

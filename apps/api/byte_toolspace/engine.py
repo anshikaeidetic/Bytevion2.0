@@ -32,10 +32,13 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from byte_context_engine.engine import HANDLE_MARKER_PREFIX
+
 VIRTUAL_RECALL_TOOL = "byte_recall"
 VIRTUAL_SEARCH_TOOL = "byte_tool_search"
 
-_STUB_PREFIX = "[byte-archived:"
+# Shared with the crush stub so a crushed body and a paged body carry the identical recall marker.
+_STUB_PREFIX = HANDLE_MARKER_PREFIX
 _ERRORish_RE = re.compile(r"(traceback|exception|\berror\b|\bfailed\b|exit code [1-9]|non-zero exit)", re.IGNORECASE)
 
 
@@ -84,12 +87,12 @@ def recall_tool_schema() -> dict[str, Any]:
             "name": VIRTUAL_RECALL_TOOL,
             "description": (
                 "Recall the full content of a paged tool result. Earlier tool outputs in this "
-                "conversation may have been compacted into stubs like '[byte-archived:HANDLE] ...'. "
+                f"conversation may have been compacted into stubs like '{_STUB_PREFIX}HANDLE] ...'. "
                 "Call this with the HANDLE to get the complete original content back."
             ),
             "parameters": {
                 "type": "object",
-                "properties": {"handle": {"type": "string", "description": "The handle from a [byte-archived:HANDLE] stub."}},
+                "properties": {"handle": {"type": "string", "description": f"The handle from a {_STUB_PREFIX}HANDLE] stub."}},
                 "required": ["handle"],
             },
         },

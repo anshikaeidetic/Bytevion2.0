@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import secrets
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -413,6 +414,235 @@ def _normalize_stop_reason_anthropic(metrics: dict[str, Any], tool_calls: list[A
     if tool_calls:
         return "tool_use"
     return "max_tokens" if _finish_reason_is_truncated(metrics) else "end_turn"
+
+
+async def _run_chat_pipeline(session: AsyncSession, request: ChatRequest, surface: str, org_id: int) -> tuple[str, dict[str, Any]]:
+    """Single non-streaming entry for every OpenAI-chat-shaped surface (chat/completions,
+    completions, responses, messages). Enforces quota, then runs the agentic loop whenever the
+    request carries tools (so tool/episode rollup + tool-cache fire on ANY harness tool turn, not
+    only when org MCP is present), else the plain passthrough. maybe_run_agentic returns None to
+    fall through, keeping the no-tools path byte-identical to before."""
+    await enforce_usage_quota(session, org_id)
+    if request.tools:
+        agentic = await maybe_run_agentic(session, request, surface, org_id)
+        if agentic is not None:
+            return agentic
+    return await execute_chat(session, request, surface, org_id=org_id)
+
+
+async def _sse_from_agentic_openai(content: str, metrics: dict[str, Any], model: str) -> AsyncIterator[bytes]:
+    """Minimal OpenAI chat SSE re-emitter for a precomputed agentic result: a role-first content
+    delta, the streamed tool_calls, then a terminal finish_reason + usage chunk and [DONE]. Keeps
+    multi-turn agentic ON for streaming harnesses without a full token-level SSE refactor."""
+    stream_id = _chat_completion_id(metrics)
+    created = _created_ts(metrics)
+
+    def _chunk(delta: dict[str, Any], finish_reason: str | None, *, usage: dict[str, Any] | None = None) -> bytes:
+        body: dict[str, Any] = {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": _resolved_model_echo(metrics, model),
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        if usage is not None:
+            body["usage"] = usage
+        return f"data: {json.dumps(body)}\n\n".encode()
+
+    tool_calls = metrics.get("tool_calls") or []
+    yield _chunk({"role": "assistant", "content": content or ""}, None)
+    if tool_calls:
+        yield _chunk({"tool_calls": tool_calls}, None)
+    finish_reason = _normalize_finish_reason_openai(metrics, tool_calls)
+    usage: dict[str, Any] = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}
+    if finish_reason == "length":
+        usage["byte_truncated"] = True
+    yield _chunk({}, finish_reason, usage=usage)
+    yield b"data: [DONE]\n\n"
+
+
+async def _stream_chat_response(session: AsyncSession, request: ChatRequest, surface: str, org_id: int) -> StreamingResponse:
+    """Streaming entry for the OpenAI-chat-shaped surfaces. When tools are present, run the agentic
+    loop FIRST; if it returns, re-emit its final answer as a single OpenAI SSE stream so the harness
+    still consumes a stream. Otherwise (no tools / agentic falls through) stream execute_chat_stream
+    unchanged -- never-worse on the common non-agentic token path."""
+    await enforce_usage_quota(session, org_id)
+    if request.tools:
+        agentic = await maybe_run_agentic(session, request, surface, org_id)
+        if agentic is not None:
+            content, metrics = agentic
+            return StreamingResponse(_sse_from_agentic_openai(content, metrics, request.model), media_type="text/event-stream")
+    return StreamingResponse(execute_chat_stream(session, request, surface, org_id=org_id), media_type="text/event-stream")
+
+
+async def _sse_from_agentic_anthropic(content: str, metrics: dict[str, Any], model: str) -> AsyncIterator[bytes]:
+    """Minimal Anthropic Messages SSE re-emitter for a precomputed agentic result. Mirrors
+    execute_messages_stream's framing (message_start -> a text block -> tool_use blocks ->
+    message_delta -> message_stop) emitting the final content in one delta."""
+    message_id = f"msg_{_opaque_request_token(metrics.get('request_id'))}"
+    resolved = _resolved_model_echo(metrics, model)
+
+    def sse(event: str, data: dict[str, Any]) -> bytes:
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+    yield sse("message_start", {"type": "message_start", "message": {"id": message_id, "type": "message", "role": "assistant", "model": resolved, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
+    index = 0
+    if content:
+        yield sse("content_block_start", {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
+        yield sse("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": content}})
+        yield sse("content_block_stop", {"type": "content_block_stop", "index": index})
+        index += 1
+    tool_calls = metrics.get("tool_calls") or []
+    for call in tool_calls:
+        fn = call.get("function") or {}
+        try:
+            arguments = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            arguments = {}
+        yield sse("content_block_start", {"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": str(call.get("id") or ""), "name": str(fn.get("name") or ""), "input": {}}})
+        yield sse("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": json.dumps(arguments)}})
+        yield sse("content_block_stop", {"type": "content_block_stop", "index": index})
+        index += 1
+    stop_reason = _normalize_stop_reason_anthropic(metrics, tool_calls)
+    yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"input_tokens": metrics.get("tokens_in", 0), "output_tokens": metrics.get("tokens_out", 0)}})
+    yield sse("message_stop", {"type": "message_stop"})
+
+
+async def _stream_messages_response(session: AsyncSession, request: ChatRequest, org_id: int) -> StreamingResponse:
+    """Anthropic Messages streaming entry. Agentic-first when tools are present (re-emit the final
+    answer as Anthropic SSE); otherwise stream execute_messages_stream unchanged."""
+    await enforce_usage_quota(session, org_id)
+    if request.tools:
+        agentic = await maybe_run_agentic(session, request, "byte_messages_compat", org_id)
+        if agentic is not None:
+            content, metrics = agentic
+            return StreamingResponse(_sse_from_agentic_anthropic(content, metrics, request.model), media_type="text/event-stream")
+    return StreamingResponse(execute_messages_stream(session, request, org_id=org_id), media_type="text/event-stream")
+
+
+def _responses_content_parts(content: Any) -> str | list[dict[str, Any]]:
+    """Normalize a Responses content value into what ByteMessage understands. A bare string
+    stays a string. A typed-part list is passed through preserving structure -- text parts
+    (input_text/output_text/text) and image parts (input_image/image_url) flow into the
+    multimodal content list ByteMessage's validator flattens text from and stashes images on,
+    so vision savings fire instead of being collapsed to text. A text-only list folds to a
+    string so ordinary turns serialize unchanged."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[dict[str, Any]] = []
+        has_nontext = False
+        for item in content:
+            if isinstance(item, str):
+                parts.append({"type": "text", "text": item})
+            elif isinstance(item, dict):
+                kind = str(item.get("type") or "")
+                if kind in {"input_text", "output_text", "text"}:
+                    parts.append({"type": "text", "text": str(item.get("text") or "")})
+                elif kind in {"input_image", "image_url"}:
+                    has_nontext = True
+                    # Responses carries the ref under image_url (str or {url}) or a bare image_url string.
+                    parts.append({"type": "image_url", "image_url": item.get("image_url") if item.get("image_url") is not None else item.get("url")})
+        if not parts:
+            return ""
+        if not has_nontext:
+            return "\n".join(str(p.get("text") or "") for p in parts).strip()
+        return parts
+    return ""
+
+
+def _responses_text_parts(content: Any) -> str:
+    """Text-only flatten of a Responses content value (for items that never carry images,
+    e.g. function_call_output). Joins text out of a bare string or typed-part list."""
+    flat = _responses_content_parts(content)
+    if isinstance(flat, str):
+        return flat
+    return "\n".join(str(p.get("text") or "") for p in flat if p.get("type") == "text").strip()
+
+
+def _responses_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
+    """Normalize an OpenAI Responses body into a ChatRequest, PRESERVING structure so the
+    carve-out decoupling, tool-result cache, and vision savings fire for Responses-API harnesses.
+    ``input`` is a string (one user turn) or a list of typed items: message/role items map to
+    that role with text+image content; ``function_call`` -> an assistant turn carrying tool_calls;
+    ``function_call_output`` -> a role 'tool' turn keyed by its call id. Top-level ``instructions``
+    becomes a leading system message; ``max_output_tokens`` maps to max_tokens.
+    Raises BYTE_RESPONSES_EMPTY when there is no user/tool turn to answer."""
+    messages: list[dict[str, Any]] = []
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        if raw_input:
+            messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "")
+            if itype == "function_call":
+                # An assistant tool-call turn: native tool_calls so the engine/cache/trajectory
+                # see real tool structure (arguments stay the provider-shaped JSON string).
+                args = item.get("arguments")
+                messages.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": str(item.get("call_id") or item.get("id") or ""),
+                        "type": "function",
+                        "function": {"name": str(item.get("name") or ""), "arguments": args if isinstance(args, str) else json.dumps(args or {})},
+                    }],
+                })
+                continue
+            if itype == "function_call_output":
+                messages.append({
+                    "role": "tool",
+                    "content": _responses_text_parts(item.get("output")),
+                    "tool_call_id": str(item.get("call_id") or item.get("id") or ""),
+                })
+                continue
+            role = str(item.get("role") or "user")
+            content = _responses_content_parts(item.get("content"))
+            if content:
+                messages.append({"role": role, "content": content})
+    if not any(m.get("role") in ("user", "tool") for m in messages):
+        raise ValueError("BYTE_RESPONSES_EMPTY")
+    stop = payload.get("stop")
+    metadata = payload.get("metadata")
+    tools = payload.get("tools")
+    return ChatRequest(
+        model=str(payload.get("model") or "byte-default"),
+        messages=messages,
+        temperature=payload.get("temperature"),
+        top_p=payload.get("top_p"),
+        max_tokens=payload.get("max_output_tokens") if payload.get("max_output_tokens") is not None else payload.get("max_tokens"),
+        stop=stop if isinstance(stop, str | list) else None,
+        # Responses function tools are function-compatible enough to pass through; services normalizes.
+        tools=tools if isinstance(tools, list) else None,
+        tool_choice=payload.get("tool_choice"),
+        metadata=metadata if isinstance(metadata, dict) else {},
+        stream=bool(payload.get("stream")),
+    )
+
+
+def _responses_object(content: str, metrics: dict[str, Any], model: str) -> dict[str, Any]:
+    """Build a minimal OpenAI Responses object from a completed chat result. Tool calls map to
+    ``function_call`` output items; the text answer to a ``message`` item with an output_text part."""
+    output: list[dict[str, Any]] = []
+    if content:
+        output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": content}]})
+    for call in metrics.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        output.append({"type": "function_call", "name": fn.get("name") or "", "arguments": fn.get("arguments") or "", "call_id": call.get("id") or ""})
+    return {
+        "id": f"resp_{_opaque_request_token(metrics.get('request_id'))}",
+        "object": "response",
+        "created": _created_ts(metrics),
+        "model": _resolved_model_echo(metrics, model),
+        "output": output,
+        "usage": {"input_tokens": metrics.get("tokens_in", 0), "output_tokens": metrics.get("tokens_out", 0)},
+    }
 
 
 async def _attachment_not_ready_error(request: Request, exc: Exception) -> Response:
@@ -1402,9 +1632,18 @@ def create_app() -> FastAPI:
                     raise HTTPException(status_code=409, detail="BYTE_IDEMPOTENCY_KEY_CONFLICT")
                 return {**outcome["response"], "replayed": True}
         overrides_json = ""
-        if payload.optimization_overrides:
+        # A key's optimization profile is the channel _apply_key_profile rebuilds into the request
+        # (OptimizationOverrides). Fold any KeyCreate.scope into the SAME dict so the stored profile
+        # carries scope.session/scope.tool, which services threads into request.metadata. Defensive
+        # getattr keeps this compiling before the schema field lands; an OptimizationOverrides without
+        # a scope field drops it via exclude_none (never-worse).
+        overrides_in: dict[str, Any] = dict(payload.optimization_overrides or {})
+        scope = getattr(payload, "scope", None)
+        if scope:
+            overrides_in["scope"] = scope.model_dump(exclude_none=True) if hasattr(scope, "model_dump") else scope
+        if overrides_in:
             try:
-                overrides_json = json.dumps(OptimizationOverrides(**payload.optimization_overrides).model_dump(exclude_none=True))
+                overrides_json = json.dumps(OptimizationOverrides(**overrides_in).model_dump(exclude_none=True))
             except Exception:
                 raise HTTPException(status_code=400, detail="BYTE_OPTIMIZATION_OVERRIDES_INVALID")
         raw, record = await create_client_key(
@@ -1759,11 +1998,11 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         """OpenAI-compatible model listing. Lets clients (OpenCode, Continue.dev,
         litellm, cline, etc.) discover the org's enabled aliases instead of
-        deriving a synthetic provider id from the base URL -- which is what
-        triggers their `Provider ids must start with a lowercase letter...`
-        validator. The returned ids are lowercased and stripped of any chars
-        outside [a-z0-9_-] so the strictest of those validators accepts them."""
-        import re as _re
+        deriving a synthetic provider id from the base URL. The ids are the org's
+        REAL alias names so a discovery-driven harness pins a model that round-trips
+        back through resolve_alias (exact match); a slug-mangled id would not resolve
+        and would 404 the very model the listing advertised. Empty org -> the managed
+        sentinel ``auto`` (the universal managed selector, always resolvable)."""
         result = await session.execute(
             select(ByteAlias)
             .where(ByteAlias.org_id == api_key.org_id)
@@ -1772,14 +2011,9 @@ def create_app() -> FastAPI:
         )
         aliases = list(result.scalars())
         created = int(datetime.now(UTC).timestamp())
-
-        def _normalize_id(value: str) -> str:
-            slug = _re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-")
-            return slug or "byte-model"
-
         data = [
             {
-                "id": _normalize_id(alias.alias),
+                "id": alias.alias,
                 "object": "model",
                 "created": created,
                 "owned_by": "bytevion",
@@ -1787,24 +2021,21 @@ def create_app() -> FastAPI:
             for alias in aliases
         ]
         if not data:
-            data.append({"id": "byte-router-auto", "object": "model", "created": created, "owned_by": "bytevion"})
+            data.append({"id": "auto", "object": "model", "created": created, "owned_by": "bytevion"})
         return {"object": "list", "data": data}
 
     @app.post("/v1/chat/completions", response_model=None)
     async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
         _apply_key_profile(payload, api_key)
-        try:
-            await enforce_usage_quota(session, api_key.org_id)
-        except ValueError as exc:
-            return _openai_error(str(exc), 429)
         if payload.stream:
-            return StreamingResponse(execute_chat_stream(session, payload, "byte_compatible", org_id=api_key.org_id), media_type="text/event-stream")
+            try:
+                return await _stream_chat_response(session, payload, "byte_compatible", api_key.org_id)
+            except LookupError as exc:
+                return _lookup_error_response(exc)
+            except ValueError as exc:
+                return _value_error_response(exc)
         try:
-            agentic = await maybe_run_agentic(session, payload, "byte_compatible", api_key.org_id)
-            if agentic is not None:
-                content, metrics = agentic
-            else:
-                content, metrics = await execute_chat(session, payload, "byte_compatible", org_id=api_key.org_id)
+            content, metrics = await _run_chat_pipeline(session, payload, "byte_compatible", api_key.org_id)
         except LookupError as exc:
             return _lookup_error_response(exc)
         except ValueError as exc:
@@ -1833,21 +2064,27 @@ def create_app() -> FastAPI:
         prompt = payload.get("prompt", "")
         if isinstance(prompt, list):
             prompt = "\n".join(str(item) for item in prompt)
+        stop = payload.get("stop")
+        metadata = payload.get("metadata")
         request = ChatRequest(
             model=str(payload.get("model") or "byte-default"),
             messages=[{"role": "user", "content": str(prompt)}],
             temperature=payload.get("temperature"),
             # max_completion_tokens is an accepted alias for max_tokens here too.
             max_tokens=payload.get("max_tokens") if payload.get("max_tokens") is not None else payload.get("max_completion_tokens"),
-            stream=False,
+            top_p=payload.get("top_p"),
+            stop=stop if isinstance(stop, str | list) else None,
+            tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None,
+            tool_choice=payload.get("tool_choice"),
+            metadata=metadata if isinstance(metadata, dict) else {},
+            # stream is forwarded so quota/agentic/SLO classification see it; the response is built
+            # from the non-streaming pipeline -- /v1/completions has no chat-style SSE framing, so
+            # we do not invent one (legacy text_completion stream shape is unused elsewhere).
+            stream=bool(payload.get("stream")),
         )
         _apply_key_profile(request, api_key)
         try:
-            await enforce_usage_quota(session, api_key.org_id)
-        except ValueError as exc:
-            return _openai_error(str(exc), 429)
-        try:
-            content, metrics = await execute_chat(session, request, "byte_completion", org_id=api_key.org_id)
+            content, metrics = await _run_chat_pipeline(session, request, "byte_completion", api_key.org_id)
         except LookupError as exc:
             return _lookup_error_response(exc)
         except ValueError as exc:
@@ -1875,9 +2112,14 @@ def create_app() -> FastAPI:
             return _anthropic_error(str(exc), 400)
         _apply_key_profile(request, api_key)
         if request.stream:
-            return StreamingResponse(execute_messages_stream(session, request, org_id=api_key.org_id), media_type="text/event-stream")
+            try:
+                return await _stream_messages_response(session, request, api_key.org_id)
+            except LookupError as exc:
+                return _lookup_error_response(exc, anthropic=True)
+            except ValueError as exc:
+                return _value_error_response(exc, anthropic=True)
         try:
-            content, metrics = await execute_chat(session, request, "byte_messages_compat", org_id=api_key.org_id)
+            content, metrics = await _run_chat_pipeline(session, request, "byte_messages_compat", api_key.org_id)
         except LookupError as exc:
             return _lookup_error_response(exc, anthropic=True)
         except ValueError as exc:
@@ -1912,6 +2154,34 @@ def create_app() -> FastAPI:
             "stop_sequence": None,
             "usage": usage,
         }
+
+    @app.post("/v1/responses", response_model=None)
+    async def compatible_responses(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
+        """OpenAI Responses surface. Normalizes the Responses body into a ChatRequest and routes
+        through the SAME pipeline as chat/completions (quota + agentic-on-tools + streaming-agentic),
+        then re-shapes the result into a Responses object. Streaming returns the chat-style SSE stream
+        -- Responses-capable harnesses pointed at a compat gateway accept it."""
+        try:
+            request = _responses_to_chat_request(payload)
+        except ValueError as exc:
+            return _openai_error(str(exc), 400)
+        _apply_key_profile(request, api_key)
+        if request.stream:
+            try:
+                return await _stream_chat_response(session, request, "byte_responses", api_key.org_id)
+            except LookupError as exc:
+                return _lookup_error_response(exc)
+            except ValueError as exc:
+                return _value_error_response(exc)
+        try:
+            content, metrics = await _run_chat_pipeline(session, request, "byte_responses", api_key.org_id)
+        except LookupError as exc:
+            return _lookup_error_response(exc)
+        except ValueError as exc:
+            return _value_error_response(exc)
+        if metrics.get("status") == "error":
+            return _chat_error_response(metrics)
+        return _responses_object(content, metrics, request.model)
 
     @app.post("/v1/embeddings", response_model=None)
     async def compatible_embeddings(

@@ -163,10 +163,14 @@ test('build() snapshot for claude-code wires the anthropic env + settings', () =
   assert.deepEqual(r.env, [
     ['ANTHROPIC_BASE_URL', 'https://admin.bytevion.com'],
     ['ANTHROPIC_AUTH_TOKEN', 'byte_sk_live_TESTKEY'],
+    ['ANTHROPIC_MODEL', 'auto'],
+    ['ANTHROPIC_SMALL_FAST_MODEL', 'auto'],
   ])
   const cfg = r.settingsFile!.apply({ env: { KEEP: '1' } })
   assert.equal(cfg.env.KEEP, '1')
   assert.equal(cfg.env.ANTHROPIC_BASE_URL, 'https://admin.bytevion.com')
+  assert.equal(cfg.env.ANTHROPIC_MODEL, 'auto')
+  assert.equal(cfg.env.ANTHROPIC_SMALL_FAST_MODEL, 'auto')
 })
 
 test('findIntegration resolves by alias and is case-insensitive', () => {

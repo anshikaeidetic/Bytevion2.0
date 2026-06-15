@@ -113,8 +113,10 @@ def test_recall_serves_the_stored_original(monkeypatch) -> None:
         first = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json={"model": alias, "messages": _transcript(), "tools": _TOOLS})
         assert first.status_code == 200, first.text
         stale_body = next(m["content"] for m in captured[0] if m.get("role") == "tool" and m.get("tool_call_id") == "c1")
-        handle = next(part for part in stale_body.split() if part.startswith("ctx-"))
-        state["handle"] = handle.strip("]|")
+        # Marker now packs the handle as [byte-archived:ctx-<hash>] (one shared shape); pull the
+        # ctx- handle back out of it rather than expecting a whitespace-delimited token.
+        marker = next(part for part in stale_body.split() if "ctx-" in part)
+        state["handle"] = "ctx-" + marker.split("ctx-", 1)[1].rstrip("]")
 
         monkeypatch.setattr(services, "native_complete", recalling_complete)
         second = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json={"model": alias, "messages": _transcript(), "tools": _TOOLS})

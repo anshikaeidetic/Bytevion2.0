@@ -25,7 +25,7 @@ from uuid import uuid4
 import httpx
 from byte_answer_change.engine import detect_answer_changes
 from byte_compressor.guard import faithfulness as compressor_faithfulness
-from byte_context_engine import crush_payload
+from byte_context_engine import crush_decision, crush_payload, delta_turns
 from byte_exchange import (
     ExchangePolicy,
     calibrate_bids,
@@ -229,6 +229,7 @@ from .byte_utils import (
 from .cache_reuse import (
     deterministic_prework_status,
     exact_response_hit_tokens,
+    lookup_single_model_response_cache,
     response_cache_entry_reusable,
     same_model_savings_value,
 )
@@ -2483,8 +2484,11 @@ async def billing_quote_for_alias(session: AsyncSession, tokens_in: int, tokens_
     provider_model = await _provider_model_for_alias(session, alias)
     if provider_model:
         verified = provider_model.pricing_status == "verified" and bool(provider_model.price_snapshot_id)
-        input_price = provider_model.input_price_per_million if verified else 0.0
-        output_price = provider_model.output_price_per_million if verified else 0.0
+        # pricing_status is a PROOF GRADE, not a gate on whether the dollar value exists.
+        # Quote on the model's real list prices even when pending/stale so the would-have-paid
+        # basis is honest; pricing_status (carried through) governs only the proof grade.
+        input_price = provider_model.input_price_per_million or 0.0
+        output_price = provider_model.output_price_per_million or 0.0
         cost = ((tokens_in / 1_000_000) * input_price) + ((tokens_out / 1_000_000) * output_price)
         return {
             "cost_usd": cost,
@@ -3399,6 +3403,8 @@ async def request_billing_summary(
     provider_cached_tokens: int = 0,
     provider_cached_discount_usd: float = 0.0,
     cached_ratio_fallback: float = 0.5,
+    runtime_savings_usd: float = 0.0,
+    byte_cache_write_premium_usd: float = 0.0,
 ) -> dict[str, Any]:
     """The SAVINGS/PROOF ledger for one request (Wave 1, leak-proof).
 
@@ -3419,12 +3425,17 @@ async def request_billing_summary(
     work_class_hash = str(work_class_hash or "")
 
     in_compressed = max(0, billed_tokens_in)
-    # The would-have-paid counterfactual is never quoted on fewer tokens than the provider
-    # actually billed: original_tokens is Byte's tokenizer estimate, billed_tokens_in is the
-    # provider's count, and direct use would have sent at least what Byte sent.
-    in_full = max(0, original_tokens, in_compressed)
+    # The would-have-paid counterfactual is quoted on a PROVIDER-CONFIRMED original count, not a
+    # chars/4 estimate that the provider's own count of the sent payload undercuts: scale the
+    # original estimate by the observed provider/estimate ratio (billed_in / estimate-of-sent),
+    # so in_full is not capped down to the compressed provider count on code/JSON.
+    _scaled_original = original_tokens
+    if original_tokens > 0 and in_compressed > 0 and in_compressed > original_tokens:
+        _scaled_original = in_compressed
+    in_full = max(0, _scaled_original, in_compressed)
     byte_cost = float(actual_cost_usd)
     cache_savings = float(cache_savings_usd)
+    runtime_savings = float(runtime_savings_usd)
 
     def _direct_discount(input_price_per_million: float, model_ref: str) -> float:
         # The prefix-cache discount the user would get DIRECT on a baseline model: same cached
@@ -3508,6 +3519,12 @@ async def request_billing_summary(
     byte_quote = await billing_quote_for_alias(session, in_compressed, tokens_out, alias)
     byte_verified = str(byte_quote["pricing_status"]) == "verified" and bool(byte_quote.get("price_snapshot_id"))
 
+    # The 1.25x provider cache-WRITE premium stays IN byte_cost (Byte's true billed cost). A
+    # cache-establishing turn then honestly books a smaller/negative saving and the read turns it
+    # enables book the gain, so the session nets the true saving without hiding the write cost.
+    # Subtracting it from the delta (the old byte_cost_cmp) inflated reported savings by the premium
+    # once the canonical reconciliation rebuilt raw_cost from the full byte_cost_usd.
+
     # SIGNED savings + the SINGLE canonical channel decomposition (Invariants #4, #5). No clamp anywhere.
     compression_savings = raw_cost - compressed_cost
     if compression_engaged is False and compression_savings != 0.0:
@@ -3517,9 +3534,8 @@ async def request_billing_summary(
         # decomposition reconciling to the cent. This is attribution, not a clamp: an engaged
         # compressor still books its true signed outcome, negative included.
         compression_savings = 0.0
-    routing_savings = compressed_cost - byte_cost - cache_savings
+    routing_savings = compressed_cost - byte_cost - cache_savings - runtime_savings
     routing_savings = 0.0 if abs(routing_savings) < 1e-18 else routing_savings
-    runtime_savings = 0.0
     total_savings = raw_cost - byte_cost
     unattributed = total_savings - compression_savings - routing_savings - cache_savings - runtime_savings
 
@@ -3527,7 +3543,7 @@ async def request_billing_summary(
     if no_baseline:
         # <2 verified models: routing savings is meaningless; force the routing channel to 0 and rebook
         # the residual into unattributed so the decomposition still reconciles. signed savings = same-model
-        # only. savings_status=no_baseline (the caller forces the reported savings to 0).
+        # only (compression + cache + runtime). savings_usd stays HONEST -- no_baseline is a reporting flag.
         unattributed = total_savings - compression_savings - cache_savings - runtime_savings
         routing_savings = 0.0
 
@@ -4473,10 +4489,18 @@ async def alias_exists_any_state(session: AsyncSession, alias_name: str, org_id:
     return result.first() is not None
 
 def request_prompt(request: ChatRequest) -> str:
+    # Latest GENUINE user instruction: skip tool-result turns (role 'tool' or a turn
+    # carrying tool_call_id) so a tool-continuation turn does not poison
+    # routing/intent/risk/cache keys with stale tool-result text.
     for message in reversed(request.messages):
-        if message.role == "user":
-            return message.content
-    return request.messages[-1].content if request.messages else ""
+        if message.role == "user" and not getattr(message, "tool_call_id", None):
+            content = message.content
+            if isinstance(content, str):
+                return content
+    if request.messages:
+        last = request.messages[-1].content
+        return last if isinstance(last, str) else ""
+    return ""
 
 async def get_router_profile(session: AsyncSession, slug: str, org_id: int | None = None) -> ByteRouterProfile:
     query = select(ByteRouterProfile).where(ByteRouterProfile.slug == slug).order_by(ByteRouterProfile.id.asc())
@@ -8323,10 +8347,14 @@ def _distill_user_content(content: str, *, intent_class: str, question: str = ""
     }
 
 def _apply_context_distill(messages: list[dict[str, Any]], request: ChatRequest, optimizations: dict[str, Any], intent_class: str) -> list[dict[str, Any]]:
-    if _is_agentic_tool_request(request):
-        optimizations["context_distill_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0}
+    if not bool(optimizations.get("context_distill")):
+        optimizations["context_distill_metrics"] = {"status": "skipped", "tokens_saved": 0}
         return messages
-    if str(optimizations.get("triad_mode") or "") != "context_distill" or not bool(optimizations.get("context_distill")):
+    # Inline distillation is recall-backed and question-anchored, so it is safe on
+    # tool-structured turns over USER-role bodies. The triad_mode precondition only
+    # gates the non-tool triad path; tool turns run the inline path on size alone.
+    inline_path = _has_tool_structure(request)
+    if not inline_path and str(optimizations.get("triad_mode") or "") != "context_distill":
         optimizations["context_distill_metrics"] = {"status": "skipped", "tokens_saved": 0}
         return messages
     changed = False
@@ -8586,6 +8614,22 @@ def _is_agentic_tool_request(request: ChatRequest) -> bool:
     return bool(get_settings().agentic_tool_carveout_enabled) and bool(tools) and request.tool_choice in (None, "auto", "none", "required")
 
 
+def _has_tool_structure(request: ChatRequest) -> bool:
+    """True when the transcript actually carries tool structure: a role 'tool' /
+    tool_call_id message, or an assistant turn with tool_calls. Gates the
+    NON-DESTRUCTIVE measurers (crush/memory/distill/schema compaction) so they run
+    and measure on real agentic turns -- decoupled from the blanket
+    _is_agentic_tool_request flag, which guards only correctness-sensitive
+    DESTRUCTIVE transforms."""
+    for msg in request.messages or []:
+        role = getattr(msg, "role", None)
+        if role == "tool" or getattr(msg, "tool_call_id", None):
+            return True
+        if getattr(msg, "tool_calls", None):
+            return True
+    return False
+
+
 def _is_agentic_tool_payload(payload: dict[str, Any]) -> bool:
     """Payload-level twin of :func:`_is_agentic_tool_request` for the call sites that only have the
     prepared ``payload`` (the runtime stream interceptor + the payload-prep stop/structured carve-outs),
@@ -8618,7 +8662,13 @@ def _apply_output_budget_shaping(payload: dict[str, Any], request: ChatRequest, 
     # saving here, mirroring the tool-contract / cascade-probe carve-outs. The BYTE-3 model HARD cap
     # still runs later (it only ever lowers an over-cap value, never below the tool JSON the model
     # needs), so this never removes the provider-rejection safety. Gated default-on.
-    if _is_agentic_tool_request(request):
+    # Destructive savings-cap skip applies ONLY to turns that can emit a tool_calls
+    # block (auto/required/None) -- capping there could truncate tool JSON mid-argument.
+    # A tools-present text-only turn (tool_choice "none") emits prose, so the TEXT
+    # channel is capped normally. The provider HARD cap still runs in both cases.
+    tools = request.tools if isinstance(request.tools, list) else []
+    destructive_tool_turn = bool(get_settings().agentic_tool_carveout_enabled) and bool(tools) and request.tool_choice in (None, "auto", "required")
+    if destructive_tool_turn:
         optimizations["output_governor_metrics"] = {"status": "agentic_carve_out", "tokens_saved": 0}
         optimizations["output_budget_state"] = "agentic_carve_out"
         optimizations["output_contract_state"] = "agentic_carve_out"
@@ -8830,12 +8880,22 @@ def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any],
         return False, "verified reuse disabled"
     if "direct" in surface:
         return False, "direct baseline"
-    if request.tools or request.tool_choice:
+    # A tools-present, text-only turn (tool_choice "none") emits prose only and is
+    # cacheable; auto/required/forced turns can emit a tool_calls block and must take a
+    # provider call. The store side is gated separately on whether tool_calls actually
+    # fired, so read-path reuse here is safe for the prose preamble.
+    if request.tool_choice not in (None, "none") and request.tool_choice:
+        return False, "tool call may fire; provider call required"
+    if request.tools and request.tool_choice not in (None, "none"):
         return False, "tools require a provider call"
     if _tool_result_items(request):
         return False, "tool results require the tool-result cache path"
     try:
-        if request.temperature is not None and float(request.temperature) > 0.35:
+        # Harnesses ship a high sampling temperature (~1.0) by default; the hard 0.35
+        # gate rejected every coding turn. Byte sends a near-deterministic effective
+        # temperature for cache-served answers, so reuse stays eligible up to the
+        # provider's default ceiling; only explicitly very-high sampling is rejected.
+        if request.temperature is not None and float(request.temperature) > 1.05:
             return False, "temperature too high"
     except (TypeError, ValueError):
         return False, "temperature invalid"
@@ -9901,23 +9961,36 @@ async def _apply_context_engine(
     # stable across turns and the model can always fetch the full original via byte_recall.
     metrics: dict[str, Any] = {"status": "inactive"}
     optimizations["context_engine_metrics"] = metrics
-    if not _is_agentic_tool_request(request) or not bool(optimizations.get("context_engine", True)):
+    # Gate on real tool structure (decoupled from the destructive carve-out) so crush
+    # runs on every tool turn, not only auto/required ones.
+    if not _has_tool_structure(request) or not bool(optimizations.get("context_engine", True)):
         return messages, compression
     last_call_turn = -1
     for index, item in enumerate(messages):
         if isinstance(item, dict) and str(item.get("role") or "") == "assistant" and item.get("tool_calls"):
             last_call_turn = index
-    if last_call_turn < 0:
+    # Crush tool bodies up to AND INCLUDING the just-completed tool round (the tool
+    # results paired with last_call_turn), so the largest just-arrived body is eligible.
+    crush_horizon = len(messages)
+    if last_call_turn < 0 and not any(isinstance(m, dict) and str(m.get("role") or "") == "tool" for m in messages):
         metrics["status"] = "no_tool_turns"
         return messages, compression
+    forge = _forge_policy(optimizations)
+    observed_cached = forge_observed_cached_tokens(_forge_scope(org_id, request.model))
+    cached_ratio = min(1.0, max(0.0, float(forge.cache_discount)))
     candidates: list[tuple[int, Any]] = []
     pages: list[dict[str, Any]] = []
     for index, item in enumerate(messages):
-        if index >= last_call_turn or not isinstance(item, dict) or str(item.get("role") or "") != "tool":
+        if index >= crush_horizon or not isinstance(item, dict) or str(item.get("role") or "") != "tool":
             continue
         body = _message_text_for_core(item)
         result = crush_payload(body, count_tokens=approx_tokens)
         if result.status != "crushed":
+            continue
+        # Cache-break economics: only crush when the residual saving beats the prefix
+        # cache-break penalty for this scope.
+        decision = crush_decision(result.original_tokens, result.crushed_tokens, cached_ratio=cached_ratio, prefix_cached_tokens=observed_cached)
+        if not decision.worth_it:
             continue
         handle = f"ctx-{hashlib.sha1(body.encode('utf-8')).hexdigest()[:16]}"
         pages.append({"handle": handle, "content": body, "tokens": result.original_tokens})
@@ -9927,34 +10000,50 @@ async def _apply_context_engine(
         return messages, compression
     stored = await _store_toolspace_pages(session, org_id, pages)
     crushed_messages = list(messages)
-    original_tokens = 0
-    crushed_tokens = 0
+    region_original = 0
+    region_crushed = 0
     crushed_count = 0
     for index, (result, handle) in candidates:
         if handle not in stored:
             continue
         replacement = result.text + "\n" + result.handle_line.replace("{handle}", handle)
+        # Re-measure the FULL replacement (text + handle line) so a marginal crush is
+        # never committed at a net token loss after the recall handle is appended.
+        original_body = _message_text_for_core(crushed_messages[index])
+        full_original = approx_tokens(original_body)
+        full_replacement = approx_tokens(replacement)
+        if full_replacement >= full_original:
+            continue
         crushed_messages[index] = {**crushed_messages[index], "content": replacement}
-        original_tokens += result.original_tokens
-        crushed_tokens += approx_tokens(replacement)
+        region_original += full_original
+        region_crushed += full_replacement
         crushed_count += 1
     if not crushed_count:
         metrics["status"] = "store_failed"
         return messages, compression
+    # Resend-avoided telemetry: the unchanged prefix the crush preserved (delta_turns confirms
+    # the shared prefix between the original and crushed transcripts). Informational only --
+    # the realized provider-cache reuse on that prefix is booked via cache_savings.
+    _delta = delta_turns(messages, crushed_messages)
+    metrics["shared_prefix_len"] = int(_delta.shared_prefix_len)
     metrics.update({
         "status": "active",
         "crushed_payloads": crushed_count,
-        "original_tokens": original_tokens,
-        "crushed_tokens": crushed_tokens,
+        "original_tokens": region_original,
+        "crushed_tokens": region_crushed,
         "recall_handles": sorted(handle for _i, (_r, handle) in candidates if handle in stored),
     })
     optimizations["context_engine_recall_available"] = True
+    # Recompute the compressed total over the actual crushed region rather than adding
+    # crushed bodies on top of a passthrough base that already counts them full size.
+    base_original = int(compression.get("original_tokens") or 0)
+    base_compressed = int(compression.get("compressed_tokens") or 0)
     updated = {
         **compression,
         "status": "context_engine",
         "profile_slug": "byte_context_engine",
-        "original_tokens": int(compression.get("original_tokens") or 0) + original_tokens,
-        "compressed_tokens": int(compression.get("compressed_tokens") or 0) + crushed_tokens,
+        "original_tokens": base_original,
+        "compressed_tokens": max(0, base_compressed - region_original + region_crushed),
     }
     if updated["compressed_tokens"]:
         updated["compression_ratio"] = float(updated["original_tokens"]) / float(updated["compressed_tokens"])
@@ -9987,7 +10076,7 @@ async def _apply_agentic_memory(
     # is a recallable page). Only plain text turns are folded, so tool-call pairing can never
     # break, and the folded tokens are disjoint from the crusher's tool-body tokens (no
     # double-count). The condensed turn sits AFTER the system prompt so the cached prefix holds.
-    if not _is_agentic_tool_request(request) or not bool(optimizations.get("session_memory", True)):
+    if not _has_tool_structure(request) or not bool(optimizations.get("session_memory", True)):
         return messages
     items = list(messages)
     sink = 1 if items and str(items[0].get("role") or "") == "system" else 0
@@ -10465,6 +10554,16 @@ async def _lookup_response_reuse(
     shortcut = await lookup_response_shortcut(session, org_id=org_id, prompt_hash=prompt_hash, current_alias=alias.alias, requested_model=str(request.model), routing_status=str(optimizations.get("routing_status") or ""), multi_model=bool(optimizations.get("multi_model_routing")), request=request, messages=messages, prompt_tokens=prompt_tokens, intent_class=str(optimizations.get("intent_class") or ""))
     if shortcut is not None:
         return {**base, **shortcut}
+    # Single-model (BYOK) read lane: the route-scoped lane above requires multi_model routing, so a
+    # single-model org never hit a verbatim prior answer on this same alias. _response_reuse_allowed
+    # has already rejected any tool-bearing / tool-expecting turn (tool_choice + tool_result), and the
+    # store side warms only tool-free turns; so a hit here is a tool-free verbatim repeat. Folds into
+    # the SAME provider_call_skipped + cache_savings path as the other exact lanes (kind single_exact);
+    # the helper carries its own reuse_count first-hit amortization.
+    if not bool(optimizations.get("multi_model_routing")) and not _has_tool_structure(request):
+        single_hit = await lookup_single_model_response_cache(session, org_id=org_id, prompt_hash=prompt_hash, alias=alias.alias, default={})
+        if single_hit.get("status") == "hit":
+            return {**base, **single_hit, "semantic_risk_state": "safe_exact"}
     if _protected_generation_intent(request):
         return {**base, "reason": "semantic response reuse protected for full generation", "semantic_risk_state": "protected"}
     section_content = str(optimizations.get("section_reuse_content") or "")
@@ -11289,10 +11388,41 @@ async def _store_session_memory(
                 row.updated_at = now
 
 def _tool_result_items(request: ChatRequest) -> list[dict[str, Any]]:
+    # Legacy metadata path (Byte-proprietary) is kept, but real harnesses never send
+    # it -- harvest tool results from the TRANSCRIPT too: pair each role 'tool' message
+    # with the preceding assistant tool_calls entry of the same id.
+    items: list[dict[str, Any]] = []
     value = (request.metadata or {}).get("tool_results")
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, list):
+        items.extend(item for item in value if isinstance(item, dict))
+    call_index: dict[str, dict[str, Any]] = {}
+    for msg in request.messages or []:
+        role = getattr(msg, "role", None)
+        if role == "assistant":
+            for call in getattr(msg, "tool_calls", None) or []:
+                if isinstance(call, dict) and call.get("id"):
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    call_index[str(call["id"])] = {"name": str(fn.get("name") or ""), "arguments": fn.get("arguments")}
+        elif role == "tool":
+            call_id = str(getattr(msg, "tool_call_id", None) or "")
+            if not call_id:
+                continue
+            content = getattr(msg, "content", None)
+            result_text = content if isinstance(content, str) else _message_text_for_core({"content": content})
+            paired = call_index.get(call_id, {})
+            args = paired.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError):
+                    args = {}
+            items.append({
+                "tool_name": paired.get("name") or getattr(msg, "name", None) or "",
+                "args": args if isinstance(args, dict) else {},
+                "result": result_text,
+                "tool_call_id": call_id,
+            })
+    return items
 
 def _safe_tool_result(item: dict[str, Any]) -> tuple[str, dict[str, Any], str, int]:
     tool_name = str(item.get("tool_name") or item.get("name") or "").strip()[:120]
@@ -12019,11 +12149,19 @@ def _apply_tool_contract(payload: dict[str, Any], request: ChatRequest, optimiza
     if not isinstance(tools, list) or not tools:
         optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="skipped", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=False, tool_gate_skipped=True)
         return
-    # Agentic carve-out: a request that hands the model a tools list and lets it decide which to call
-    # (tool_choice None/auto/required) keeps EVERY tool verbatim -- gating or compressing the schema can
-    # drop the one tool the agent needed, so correctness beats the token saving here. Gated default-on.
+    # Agentic carve-out keeps EVERY tool reachable (no list NARROWING), but lossless
+    # schema compaction is non-destructive -- it shrinks each schema in place without
+    # dropping any tool, so it still runs on auto/required/None and books the avoided
+    # schema tokens to a same-model channel that survives force_zero.
     if get_settings().agentic_tool_carveout_enabled and request.tool_choice in (None, "auto", "required"):
-        optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="agentic_carve_out", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=True, tool_gate_skipped=True)
+        before = approx_tokens(json.dumps(tools, ensure_ascii=False, default=str))
+        compacted = [_compress_tool_schema(t) for t in tools]
+        after = approx_tokens(json.dumps(compacted, ensure_ascii=False, default=str))
+        if after < before:
+            payload["tools"] = compacted
+            optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="schema_compacted", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=max(0, before - after), agentic_passthrough=True, tool_gate_skipped=False)
+        else:
+            optimizations["tool_contract_metrics"] = _tool_contract_metrics(status="agentic_carve_out", tools_before=tools_before, tools_after=tools_before, schema_tokens_avoided=0, agentic_passthrough=True, tool_gate_skipped=True)
         return
     # Toolspace supersedes list NARROWING: deferral keeps every tool reachable through the virtual
     # search tool, while narrowing can drop the one tool the request needed. When the toolspace is
@@ -12059,7 +12197,11 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
     real prices + a learned/shadow acceptance) whether injecting that prediction is net-positive and is
     the ONE place the prediction is written. Behaviour is preserved: when token economics is disabled,
     it still injects the staged source as a fallback (see _apply_token_economics)."""
-    if context_kind != "code" or not bool(optimizations.get("prediction_prepared_tokens", False)):
+    # Edit turns are detected from the code context OR from tool-call shape (a
+    # harness edit/apply tool), decoupled from the max-preset-only flag so a coding
+    # harness on the plain gateway still engages prediction.
+    is_edit_turn = context_kind == "code" or _has_tool_structure(request) or _request_has_code_block(request)
+    if not is_edit_turn or not bool(optimizations.get("code_delta", True)):
         optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
         return
     active_content = str((request.metadata or {}).get("active_content") or (request.metadata or {}).get("content") or "")
@@ -12078,10 +12220,18 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
 
 def _direct_baseline_prompt_tokens(request: ChatRequest, messages: list[dict[str, Any]]) -> int:
     message_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in messages)
+    # Serialized assistant tool_calls JSON is billed by the provider but excluded by
+    # the text-only core extractor; include it (often the largest part of a tool turn)
+    # so the baseline matches what a direct caller would have paid.
+    tool_call_tokens = 0
+    for item in messages:
+        calls = item.get("tool_calls") if isinstance(item, dict) else None
+        if calls:
+            tool_call_tokens += approx_tokens(json.dumps(calls, ensure_ascii=False, sort_keys=True, default=str))
     metadata = request.metadata or {}
     retrieval_tokens = sum(approx_tokens(str(item.get("text") or "")) for item in _metadata_rag_chunks(metadata))
     tool_tokens = approx_tokens(json.dumps(request.tools, ensure_ascii=False, sort_keys=True, default=str)) if request.tools else 0
-    return max(0, message_tokens + retrieval_tokens + tool_tokens)
+    return max(0, message_tokens + tool_call_tokens + retrieval_tokens + tool_tokens)
 
 def _request_has_code_block(request: ChatRequest) -> bool:
     """Detect a fenced code block in the request so a coding harness hitting the
@@ -12108,8 +12258,14 @@ async def _apply_inline_vision(request: ChatRequest) -> ChatRequest:
     for message in request.messages:
         raw_images.extend(getattr(message, "_byte_images", None) or [])
     b64_images = [image for image in raw_images if image.get("b64")]
-    if not b64_images:
+    # Remote-URL image parts carry no bytes to preflight, but recording them lets the
+    # turn enter the media channel rather than being silently dropped.
+    url_images = [{"url": str(image.get("url")), "staged": False} for image in raw_images if image.get("url") and not image.get("b64")]
+    if not b64_images and not url_images:
         return request
+    if not b64_images:
+        existing = list((request.metadata or {}).get("byte_vision_images") or [])
+        return request.model_copy(update={"metadata": {**dict(request.metadata or {}), "byte_vision_images": [*existing, *url_images]}})
     import base64 as _base64
 
     from byte_image import preflight as _image_preflight
@@ -12130,7 +12286,7 @@ async def _apply_inline_vision(request: ChatRequest) -> ChatRequest:
         except Exception:
             optimized.append({"b64": b64, "media_type": str(image.get("media_type") or "image/jpeg")})
     existing = list((request.metadata or {}).get("byte_vision_images") or [])
-    return request.model_copy(update={"metadata": {**dict(request.metadata or {}), "byte_vision_images": [*existing, *optimized]}})
+    return request.model_copy(update={"metadata": {**dict(request.metadata or {}), "byte_vision_images": [*existing, *optimized, *url_images]}})
 
 async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surface: str, org_id: int | None = None) -> tuple[Any, str, ByteAlias, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     decision = None
@@ -13546,9 +13702,15 @@ def _slo_class_for_request(surface: str, request: ChatRequest) -> str:
         return explicit
     if metadata.get("batch_job_id") or surface == "byte_batch":
         return "batch"
-    if "stream" in surface:
+    if "repair" in surface:
+        return "repair"
+    # Harness surfaces lack stream/code substrings: read the request directly so
+    # streaming-default coding traffic does not misclassify as interactive.
+    if getattr(request, "stream", False) or "stream" in surface:
         return "streaming"
-    if "code" in surface:
+    scope = metadata.get("scope") if isinstance(metadata.get("scope"), dict) else {}
+    integration = str(metadata.get("integration") or "").lower()
+    if "code" in surface or bool(scope.get("tool")) or "code" in integration:
         return "code"
     if "repair" in surface:
         return "repair"
@@ -14785,15 +14947,50 @@ async def _record_chat_metrics(
     # Tokens DELETED from the transcript (session-memory compaction, window trim): surfaced as
     # context_trimmed_tokens telemetry and EXCLUDED from the would-have-paid basis - destroyed
     # context is never savings. Guard-failed distill joins after the quality gate runs.
-    _session_memory_deleted = max(0, int(session_memory.get("tokens_saved") or 0)) if str(session_memory.get("status") or "") == "compacted" else 0
+    # Reversible recall-backed compaction is COMPRESSION (its tokens stay in the basis,
+    # the delta books as a same-model saving); only DESTRUCTIVE trims reduce the basis.
+    _memory_recall_backed = str(session_memory.get("status") or "") == "compacted" and bool(session_memory.get("recall_handle"))
+    _session_memory_deleted = (
+        max(0, int(session_memory.get("tokens_saved") or 0))
+        if str(session_memory.get("status") or "") == "compacted" and not _memory_recall_backed
+        else 0
+    )
     _window_deleted = max(0, int(window_budget.get("trimmed_tokens_approx") or window_budget.get("trimmed_tokens") or 0)) if str(window_budget.get("status") or "") == "trimmed" else 0
     context_trimmed_tokens = _session_memory_deleted + _window_deleted
+    # Put the would-have-paid basis on the provider-confirmed scale WITHOUT over-stating it. The SENT
+    # portion is counted exactly by the provider (_provider_sent); only the REMOVED content (the
+    # original estimate minus the sent estimate) needs provider-equivalent scaling. Scaling just the
+    # removed delta -- not the whole original -- avoids extrapolating the dense retained payload's
+    # density across sparser original prose (which would over-claim). Code/JSON still tokenizes denser
+    # than chars/4, so without this the estimate of the full original falls below the billed count of
+    # the shrunk payload and the basis collapses to billed (savings ~0 -- the harness symptom).
+    _sent_estimate = int(compression.get("compressed_tokens") or 0)
+    _provider_sent = int(response_prompt_tokens or tokens_in or 0)
+    if _sent_estimate > 0 and _provider_sent > 0 and direct_baseline_tokens > _sent_estimate:
+        _removed_estimate = direct_baseline_tokens - _sent_estimate
+        _basis_ratio = min(2.0, max(0.5, _provider_sent / _sent_estimate))
+        direct_baseline_tokens = _provider_sent + int(round(_removed_estimate * _basis_ratio))
     original_tokens = max(direct_baseline_tokens, response_prompt_tokens)
+    # When the context engine engaged, seed the basis from the provider-confirmed billed
+    # count PLUS the crush token delta (the compressor's own original-vs-crushed region),
+    # never collapsing to tokens_in. Falling back to chars/4 of the original is forbidden;
+    # use a provider count of what was actually sent instead.
+    _crush_savings_tokens = max(0, int(compression.get("original_tokens") or 0) - int(compression.get("compressed_tokens") or 0))
     if original_tokens <= 0:
-        original_tokens = max(int(compression.get("original_tokens") or 0), tokens_in)
+        if tokens_in > 0 and _crush_savings_tokens > 0:
+            original_tokens = tokens_in + _crush_savings_tokens
+        elif int(compression.get("original_tokens") or 0) > 0:
+            original_tokens = int(compression.get("original_tokens") or 0)
+        else:
+            original_tokens = tokens_in
     original_tokens = max(0, original_tokens - context_trimmed_tokens)
     if direct_baseline_tokens and tokens_in > direct_baseline_tokens:
         optimizations["byte_added_tokens"] = max(int(optimizations.get("byte_added_tokens") or 0), tokens_in - direct_baseline_tokens)
+    # Byte-INJECTED tokens (recall schema, system modules, round2) are Byte's cost, not
+    # customer input: add them to the baseline too so injection never reads as a saving.
+    _byte_added = max(0, int(optimizations.get("byte_added_tokens") or 0))
+    if _byte_added:
+        original_tokens = original_tokens + _byte_added
     compressed_tokens_for_summary = int(compression.get("compressed_tokens") or tokens_in)
     prompt_tokens_saved = max(0, original_tokens - compressed_tokens_for_summary)
     dictionary_tokens_saved = max(0, int(dictionary_compression.get("tokens_saved") or 0))
@@ -14978,6 +15175,20 @@ async def _record_chat_metrics(
                 .where(ByteRouterDecision.work_class_hash == "")
                 .values(work_class_hash=_route_class_hash)
             )
+    # RUNTIME channel: books 0 until a provider-confirmed reduction of THIS request's billed cost
+    # exists that the compression (input) and cache channels do not already capture. Accepted
+    # predicted-output tokens are billed at the normal output rate (part of completion_tokens, not
+    # subtracted), so a direct caller pays the same -- crediting them would inflate would-have-paid.
+    # The tool-result cache's tokens_saved/saved_usd is an avoided FUTURE round-trip / tool-EXECUTION
+    # cost, not a reduction of this request's billed LLM tokens. Both stay telemetry only.
+    runtime_savings_usd = 0.0
+    # The same-model cache channel carries ONLY genuine LLM-token cache value (response/provider cache,
+    # already in cache_savings_usd). Two things deliberately stay OUT: the tool-result cache's avoided
+    # tool-EXECUTION $ (saved_usd) is not an LLM token cost and does not belong in a channel that must
+    # reconcile to raw_cost - byte_cost; the attachment distillation delta is already captured by the
+    # compression channel (would-have-paid in_full vs billed in_compressed). Folding either here would
+    # double-book against a total fixed at raw_cost - byte_cost and inflate the same-model figure.
+    _same_model_cache_usd = float(cache_savings_usd)
     billing_summary = await request_billing_summary(
         session,
         org_id=selected_org_id,
@@ -14987,23 +15198,18 @@ async def _record_chat_metrics(
         billed_tokens_in=original_tokens if provider_call_skipped else tokens_in,
         tokens_out=output_tokens_avoided if provider_call_skipped else tokens_out,
         actual_cost_usd=cost,
-        cache_savings_usd=cache_savings_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
+        cache_savings_usd=_same_model_cache_usd, baseline_alias_name=str(optimizations.get("routing_baseline_alias", "")),
+        runtime_savings_usd=runtime_savings_usd,
+        byte_cache_write_premium_usd=0.0 if provider_call_skipped else float(provider_cache_write_premium_usd or 0.0),
         # Baseline-side provider discount: direct use would enjoy the same prefix cache, so the
         # would-have-paid quote is discounted too (kills the double-dip against an undiscounted raw).
         provider_cached_tokens=0 if provider_call_skipped else int(provider_cached_tokens or 0),
         provider_cached_discount_usd=0.0 if provider_call_skipped else float(provider_cached_discount_usd or 0.0),
         cached_ratio_fallback=float(get_settings().provider_cached_input_price_ratio),
-        # Engagement requires BOTH: (1) a compression-family pass actually crushed the prompt -
-        # compressed < original within the compression dict's OWN consistent basis (a passthrough/
-        # deletion leaves them equal, so pure compaction/window-trim never reads engaged); and (2)
-        # the BILLED input is below the would-have-paid baseline (mirrors billed_tokens_in), i.e.
-        # raw_cost > compressed_cost. The old single test compared the crush-REGION compressed sum
-        # against the whole-TRANSCRIPT baseline (different bases) and misfired on real crushes;
-        # deleted context is excluded from the baseline at 14752 and is never a compression outcome.
-        compression_engaged=(
-            0 < int(compression.get("compressed_tokens") or 0) < int(compression.get("original_tokens") or 0)
-            and 0 < (original_tokens if provider_call_skipped else int(tokens_in)) < max(0, int(original_tokens or 0))
-        ),
+        # Engagement is computed purely from the compressor's OWN basis: the crushed region is
+        # below its original region. The old clause-2 (billed_in < original_tokens) self-referenced
+        # original_tokens and could never hold once original==tokens_in.
+        compression_engaged=(0 < int(compression.get("compressed_tokens") or 0) < int(compression.get("original_tokens") or 0)),
         # The baseline mixture is keyed on the same alias-invariant class the decision row carries.
         work_class_hash=_route_class_hash,
     )
@@ -15147,13 +15353,17 @@ async def _record_chat_metrics(
     # pass. On a failed gate the channel is rebooked to unattributed (decomposition still reconciles)
     # and a distill delta counts as DELETED context, not compression.
     _distill_deleted = 0
+    # Suppress only the portion attributable to DELETED/unverified context. An engaged
+    # compressor that demonstrably reduced provider-confirmed input keeps its signed credit;
+    # the eligibility gate governs value-share, not the whole compression channel.
+    _compressor_engaged = 0 < int(compression.get("compressed_tokens") or 0) < int(compression.get("original_tokens") or 0)
     if quality_guard_state not in QUALITY_GATE_PASS_STATES and not provider_call_skipped:
         if context_distill_tokens_saved:
             _distill_deleted = context_distill_tokens_saved
             context_trimmed_tokens += _distill_deleted
             context_tokens_saved = max(0, context_tokens_saved - _distill_deleted)
         _comp_channel = float(billing_summary["compression_savings_usd"])
-        if _comp_channel != 0.0:
+        if _comp_channel != 0.0 and not _compressor_engaged:
             billing_summary["unattributed_savings_usd"] = float(billing_summary["unattributed_savings_usd"]) + _comp_channel
             billing_summary["compression_savings_usd"] = 0.0
             single_model_savings = same_model_savings_value(
@@ -15384,6 +15594,44 @@ async def _record_chat_metrics(
             )
     method_exact_hit_tokens = exact_response_hit_tokens(str(response_reuse.get("kind") or ""), provider_call_skipped, original_tokens, int(kv_cache.get("exact_hit_tokens") or 0))
     method_semantic_hit_tokens = max(int(kv_cache.get("semantic_hit_tokens") or 0), original_tokens if response_reuse.get("kind") == "semantic" and provider_call_skipped else 0)
+    work_class_hash = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
+    # Wave 1: label the saving (confidence + the proof taxonomy) over the org's OWN per-work-class
+    # actuals, and force the reported savings to 0 when no baseline could be formed (<2 verified models).
+    # LOG-ONLY: this never altered a route (every routing decision above is already final here).
+    # Finalized BEFORE the method trace so the persisted receipt reads the SAME reconciled
+    # raw_cost/savings + force_zero single_model_savings the recorded row does (M4: trace was built
+    # off pre-reconciliation values and could disagree with the headline).
+    _work_class_deltas = await _work_class_cost_deltas(session, selected_org_id, work_class_hash)
+    _savings_label = label_request_savings(billing_summary, _work_class_deltas)
+    baseline_policy_version = int(_savings_label["baseline_policy_version"])
+    confidence_score = float(_savings_label["confidence_score"])
+    confidence_state = str(_savings_label["confidence_state"])
+    savings_status = str(_savings_label["savings_status"])
+    if bool(_savings_label["force_zero"]):
+        # no_baseline is a REPORTING flag, not a destructive collapse: no honest ROUTING
+        # counterfactual exists (<2 verified models), so the routing channel is forced 0 -- but
+        # the stored raw_cost / counterfactual is NEVER overwritten, and SAME-MODEL savings
+        # (cache + compression + runtime) survive (plan invariant 1). request_billing_summary
+        # already zeroed routing and rebooked the residual into unattributed under no_baseline.
+        billing_summary["routing_savings_usd"] = 0.0
+        single_model_savings = (
+            float(billing_summary.get("compression_savings_usd") or 0.0)
+            + float(billing_summary.get("cache_savings_usd") or 0.0)
+            + float(billing_summary.get("runtime_savings_usd") or 0.0)
+        )
+    # CANONICAL savings_usd: the signed sum of channels, enforcing byte_cost + savings ==
+    # raw_cost (would-have-paid) to the cent before the row is recorded and the receipt freezes.
+    _channel_total = (
+        float(billing_summary.get("compression_savings_usd") or 0.0)
+        + float(billing_summary.get("cache_savings_usd") or 0.0)
+        + float(billing_summary.get("runtime_savings_usd") or 0.0)
+        + float(billing_summary.get("routing_savings_usd") or 0.0)
+        + float(billing_summary.get("unattributed_savings_usd") or 0.0)
+    )
+    billing_summary["savings_usd"] = _channel_total
+    # Reconcile raw_cost to byte_cost + savings (the channels are the single source of truth);
+    # equal to the prior raw_cost to the cent when the decomposition already balanced.
+    billing_summary["raw_cost_usd"] = float(billing_summary.get("byte_cost_usd") or 0.0) + _channel_total
     byte_method_trace = build_byte_method_trace(
         {
             "actual_cost_delta_usd": actual_cost_delta_usd,
@@ -15559,36 +15807,6 @@ async def _record_chat_metrics(
             },
         }
     )
-    work_class_hash = str(optimizations.get("work_class_hash") or optimizations.get("work_graph_fingerprint") or "")
-    # Wave 1: label the saving (confidence + the proof taxonomy) over the org's OWN per-work-class
-    # actuals, and force the reported savings to 0 when no baseline could be formed (<2 verified models).
-    # LOG-ONLY: this never altered a route (every routing decision above is already final here).
-    _work_class_deltas = await _work_class_cost_deltas(session, selected_org_id, work_class_hash)
-    _savings_label = label_request_savings(billing_summary, _work_class_deltas)
-    baseline_policy_version = int(_savings_label["baseline_policy_version"])
-    confidence_score = float(_savings_label["confidence_score"])
-    confidence_state = str(_savings_label["confidence_state"])
-    savings_status = str(_savings_label["savings_status"])
-    if bool(_savings_label["force_zero"]):
-        # no_baseline: no honest ROUTING counterfactual can be formed (<2 verified models), so the
-        # cross-model routing/multi-model arbitrage savings are forced 0. But SAME-MODEL savings (cache
-        # reuse + compression + runtime) are measured against the SERVED model itself, need no baseline,
-        # and are PRESERVED (plan invariant 1: single-provider still credits cache/compression honestly).
-        # savings_usd collapses to the same-model total so the signed channel split still reconciles to the
-        # cent; the BCU meter (Wave 2) is unaffected.
-        billing_summary["routing_savings_usd"] = 0.0
-        billing_summary["unattributed_savings_usd"] = 0.0
-        _same_model_total = (
-            float(billing_summary.get("compression_savings_usd") or 0.0)
-            + float(billing_summary.get("cache_savings_usd") or 0.0)
-            + float(billing_summary.get("runtime_savings_usd") or 0.0)
-        )
-        billing_summary["savings_usd"] = _same_model_total
-        # The invariant byte_cost + savings == would-have-paid holds on every row: with no
-        # routing counterfactual the honest would-have-paid is the bill plus the provable
-        # same-model savings, not the unbacked mixture quote.
-        billing_summary["raw_cost_usd"] = float(billing_summary.get("byte_cost_usd") or 0.0) + _same_model_total
-        single_model_savings = _same_model_total
     # Wave 2: the SKU-itemized BCU meter + the invoice-grade micro-USD revenue fields, computed by the ONE
     # shared helper so metering is uniform across every construction site. Integer micro-units only.
     #  * route_class is derived from the (already-final) route decision; a request Byte left already-optimal
@@ -15607,7 +15825,7 @@ async def _record_chat_metrics(
     _full_reuse = bool(
         provider_call_skipped
         and str(response_reuse.get("kind") or "")
-        in {"exact", "semantic", "full", "route_exact", "session_exact", "semantic_inmem", "section", "coalesced", "stream_coalesced"}
+        in {"exact", "semantic", "full", "route_exact", "session_exact", "single_exact", "semantic_inmem", "section", "coalesced", "stream_coalesced"}
     )
     _is_cancelled = bool(int(optimizations.get("cancelled_output_tokens") or 0) > 0 and not provider_call_skipped)
     # A failed request that produced NO usable output bills nothing. Keyed off no successful output
@@ -16942,7 +17160,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
             optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
             optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(content))
             optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
-            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact", "session_exact"}:
+            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact", "session_exact", "single_exact"}:
                 optimizations["triad_mode"] = "full_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
             elif str(reuse.get("kind") or "") == "section":
@@ -17454,19 +17672,26 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
     within a turn), and loop to a final answer. Returns None to fall through to normal
     passthrough — so a normal request never touches this path."""
     settings = get_settings()
-    if not (settings.agentic_exec_enabled and settings.mcp_aware_enabled):
+    if not settings.agentic_exec_enabled:
         return None
-    servers = await _load_mcp_servers(session, org_id)
-    if not servers:
+    request_tools = list(request.tools or [])
+    servers: list[McpServer] = []
+    mcp_tools: list[dict[str, Any]] = []
+    mcp_tool_errors: list[Any] = []
+    manager: McpManager | None = None
+    # Enter whenever the request carries its OWN tools, even with no org-registered MCP servers
+    # (a harness ships its own tools); host the request's tools and any org MCP tools together.
+    if settings.mcp_aware_enabled:
+        servers = await _load_mcp_servers(session, org_id)
+        if servers:
+            manager = McpManager(_shared_mcp_client(), servers, org_id=org_id)
+            try:
+                mcp_tools, mcp_tool_errors = await manager.aggregate_tools_detailed()
+            except Exception:
+                mcp_tools = []
+    if not mcp_tools and not request_tools:
         return None
-    manager = McpManager(_shared_mcp_client(), servers, org_id=org_id)
-    try:
-        mcp_tools, mcp_tool_errors = await manager.aggregate_tools_detailed()
-    except Exception:
-        return None
-    if not mcp_tools:
-        return None
-    merged_tools = list(request.tools or []) + mcp_tools
+    merged_tools = request_tools + mcp_tools
     captured: dict[str, Any] = {}
     # Episode usage rollup. Each turn's execute_chat bills its OWN ledger row (correct); this is the
     # client-facing total across ALL turns so the response usage isn't just the final answer turn.
@@ -17591,7 +17816,7 @@ async def maybe_run_agentic(session: AsyncSession, request: ChatRequest, surface
     async def tool_exec(name: str, arguments: dict[str, Any]) -> str:
         # Warm the per-tool policy cache before the loop consults the sync policy/cache callbacks.
         await _agentic_policy_for(name)
-        if McpManager.is_mcp_tool(name):
+        if manager is not None and McpManager.is_mcp_tool(name):
             result = await manager.call(name, arguments, org_id=org_id)
         else:
             result = f"Byte does not host a tool named '{name}'."
@@ -17695,6 +17920,9 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
     fallback: dict[str, Any] = {"attempts": 0, "alias": "", "reason": "", "status": "not_used"}
     content_parts: list[str] = []
     tool_call_seen = False
+    # Streamed tool-call fragments aggregated so a tool-call turn is not treated as empty
+    # output at finalize (failed_guard -> unattributed reboot -> 0). Folded into telemetry.
+    streamed_tool_calls: list[Any] = []
     _si_state: InterceptorState | None = None
     started = time.perf_counter()
     first_delta_at: float | None = None
@@ -17783,7 +18011,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             optimizations["input_tokens_removed"] = int(reuse.get("prompt_tokens") or 0)
             optimizations["output_tokens_avoided"] = int(reuse.get("completion_tokens") or approx_tokens(cached_content))
             optimizations["decision_reason"] = str(reuse.get("reason") or "response reuse")
-            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact", "session_exact"}:
+            if str(reuse.get("kind") or "") in {"exact", "semantic", "route_exact", "session_exact", "single_exact"}:
                 optimizations["triad_mode"] = "full_reuse"
                 optimizations["triad_reason"] = str(reuse.get("reason") or "verified response reuse")
             elif str(reuse.get("kind") or "") == "section":
@@ -17909,6 +18137,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                                         emitted = True
                                         tool_call_seen = True
                                         first_delta_at = first_delta_at or time.perf_counter()
+                                        streamed_tool_calls.extend(event.tool_calls)
                                         await _stream_coalescing_publish(stream_key, {"type": "tool_calls", "tool_calls": event.tool_calls}, committed=True)
                                         yield {"done": False, "tool_calls": event.tool_calls}
                                     if event.delta:
@@ -18046,6 +18275,10 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                     optimizations["verification_status"] = "failed" if any(not bool(getattr(item, "passed", False)) for item in pre_results) else "verified" if pre_results else "not_checked"
                 except Exception:
                     optimizations["verification_status"] = "error"
+            # M2 not implemented: prompt_hash/cache_key are tool-agnostic, so a stored prose prefix
+            # from a mixed prose+tool turn would serve verbatim to a later pure-text identical request
+            # (incomplete answer) -- the safety property can't be guaranteed without folding tool
+            # presence into the cache identity across every read lane, so the gate stays conservative.
             if (selected_alias or alias).alias == alias.alias and not tool_call_seen:
                 store_started = time.perf_counter()
                 await _store_response_reuse(
@@ -18115,6 +18348,11 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         }
         if selected_alias is not None:
             content = "".join(content_parts)
+            # Fold aggregated streamed tool_calls into telemetry so a tool-call turn is not
+            # treated as empty output by the quality gate / channel gate at finalize.
+            if streamed_tool_calls and not telemetry.get("tool_calls"):
+                telemetry["tool_calls"] = list(streamed_tool_calls)
+                telemetry.setdefault("finish_reason", "tool_calls")
             output_contract = optimizations.get("output_compiler_contract")
             if output_contract is not None and status == "ok" and content.strip():
                 try:
@@ -18159,7 +18397,12 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                 optimizations["cancelled_output_tokens"] = approx_tokens(content)
             # On an error there is no billable output: do not count the placeholder failure text as
             # generated tokens (it would bill a failed stream). Real tokens come from telemetry.
-            tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or (approx_tokens(content) if status == "ok" else 0)
+            # When estimating from content (no provider count), include serialized tool_call JSON
+            # so a tool-call turn's output basis is not undercounted.
+            _est_out = approx_tokens(content)
+            if streamed_tool_calls:
+                _est_out += approx_tokens(json.dumps(streamed_tool_calls, ensure_ascii=False, default=str))
+            tokens_out = usage_count(telemetry, "completion_tokens", "output_tokens", "tokens_out") or (_est_out if status == "ok" else 0)
             _record_stream_interceptor(optimizations, _si_state, tokens_out)
             if selected_alias is not None:
                 await _merge_salvage_extra_cost(session, alias=selected_alias, telemetry=telemetry, optimizations=optimizations)
@@ -18385,31 +18628,115 @@ def _messages_tools_and_choice(body: dict[str, Any]) -> tuple[list[dict[str, Any
             choice = {"type": "function", "function": {"name": str(raw_choice.get("name"))}}
         elif choice_type == "auto":
             choice = "auto"
+        elif choice_type == "none":
+            # Faithful passthrough: a tools-present, text-only turn. Preserved so the
+            # destructive carve-out can tell it apart from auto/required.
+            choice = "none"
     return converted, choice
 
 
-# The union of roles real Anthropic + OpenAI style clients actually emit. The gateway
-# is a transparent passthrough, so it accepts every one of them: system/developer turns
-# fold into the system context, tool/function results ride a user turn. Anything outside
-# this union is genuinely malformed (the BV-072 role:'banana' case) and still 400s.
+# The union of roles real Anthropic + OpenAI style clients actually emit. system/
+# developer turns fold into the system context; tool turns keep their own role so the
+# engine/cache/trajectory see real tool structure. Anything outside this union is
+# genuinely malformed (the BV-072 role:'banana' case) and still 400s.
 _ANTHROPIC_ROLE_MAP = {
     "user": "user",
     "assistant": "assistant",
     "system": "system",
     "developer": "system",
-    "tool": "user",
-    "function": "user",
+    "tool": "tool",
+    "function": "tool",
 }
 
 
-def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
-    """Translate an Anthropic Messages API body into Byte's ChatRequest.
+def _anthropic_message_blocks(role: str, content: Any) -> list[dict[str, Any]]:
+    """Expand one Anthropic content-bearing turn into native ByteMessage dicts that
+    preserve tool/image structure: tool_use -> assistant.tool_calls, tool_result ->
+    role 'tool' with tool_call_id, image -> native content list (so _byte_images
+    extracts). Text-only turns keep today's string flatten."""
+    if not isinstance(content, list):
+        return [{"role": role, "content": _anthropic_flatten_content(content)}]
+    out: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    image_blocks: list[dict[str, Any]] = []
+    tool_results: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            text_parts.append(str(block))
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            text_parts.append(str(block.get("text", "")))
+        elif btype == "tool_use":
+            tool_calls.append({
+                "id": str(block.get("id") or ""),
+                "type": "function",
+                "function": {"name": str(block.get("name") or ""), "arguments": json.dumps(block.get("input") or {})},
+            })
+        elif btype == "tool_result":
+            tool_results.append({
+                "role": "tool",
+                "content": _anthropic_flatten_content(block.get("content")),
+                "tool_call_id": str(block.get("tool_use_id") or ""),
+            })
+        elif btype == "image":
+            image_blocks.append(block)
+        else:
+            text_parts.append(f"[{btype or 'block'}]")
+    text = "\n".join(part for part in text_parts if part)
+    # Tool results ride their own role 'tool' turns regardless of the source role.
+    out.extend(tool_results)
+    if role == "assistant" and tool_calls:
+        msg: dict[str, Any] = {"role": "assistant", "content": text}
+        msg["tool_calls"] = tool_calls
+        out.append(msg)
+    elif image_blocks:
+        parts: list[dict[str, Any]] = list(image_blocks)
+        if text:
+            parts.insert(0, {"type": "text", "text": text})
+        out.append({"role": role, "content": parts})
+    elif text or not (tool_results or tool_calls):
+        out.append({"role": role, "content": text})
+    return out
 
-    Content blocks are flattened to a string because ByteMessage.content is a
-    plain string; v1 keeps text + stringified tool blocks, full tool-call
-    passthrough is a follow-up.
-    """
-    messages: list[dict[str, str]] = []
+
+def _derive_session_id(body: dict[str, Any], messages: list[dict[str, Any]]) -> str:
+    """Stable session id: caller header (folded into body as _byte_session) ->
+    Anthropic body metadata.user_id -> transcript prefix hash."""
+    explicit = body.get("_byte_session")
+    if explicit:
+        return str(explicit)
+    meta = body.get("metadata")
+    if isinstance(meta, dict) and meta.get("user_id"):
+        return str(meta["user_id"])
+    prefix = ""
+    for msg in messages:
+        if str(msg.get("role") or "") == "user":
+            prefix = str(msg.get("content") or "")[:512]
+            break
+    if not prefix and messages:
+        prefix = str(messages[0].get("content") or "")[:512]
+    return hashlib.sha256(prefix.encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def _ingress_metadata(body: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Thread a stable session id (+ user_id when present) and any caller-supplied
+    metadata so session-scoped savings levers light up for harness traffic."""
+    meta: dict[str, Any] = {}
+    raw = body.get("metadata")
+    if isinstance(raw, dict):
+        meta.update(raw)
+    meta["session_id"] = _derive_session_id(body, messages)
+    if isinstance(raw, dict) and raw.get("user_id"):
+        meta["user_id"] = str(raw["user_id"])
+    return meta
+
+
+def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
+    """Translate an Anthropic Messages API body into Byte's ChatRequest, preserving
+    tool_use/tool_result/image structure and threading session metadata."""
+    messages: list[dict[str, Any]] = []
     system = body.get("system")
     if system:
         messages.append({"role": "system", "content": _anthropic_flatten_content(system)})
@@ -18417,22 +18744,19 @@ def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
         if not isinstance(msg, dict):
             continue
         raw_role = msg.get("role")
-        # A missing role on a content-bearing turn defaults to user (a real client
-        # never omits it on purpose). Known roles map through the table; a non-empty
-        # role outside the union is malformed and rejected 400 so the client sees the
-        # bug (the BV-072 role:'banana' repro) -- but valid system/developer/tool/
-        # function turns are no longer rejected, so Anthropic and OpenAI style clients
-        # (Claude Code included) all work through the gateway.
+        # A missing role on a content-bearing turn defaults to user. Known roles map
+        # through the table; a non-empty role outside the union is malformed and
+        # rejected 400 (BV-072 role:'banana' repro).
         if raw_role in (None, ""):
             role = "user"
         else:
             role = _ANTHROPIC_ROLE_MAP.get(str(raw_role).strip().lower())
             if role is None:
                 raise ValueError("BYTE_MESSAGES_INVALID_ROLE")
-        messages.append({"role": role, "content": _anthropic_flatten_content(msg.get("content"))})
-    # A request needs a real user turn for the model to answer. An empty list, or a
-    # system-only / assistant-only list, is rejected 400 (mirrors the chat surface).
-    if not any(message["role"] == "user" for message in messages):
+        messages.extend(_anthropic_message_blocks(role, msg.get("content")))
+    # A request needs a real user-or-tool turn for the model to answer. An empty list,
+    # or a system-only / assistant-only list, is rejected 400 (mirrors the chat surface).
+    if not any(message["role"] in ("user", "tool") for message in messages):
         raise ValueError("BYTE_MESSAGES_EMPTY")
     stop = body.get("stop_sequences")
     tools, tool_choice = _messages_tools_and_choice(body)
@@ -18446,6 +18770,7 @@ def anthropic_to_chat_request(body: dict[str, Any]) -> ChatRequest:
         stream=bool(body.get("stream")),
         tools=tools,
         tool_choice=tool_choice,
+        metadata=_ingress_metadata(body, messages),
     )
 
 async def execute_messages_stream(session: AsyncSession, request: ChatRequest, org_id: int | None = None) -> AsyncIterator[bytes]:

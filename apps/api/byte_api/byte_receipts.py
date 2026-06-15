@@ -146,6 +146,9 @@ def _snapshot_from_request(row: ByteRequest) -> dict[str, Any]:
     cost_usd = float(row.cost_usd or 0.0)
     raw_cost = float(row.raw_cost_usd if row.raw_cost_usd is not None else cost_usd)
     byte_cost = float(row.byte_cost_usd if row.byte_cost_usd is not None else cost_usd)
+    # savings_usd is the canonical signed total (includes same-model channels); trust it when present.
+    # The raw-byte form only fills in for a row that never populated it, and raw may carry provider-cache
+    # premiums the signed total already nets, so a stored savings_usd is never recomputed from raw-byte.
     savings = float(row.savings_usd if row.savings_usd is not None else (raw_cost - byte_cost))
     return {
         "raw_cost_usd": raw_cost,

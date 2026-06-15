@@ -546,8 +546,10 @@ def test_apply_tool_contract_branches() -> None:
 
     tools = [{"function": {"name": f"tool_{i}", "description": "d" * 50, "parameters": {"properties": {}}}} for i in range(10)]
     # The default-on agentic carve-out preserves tools verbatim for a default tool_choice; turn it off
-    # here so the legacy gating branch (optimize/passthrough) is the behaviour under test.
+    # here so the legacy gating branch (optimize/passthrough) is the behaviour under test. Toolspace
+    # (now default 'active') supersedes that legacy gate, so turn it off too.
     os.environ["BYTE_AGENTIC_TOOL_CARVEOUT"] = "0"
+    os.environ["BYTE_TOOLSPACE_MODE"] = "off"
     get_settings.cache_clear()
     try:
         optimizations3: dict[str, Any] = {"tool_contract_gate": True}
@@ -556,6 +558,7 @@ def test_apply_tool_contract_branches() -> None:
         assert optimizations3["tool_contract_metrics"]["status"] in {"optimized", "passthrough"}
     finally:
         os.environ.pop("BYTE_AGENTIC_TOOL_CARVEOUT", None)
+        os.environ.pop("BYTE_TOOLSPACE_MODE", None)
         get_settings.cache_clear()
 
     # Default-on carve-out: a tools list with a model-decides choice is preserved verbatim.

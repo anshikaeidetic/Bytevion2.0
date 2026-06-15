@@ -552,10 +552,10 @@ def test_compatible_models_lists_org_aliases() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
-        # No enabled aliases yet -> the synthetic default model is returned.
+        # No enabled aliases yet -> the managed sentinel 'auto' (always resolvable) is returned.
         empty = client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
         assert empty.status_code == 200
-        assert empty.json()["data"][0]["id"] == "byte-router-auto"
+        assert empty.json()["data"][0]["id"] == "auto"
 
 
 def test_compatible_chat_unknown_pinned_model_is_404(monkeypatch: Any) -> None:

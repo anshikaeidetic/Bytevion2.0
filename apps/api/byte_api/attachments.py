@@ -11,6 +11,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -803,6 +804,94 @@ def _attachment_used_stamp(
     }
 
 
+# Inlined-attachment detection: harnesses paste file bodies straight into the user turn (no
+# attachment_ids handle). Only blocks above this floor are treated as attachments so short snippets
+# are never touched.
+_INLINE_MIN_TOKENS = 400
+_FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_DATA_URI_RE = re.compile(r"data:[\w.+-]+/[\w.+-]+;base64,[A-Za-z0-9+/=\s]{200,}")
+
+
+def _detect_inlined_attachments(text: str) -> list[tuple[str, str]]:
+    """Conservative (kind, body) blocks inside a user turn: large fenced code blocks, base64 data
+    URIs, and a large pasted body when the whole turn clears the floor. Size-gated by token count."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    found: list[tuple[str, str]] = []
+    for match in _FENCE_RE.finditer(text):
+        body = match.group(1)
+        if approx_tokens(body) >= _INLINE_MIN_TOKENS:
+            found.append(("code", body))
+    for match in _DATA_URI_RE.finditer(text):
+        body = match.group(0)
+        if approx_tokens(body) >= _INLINE_MIN_TOKENS:
+            found.append(("binary", body))
+    if not found and approx_tokens(text) >= _INLINE_MIN_TOKENS:
+        found.append(("text", text))
+    return found
+
+
+def _inline_document(kind: str, body: str) -> CanonicalDocument:
+    """Build a CanonicalDocument from a pasted block; split on blank lines so the optimizer has
+    sections to select from."""
+    chunks = [chunk.strip() for chunk in re.split(r"\n\s*\n", body) if chunk.strip()] or [body]
+    sections = [
+        DocumentSection(section_id=f"s{index}", kind="text", title=f"block {index}", text=chunk, token_estimate=approx_tokens(chunk))
+        for index, chunk in enumerate(chunks)
+    ]
+    return CanonicalDocument(
+        file_kind=kind,
+        filename="inline",
+        status="ready",
+        sections=sections,
+        token_estimate=sum(section.token_estimate for section in sections),
+    )
+
+
+def _distill_inlined(text: str, question: str) -> tuple[int, int]:
+    """Distill any inlined attachment blocks in ``text``; returns (full_tokens, distilled_tokens)
+    accumulated only over blocks that produced a real reduction (honest: never books a non-reduction)."""
+    full = 0
+    distilled = 0
+    for kind, body in _detect_inlined_attachments(text):
+        document = _inline_document(kind, body)
+        result = distill(document, question)
+        if not result.prompt_text:
+            continue
+        if result.distilled_tokens >= result.full_tokens:
+            continue  # only a real reduction is booked
+        full += result.full_tokens
+        distilled += result.distilled_tokens
+    return full, distilled
+
+
+def _stamp_inlined_attachments(request: ChatRequest) -> ChatRequest:
+    """No attachment_ids handle: detect inlined attachment content in the latest user turn and stamp
+    the full/distilled basis services.py prices via the would-have-paid baseline. Non-destructive:
+    messages are untouched; only metadata is added when a real reduction exists."""
+    question = ""
+    body_text = ""
+    for message in reversed(request.messages):
+        if message.role == "user":
+            question = message.content
+            body_text = message.content
+            break
+    if not body_text:
+        return request
+    full_tokens, distilled_tokens = _distill_inlined(body_text, question)
+    if full_tokens <= 0 or distilled_tokens >= full_tokens:
+        return request
+    extra_metadata: dict[str, Any] = {
+        "byte_attachments": {
+            "count": 1,
+            "full_tokens": full_tokens,
+            "distilled_tokens": distilled_tokens,
+            "levels": ["inline_distill"],
+        },
+    }
+    return request.model_copy(update={"metadata": {**dict(request.metadata or {}), **extra_metadata}})
+
+
 async def expand_request_attachments(session: AsyncSession, request: ChatRequest, org_id: int) -> ChatRequest:
     """Byte path: send each attachment's dense, cacheable representation as a
     stable prefix, escalating to raw sections only where the question needs them.
@@ -814,7 +903,7 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
     """
     attachment_ids = list(getattr(request, "attachment_ids", None) or [])
     if not attachment_ids:
-        return request
+        return _stamp_inlined_attachments(request)
     await await_attachments_ready(session, attachment_ids, org_id)
     pairs = await _load_document_rows(session, attachment_ids, org_id, strict=True)
     if not pairs:
@@ -883,10 +972,14 @@ async def expand_request_attachments(session: AsyncSession, request: ChatRequest
     if images or existing_vision:
         extra_metadata["byte_vision_images"] = [*existing_vision, *images]
     av_ids = list(getattr(request, "attachment_ids", None) or [])
+    av_metrics: dict[str, Any] = {}
     if av_ids:
-        av_metrics = await _voice_route_metrics(session, av_ids)
-        if av_metrics:
-            extra_metadata["av_request_metrics"] = av_metrics
+        av_metrics = dict(await _voice_route_metrics(session, av_ids))
+    # The attachment token reduction is priced by services.py off the byte_attachments
+    # {full_tokens,distilled_tokens} basis above (would-have-paid baseline), never a separate
+    # av_request_metrics delta -- folding one here would double-count against compression.
+    if av_metrics:
+        extra_metadata["av_request_metrics"] = av_metrics
     expanded = request
     if dense_blocks:
         expanded = _inject_dense_prefix(expanded, dense_blocks)

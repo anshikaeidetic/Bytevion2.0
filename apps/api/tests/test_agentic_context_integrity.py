@@ -138,12 +138,53 @@ def _create_alias(client: TestClient, headers: dict[str, str], alias_name: str, 
     assert alias.status_code == 200
 
 
+# Non-destructive crush: a stale tool body may be replaced by its recall digest (the archived
+# marker + a ctx- handle); the original is stored and the byte_recall tool is injected so the
+# model recovers equivalent content. This is the ONLY substitution the contract permits.
+_ARCHIVED_MARKER = "[byte-archived:"
+
+
+def _tool_names(tools: list[dict[str, Any]] | None) -> set[str]:
+    out: set[str] = set()
+    for tool in tools or []:
+        if isinstance(tool, dict):
+            func = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            out.add(str(func.get("name") or ""))
+    return out
+
+
+def _turn_preserved(sent: list[dict[str, Any]], got: list[dict[str, Any]], got_tools: set[str]) -> bool:
+    # Same shape (role sequence) and same tool_call_id pairing.
+    if [str(m.get("role") or "") for m in sent] != [str(m.get("role") or "") for m in got]:
+        return False
+    crushed = False
+    for s, g in zip(sent, got, strict=True):
+        if str(s.get("tool_call_id") or "") != str(g.get("tool_call_id") or ""):
+            return False
+        s_calls = json.dumps(s.get("tool_calls"), sort_keys=True) if s.get("tool_calls") else ""
+        g_calls = json.dumps(g.get("tool_calls"), sort_keys=True) if g.get("tool_calls") else ""
+        if s_calls != g_calls:
+            return False
+        s_body = str(s.get("content") or "")
+        g_body = str(g.get("content") or "")
+        if s_body == g_body:
+            continue
+        # The only allowed mutation is a tool-result body crushed to its recall digest.
+        if str(s.get("role") or "") == "tool" and _ARCHIVED_MARKER in g_body and "ctx-" in g_body:
+            crushed = True
+            continue
+        return False
+    # If any body was crushed, the originals must be recoverable: byte_recall is injected.
+    return (not crushed) or ("byte_recall" in got_tools)
+
+
 def test_agentic_session_passes_through_verbatim(monkeypatch: Any) -> None:
-    captured: list[list[dict[str, Any]]] = []
+    captured: list[dict[str, Any]] = []
 
     async def capture(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
-        captured.append([dict(item) for item in payload.get("messages") or []])
-        prompt_tokens = max(1, sum(len(str(item.get("content") or "").split()) for item in payload.get("messages") or []))
+        msgs = [dict(item) for item in payload.get("messages") or []]
+        captured.append({"messages": msgs, "tools": _tool_names(payload.get("tools"))})
+        prompt_tokens = max(1, sum(len(str(item.get("content") or "").split()) for item in msgs))
         return ByteNativeResult(
             content=f"Step done ({len(captured)}). Suite green.",
             usage={"prompt_tokens": prompt_tokens, "completion_tokens": 10},
@@ -152,14 +193,14 @@ def test_agentic_session_passes_through_verbatim(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(services, "native_complete", capture)
     alias = f"byte-agentic-{uuid4().hex[:8]}"
-    sent_signatures: list[list[tuple[Any, ...]]] = []
+    sent_turns: list[list[dict[str, Any]]] = []
     with TestClient(create_app()) as client:
         headers = _signup(client)
         _create_alias(client, headers, alias)
         key = client.post("/api/v1/keys", headers=headers, json={"name": "agentic"}).json()["key"]
         for step in range(1, 13):
             messages = _turn_messages(step)
-            sent_signatures.append(_signature(messages))
+            sent_turns.append(messages)
             response = client.post(
                 "/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
@@ -167,13 +208,15 @@ def test_agentic_session_passes_through_verbatim(monkeypatch: Any) -> None:
             )
             assert response.status_code == 200, response.text
 
-    # Every provider call saw the transcript byte-identically as the harness sent it. The
-    # provider may be called more than once per turn (round-1 only for agentic turns), so
-    # match each sent turn against the calls in order.
+    # Each sent turn reaches the provider non-destructively: every non-tool turn byte-identical,
+    # tool_call pairing intact, and any crushed tool body served by an injected byte_recall. The
+    # provider may be called more than once per turn (round-1 only for agentic turns), so each
+    # sent turn must match at least one captured call.
     assert len(captured) >= 12
-    captured_signatures = [_signature(item) for item in captured]
-    for index, sent in enumerate(sent_signatures):
-        assert sent in captured_signatures, f"turn {index + 1} transcript was mutated before the provider"
+    for index, sent in enumerate(sent_turns):
+        assert any(_turn_preserved(sent, call["messages"], call["tools"]) for call in captured), (
+            f"turn {index + 1} transcript was destructively mutated before the provider"
+        )
 
     async def _rows() -> list[ByteRequest]:
         await engine.dispose()
@@ -185,9 +228,9 @@ def test_agentic_session_passes_through_verbatim(monkeypatch: Any) -> None:
     assert len(rows) == 12
     last = rows[-1]
     assert last.session_memory_status == "agentic_carve_out"
-    # Sentence compression is gone; agentic transcripts pass verbatim unless the context
-    # engine replaced a stale tool body with its recallable digest (none in this fixture -
-    # every body is under the crush floor, which the byte-identical capture above proves).
+    # Sentence compression is gone; agentic transcripts pass through unaltered except for the
+    # context engine swapping a stale tool body for its recallable digest (the non-destructive
+    # match above proves the originals stay recoverable via byte_recall).
     assert last.compression_status in {"layer_removed", "context_engine"}
     assert str(last.rag_budget_status or "") == "agentic_carve_out"
     assert str(last.typed_context_status or "") == "agentic_carve_out"

@@ -343,7 +343,11 @@ def meter_request(
     else:
         pass_through = 0
         premium = 0
-    value_share = 0  # The value-share rider is layered by the caller AFTER metering (gated on confidence).
+    # The value-share rider is layered by the caller AFTER metering (gated on confidence). The meter
+    # never suppresses same-model SKUs (cache_read/compression/optimization_input) on a no_baseline row,
+    # so the caller's floor can admit them when served-alias pricing is verified; only routing is gated
+    # on dual verification, caller-side.
+    value_share = 0
     customer_bill = pass_through + bcu_fee_micro_usd + premium + value_share
 
     return BcuMeterResult(

@@ -260,7 +260,9 @@ class Settings:
         self.salvage_patch_budget_ratio = float(os.getenv("BYTE_SALVAGE_PATCH_BUDGET_RATIO", "0.45"))
         # Gateway-Virtual Toolspace: absorbed tool-result paging behind recall stubs + deferred
         # tool catalogs behind a virtual search tool, both served gateway-side.
-        self.toolspace_mode = os.getenv("BYTE_TOOLSPACE_MODE", "shadow").strip().lower() or "shadow"
+        # Active by default so the tool-body/schema savings path mutates the payload; operators can
+        # still pin shadow/off via the env var.
+        self.toolspace_mode = os.getenv("BYTE_TOOLSPACE_MODE", "active").strip().lower() or "active"
         self.toolspace_page_min_tokens = int(os.getenv("BYTE_TOOLSPACE_PAGE_MIN_TOKENS", "320"))
         self.toolspace_page_keep_recent = int(os.getenv("BYTE_TOOLSPACE_PAGE_KEEP_RECENT", "2"))
         self.toolspace_catalog_budget_tokens = int(os.getenv("BYTE_TOOLSPACE_CATALOG_BUDGET_TOKENS", "2400"))

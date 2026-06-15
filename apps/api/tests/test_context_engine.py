@@ -126,7 +126,8 @@ def test_json_rows_crush_digest_and_salient_rows_survive() -> None:
     assert '"cell":"{...2 keys}"' in result.text
     assert "rows elided" in result.text
     assert result.handle_line == HANDLE_LINE
-    assert result.handle_line == "[byte:page {handle} | full content via byte_recall]"
+    # One shared marker shape (engine + byte_recall toolspace import it); crushed body stays recallable.
+    assert result.handle_line == "[byte-archived:{handle}] full content via byte_recall"
     assert result.crushed_tokens < result.original_tokens
 
 
@@ -206,7 +207,9 @@ def test_under_min_tokens_passthrough_returns_original_object() -> None:
     assert result.text is small
     assert result.handle_line == ""
     assert result.original_tokens == result.crushed_tokens
-    medium = "\n".join(f"2026-06-12 11:00:{index:02d} INFO warmup {index}" for index in range(50))
+    # Under the lowered adaptive crush floor (~120 tok at the 600 budget): a small log still
+    # passes through verbatim — crushing only nets out once a body clears the per-turn budget.
+    medium = "\n".join(f"2026-06-12 11:00:{index:02d} INFO warmup {index}" for index in range(12))
     outcome = crush_payload(medium)
     assert outcome.status == "passthrough"
     assert outcome.text is medium

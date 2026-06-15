@@ -113,6 +113,14 @@ const anthropicEnv = (ctx: IntegrationContext): Array<[string, string]> => [
   ['ANTHROPIC_BASE_URL', ctx.baseUrl],
   ['ANTHROPIC_AUTH_TOKEN', ctx.byteKey],
 ]
+// Claude Code: also pin the primary + small/fast model to the managed alias so the harness
+// selects a Byte-resolvable model instead of its built-in Anthropic default (which would never
+// route through Byte's optimizers).
+const claudeCodeEnv = (ctx: IntegrationContext): Array<[string, string]> => [
+  ...anthropicEnv(ctx),
+  ['ANTHROPIC_MODEL', ctx.modelAlias],
+  ['ANTHROPIC_SMALL_FAST_MODEL', ctx.modelAlias],
+]
 
 // Shared config-dir helpers so new entries and detect.ts agree on locations.
 const xdg = (): string => process.env.XDG_CONFIG_HOME || join(homedir(), '.config')
@@ -129,18 +137,19 @@ const INTEGRATIONS: Integration[] = [
     // Flat-key writer under [env]: ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN. ANTHROPIC_BASE_URL
     // is the sentinel so disconnect removes the pair only when it still points at Byte's gateway,
     // never destroying a user's own real Anthropic base-url/token they had set there.
-    strip: { flatUnit: { container: 'env', keys: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'], sentinel: 'ANTHROPIC_BASE_URL' } },
+    strip: { flatUnit: { container: 'env', keys: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL'], sentinel: 'ANTHROPIC_BASE_URL' } },
     build: (ctx) => ({
-      env: anthropicEnv(ctx),
+      env: claudeCodeEnv(ctx),
       instructions: [
         'Claude Code reads ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN (env or ~/.claude/settings.json).',
+        `Pins ANTHROPIC_MODEL + ANTHROPIC_SMALL_FAST_MODEL to ${ctx.modelAlias} so Byte selects the model.`,
         'Set the env vars below (or use --write), then start Claude Code.',
       ],
       settingsFile: {
         path: join(homedir(), '.claude', 'settings.json'),
         apply: (existing) => ({
           ...(existing && typeof existing === 'object' ? existing : {}),
-          env: { ...(existing?.env ?? {}), ANTHROPIC_BASE_URL: ctx.baseUrl, ANTHROPIC_AUTH_TOKEN: ctx.byteKey },
+          env: { ...(existing?.env ?? {}), ANTHROPIC_BASE_URL: ctx.baseUrl, ANTHROPIC_AUTH_TOKEN: ctx.byteKey, ANTHROPIC_MODEL: ctx.modelAlias, ANTHROPIC_SMALL_FAST_MODEL: ctx.modelAlias },
         }),
       },
     }),
@@ -402,7 +411,7 @@ const INTEGRATIONS: Integration[] = [
     compat: 'openai',
     build: (ctx) => ({
       env: openaiEnv(ctx),
-      instructions: ['Windsurf → custom/OpenAI-compatible model settings:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`],
+      instructions: ['Windsurf → custom/OpenAI-compatible model settings:', `  Base URL: ${ctx.baseUrl}/v1`, `  API Key:  ${ctx.byteKey}`, `  Model:    ${ctx.modelAlias}`],
     }),
   },
   {
@@ -528,8 +537,8 @@ const INTEGRATIONS: Integration[] = [
     title: 'Qwen Code',
     compat: 'openai',
     build: (ctx) => ({
-      env: openaiEnv(ctx),
-      instructions: ['Qwen Code → set the OpenAI-compatible env vars below (DashScope compatible-mode style).'],
+      env: [...openaiEnv(ctx), ['OPENAI_MODEL', ctx.modelAlias]],
+      instructions: [`Qwen Code → set the OpenAI-compatible env vars below (OPENAI_MODEL pins ${ctx.modelAlias}).`],
     }),
   },
   {
@@ -548,8 +557,8 @@ const INTEGRATIONS: Integration[] = [
     title: 'Gemini CLI',
     compat: 'openai',
     build: (ctx) => ({
-      env: openaiEnv(ctx),
-      instructions: ['Gemini CLI custom-endpoint support is limited; the OpenAI-compatible env below works where supported.'],
+      env: [...openaiEnv(ctx), ['OPENAI_MODEL', ctx.modelAlias]],
+      instructions: [`Gemini CLI custom-endpoint support is limited; the OpenAI-compatible env below (OPENAI_MODEL pins ${ctx.modelAlias}) works where supported.`],
     }),
   },
   {
@@ -564,6 +573,7 @@ const INTEGRATIONS: Integration[] = [
         `  client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="${ctx.byteKey}")`,
         'JavaScript:',
         `  new OpenAI({ baseURL: "${ctx.baseUrl}/v1", apiKey: "${ctx.byteKey}" })`,
+        `Pass model="${ctx.modelAlias}" on each request so Byte selects the model.`,
       ],
     }),
   },
