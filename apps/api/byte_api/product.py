@@ -4101,6 +4101,15 @@ def register_product_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail="BYTE_MODEL_NOT_FOUND")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        # Enabling an unpriced/pending model self-heals its pricing now (off the hot path) so it
+        # shows priced in the portal and bills/saves correctly on the first request -- an unpriced
+        # model makes byte_cost and would-have-paid both 0 (zero savings). Best-effort.
+        if bool(getattr(item, "enabled", False)) and float(getattr(item, "input_price_per_million", 0.0) or 0.0) <= 0.0 and str(getattr(item, "pricing_status", "") or "") != "verified":
+            try:
+                await refresh_pricing_status(session, current.org_id)
+                item = await session.get(type(item), item.id) or item
+            except Exception:
+                pass
         roles = await auto_pair_roles(session, current.org_id)
         pair_status = await auto_pair_status(session, current.org_id)
         return _provider_model_out(item, roles.get(item.id, ""), bool(pair_status.get("ready")))

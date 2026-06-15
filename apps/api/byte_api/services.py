@@ -2480,6 +2480,71 @@ async def _provider_model_for_alias(session: AsyncSession, alias: ByteAlias) -> 
     result = await session.execute(select(ByteProviderModel).where(ByteProviderModel.alias_id == alias.id, ByteProviderModel.org_id == alias.org_id))
     return result.scalar_one_or_none()
 
+
+# Orgs whose pending models have already had ONE background pricing backfill scheduled this process,
+# so the serve path never spawns a network resolve more than once per org (zero added latency).
+_PRICING_BACKFILL_SCHEDULED: set[int] = set()
+
+
+def _local_catalog_price(model_id: str) -> dict[str, Any] | None:
+    """Network-free price lookup from the built-in catalog (exact id or last path segment)."""
+    mid = str(model_id or "").strip().lower()
+    if not mid:
+        return None
+    catalog = {key.lower(): value for key, value in _model_pricing_catalog().items()}
+    return catalog.get(mid) or catalog.get(mid.split("/")[-1])
+
+
+async def _backfill_org_pricing(org_id: int) -> None:
+    """Background (off the hot path) network resolve+persist of an org's pending model pricing.
+    Reuses the same tested resolver the manual Refresh uses; own session so it never touches a
+    request transaction. Best-effort, scheduled at most once per org per process."""
+    try:
+        from .db import SessionLocal
+        async with SessionLocal() as bg_session:
+            await refresh_pricing_status(bg_session, org_id)
+    except Exception:
+        _PRICING_BACKFILL_SCHEDULED.discard(org_id)
+
+
+async def _ensure_alias_priced(session: AsyncSession, alias: ByteAlias) -> None:
+    """Self-heal pricing for the served model so the would-have-paid basis is real.
+
+    A connected model whose price did not resolve at connect (registry miss, transient network)
+    stays pending/0 -> byte_cost AND would-have-paid both 0 -> zero savings regardless of how well
+    the optimizers ran. Zero added latency: price instantly from the built-in catalog when possible;
+    otherwise schedule ONE background network refresh per org (the next request then quotes a real
+    basis). Best-effort -- never blocks or breaks the served request."""
+    try:
+        if float(alias.input_price_per_million or 0.0) > 0.0 or float(alias.output_price_per_million or 0.0) > 0.0:
+            return
+        pm = await _provider_model_for_alias(session, alias)
+        if pm is None:
+            return
+        if float(pm.input_price_per_million or 0.0) > 0.0 or float(pm.output_price_per_million or 0.0) > 0.0:
+            alias.input_price_per_million = float(pm.input_price_per_million or 0.0)
+            alias.output_price_per_million = float(pm.output_price_per_million or 0.0)
+            return
+        local = _local_catalog_price(pm.model_id)
+        if local is not None:
+            # Instant, network-free: price this request now from the built-in catalog.
+            now = datetime.now(UTC)
+            pm.input_price_per_million = float(local["input_price_per_million"])
+            pm.output_price_per_million = float(local["output_price_per_million"])
+            pm.pricing_status = "verified" if str(pm.pricing_status or "") != "verified" else pm.pricing_status
+            pm.last_verified_at = now
+            pm.updated_at = now
+            alias.input_price_per_million = pm.input_price_per_million
+            alias.output_price_per_million = pm.output_price_per_million
+            return
+        # Non-catalog provider model: resolve its real list price off the hot path (once per org).
+        if int(pm.org_id) not in _PRICING_BACKFILL_SCHEDULED:
+            _PRICING_BACKFILL_SCHEDULED.add(int(pm.org_id))
+            with contextlib.suppress(Exception):
+                asyncio.ensure_future(_backfill_org_pricing(int(pm.org_id)))
+    except Exception:
+        pass
+
 async def billing_quote_for_alias(session: AsyncSession, tokens_in: int, tokens_out: int, alias: ByteAlias) -> dict[str, Any]:
     provider_model = await _provider_model_for_alias(session, alias)
     if provider_model:
@@ -12465,6 +12530,10 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
             if await alias_exists_any_state(session, selected_model, selected_org_id):
                 raise LookupError("BYTE_MODEL_DISABLED") from exc
             raise LookupError("BYTE_MODEL_NOT_FOUND") from exc
+    # Self-heal pricing for the served model before billing: an unpriced connected model makes
+    # byte_cost AND would-have-paid both 0 -> zero savings regardless of optimization. Resolve once
+    # (process-cached) and persist so the basis is real from the first request. Best-effort.
+    await _ensure_alias_priced(session, alias)
     endpoint_url = decrypt_text(endpoint.endpoint_cipher)
     secret_key = decrypt_text(endpoint.secret_cipher)
     model_ref = decrypt_text(alias.model_cipher)
