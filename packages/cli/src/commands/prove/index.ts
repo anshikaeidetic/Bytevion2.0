@@ -61,7 +61,7 @@ export interface ProofTask {
 // percent). A wide interval is exactly what makes the server refuse a win, so we always show it.
 export type Ci95 = [number, number]
 
-// The aggregate over all tasks x samples.
+// The aggregate over measured tasks. Replicates are averaged into one observation per task.
 export interface ProofAggregate {
   // Overall cost / latency reduction as a PERCENT (positive = Byte is cheaper / faster).
   cost_reduction_pct: number
@@ -86,7 +86,7 @@ export interface ProofPayload {
   generated_at: string
   // Where the tasks came from: a user-supplied suite file, or recorded history.
   suite_source: 'suite' | 'history' | string
-  // Total number of task observations behind the aggregate (tasks x samples_per_task).
+  // Total number of task observations behind the aggregate (one averaged observation per task).
   n: number
   samples_per_task: number
   tasks: ProofTask[]
@@ -234,11 +234,11 @@ export function refusalReason(payload: Pick<ProofPayload, 'passed' | 'refusal_re
 
 export default class Prove extends BaseCommand {
   static description =
-    'Sign a cost+quality proof on YOUR OWN tasks: run each task through the real production dual-lane path (direct vs the optimized Byte call) and print the per-task and overall cost/latency reduction, the verifier quality states, the dominance pass-rate, the never-worse count, n, and the 95% CIs. Refuses (and exits nonzero) when n is below the floor or a CI is too wide - a weak win is never claimed. The proof is a signed envelope you can write with --out and verify offline with `prove verify`.'
+    'Sign a cost+quality proof on YOUR OWN tasks: run each task through the real production dual-lane path (direct vs the optimized Byte call) and print the per-task and overall cost/latency reduction, the verifier quality states, the dominance pass-rate, the never-worse count, n, and the 95% CIs. Synchronous suites are capped at 25 tasks; --samples runs replicates per task and averages them into one observation per task. Refuses (and exits nonzero) when n is below the floor or a CI is too wide - a weak win is never claimed. The proof is a signed envelope you can write with --out and verify offline with `prove verify`.'
 
   static examples = [
     '<%= config.bin %> prove --suite ./tasks.json',
-    '<%= config.bin %> prove --suite ./tasks.json --samples 5 --out proof.json',
+    '<%= config.bin %> prove --suite ./tasks.json --samples 3 --out proof.json',
     '<%= config.bin %> prove --from-history 20 --samples 3',
     '<%= config.bin %> prove --suite ./tasks.json --json > proof.json',
   ]
@@ -253,7 +253,7 @@ export default class Prove extends BaseCommand {
       exclusive: ['suite'],
     }),
     samples: Flags.integer({
-      description: 'Repetitions per task (more samples tighten the CIs and let a real win clear the refusal floor). The server enforces its own minimum.',
+      description: 'Repetitions per task, accepted range 1..3. Replicates are averaged into one observation per task, so proof n remains the measured task count.',
     }),
     out: Flags.string({
       char: 'o',

@@ -15,6 +15,29 @@ from typing import Any
 import httpx
 
 from .byte_utils import normalize_tool_message_pairing
+from .native_breaker import (
+    _BREAKER_FAILURE_THRESHOLD as _BREAKER_FAILURE_THRESHOLD,
+)
+from .native_breaker import (
+    _BREAKER_OPEN_SECONDS as _BREAKER_OPEN_SECONDS,
+)
+from .native_breaker import (
+    _BREAKER_STATE as _BREAKER_STATE,
+)
+from .native_breaker import (
+    _BREAKER_WINDOW_SECONDS as _BREAKER_WINDOW_SECONDS,
+)
+from .native_breaker import (
+    _breaker_host as _breaker_host,
+)
+from .native_breaker import (
+    breaker_is_open,
+    breaker_record_failure,
+    breaker_record_success,
+)
+from .native_breaker import (
+    breaker_reset as breaker_reset,
+)
 
 logger = logging.getLogger("byte.native_adapters")
 
@@ -190,68 +213,8 @@ def headroom_for_host(url: str) -> float:
         return 1.0
 
 
-# --- Per-provider circuit breaker -------------------------------------------------
-# Trip after `_BREAKER_FAILURE_THRESHOLD` failures within `_BREAKER_WINDOW_SECONDS`;
-# stay open for `_BREAKER_OPEN_SECONDS`; first request after cooldown probes (half-open).
-_BREAKER_STATE: dict[str, dict[str, Any]] = {}
-_BREAKER_FAILURE_THRESHOLD = 5
-_BREAKER_WINDOW_SECONDS = 60.0
-_BREAKER_OPEN_SECONDS = 30.0
-
-
-def _breaker_host(url: str) -> str:
-    return urllib.parse.urlsplit(url).netloc or url
-
-
-def breaker_is_open(url: str) -> bool:
-    """Return True iff the breaker for this URL's host is currently open and the
-    caller should fast-fail without attempting the request."""
-    host = _breaker_host(url)
-    state = _BREAKER_STATE.get(host)
-    if not state or state.get("opened_at") is None:
-        return False
-    now = time.monotonic()
-    elapsed = now - state["opened_at"]
-    if elapsed < _BREAKER_OPEN_SECONDS:
-        return True
-    # Cooldown elapsed -- allow one half-open probe; other callers fast-fail.
-    if state.get("half_open_probe"):
-        return True
-    state["half_open_probe"] = True
-    return False
-
-
-def breaker_record_failure(url: str) -> None:
-    host = _breaker_host(url)
-    now = time.monotonic()
-    state = _BREAKER_STATE.setdefault(host, {})
-    first = state.get("first_failure_at")
-    if first is None or (now - first) > _BREAKER_WINDOW_SECONDS:
-        state["failures"] = 0
-        state["first_failure_at"] = now
-    state["failures"] = int(state.get("failures") or 0) + 1
-    state["half_open_probe"] = False
-    if state["failures"] >= _BREAKER_FAILURE_THRESHOLD:
-        state["opened_at"] = now
-
-
-def breaker_record_success(url: str) -> None:
-    host = _breaker_host(url)
-    state = _BREAKER_STATE.get(host)
-    if not state:
-        return
-    state["failures"] = 0
-    state["first_failure_at"] = None
-    state["opened_at"] = None
-    state["half_open_probe"] = False
-
-
-def breaker_reset(url: str | None = None) -> None:
-    """Test helper -- clear one host's state or all of them."""
-    if url is None:
-        _BREAKER_STATE.clear()
-        return
-    _BREAKER_STATE.pop(_breaker_host(url), None)
+def _payload_breaker_scope(payload: dict[str, Any]) -> str:
+    return str(payload.get("secret_key") or "")
 
 
 class ByteNativeError(RuntimeError):
@@ -634,11 +597,12 @@ async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any],
     region = _bedrock_region(base_url)
     access_key, secret, session_token = _bedrock_credentials(str(payload.get("secret_key") or ""))
     url = _bedrock_url(base_url, model_id, stream=stream)
+    breaker_scope = _payload_breaker_scope(payload)
     data = json.dumps(body)
     aws_request = AWSRequest(method="POST", url=url, data=data, headers={"content-type": "application/json"})
     SigV4Auth(Credentials(access_key, secret, session_token), "bedrock", region).add_auth(aws_request)
     signed_headers = dict(aws_request.headers.items())
-    if breaker_is_open(url):
+    if breaker_is_open(url, breaker_scope):
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
     client = await _get_client(url)
@@ -647,27 +611,27 @@ async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any],
         try:
             response = await client.request("POST", url, headers=signed_headers, content=data, timeout=timeout)
         except httpx.RequestError as exc:
-            breaker_record_failure(url)
+            breaker_record_failure(url, breaker_scope)
             raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", str(exc)[:300]) from exc
     if response.status_code == 429:
         _on_provider_429(host)
-        breaker_record_failure(url)
+        breaker_record_failure(url, breaker_scope)
         raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text[:500], status=429)
     if response.status_code in {401, 403}:
         raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
     if response.status_code == 404:
         raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE", response.text[:500], status=404)
     if response.status_code >= 500:
-        breaker_record_failure(url)
+        breaker_record_failure(url, breaker_scope)
         raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
     if response.status_code >= 400:
         raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text[:500], status=response.status_code)
-    breaker_record_success(url)
+    breaker_record_success(url, breaker_scope)
     return response
 
 
-async def _request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0) -> Any:
-    if breaker_is_open(url):
+async def _request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0, breaker_scope: str = "") -> Any:
+    if breaker_is_open(url, breaker_scope):
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
     last_error = "BYTE_NATIVE_UNAVAILABLE"
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
@@ -684,7 +648,7 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
             except httpx.RequestError as exc:
                 last_error = "BYTE_NATIVE_UNAVAILABLE"
                 if is_final:
-                    breaker_record_failure(url)
+                    breaker_record_failure(url, breaker_scope)
                     raise ByteNativeError(last_error, str(exc)[:300]) from exc
                 await asyncio.sleep(_backoff_delay(attempt))
             else:
@@ -705,11 +669,11 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
                     # Survived every retry -- report as throttling, not a generic failure,
                     # and feed the breaker so a sustained rate-limit short-circuits fast.
                     logger.warning("provider 429 after retries: host=%s body=%r", host, response.text[:300])
-                    breaker_record_failure(url)
+                    breaker_record_failure(url, breaker_scope)
                     raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text[:500], status=429)
                 if response.status_code >= 500:
                     logger.warning("provider 5xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
-                    breaker_record_failure(url)
+                    breaker_record_failure(url, breaker_scope)
                     raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
                 if response.status_code >= 400:
                     logger.warning("provider 4xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
@@ -718,9 +682,9 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
                     payload_out = response.json()
                 except Exception as exc:
                     raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
-                breaker_record_success(url)
+                breaker_record_success(url, breaker_scope)
                 return payload_out
-    breaker_record_failure(url)
+    breaker_record_failure(url, breaker_scope)
     raise ByteNativeError(last_error, status=last_status)
 
 
@@ -730,7 +694,7 @@ async def list_models(base_url: str, secret_key: str, adapter_profile: str, time
     if not selected_base:
         raise ByteNativeError("BYTE_GATEWAY_PROFILE_URL_REQUIRED")
     url = _models_url(selected_base, profile, secret_key)
-    payload = await _request_json("GET", url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds)
+    payload = await _request_json("GET", url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     # Follow pagination so the org sees its provider's COMPLETE catalog; a page failure
     # keeps what was already fetched rather than failing the listing.
     merged = payload
@@ -740,7 +704,7 @@ async def list_models(base_url: str, secret_key: str, adapter_profile: str, time
         if not next_url:
             break
         try:
-            page = await _request_json("GET", next_url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds)
+            page = await _request_json("GET", next_url, headers=_headers(profile, secret_key), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
         except ByteNativeError:
             break
         _merge_models_page(merged, page)
@@ -1736,7 +1700,7 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
         usage = _bedrock_usage(response)
         return ByteNativeResult(content=content, usage=usage, model=model_ref, finish_reason=finish_reason, raw=response)
     url = _chat_url(base_url, profile, model_ref, secret_key)
-    response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds)
+    response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     if not isinstance(response, dict):
         raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
     if profile == BYTE_MESSAGES:
@@ -1974,9 +1938,10 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
     url = _gateway_execute_url(payload)
     if not url:
         return None
+    breaker_scope = _payload_breaker_scope(payload)
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     model_ref = str(payload.get("model_ref") or "")
-    if breaker_is_open(url):
+    if breaker_is_open(url, breaker_scope):
         return None
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
     client = await _get_client(url)
@@ -1987,7 +1952,7 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
         except UnicodeEncodeError as exc:
             raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
         except httpx.RequestError:
-            breaker_record_failure(url)
+            breaker_record_failure(url, breaker_scope)
             return None
     if response.status_code == 429:
         _on_provider_429(host)
@@ -1996,11 +1961,11 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
     if response.status_code in {404, 405, 501}:
         return None
     if response.status_code >= 500:
-        breaker_record_failure(url)
+        breaker_record_failure(url, breaker_scope)
         return None
     if response.status_code >= 400:
         return None
-    breaker_record_success(url)
+    breaker_record_success(url, breaker_scope)
     try:
         body = response.json()
     except Exception as exc:
@@ -2024,6 +1989,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     base_url = str(payload.get("endpoint_url") or default_base_url(profile)).strip().rstrip("/")
     secret_key = str(payload.get("secret_key") or "")
+    breaker_scope = _payload_breaker_scope(payload)
     model_ref = str(payload.get("model_ref") or "")
     gateway_url = _gateway_execute_url(payload)
     allow_empty_fallback = not bool(payload.get("_byte_no_empty_stream_fallback"))
@@ -2038,7 +2004,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
             return _messages_state.feed(data)
         return _delta_from_payload(profile, data)
 
-    if gateway_url and not breaker_is_open(gateway_url):
+    if gateway_url and not breaker_is_open(gateway_url, breaker_scope):
         buffer = ""
         try:
             client = await _get_client(gateway_url)
@@ -2046,7 +2012,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                 if response.status_code in {401, 403}:
                     raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
                 if response.status_code >= 500:
-                    breaker_record_failure(gateway_url)
+                    breaker_record_failure(gateway_url, breaker_scope)
                 if response.status_code < 400:
                     async for text_chunk in response.aiter_text():
                         buffer += text_chunk
@@ -2079,7 +2045,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
         except UnicodeEncodeError as exc:
             raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
         except httpx.RequestError:
-            breaker_record_failure(gateway_url)
+            breaker_record_failure(gateway_url, breaker_scope)
     if profile == BYTE_BEDROCK:
         # AWS streams Converse over the binary vnd.amazon.eventstream framing, which is materially
         # more complex than SSE. Rather than ship a fragile partial parser, we run one full
@@ -2091,7 +2057,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     url = _chat_url(base_url, profile, model_ref, secret_key, stream=True)
     body = _request_body(payload, stream=True)
     buffer = ""
-    if breaker_is_open(url):
+    if breaker_is_open(url, breaker_scope):
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
     client = await _get_client(url)
     try:
@@ -2104,11 +2070,11 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                 return
             if response.status_code == 429:
                 logger.warning("provider stream 429: host=%s url=%s", _breaker_host(url), url)
-                breaker_record_failure(url)
+                breaker_record_failure(url, breaker_scope)
                 raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", await _stream_error_body(response), status=429)
             if response.status_code >= 500:
                 logger.warning("provider stream 5xx: status=%s host=%s", response.status_code, _breaker_host(url))
-                breaker_record_failure(url)
+                breaker_record_failure(url, breaker_scope)
                 raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", await _stream_error_body(response), status=response.status_code)
             if response.status_code >= 400:
                 logger.warning("provider stream 4xx: status=%s host=%s", response.status_code, _breaker_host(url))
@@ -2132,7 +2098,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     except UnicodeEncodeError as exc:
         raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
     except httpx.RequestError as exc:
-        breaker_record_failure(url)
+        breaker_record_failure(url, breaker_scope)
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE") from exc
     if buffer.strip():
         try:
@@ -2249,5 +2215,5 @@ async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeo
     if isinstance(dimensions, int) and dimensions > 0:
         # Honored by text-embedding-3 and the voyage/jina families; ignored upstream otherwise.
         body["dimensions"] = dimensions
-    payload = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=body, timeout_seconds=timeout_seconds)
+    payload = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=body, timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     return _parse_embedding_vectors(payload, len(texts))

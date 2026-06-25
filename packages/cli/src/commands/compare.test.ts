@@ -173,6 +173,18 @@ test('runCompareOnce folds the direct and byte panels and lifts compare_summary'
   assert.equal(summary.latency_saved_ms, 40)
 })
 
+test('runCompareOnce ignores empty error_code fields on valid lane metrics', async () => {
+  const api = mockApi([
+    { panel: 'direct', metrics: { status: 'success', error_code: '', cost_usd: 0.03 } },
+    { panel: 'byte', metrics: { status: 'success', error_code: '', cost_usd: 0.01, compare_summary: { savings_usd: 0.02 } } },
+  ])
+  const { direct, byte, summary, errors } = await runCompareOnce(api, {})
+  assert.equal(direct.cost_usd, 0.03)
+  assert.equal(byte.cost_usd, 0.01)
+  assert.equal(summary.savings_usd, 0.02)
+  assert.deepEqual(errors, {})
+})
+
 test('runCompareOnce tolerates a stream with no usable panels', async () => {
   const api = mockApi([{ panel: 'keepalive' }, { foo: 'bar' }])
   const { direct, byte, summary } = await runCompareOnce(api, {})

@@ -795,6 +795,18 @@ def test_breaker_opens_after_threshold_and_resets() -> None:
     na.breaker_reset()
 
 
+def test_breaker_scope_isolates_same_host_credentials() -> None:
+    _reset_state()
+    url = "https://scoped-breaker.example/v1/chat"
+    for _ in range(na._BREAKER_FAILURE_THRESHOLD):
+        na.breaker_record_failure(url, "bad-provider-key")
+    assert na.breaker_is_open(url, "bad-provider-key") is True
+    assert na.breaker_is_open(url, "healthy-provider-key") is False
+    assert na.breaker_is_open(url) is False
+    na.breaker_reset(url, "bad-provider-key")
+    assert na.breaker_is_open(url, "bad-provider-key") is False
+
+
 def test_breaker_not_open_when_no_state() -> None:
     _reset_state()
     assert na.breaker_is_open("https://fresh-host.example/x") is False
@@ -936,6 +948,24 @@ def test_request_json_breaker_open_fast_fails(monkeypatch: Any) -> None:
     assert exc.value.code == "BYTE_NATIVE_UNAVAILABLE"
     assert exc.value.detail == "breaker_open"
     na.breaker_reset()
+
+
+def test_request_json_breaker_scope_keeps_same_host_healthy_key_live(monkeypatch: Any) -> None:
+    _reset_state()
+    url = "https://reqjson-scoped.example/v1/models"
+    for _ in range(na._BREAKER_FAILURE_THRESHOLD):
+        na.breaker_record_failure(url, "bad-provider-key")
+    client = FakeClient()
+    client.request_result = FakeResponse(200, {"ok": True})
+    _install_client(monkeypatch, client)
+    out = asyncio.run(na._request_json("GET", url, breaker_scope="healthy-provider-key"))
+    assert out == {"ok": True}
+    with pytest.raises(ByteNativeError) as exc:
+        asyncio.run(na._request_json("GET", url, breaker_scope="bad-provider-key"))
+    assert exc.value.code == "BYTE_NATIVE_UNAVAILABLE"
+    assert exc.value.detail == "breaker_open"
+    na.breaker_reset()
+    na.reset_provider_concurrency()
 
 
 def test_request_json_auth_rejected(monkeypatch: Any) -> None:
@@ -1566,8 +1596,9 @@ def test_stream_empty_triggers_completion_fallback(monkeypatch: Any) -> None:
 
 def test_stream_breaker_open_raises(monkeypatch: Any) -> None:
     _reset_state()
-    url_host = na._breaker_host("https://api.openai.com/v1/chat/completions")
-    na._BREAKER_STATE[url_host] = {"opened_at": na.time.monotonic()}
+    url = "https://api.openai.com/v1/chat/completions"
+    for _ in range(na._BREAKER_FAILURE_THRESHOLD):
+        na.breaker_record_failure(url, "sk")
     client = FakeClient()
     _install_client(monkeypatch, client)
     with pytest.raises(ByteNativeError) as exc:

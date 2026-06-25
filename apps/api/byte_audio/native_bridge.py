@@ -72,7 +72,8 @@ async def transcribe(
     if not root:
         raise ByteNativeError("BYTE_GATEWAY_PROFILE_URL_REQUIRED")
     url = f"{root}{_OPENAI_TRANSCRIPTIONS_PATH}"
-    if breaker_is_open(url):
+    breaker_scope = secret_key
+    if breaker_is_open(url, breaker_scope):
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", detail="breaker_open")
 
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
@@ -94,7 +95,7 @@ async def transcribe(
         except UnicodeEncodeError as exc:
             raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
         except httpx.RequestError as exc:
-            breaker_record_failure(url)
+            breaker_record_failure(url, breaker_scope)
             raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE") from exc
 
     if response.status_code == 429:
@@ -104,7 +105,7 @@ async def transcribe(
     if response.status_code == 404:
         raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE")
     if response.status_code >= 500:
-        breaker_record_failure(url)
+        breaker_record_failure(url, breaker_scope)
         raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", detail=response.text[:500])
     if response.status_code >= 400:
         raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", detail=response.text[:500])
@@ -113,7 +114,7 @@ async def transcribe(
         body = response.json()
     except Exception as exc:
         raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
-    breaker_record_success(url)
+    breaker_record_success(url, breaker_scope)
 
     elapsed_ms = int(__import__("time").perf_counter() * 1000) - started_ms
     return _parse_openai_transcription(body, host=host, elapsed_ms=elapsed_ms)

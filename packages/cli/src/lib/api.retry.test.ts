@@ -125,6 +125,18 @@ test('a plain POST is NOT retried (one attempt) and throws the real error', asyn
   assert.equal(calls.length, 1)
 })
 
+test('prove sends the backend request field names for history and samples', async () => {
+  script = [jsonResponse(200, { schema_version: 'byte.proof.v1', payload: { passed: true } })]
+  const api = new ByteApi('https://x.test', 'tok')
+  await api.prove({ suite: ['task one'], fromHistory: 7, samples: 3 })
+  assert.equal(calls[0].url, 'https://x.test/api/v1/prove')
+  assert.deepEqual(JSON.parse(calls[0].body || '{}'), {
+    suite: ['task one'],
+    from_history_n: 7,
+    samples_per_task: 3,
+  })
+})
+
 test('a POST WITH an idempotency key retries and sends a stable Idempotency-Key header', async () => {
   instantTimers()
   script = [jsonResponse(429, { error: { code: 'BYTE_RATE' } }), jsonResponse(200, { id: 1 })]

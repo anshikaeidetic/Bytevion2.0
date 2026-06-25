@@ -41,6 +41,7 @@ prints the approval URL to open manually. You can also skip the browser entirely
 | `bytevion sync` | Re-apply the current key and model to every wired tool after a rotate or model switch |
 | `bytevion run "<prompt>"` | One-off prompt through the gateway |
 | `bytevion compare "<prompt>"` | Run direct vs Byte and compare cost, latency, and quality |
+| `bytevion prove --suite ./tasks.json` | Sign a cost+quality proof on your own task suite |
 | `bytevion metrics <request-id>` | Full cost, latency, and quality breakdown for one request |
 | `bytevion usage` / `bytevion stats` | Usage and savings |
 | `bytevion dash` (aliases `monitor`, `top`) | Live terminal dashboard |
@@ -51,6 +52,16 @@ prints the approval URL to open manually. You can also skip the browser entirely
 | `bytevion sessions` | List and revoke terminal sessions; `clear-memory` clears stored session memory |
 
 Every command accepts `--json` for machine output and `--profile <name>` for multiple workspaces.
+
+## Proofs
+
+`bytevion prove` runs real direct-vs-Byte lane pairs and signs the aggregate result. Synchronous
+suite proofs accept up to 25 tasks. `--samples N` runs replicate pairs per task, accepted range
+1..3, then averages those replicates into one observation per task; the proof `n` remains
+the measured task count, not `tasks * samples`.
+
+Proofs refuse rather than claim a weak win when the sample count is below the floor, a confidence
+interval is too wide, or any measured task regresses.
 
 ## Keys
 

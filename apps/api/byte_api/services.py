@@ -2483,7 +2483,7 @@ async def _provider_model_for_alias(session: AsyncSession, alias: ByteAlias) -> 
 
 # Orgs whose pending models have already had ONE background pricing backfill scheduled this process,
 # so the serve path never spawns a network resolve more than once per org (zero added latency).
-_PRICING_BACKFILL_SCHEDULED: set[int] = set()
+_PRICING_BACKFILL_SCHEDULED: set[int] = set(); _PRICING_BACKFILL_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _local_catalog_price(model_id: str) -> dict[str, Any] | None:
@@ -2541,7 +2541,7 @@ async def _ensure_alias_priced(session: AsyncSession, alias: ByteAlias) -> None:
         if int(pm.org_id) not in _PRICING_BACKFILL_SCHEDULED:
             _PRICING_BACKFILL_SCHEDULED.add(int(pm.org_id))
             with contextlib.suppress(Exception):
-                asyncio.ensure_future(_backfill_org_pricing(int(pm.org_id)))
+                task = asyncio.create_task(_backfill_org_pricing(int(pm.org_id))); _PRICING_BACKFILL_TASKS.add(task); task.add_done_callback(_PRICING_BACKFILL_TASKS.discard)
     except Exception:
         pass
 

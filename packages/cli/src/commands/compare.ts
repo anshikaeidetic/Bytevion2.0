@@ -48,6 +48,9 @@ export const jsonEnvelope = <T>(mode: CompareJsonMode, result: T): CompareJson<T
 
 const QUALITY_PASS = new Set(['quality_held', 'quality_improved', 'passed_verification'])
 
+const hasValue = (v: unknown): boolean =>
+  typeof v === 'string' ? v.trim().length > 0 : v !== undefined && v !== null
+
 // The gateway scores each lane's quality in isolation; a soft "failed_verification" means
 // an automated claim check was inconclusive, not that the answer is wrong or worse than
 // direct. Render it as unverified rather than a scary raw state.
@@ -289,18 +292,21 @@ export function aggregate(samples: Array<{ direct: SampleMetrics; byte: SampleMe
 // never trip it.
 const laneErrorFrom = (event: any): LaneError | undefined => {
   const m = event?.metrics
+  const eventCode = hasValue(event?.error_code) ? event.error_code : undefined
+  const metricsCode = hasValue(m?.error_code) ? m.error_code : undefined
+  const raw = event?.error ?? m?.error
+  const rawHasValue = typeof raw === 'string' ? raw.trim().length > 0 : raw !== undefined && raw !== null
   const errored =
     event?.status === 'error' ||
     m?.status === 'error' ||
     event?.type === 'error' ||
     event?.event === 'error' ||
-    event?.error != null ||
-    event?.error_code != null ||
-    m?.error_code != null
+    rawHasValue ||
+    eventCode !== undefined ||
+    metricsCode !== undefined
   if (!errored) return undefined
-  const raw = event?.error ?? m?.error
   const rawObj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined
-  const code = String(event?.error_code ?? m?.error_code ?? rawObj?.code ?? 'BYTE_LANE_ERROR')
+  const code = String(eventCode ?? metricsCode ?? (hasValue(rawObj?.code) ? rawObj?.code : undefined) ?? 'BYTE_LANE_ERROR')
   const message = String(
     (typeof raw === 'string' && raw) ||
       (typeof rawObj?.message === 'string' && rawObj.message) ||

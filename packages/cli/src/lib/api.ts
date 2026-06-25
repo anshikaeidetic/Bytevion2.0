@@ -553,7 +553,7 @@ export class ByteApi {
 
   // --- F-proof (`bytevion prove`): a signed cost+quality proof on the user's OWN tasks ---
   // Run a dominance proof over a suite of prompts (a file the user supplies) or the last
-  // `from_history` recorded chat prompts (chat/agent sessions), with `samples` repetitions per task, through the real
+  // `from_history_n` recorded chat prompts (chat/agent sessions), with `samples_per_task` repetitions per task, through the real
   // production dual-lane path (real execute_chat + the real verifier). The server returns a
   // byte_attest envelope whose payload is the PROOF document (per-task direct-vs-byte
   // cost/latency + the verifier quality STATE, the dominance pass-rate, never-worse count, n,
@@ -566,9 +566,9 @@ export class ByteApi {
     const body: Record<string, unknown> = {}
     if (opts.suite !== undefined) body.suite = opts.suite
     if (typeof opts.fromHistory === 'number' && Number.isFinite(opts.fromHistory)) {
-      body.from_history = opts.fromHistory
+      body.from_history_n = opts.fromHistory
     }
-    if (typeof opts.samples === 'number' && Number.isFinite(opts.samples)) body.samples = opts.samples
+    if (typeof opts.samples === 'number' && Number.isFinite(opts.samples)) body.samples_per_task = opts.samples
     return this.request('POST', '/api/v1/prove', { body, onRaw })
   }
 

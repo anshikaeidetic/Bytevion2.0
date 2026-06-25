@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+import byte_api.native_adapters as na
 import pytest
 from byte_api.native_adapters import BYTE_MESSAGES, ByteNativeError, breaker_reset
 from byte_audio import native_bridge as voice_native_bridge
@@ -116,6 +117,41 @@ def test_transcribe_raises_on_401_403(monkeypatch: pytest.MonkeyPatch) -> None:
                 audio_bytes=b"data",
             )
         assert excinfo.value.code == "BYTE_MODEL_KEY_REJECTED"
+
+    asyncio.run(go())
+
+
+def test_transcribe_breaker_is_scoped_by_provider_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    url = "https://api.openai.com/v1/audio/transcriptions"
+    for _ in range(na._BREAKER_FAILURE_THRESHOLD):
+        na.breaker_record_failure(url, "bad-key")
+    response = _MockResponse(status_code=200, payload={"text": "ok", "language": "en"})
+    client = _MockClient(response)
+
+    async def fake_get_client(_url: str) -> _MockClient:
+        return client
+
+    monkeypatch.setattr(voice_native_bridge, "_get_client", fake_get_client)
+
+    async def go() -> None:
+        result = await voice_native_bridge.transcribe(
+            base_url="https://api.openai.com/v1",
+            secret_key="healthy-key",
+            adapter_profile="byte_compatible",
+            model_ref="whisper-1",
+            audio_bytes=b"data",
+        )
+        assert result.text == "ok"
+        with pytest.raises(ByteNativeError) as excinfo:
+            await voice_native_bridge.transcribe(
+                base_url="https://api.openai.com/v1",
+                secret_key="bad-key",
+                adapter_profile="byte_compatible",
+                model_ref="whisper-1",
+                audio_bytes=b"data",
+            )
+        assert excinfo.value.code == "BYTE_NATIVE_UNAVAILABLE"
+        assert excinfo.value.detail == "breaker_open"
 
     asyncio.run(go())
 
