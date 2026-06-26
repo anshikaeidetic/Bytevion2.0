@@ -34,6 +34,23 @@ Parameters:
   CustomDomainName:
     Type: String
     Default: ""
+    Description: Legacy public admin console hostname. Prefer AdminDomainName for new stacks.
+    AllowedPattern: '^$|^(?!localhost$)(?!127\.)(?!0\.0\.0\.0$)[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$'
+  AdminDomainName:
+    Type: String
+    Default: ""
+    Description: Public admin console hostname used to derive HTTPS auth URLs.
+    AllowedPattern: '^$|^(?!localhost$)(?!127\.)(?!0\.0\.0\.0$)[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$'
+  PublicApiUrl:
+    Type: String
+    Default: ""
+    Description: Optional explicit public HTTPS API origin for OAuth callbacks.
+    AllowedPattern: '^$|^https://(?!localhost(?::|$))(?!127\.)(?!0\.0\.0\.0(?::|$))[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?$'
+  PublicWebOrigin:
+    Type: String
+    Default: ""
+    Description: Optional explicit public HTTPS web origin for CORS and device authorization.
+    AllowedPattern: '^$|^https://(?!localhost(?::|$))(?!127\.)(?!0\.0\.0\.0(?::|$))[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?$'
   RazorpayKeyId:
     Type: String
     Default: ""
@@ -47,9 +64,40 @@ Parameters:
     Default: ""
     NoEcho: true
 
+Rules:
+  PublicAuthUrlSource:
+    Assertions:
+      - Assert: !Or
+          - !Not [!Equals [!Ref PublicApiUrl, ""]]
+          - !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: BYTE_API_URL must resolve to a public HTTPS origin; set PublicApiUrl or CertificateArn with AdminDomainName/CustomDomainName.
+      - Assert: !Or
+          - !Not [!Equals [!Ref PublicWebOrigin, ""]]
+          - !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: BYTE_WEB_ORIGIN and BYTE_WEB_APP_URL must resolve to a public HTTPS origin; set PublicWebOrigin or CertificateArn with AdminDomainName/CustomDomainName.
+      - Assert: !Or
+          - !Not [!Equals [!Ref PublicApiUrl, ""]]
+          - !Not [!Equals [!Ref AdminDomainName, ""]]
+          - !Not [!Equals [!Ref CustomDomainName, ""]]
+        AssertDescription: CertificateArn alone is not a public API hostname; set PublicApiUrl, AdminDomainName, or CustomDomainName.
+      - Assert: !Or
+          - !Not [!Equals [!Ref PublicWebOrigin, ""]]
+          - !Not [!Equals [!Ref AdminDomainName, ""]]
+          - !Not [!Equals [!Ref CustomDomainName, ""]]
+        AssertDescription: CertificateArn alone is not a public web hostname; set PublicWebOrigin, AdminDomainName, or CustomDomainName.
+
 Conditions:
   UseHttps: !Not [!Equals [!Ref CertificateArn, ""]]
+  UseAdminDomain: !Not [!Equals [!Ref AdminDomainName, ""]]
   UseCustomDomain: !Not [!Equals [!Ref CustomDomainName, ""]]
+  UsePublicApiUrl: !Not [!Equals [!Ref PublicApiUrl, ""]]
+  UsePublicWebOrigin: !Not [!Equals [!Ref PublicWebOrigin, ""]]
+  UseSecurePublicUrls: !Or
+    - !Condition UseHttps
+    - !Condition UsePublicApiUrl
+    - !Condition UsePublicWebOrigin
+    - !Condition UseAdminDomain
+    - !Condition UseCustomDomain
 
 Resources:
   LogGroup:
@@ -222,15 +270,38 @@ Resources:
             - Name: BYTE_ENV
               Value: production
             - Name: BYTE_API_URL
-              Value: http://127.0.0.1:8010
+              Value: !If
+                - UsePublicApiUrl
+                - !Ref PublicApiUrl
+                - !If
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicApiUrl
             - Name: BYTE_WEB_ORIGIN
               Value: !If
-                - UseCustomDomain
+                - UsePublicWebOrigin
+                - !Ref PublicWebOrigin
                 - !If
-                  - UseHttps
-                  - !Sub https://${CustomDomainName}
-                  - !Sub http://${CustomDomainName}
-                - http://localhost:3000
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicWebOrigin
+            - Name: BYTE_WEB_APP_URL
+              Value: !If
+                - UsePublicWebOrigin
+                - !Ref PublicWebOrigin
+                - !If
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicWebOrigin
             - Name: BYTE_GATEWAY_BIN
               Value: /app/engines/byte-gateway/byte-gateway
             - Name: BYTE_GATEWAY_HOST
@@ -256,9 +327,9 @@ Resources:
             - Name: BYTE_SUPERVISE_GATEWAY
               Value: "1"
             - Name: BYTE_COOKIE_SECURE
-              Value: !If [UseHttps, "1", "0"]
+              Value: !If [UseSecurePublicUrls, "1", "0"]
             - Name: BYTE_HSTS_ENABLED
-              Value: !If [UseHttps, "1", "0"]
+              Value: !If [UseSecurePublicUrls, "1", "0"]
             - Name: BYTE_COMPRESSOR_ENABLED
               Value: "1"
             # Optional CPU int8 ONNX optimizers baked into the API image at build time
@@ -471,8 +542,52 @@ Resources:
             - ContainerPort: 3000
               Protocol: tcp
           Environment:
+            - Name: BYTE_INTERNAL_API_URL
+              Value: http://127.0.0.1:8010
+            - Name: BYTE_PUBLIC_API_URL
+              Value: !If
+                - UsePublicApiUrl
+                - !Ref PublicApiUrl
+                - !If
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicApiUrl
+            - Name: BYTE_PUBLIC_WEB_ORIGIN
+              Value: !If
+                - UsePublicWebOrigin
+                - !Ref PublicWebOrigin
+                - !If
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicWebOrigin
             - Name: NEXT_PUBLIC_BYTE_API_URL
-              Value: ""
+              Value: !If
+                - UsePublicApiUrl
+                - !Ref PublicApiUrl
+                - !If
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicApiUrl
+            - Name: NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN
+              Value: !If
+                - UsePublicWebOrigin
+                - !Ref PublicWebOrigin
+                - !If
+                  - UseAdminDomain
+                  - !Sub https://${AdminDomainName}
+                  - !If
+                    - UseCustomDomain
+                    - !Sub https://${CustomDomainName}
+                    - !Ref PublicWebOrigin
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -768,17 +883,20 @@ Resources:
 Outputs:
   ServiceUrl:
     Value: !If
-      - UseCustomDomain
+      - UsePublicWebOrigin
+      - !Ref PublicWebOrigin
       - !If
-        - UseHttps
-        - !Sub https://${CustomDomainName}
-        - !Sub http://${CustomDomainName}
-      - !If
-        - UseHttps
-        - !Sub https://${LoadBalancer.DNSName}
-        - !Sub http://${LoadBalancer.DNSName}
+        - UseAdminDomain
+        - !Sub https://${AdminDomainName}
+        - !If
+          - UseCustomDomain
+          - !Sub https://${CustomDomainName}
+          - !Ref PublicWebOrigin
   PublicDomainName:
-    Value: !If [UseCustomDomain, !Ref CustomDomainName, ""]
+    Value: !If
+      - UseAdminDomain
+      - !Ref AdminDomainName
+      - !If [UseCustomDomain, !Ref CustomDomainName, ""]
   LoadBalancerDnsName:
     Value: !GetAtt LoadBalancer.DNSName
   ClusterName:

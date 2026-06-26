@@ -23,10 +23,19 @@
   User,
 } from "./types";
 
+declare global {
+  interface Window {
+    __BYTE_RUNTIME_CONFIG__?: {
+      apiBase?: string;
+      publicOrigin?: string;
+    };
+  }
+}
+
 const CLIENT_BASE =
   typeof window !== "undefined"
-    ? process.env.NEXT_PUBLIC_BYTE_API_URL || window.location.origin
-    : process.env.BYTE_INTERNAL_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "http://127.0.0.1:8010";
+    ? window.__BYTE_RUNTIME_CONFIG__?.apiBase || process.env.NEXT_PUBLIC_BYTE_API_URL || window.location.origin
+    : process.env.BYTE_INTERNAL_API_URL || process.env.BYTE_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "http://127.0.0.1:8010";
 
 export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;

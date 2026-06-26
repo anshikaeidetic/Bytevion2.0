@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -30,6 +31,8 @@ from byte_api.models import (
 )
 from fastapi import HTTPException
 from sqlalchemy import select
+
+ROOT = Path(__file__).resolve().parents[3]
 
 
 async def _init_schema() -> None:
@@ -851,6 +854,49 @@ def test_require_min_role_allows_and_denies() -> None:
 
 
 # --- Google sign-in helpers --------------------------------------------------
+
+
+def test_aws_cloudformation_uses_public_auth_origins() -> None:
+    cfn = (ROOT / "deploy" / "aws" / "cloudformation.yml").read_text(encoding="utf-8")
+    auth_env = cfn[cfn.index("            - Name: BYTE_API_URL"):cfn.index("            - Name: BYTE_GATEWAY_BIN")]
+    assert "http://127.0.0.1:8010" not in auth_env
+    assert "http://localhost:3000" not in auth_env
+    assert "BYTE_WEB_APP_URL" in auth_env
+    assert "UsePublicApiUrl" in auth_env
+    assert "UsePublicWebOrigin" in auth_env
+    assert "!Sub https://${AdminDomainName}" in auth_env
+    assert "!Sub https://${LoadBalancer.DNSName}" not in auth_env
+    public_url_parameters = cfn[cfn.index("  CustomDomainName:"):cfn.index("  RazorpayKeyId:")]
+    assert "(?!localhost" in public_url_parameters
+    assert "(?!127\\." in public_url_parameters
+    rules = cfn[cfn.index("Rules:"):cfn.index("Conditions:")]
+    assert "PublicApiUrl" in rules
+    assert "PublicWebOrigin" in rules
+    assert "CertificateArn" in rules
+    assert "AdminDomainName" in rules
+    assert "CustomDomainName" in rules
+    assert "CertificateArn alone is not a public API hostname" in rules
+    assert "public HTTPS origin" in rules
+    conditions = cfn[cfn.index("Conditions:"):cfn.index("Resources:")]
+    assert "UseSecurePublicUrls" in conditions
+    assert "!Condition UsePublicApiUrl" in conditions
+    assert "!Condition UsePublicWebOrigin" in conditions
+    assert 'Value: !If [UseSecurePublicUrls, "1", "0"]' in cfn
+    web_env = cfn[cfn.index("            - Name: BYTE_INTERNAL_API_URL"):cfn.index("          LogConfiguration:", cfn.index("            - Name: BYTE_INTERNAL_API_URL"))]
+    assert "BYTE_PUBLIC_API_URL" in web_env
+    assert "BYTE_PUBLIC_WEB_ORIGIN" in web_env
+
+
+def test_web_runtime_public_api_config_is_not_build_time_only() -> None:
+    api_ts = (ROOT / "apps" / "web" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
+    layout_tsx = (ROOT / "apps" / "web" / "src" / "app" / "layout.tsx").read_text(encoding="utf-8")
+    proxy_ts = (ROOT / "apps" / "web" / "src" / "proxy.ts").read_text(encoding="utf-8")
+    assert "window.__BYTE_RUNTIME_CONFIG__?.apiBase" in api_ts
+    assert "process.env.BYTE_PUBLIC_API_URL" in api_ts
+    assert "window.__BYTE_RUNTIME_CONFIG__" in layout_tsx
+    assert 'nonce={nonce}' in layout_tsx
+    assert "process.env.BYTE_PUBLIC_API_URL" in proxy_ts
+    assert "connect-src 'self'" in proxy_ts
 
 
 def test_google_oauth_enabled_and_redirect_uri() -> None:

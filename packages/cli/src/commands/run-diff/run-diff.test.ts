@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+import { type AttestationEnvelope, keyFingerprint, parseCanonicalJson, payloadHash, signPayloadHash, verifyEnvelope } from '../../lib/attest'
 import RunDiff, {
   MAX_RUN_DIFF_SAMPLES,
   RUN_DIFF_NOTE,
@@ -10,8 +11,11 @@ import RunDiff, {
   dominanceWord,
   fmtCi95,
   fmtDeltaPct,
+  normalizeRunDiffPayload,
   renderTurnDiffTable,
+  runDiffJsonEnvelopeText,
   runDiffHeadlineView,
+  unwrapRunDiffPayload,
   signedMs,
   signedUsd,
   similarityLabel,
@@ -163,7 +167,7 @@ test('--samples flag declares a min of 1 and a max of MAX_RUN_DIFF_SAMPLES (BV-0
 
 test('MAX_RUN_DIFF_SAMPLES is a sane positive bound', () => {
   assert.ok(Number.isInteger(MAX_RUN_DIFF_SAMPLES))
-  assert.ok(MAX_RUN_DIFF_SAMPLES >= 1 && MAX_RUN_DIFF_SAMPLES <= 100)
+  assert.equal(MAX_RUN_DIFF_SAMPLES, 10)
 })
 
 test('RUN_DIFF_NOTE is the exact honesty string and names the three guardrails', () => {
@@ -216,4 +220,75 @@ test('the rendered fields together cover cost, latency, tool-sequence, CIs, and 
   assert.ok(/diverged|same/.test(turnTable))
   // the honesty note, verbatim
   assert.equal(v.note, RUN_DIFF_NOTE)
+})
+
+test('unwrapRunDiffPayload unwraps the signed envelope payload for rendering', () => {
+  const payload = diffResponse()
+  const envelope: AttestationEnvelope = {
+    schema_version: 'byte.run_diff.v1',
+    payload,
+    payload_sha256: 'a'.repeat(64),
+    signed_at: '2026-06-08T00:00:00Z',
+    key_fingerprint: 'keyfp',
+    signature: 'b'.repeat(64),
+  }
+  const unwrapped = unwrapRunDiffPayload(envelope) as any
+  assert.equal(unwrapped.bundle_id, payload.bundle_id)
+  assert.equal(unwrapped.payload_sha256, undefined)
+  assert.equal(unwrapped.signature, undefined)
+})
+
+test('runDiffJsonEnvelopeText preserves raw signed JSON so redirected --json remains verifiable', () => {
+  const key = 'org-key-run-diff-001'
+  const payloadText = `{
+    "bundle_id": "b-micro",
+    "from": { "model": "gpt-4o", "total_cost_usd": 9e-05, "total_latency_ms": 1000 },
+    "to": { "model": "byte-cheap", "total_cost_usd": 0.0, "total_latency_ms": 900 },
+    "cost_delta_pct": -100.0,
+    "latency_delta_pct": -10.0,
+    "tool_sequence_divergence": 0,
+    "output_similarity": 1.0,
+    "samples": 1,
+    "ci": { "cost_delta_pct_ci95": [-100.0, -100.0] },
+    "dominance_status": "dominant",
+    "note": "${RUN_DIFF_NOTE}"
+  }`
+  const payload = parseCanonicalJson(payloadText)
+  const payloadSha = payloadHash(payload)
+  const envelopeText = `{
+    "schema_version": "byte.run_diff.v1",
+    "payload": ${payloadText},
+    "payload_sha256": "${payloadSha}",
+    "signed_at": "2026-06-08T00:00:00Z",
+    "key_fingerprint": "${keyFingerprint(key)}",
+    "signature": "${signPayloadHash(payloadSha, key)}"
+  }`
+  const parsed = JSON.parse(envelopeText)
+  const emitted = runDiffJsonEnvelopeText(parsed, envelopeText)
+  const verified = verifyEnvelope(parseCanonicalJson(emitted) as AttestationEnvelope, key)
+  assert.equal(verified.ok, true)
+  assert.equal(verified.reason, '')
+
+  const broken = verifyEnvelope(parseCanonicalJson(JSON.stringify(parsed)) as AttestationEnvelope, key)
+  assert.equal(broken.ok, false)
+  assert.equal(broken.reason, 'payload_hash_mismatch')
+})
+
+test('normalizeRunDiffPayload carries --to-preset into the display payload when an older backend omits it', () => {
+  const payload = diffResponse()
+  payload.to = { ...payload.to, model: payload.from.model }
+  const normalized = normalizeRunDiffPayload(
+    {
+      schema_version: 'byte.run_diff.v1',
+      payload,
+      payload_sha256: 'a'.repeat(64),
+      signed_at: '2026-06-08T00:00:00Z',
+      key_fingerprint: 'keyfp',
+      signature: 'b'.repeat(64),
+    },
+    { toPreset: 'balanced' },
+  )
+  assert.equal(normalized.to_preset, 'balanced')
+  assert.equal(normalized.to.preset, 'balanced')
+  assert.match(runDiffHeadlineView(normalized).toModel, /preset balanced/)
 })

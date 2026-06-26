@@ -14,6 +14,13 @@ import type { NextRequest } from "next/server";
 // 'unsafe-eval' is allowed only when NODE_ENV is development. It is never
 // emitted in production builds.
 export function buildCsp(nonce: string, isDev: boolean): string {
+  let apiOrigin = "";
+  try {
+    const rawApiUrl = process.env.BYTE_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "";
+    apiOrigin = rawApiUrl ? new URL(rawApiUrl).origin : "";
+  } catch {
+    apiOrigin = "";
+  }
   const scriptSrc = [
     "script-src 'self'",
     `'nonce-${nonce}'`,
@@ -29,7 +36,7 @@ export function buildCsp(nonce: string, isDev: boolean): string {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
-    "connect-src 'self' ws: wss:",
+    ["connect-src 'self'", apiOrigin, "ws:", "wss:"].filter(Boolean).join(" "),
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",

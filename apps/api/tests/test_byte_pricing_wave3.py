@@ -26,6 +26,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -323,6 +324,37 @@ def test_value_share_zero_when_customer_bill_exceeds_counterfactual(_settings_gu
         customer_bill_micro_usd=money.to_micro_usd(Decimal("0.50")),
         savings_status="verified", savings_eligible=True, monthly_accrued_micro_usd=0,
     ) == 0
+
+
+def test_value_share_zero_when_byok_supplier_exceeds_raw_baseline(_settings_guard) -> None:
+    _settings_guard.value_share_rate = 0.10
+    _settings_guard.value_share_monthly_cap_usd = 0.0
+    _settings_guard.value_share_confidence_floor = "sampled"
+    direct = money.to_micro_usd(Decimal("0.0001"))
+    bill = money.to_micro_usd(Decimal("0.00001"))
+    supplier = money.to_micro_usd(Decimal("0.0002"))
+
+    assert svc.compute_value_share_micro(
+        direct_counterfactual_micro_usd=direct,
+        customer_bill_micro_usd=bill,
+        savings_status="verified",
+        savings_eligible=True,
+        monthly_accrued_micro_usd=0,
+        signed_savings_micro_usd=direct - supplier,
+        byte_supplier_cost_micro_usd=supplier,
+        provider_mode="byok",
+    ) == 0
+
+    assert svc.compute_value_share_micro(
+        direct_counterfactual_micro_usd=money.to_micro_usd(Decimal("1.0")),
+        customer_bill_micro_usd=money.to_micro_usd(Decimal("0.4")),
+        savings_status="verified",
+        savings_eligible=True,
+        monthly_accrued_micro_usd=0,
+        signed_savings_micro_usd=money.to_micro_usd(Decimal("0.6")),
+        byte_supplier_cost_micro_usd=money.to_micro_usd(Decimal("0.2")),
+        provider_mode="managed",
+    ) == money.to_micro_usd(Decimal("0.06"))
 
 
 def test_negative_savings_excluded_but_preserved_value_share_zero(_settings_guard) -> None:
@@ -722,6 +754,53 @@ def test_usage_meter_accrues_cumulative_and_committed_high_water() -> None:
             assert int(meter.metered_bcu_micro) == int(f1["bcu_total_micro"]) + int(f2["bcu_total_micro"])
             # committed == max(committed, metered) (the high-water mark).
             assert int(meter.committed_bcu_micro) == int(meter.metered_bcu_micro)
+
+    asyncio.run(go())
+
+
+def test_usage_meter_insert_conflict_retries_additive_update(monkeypatch) -> None:
+    async def go() -> None:
+        async with SessionLocal() as session:
+            org_id = await _seed_org(session, provider_mode="byok")
+            from byte_api.models import ByteUsageMeter
+
+            real_execute = session.execute
+            state = {"raced": False}
+
+            class _NoRows:
+                rowcount = 0
+
+            async def execute_with_first_period_race(statement, *args, **kwargs):
+                if (
+                    not state["raced"]
+                    and bool(getattr(statement, "is_update", False))
+                    and getattr(getattr(statement, "table", None), "name", "") == ByteUsageMeter.__tablename__
+                ):
+                    state["raced"] = True
+                    period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                    await real_execute(
+                        ByteUsageMeter.__table__.insert().values(
+                            org_id=org_id,
+                            period_start=period_start,
+                            period_end=svc.billing_period_end(period_start),
+                            metered_bcu_micro=100,
+                            metered_customer_bill_micro_usd=200,
+                            committed_bcu_micro=100,
+                            invoice_currency="INR",
+                            updated_at=datetime.now(UTC),
+                        )
+                    )
+                    return _NoRows()
+                return await real_execute(statement, *args, **kwargs)
+
+            monkeypatch.setattr(session, "execute", execute_with_first_period_race)
+            meter = await svc.accrue_usage_meter(session, org_id=org_id, bcu_micro=7, customer_bill_micro=11)
+            await session.commit()
+
+            assert state["raced"] is True
+            assert int(meter.metered_bcu_micro) == 107
+            assert int(meter.metered_customer_bill_micro_usd) == 211
+            assert int(meter.committed_bcu_micro) == 107
 
     asyncio.run(go())
 

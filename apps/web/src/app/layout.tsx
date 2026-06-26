@@ -10,9 +10,24 @@ const appSans = IBM_Plex_Sans({ subsets: ["latin"], weight: ["400", "500", "600"
 const appMono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500", "600", "700"], variable: "--font-app-mono", display: "swap" });
 
 const PUBLIC_ORIGIN =
+  process.env.BYTE_PUBLIC_WEB_ORIGIN ||
+  process.env.BYTE_PUBLIC_API_URL ||
   process.env.NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN ||
   process.env.NEXT_PUBLIC_BYTE_API_URL ||
   "http://localhost:3000";
+
+function runtimeConfigScript(): string {
+  const config = {
+    apiBase: process.env.BYTE_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BYTE_API_URL || "",
+    publicOrigin:
+      process.env.BYTE_PUBLIC_WEB_ORIGIN ||
+      process.env.NEXT_PUBLIC_BYTE_PUBLIC_ORIGIN ||
+      process.env.BYTE_PUBLIC_API_URL ||
+      process.env.NEXT_PUBLIC_BYTE_API_URL ||
+      "",
+  };
+  return `window.__BYTE_RUNTIME_CONFIG__=${JSON.stringify(config).replace(/</g, "\\u003c")};`;
+}
 
 export const metadata: Metadata = {
   metadataBase: new URL(PUBLIC_ORIGIN),
@@ -43,6 +58,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   return (
     <html lang="en" suppressHydrationWarning className={`${appSans.variable} ${appMono.variable}`}>
       <body className="min-h-[100dvh] font-sans antialiased">
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: runtimeConfigScript() }} />
         <a href="#main-content" className="skip-link">
           Skip to content
         </a>

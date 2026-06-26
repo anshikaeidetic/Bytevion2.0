@@ -232,6 +232,48 @@ def test_run_diff_end_to_end_replays_with_pinned_tools_and_signs() -> None:
     asyncio.run(_run())
 
 
+def test_run_diff_signs_to_preset_in_payload() -> None:
+    async def _run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = Organization(name="Preset Diff Org", slug=f"preset-diff-{int(time.time()*1000)%100000}")
+            session.add(org)
+            await session.flush()
+            org_id = int(org.id)
+            await session.commit()
+            bundle_id = await _seed_bundle(session, org_id)
+
+            seen: list[tuple[str | None, str | None]] = []
+
+            async def fake_runner(_session: Any, _org_id: int, *, turn: dict[str, Any], to_model: str | None, to_preset: str | None) -> dict[str, Any]:
+                seen.append((to_model, to_preset))
+                return {
+                    "content": str(turn.get("content") or ""),
+                    "tool_calls": list(turn.get("tool_calls") or []),
+                    "cost_usd": float(turn.get("cost_usd") or 0.0),
+                    "latency_ms": int(turn.get("latency_ms") or 0),
+                }
+
+            envelope = await byte_run_diff.run_diff(
+                session,
+                org_id,
+                bundle_id=bundle_id,
+                to_preset="balanced",
+                samples=1,
+                turn_runner=fake_runner,
+                generated_at=_GENERATED_AT,
+            )
+
+            ok, reason = byte_attest.verify_for_org(org_id, envelope)
+            assert ok is True, reason
+            payload = envelope["payload"]
+            assert payload["to_preset"] == "balanced"
+            assert payload["to"]["preset"] == "balanced"
+            assert seen and all(item == ("gpt-strong", "balanced") for item in seen)
+
+    asyncio.run(_run())
+
+
 def test_run_diff_unknown_bundle_raises_lookup() -> None:
     async def _run() -> None:
         await init_db()

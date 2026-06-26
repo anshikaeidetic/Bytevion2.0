@@ -5,6 +5,9 @@ param(
   [int]$DesiredCount = 1,
   [string]$CertificateArn = "",
   [string]$CustomDomainName = "",
+  [string]$AdminDomainName = "",
+  [string]$PublicApiUrl = "",
+  [string]$PublicWebOrigin = "",
   [switch]$SkipBuild
 )
 
@@ -300,6 +303,21 @@ if ($stackExists) {
   } elseif ($existingParameterKeys -contains "CustomDomainName") {
     $stackParameters += @{ ParameterKey = "CustomDomainName"; UsePreviousValue = $true }
   }
+  if ($AdminDomainName) {
+    $stackParameters += @{ ParameterKey = "AdminDomainName"; ParameterValue = $AdminDomainName }
+  } elseif ($existingParameterKeys -contains "AdminDomainName") {
+    $stackParameters += @{ ParameterKey = "AdminDomainName"; UsePreviousValue = $true }
+  }
+  if ($PublicApiUrl) {
+    $stackParameters += @{ ParameterKey = "PublicApiUrl"; ParameterValue = $PublicApiUrl }
+  } elseif ($existingParameterKeys -contains "PublicApiUrl") {
+    $stackParameters += @{ ParameterKey = "PublicApiUrl"; UsePreviousValue = $true }
+  }
+  if ($PublicWebOrigin) {
+    $stackParameters += @{ ParameterKey = "PublicWebOrigin"; ParameterValue = $PublicWebOrigin }
+  } elseif ($existingParameterKeys -contains "PublicWebOrigin") {
+    $stackParameters += @{ ParameterKey = "PublicWebOrigin"; UsePreviousValue = $true }
+  }
   # Razorpay billing keys are set out-of-band (NoEcho params, never committed); preserve them across deploys.
   foreach ($rzpKey in @("RazorpayKeyId", "RazorpayKeySecret", "RazorpayWebhookSecret")) {
     if ($existingParameterKeys -contains $rzpKey) {
@@ -339,6 +357,15 @@ if ($stackExists) {
   }
   if ($CustomDomainName) {
     $parameterOverrides += "CustomDomainName=$CustomDomainName"
+  }
+  if ($AdminDomainName) {
+    $parameterOverrides += "AdminDomainName=$AdminDomainName"
+  }
+  if ($PublicApiUrl) {
+    $parameterOverrides += "PublicApiUrl=$PublicApiUrl"
+  }
+  if ($PublicWebOrigin) {
+    $parameterOverrides += "PublicWebOrigin=$PublicWebOrigin"
   }
   $deployArgs = @(
     "cloudformation",

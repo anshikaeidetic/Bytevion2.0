@@ -1058,12 +1058,7 @@ func extractGenerateContent(raw []byte) (string, map[string]any, map[string]any,
 // gateway shape. Shared by the non-stream extractor and the streaming extractor
 // so both translate functionCall parts identically.
 func extractGenerateFromPayload(payload map[string]any) (string, map[string]any, map[string]any, []map[string]any) {
-	usage := map[string]any{}
-	if rawUsage, ok := payload["usageMetadata"].(map[string]any); ok {
-		usage["prompt_tokens"] = rawUsage["promptTokenCount"]
-		usage["completion_tokens"] = rawUsage["candidatesTokenCount"]
-		usage["total_tokens"] = rawUsage["totalTokenCount"]
-	}
+	usage := extractGenerateUsage(payload["usageMetadata"])
 	candidates, _ := payload["candidates"].([]any)
 	textParts := []string{}
 	toolCalls := []map[string]any{}

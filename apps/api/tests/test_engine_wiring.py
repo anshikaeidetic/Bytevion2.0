@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from uuid import uuid4
 
+import byte_api.services as services
 from byte_api.crypto import encrypt_text
 from byte_api.db import SessionLocal, init_db
 from byte_api.engine_wiring import (
@@ -136,5 +138,48 @@ def test_missing_endpoint_row_is_skipped_then_next_alias_selected() -> None:
             assert profile is not None
             assert profile.auto_alias == good_name
             assert profile.status == "ready"
+
+    asyncio.run(run())
+
+
+def test_ready_provider_fallbacks_does_not_commit_request_session(monkeypatch: Any) -> None:
+    async def run() -> None:
+        await init_db()
+        async with SessionLocal() as session:
+            org = await _fresh_org(session)
+            primary_endpoint = await create_endpoint(
+                session,
+                f"ew-primary-{uuid4().hex[:8]}",
+                "https://primary.provider.test/v1",
+                "sk-primary-value",
+                "byte_compatible",
+                org_id=org.id,
+            )
+            fallback_endpoint = await create_endpoint(
+                session,
+                f"ew-fallback-{uuid4().hex[:8]}",
+                "https://fallback.provider.test/v1",
+                "sk-fallback-value",
+                "byte_compatible",
+                org_id=org.id,
+            )
+            primary_name = f"ew-primary-{uuid4().hex[:8]}"
+            fallback_name = f"ew-fallback-{uuid4().hex[:8]}"
+            await create_alias(session, primary_endpoint.id, primary_name, "primary-model", 0.5, 0.5, org_id=org.id)
+            await create_alias(session, fallback_endpoint.id, fallback_name, "fallback-model", 0.1, 0.1, org_id=org.id)
+
+            async def fail_commit() -> None:
+                raise AssertionError("fallback readiness must not commit the live request session")
+
+            monkeypatch.setattr(session, "commit", fail_commit)
+            profiles = await services._ready_provider_fallbacks(
+                session,
+                org.id,
+                primary_name,
+                failed_endpoint_url="https://primary.provider.test/v1",
+            )
+            assert profiles
+            assert profiles[0][1]["alias"] == fallback_name
+            assert profiles[0][1]["alias_snapshot"]["alias"] == fallback_name
 
     asyncio.run(run())

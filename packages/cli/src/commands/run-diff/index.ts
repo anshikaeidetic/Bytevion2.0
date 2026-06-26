@@ -1,6 +1,7 @@
 import { Args, Flags } from '@oclif/core'
 
 import { BaseCommand } from '../../base'
+import { type AttestationEnvelope, unwrapJsonFloats } from '../../lib/attest'
 import { fmtUsd, num, renderTable } from '../../lib/output'
 import { interactive } from '../../lib/tty'
 import * as ui from '../../lib/ui'
@@ -21,18 +22,17 @@ import * as ui from '../../lib/ui'
 //     Bytevion's own measurement, never byte-exact and never provider-countersigned.
 //
 // As with `prove` / `plan` / `runs`, the rendering is a set of PURE, exported functions over the
-// run-diff RESPONSE the BACKEND emits, so the whole report tests with NO server (see
-// run-diff.test.ts); the command only wires the api client to feed them. --json returns the raw
-// response untouched.
+// run-diff PAYLOAD the BACKEND signs, so the whole report tests with NO server (see
+// run-diff.test.ts); the command only wires the api client to feed it. --json returns the raw
+// signed envelope so machine consumers can verify the artifact offline.
 
 // The exact honesty note the BACKEND emits and the CLI prints verbatim. Pinned as a constant so a
 // test asserts the contract string never drifts (any change to the backend wording fails here).
 export const RUN_DIFF_NOTE = 'counterfactual replay with pinned tool results; N-sample CIs, never byte-exact'
 
-// Upper bound on --samples (BV-031). Each sample re-executes the WHOLE recorded trajectory through
-// the real provider path, so it spends real tokens; an unbounded N is a runaway-spend foot-gun. The
-// CI tightens with diminishing returns well before this, so the cap costs nothing statistically.
-export const MAX_RUN_DIFF_SAMPLES = 25
+// Upper bound on --samples (BV-031). Mirrors the backend cap (10): each sample re-executes the
+// WHOLE recorded trajectory through the real provider path, so it spends real tokens.
+export const MAX_RUN_DIFF_SAMPLES = 10
 
 // --- run-diff response types (the backend is authoritative; the CLI renders, it does not compute) ---
 
@@ -40,6 +40,7 @@ export const MAX_RUN_DIFF_SAMPLES = 25
 // id and its total cost / latency over the (replayed) trajectory.
 export interface RunDiffSide {
   model?: string
+  preset?: string
   total_cost_usd?: number
   total_latency_ms?: number
 }
@@ -76,6 +77,8 @@ export interface RunDiffResponse {
   bundle_id: string
   from: RunDiffSide
   to: RunDiffSide
+  to_preset?: string
+  toPreset?: string
   cost_delta_pct?: number
   latency_delta_pct?: number
   tool_sequence_divergence?: number
@@ -85,6 +88,72 @@ export interface RunDiffResponse {
   dominance_status?: string
   note?: string
   turns?: RunDiffTurn[]
+}
+
+export interface RunDiffNormalizeOptions {
+  toModel?: string
+  toPreset?: string
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function isSignedEnvelope(value: unknown): value is AttestationEnvelope {
+  const o = asRecord(value)
+  return Boolean(
+    o &&
+      asRecord(o.payload) &&
+      typeof o.schema_version === 'string' &&
+      typeof o.payload_sha256 === 'string' &&
+      typeof o.signature === 'string',
+  )
+}
+
+function runDiffPreset(res: RunDiffResponse): string | undefined {
+  return nonEmptyString(res.to_preset) ?? nonEmptyString(res.toPreset) ?? nonEmptyString((res.to as any)?.preset)
+}
+
+// The backend returns a signed byte.run_diff.v1 envelope. Human output renders the payload, while
+// --json preserves the outer attestation wrapper.
+export function unwrapRunDiffPayload(raw: unknown): RunDiffResponse {
+  const payload = isSignedEnvelope(raw) ? raw.payload : raw
+  return (unwrapJsonFloats(payload ?? {}) ?? {}) as RunDiffResponse
+}
+
+// Fill in request-only target context for display when talking to older servers that omitted it.
+// New servers sign this context into the payload; --json returns the raw envelope unchanged.
+export function normalizeRunDiffPayload(raw: unknown, opts: RunDiffNormalizeOptions = {}): RunDiffResponse {
+  const payload = unwrapRunDiffPayload(raw)
+  const to = { ...(asRecord(payload.to) ?? {}) } as RunDiffSide
+  const toModel = nonEmptyString(to.model) ?? nonEmptyString(opts.toModel)
+  const toPreset = runDiffPreset(payload) ?? nonEmptyString(opts.toPreset)
+  if (toModel) to.model = toModel
+  if (toPreset) to.preset = toPreset
+  return {
+    ...payload,
+    to,
+    ...(toPreset ? { to_preset: toPreset } : {}),
+  }
+}
+
+export function runDiffTargetLabel(res: RunDiffResponse): string {
+  const toModel = nonEmptyString(res.to?.model)
+  const toPreset = runDiffPreset(res)
+  if (toModel && toPreset) return `${toModel} (preset ${toPreset})`
+  if (toPreset) return `preset ${toPreset}`
+  return toModel ?? '-'
+}
+
+// Like proof output, run-diff JSON is a signed artifact. Prefer the raw HTTP body so JSON number
+// lexemes stay byte-for-byte verifiable by the attestation hash.
+export function runDiffJsonEnvelopeText(raw: unknown, rawText?: string): string {
+  const text = String(rawText || '').trim()
+  return text || JSON.stringify(raw, null, 2)
 }
 
 // --- coercion / formatting helpers (defensive: a sparse response must render cleanly, never NaN) ---
@@ -191,7 +260,7 @@ export function runDiffHeadlineView(res: RunDiffResponse): RunDiffHeadlineView {
   return {
     bundleId: String(res.bundle_id ?? '-'),
     fromModel: String(from.model ?? '-'),
-    toModel: String(to.model ?? '-'),
+    toModel: runDiffTargetLabel(res),
     fromCost: fmtUsd(num(from.total_cost_usd)),
     toCost: fmtUsd(num(to.total_cost_usd)),
     fromLatency: `${Math.round(num(from.total_latency_ms)).toLocaleString('en-US')}ms`,
@@ -269,20 +338,26 @@ export default class RunDiff extends BaseCommand {
 
     const spin = !this.jsonEnabled() && interactive() ? await ui.spinner() : null
     spin?.start('Replaying the recorded run with the tool results pinned (this spends provider tokens)…')
-    let res: RunDiffResponse
+    let raw: unknown
+    let rawText = ''
     try {
-      res = (await this.api(flags).runDiff({
+      raw = await this.api(flags).runDiff({
         bundleId: args['bundle-id'],
         toModel,
         toPreset,
         samples: flags.samples,
-      })) as RunDiffResponse
+      }, (text) => { rawText = text })
     } finally {
       spin?.stop('Replay complete')
     }
 
-    // --json returns the raw response untouched for a machine consumer / redirect.
-    if (this.jsonEnabled()) return res
+    // --json returns the raw signed envelope for a machine consumer / redirect.
+    if (this.jsonEnabled()) {
+      this.log(runDiffJsonEnvelopeText(raw, rawText))
+      return undefined
+    }
+
+    const res = normalizeRunDiffPayload(raw, { toModel, toPreset })
 
     this.renderDiff(res)
     return res

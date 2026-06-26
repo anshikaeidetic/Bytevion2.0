@@ -554,6 +554,139 @@ def test_equivalence_override_merges_true_twins() -> None:
     assert len(registry["openai-flagship"]) == 2
 
 
+def test_health_builder_uses_equivalence_overrides_for_curated_twins() -> None:
+    from byte_api import services
+
+    reset_channel_health()
+    overrides = {"gpt-4o": "openai-flagship", "gpt-4.1": "openai-flagship"}
+    incumbent = _alias(
+        "openai-incumbent",
+        "gpt-4o",
+        10.0,
+        30.0,
+        "https://api.openai.com/v1",
+        "byte_compatible",
+    )
+    incumbent.update({
+        "verifier_pass_rate": 0.97,
+        "error_rate": 0.01,
+        "request_count": 100,
+        "avg_latency_ms": 500.0,
+    })
+    cheaper = _alias(
+        "azure-cheap",
+        "gpt-4.1",
+        6.0,
+        18.0,
+        "https://azure.openai.azure.com",
+        "byte_compatible",
+    )
+    cheaper.update({
+        "verifier_pass_rate": 0.99,
+        "error_rate": 0.0,
+        "request_count": 100,
+        "avg_latency_ms": 350.0,
+    })
+    candidates = [incumbent, cheaper]
+
+    canonical = canonical_model_name("gpt-4o", overrides)
+    health_by_alias, incumbent_health = services._build_arbitrage_health(
+        candidates,
+        canonical,
+        current_alias="openai-incumbent",
+        current_endpoint_url="https://api.openai.com/v1",
+        current_adapter_profile="byte_compatible",
+        equivalence_overrides=overrides,
+    )
+    assert set(health_by_alias) == {"openai-incumbent", "azure-cheap"}
+    registry = build_arbitrage_registry(candidates, overrides)
+    result = find_cheapest_channel(
+        registry,
+        current_alias="openai-incumbent",
+        current_model_ref="gpt-4o",
+        current_input_price=10.0,
+        current_output_price=30.0,
+        current_endpoint_url="https://api.openai.com/v1",
+        current_adapter_profile="byte_compatible",
+        health_by_alias=health_by_alias,
+        incumbent_health=incumbent_health,
+        floor_requests=20,
+        equivalence_overrides=overrides,
+    )
+    assert result.status == "arbitraged"
+    assert result.selected_alias == "azure-cheap"
+
+
+def test_health_builder_merges_raw_canonical_live_health_for_curated_twins() -> None:
+    from byte_api import services
+
+    reset_channel_health()
+    overrides = {"gpt-4o": "openai-flagship", "gpt-4.1": "openai-flagship"}
+    for _ in range(3):
+        record_channel_outcome("gpt-4.1", "azure_openai", 3000.0, ok=False)
+
+    incumbent = _alias(
+        "openai-incumbent",
+        "gpt-4o",
+        10.0,
+        30.0,
+        "https://api.openai.com/v1",
+        "byte_compatible",
+    )
+    incumbent.update({
+        "verifier_pass_rate": 0.99,
+        "error_rate": 0.0,
+        "request_count": 100,
+        "avg_latency_ms": 400.0,
+    })
+    cheaper = _alias(
+        "azure-cheap",
+        "gpt-4.1",
+        6.0,
+        18.0,
+        "https://azure.openai.azure.com",
+        "byte_compatible",
+    )
+    cheaper.update({
+        "verifier_pass_rate": 0.99,
+        "error_rate": 0.0,
+        "request_count": 100,
+        "avg_latency_ms": 500.0,
+    })
+
+    canonical = canonical_model_name("gpt-4o", overrides)
+    health_by_alias, incumbent_health = services._build_arbitrage_health(
+        [incumbent, cheaper],
+        canonical,
+        current_alias="openai-incumbent",
+        current_endpoint_url="https://api.openai.com/v1",
+        current_adapter_profile="byte_compatible",
+        equivalence_overrides=overrides,
+    )
+
+    cheap_health = health_by_alias["azure-cheap"]
+    assert channel_health_snapshot("openai-flagship", "azure_openai")["request_count"] == 0
+    assert channel_health_snapshot("gpt-4.1", "azure_openai")["consecutive_failures"] == 3
+    assert cheap_health.consecutive_failures == 3
+    assert cheap_health.ewma_latency_ms == pytest.approx(3000.0)
+    assert cheap_health.error_rate == pytest.approx(1.0)
+    registry = build_arbitrage_registry([incumbent, cheaper], overrides)
+    result = find_cheapest_channel(
+        registry,
+        current_alias="openai-incumbent",
+        current_model_ref="gpt-4o",
+        current_input_price=10.0,
+        current_output_price=30.0,
+        current_endpoint_url="https://api.openai.com/v1",
+        current_adapter_profile="byte_compatible",
+        health_by_alias=health_by_alias,
+        incumbent_health=incumbent_health,
+        floor_requests=20,
+        equivalence_overrides=overrides,
+    )
+    assert result.status != "arbitraged"
+
+
 def test_equivalence_override_keeps_non_equivalents_distinct() -> None:
     # A curated split: gpt-4o-mini explicitly mapped to its own distinct key stays separate from gpt-4o.
     overrides = {"gpt-4o-mini": "gpt-4o-mini-curated"}

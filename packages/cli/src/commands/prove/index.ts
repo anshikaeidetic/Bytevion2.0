@@ -232,6 +232,23 @@ export function refusalReason(payload: Pick<ProofPayload, 'passed' | 'refusal_re
   return r || 'not enough samples to claim a win'
 }
 
+// --json must still emit the signed proof envelope when the server signed a refusal. The nonzero
+// exit code is carried separately so CI can gate on it while stdout remains the verifiable artifact.
+export function proofJsonEnvelopeResult(envelope: AttestationEnvelope): AttestationEnvelope {
+  const payload = (envelope?.payload ?? {}) as ProofPayload
+  if (payload.passed !== true) process.exitCode = 1
+  return envelope
+}
+
+// JSON proof output is itself a signed artifact, so when the HTTP client captured the raw server
+// body we must print that text directly. Re-serializing the parsed envelope can change JSON float
+// lexemes (for example 9e-05 -> 0.00009), which breaks the attestation payload hash.
+export function proofJsonEnvelopeText(envelope: AttestationEnvelope, raw?: string): string {
+  proofJsonEnvelopeResult(envelope)
+  const text = String(raw || '').trim()
+  return text || JSON.stringify(envelope, null, 2)
+}
+
 export default class Prove extends BaseCommand {
   static description =
     'Sign a cost+quality proof on YOUR OWN tasks: run each task through the real production dual-lane path (direct vs the optimized Byte call) and print the per-task and overall cost/latency reduction, the verifier quality states, the dominance pass-rate, the never-worse count, n, and the 95% CIs. Synchronous suites are capped at 25 tasks; --samples runs replicates per task and averages them into one observation per task. Refuses (and exits nonzero) when n is below the floor or a CI is too wide - a weak win is never claimed. The proof is a signed envelope you can write with --out and verify offline with `prove verify`.'
@@ -294,15 +311,12 @@ export default class Prove extends BaseCommand {
     if (flags.out) this.writeProof(flags.out, envelope, rawProof)
 
     // --json returns the raw signed envelope untouched for a machine consumer / redirect. On a
-    // refusal we STILL return the envelope (so the artifact round-trips) but throw a coded error
-    // AFTER, so the exit code is nonzero and a CI gate fails on a weak proof - matching the
-    // human path's exit behavior.
+    // refusal we STILL emit/return the envelope (so the artifact round-trips) while setting a
+    // nonzero exit code so a CI gate fails on a weak proof.
     const payload = (envelope?.payload ?? {}) as ProofPayload
     if (this.jsonEnabled()) {
-      if (payload.passed !== true) {
-        throw new ByteError(`proof refused: ${refusalReason(payload)}`, 'BYTE_PROOF_REFUSED', 1)
-      }
-      return envelope
+      this.log(proofJsonEnvelopeText(envelope, rawProof))
+      return undefined
     }
 
     this.renderProof(payload, envelope)

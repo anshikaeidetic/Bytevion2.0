@@ -7,6 +7,8 @@ import {
   fmtCi95,
   fmtReductionPct,
   type ProofPayload,
+  proofJsonEnvelopeResult,
+  proofJsonEnvelopeText,
   proofHeadlineView,
   refusalReason,
   renderTasksTable,
@@ -286,6 +288,18 @@ test('the weak/refused proof is still a VALID signed envelope (a refusal is sign
   assert.ok(refusalReason(payload).length > 0)
 })
 
+test('proofJsonEnvelopeResult returns a refused signed envelope while setting a nonzero exit code', () => {
+  const previous = process.exitCode
+  try {
+    process.exitCode = 0
+    const envelope = weakEnvelope()
+    assert.equal(proofJsonEnvelopeResult(envelope), envelope)
+    assert.equal(process.exitCode, 1)
+  } finally {
+    process.exitCode = previous
+  }
+})
+
 test('a tampered proof payload fails verification (payload hash mismatch)', () => {
   const env = passEnvelope()
   // Inflate the headline cost reduction but keep the signed hash/signature: the recomputed hash
@@ -389,4 +403,39 @@ test('the fresh proof is honestly a PASS and tampering a sub-$0.0001 cost still 
   const result = verifyEnvelope(env, FRESH_PROVE_KEY)
   assert.equal(result.ok, false)
   assert.equal(result.reason, 'payload_hash_mismatch')
+})
+
+test('proofJsonEnvelopeText preserves raw proof JSON so redirected --json remains verifiable', () => {
+  const parsed = JSON.parse(FRESH_PROOF_TEXT) as AttestationEnvelope
+  const previous = process.exitCode
+  try {
+    process.exitCode = 0
+    const emitted = proofJsonEnvelopeText(parsed, FRESH_PROOF_TEXT)
+    assert.equal(emitted, FRESH_PROOF_TEXT.trim())
+    const env = parseCanonicalJson(emitted) as AttestationEnvelope
+    const result = verifyEnvelope(env, FRESH_PROVE_KEY)
+    assert.equal(result.ok, true)
+    assert.equal(result.reason, '')
+
+    const reserialized = JSON.stringify(parsed)
+    const broken = verifyEnvelope(parseCanonicalJson(reserialized) as AttestationEnvelope, FRESH_PROVE_KEY)
+    assert.equal(broken.ok, false)
+    assert.equal(broken.reason, 'payload_hash_mismatch')
+    assert.equal(process.exitCode, 0)
+  } finally {
+    process.exitCode = previous
+  }
+})
+
+test('proofJsonEnvelopeText still marks a refused proof nonzero', () => {
+  const envelope = weakEnvelope()
+  const previous = process.exitCode
+  try {
+    process.exitCode = 0
+    const emitted = proofJsonEnvelopeText(envelope, JSON.stringify(envelope))
+    assert.equal(JSON.parse(emitted).payload.passed, false)
+    assert.equal(process.exitCode, 1)
+  } finally {
+    process.exitCode = previous
+  }
 })

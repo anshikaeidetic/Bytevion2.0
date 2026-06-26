@@ -159,6 +159,7 @@ def aggregate_run_diff(
     bundle_id: str,
     from_model: str,
     to_model: str,
+    to_preset: str | None = None,
     samples: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     """Aggregate the per-sample diffs into the run-diff contract. PURE.
@@ -191,10 +192,18 @@ def aggregate_run_diff(
     # Deltas are candidate-minus-recorded as a PERCENT; the oracle wants absolute deltas, so
     # pass the absolute mean cost/latency deltas (to - from). A cheaper/faster candidate is a win.
     dominance = byte_dominance_status(round(to_cost - from_cost, 10), int(round(to_latency - from_latency)), quality_state)
-    return {
+    to_side: dict[str, Any] = {
+        "model": str(to_model),
+        "total_cost_usd": round(to_cost, 10),
+        "total_latency_ms": int(round(to_latency)),
+    }
+    preset = str(to_preset or "").strip()
+    if preset:
+        to_side["preset"] = preset
+    payload = {
         "bundle_id": str(bundle_id),
         "from": {"model": str(from_model), "total_cost_usd": round(from_cost, 10), "total_latency_ms": int(round(from_latency))},
-        "to": {"model": str(to_model), "total_cost_usd": round(to_cost, 10), "total_latency_ms": int(round(to_latency))},
+        "to": to_side,
         "cost_delta_pct": cost_mean,
         "latency_delta_pct": latency_mean,
         "tool_sequence_divergence": int(divergence),
@@ -204,6 +213,9 @@ def aggregate_run_diff(
         "dominance_status": dominance,
         "note": RUN_DIFF_NOTE,
     }
+    if preset:
+        payload["to_preset"] = preset
+    return payload
 
 
 # --------------------------------------------------------------------------------------
@@ -399,6 +411,7 @@ async def run_diff(
         bundle_id=str(bundle.bundle_id),
         from_model=from_model,
         to_model=resolved_to_model,
+        to_preset=to_preset,
         samples=sample_diffs,
     )
     return byte_attest.sign_for_org(int(org_id), payload, schema_version=RUN_DIFF_SCHEMA_VERSION, signed_at=str(generated_at))

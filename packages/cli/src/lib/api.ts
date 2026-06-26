@@ -605,12 +605,12 @@ export class ByteApi {
   // real path (it spends provider tokens), so it is a plain non-idempotent POST: never replayed.
   // Exactly one of toModel / toPreset is the target; both are forwarded when present so the
   // server can decide precedence, and `samples` is only sent when supplied.
-  runDiff(opts: { bundleId: string; toModel?: string; toPreset?: string; samples?: number }) {
+  runDiff(opts: { bundleId: string; toModel?: string; toPreset?: string; samples?: number }, onRaw?: (text: string) => void) {
     const body: Record<string, unknown> = { bundle_id: opts.bundleId }
     if (opts.toModel) body.to_model = opts.toModel
     if (opts.toPreset) body.to_preset = opts.toPreset
     if (typeof opts.samples === 'number' && Number.isFinite(opts.samples)) body.samples = opts.samples
-    return this.request('POST', '/api/v1/run-diff', { body })
+    return this.request('POST', '/api/v1/run-diff', { body, onRaw })
   }
 
   cacheStats() {

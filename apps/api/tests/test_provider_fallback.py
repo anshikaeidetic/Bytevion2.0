@@ -12,7 +12,15 @@ from byte_api.schemas import ChatRequest
 from fastapi.testclient import TestClient
 
 
-def _create_alias(client: TestClient, alias_name: str, *, endpoint_url: str = "https://primary.provider.test/v1", model_ref: str = "primary-private-model") -> None:
+def _create_alias(
+    client: TestClient,
+    alias_name: str,
+    *,
+    endpoint_url: str = "https://primary.provider.test/v1",
+    model_ref: str = "primary-private-model",
+    input_price_per_million: float = 0.1,
+    output_price_per_million: float = 0.2,
+) -> None:
     endpoint = client.post(
         "/api/v1/endpoints",
         json={"label": f"endpoint-{alias_name}", "endpoint_url": endpoint_url, "secret_key": f"secret-{alias_name}", "adapter_profile": "byte_compatible"},
@@ -20,7 +28,13 @@ def _create_alias(client: TestClient, alias_name: str, *, endpoint_url: str = "h
     assert endpoint.status_code == 200
     alias = client.post(
         "/api/v1/aliases",
-        json={"endpoint_id": endpoint.json()["id"], "alias": alias_name, "model_ref": model_ref, "input_price_per_million": 0.1, "output_price_per_million": 0.2},
+        json={
+            "endpoint_id": endpoint.json()["id"],
+            "alias": alias_name,
+            "model_ref": model_ref,
+            "input_price_per_million": input_price_per_million,
+            "output_price_per_million": output_price_per_million,
+        },
     )
     assert alias.status_code == 200
 
@@ -143,6 +157,71 @@ def test_retryable_provider_failure_uses_byte_fallback_and_records_metrics(monke
         assert row["fallback_alias"] == fallback_alias
         assert row["usage_source"] == "provider"
         assert row["provider_cache_state"] in {"provider_cache_reported", "provider_cache_hint", "partial_cache_signal", "no_cache_signal", ""}
+
+
+def test_non_stream_fallback_uses_snapshot_accounting_when_alias_resolution_disappears(monkeypatch: Any) -> None:
+    calls: list[dict[str, Any]] = []
+    state: dict[str, Any] = {"fallback_alias": "", "fallback_resolves": True}
+    original_resolve_alias = services.resolve_alias
+
+    async def flaky_resolve_alias(session: Any, alias_name: str, org_id: int):
+        if alias_name == state["fallback_alias"] and not state["fallback_resolves"]:
+            raise LookupError("BYTE_ALIAS_NOT_FOUND")
+        return await original_resolve_alias(session, alias_name, org_id)
+
+    async def fake_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED")
+        state["fallback_resolves"] = False
+        return ByteNativeResult(
+            content="Fallback answer",
+            usage={"prompt_tokens": 10, "completion_tokens": 4},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(services, "resolve_alias", flaky_resolve_alias)
+    monkeypatch.setattr(services, "native_complete", fake_complete)
+
+    with TestClient(create_app()) as client:
+        primary_alias = f"byte-primary-{uuid4().hex[:8]}"
+        fallback_alias = f"byte-fallback-{uuid4().hex[:8]}"
+        state["fallback_alias"] = fallback_alias
+        _create_alias(client, primary_alias, input_price_per_million=0.1, output_price_per_million=0.2)
+        _create_alias(
+            client,
+            fallback_alias,
+            endpoint_url="https://fallback.provider.test/v1",
+            model_ref="fallback-priced-model",
+            input_price_per_million=0.9,
+            output_price_per_million=1.1,
+        )
+        _create_fallback_profile(client, fallback_alias)
+
+        response = client.post(
+            "/api/v1/chat/complete",
+            json={"model": primary_alias, "messages": [{"role": "user", "content": "hello"}]},
+        )
+        assert response.status_code == 200
+        metrics = response.json()["byte"]["metrics"]
+        assert metrics["selected_alias"] == fallback_alias
+        assert metrics["fallback_alias"] == fallback_alias
+        assert metrics["fallback_status"] == "used"
+        assert metrics["fallback_alias_attribution"] == "fallback_snapshot"
+        assert metrics["fallback_unresolved_alias"] == fallback_alias
+        assert metrics["fallback_accounting_failure"] == ""
+        assert metrics["input_price_per_million"] == 0.9
+        assert metrics["output_price_per_million"] == 1.1
+        expected_cost = (10 / 1_000_000 * 0.9) + (4 / 1_000_000 * 1.1)
+        assert abs(metrics["cost_usd"] - expected_cost) < 0.000000000001
+
+        requests = client.get("/api/v1/requests")
+        assert requests.status_code == 200
+        row = requests.json()[0]
+        assert row["selected_alias"] == fallback_alias
+        assert row["fallback_alias"] == fallback_alias
+        assert row["input_price_per_million"] == 0.9
+        assert row["output_price_per_million"] == 1.1
 
 
 def test_non_retryable_provider_error_does_not_use_fallback(monkeypatch: Any) -> None:

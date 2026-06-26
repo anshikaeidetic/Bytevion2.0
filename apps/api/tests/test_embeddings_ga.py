@@ -53,7 +53,7 @@ def test_encode_embedding_base64_roundtrips() -> None:
 def test_embed_forwards_dimensions(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_request_json(method: str, url: str, *, headers: Any = None, payload: Any = None, timeout_seconds: float = 60.0) -> Any:
+    async def fake_request_json(method: str, url: str, *, headers: Any = None, payload: Any = None, timeout_seconds: float = 60.0, **_extra: Any) -> Any:
         captured["payload"] = payload
         return {"data": [{"embedding": [0.1, 0.2], "index": 0}]}
 
@@ -67,7 +67,7 @@ def test_embed_forwards_dimensions(monkeypatch: Any) -> None:
 def test_embed_omits_dimensions_when_absent(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_request_json(method: str, url: str, *, headers: Any = None, payload: Any = None, timeout_seconds: float = 60.0) -> Any:
+    async def fake_request_json(method: str, url: str, *, headers: Any = None, payload: Any = None, timeout_seconds: float = 60.0, **_extra: Any) -> Any:
         captured["payload"] = payload
         return {"data": [{"embedding": [0.1], "index": 0}]}
 

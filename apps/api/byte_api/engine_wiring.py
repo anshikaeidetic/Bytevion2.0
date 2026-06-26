@@ -58,6 +58,7 @@ async def ensure_provider_fallback_from_enabled_alias(
     *,
     base_slug: str = "byte-provider-fallback",
     exclude_alias: str = "",
+    commit: bool = True,
 ) -> ByteEngineProfile | None:
     result = await session.execute(
         select(ByteAlias)
@@ -100,7 +101,10 @@ async def ensure_provider_fallback_from_enabled_alias(
         if stale is not None and (stale.enabled or stale.status != "disabled"):
             stale.enabled = False
             stale.status = "disabled"
-            await session.commit()
+            if commit:
+                await session.commit()
+            else:
+                await session.flush()
         return None
     alias, endpoint, endpoint_url, model_ref, secret_key = selected
     slug = org_fallback_slug(org_id, base_slug)
@@ -135,6 +139,9 @@ async def ensure_provider_fallback_from_enabled_alias(
     profile.retry_budget = 1
     profile.provider_weight = 0
     profile.status = "ready" if model_ref and secret_key else "unconfigured"
-    await session.commit()
-    await session.refresh(profile)
+    if commit:
+        await session.commit()
+        await session.refresh(profile)
+    else:
+        await session.flush()
     return profile

@@ -291,7 +291,7 @@ def _signup(client: TestClient, slug: str) -> tuple[dict[str, str], dict[str, An
 def test_execute_path_messages_dialect_carries_native_tool_turns(monkeypatch) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0) -> Any:
+    async def fake_request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0, **_extra: Any) -> Any:
         if method == "POST" and url.endswith("/messages"):
             captured["url"] = url
             captured["body"] = payload

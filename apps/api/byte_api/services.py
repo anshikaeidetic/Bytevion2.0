@@ -355,6 +355,27 @@ from .native_adapters import (
 from .native_adapters import (
     stream as native_stream,
 )
+from .optimization_runtime import (
+    accrue_usage_meter_atomic as _accrue_usage_meter_atomic,
+)
+from .optimization_runtime import (
+    candidate_channel_health as _candidate_channel_health,
+)
+from .optimization_runtime import (
+    compute_value_share_micro as _compute_value_share_micro,
+)
+from .optimization_runtime import (
+    fallback_accounting_payload as _fallback_accounting_payload,
+)
+from .optimization_runtime import (
+    fallback_metric_fields as _fallback_metric_fields,
+)
+from .optimization_runtime import (
+    provider_fallback_alias_from_snapshot as _provider_fallback_alias_from_snapshot,
+)
+from .optimization_runtime import (
+    provider_fallback_alias_snapshot as _provider_fallback_alias_snapshot,
+)
 from .provider_capabilities import cached_input_price_ratio, estimated_prompt_tokens, filter_candidates_by_capability, is_non_chat_model
 from .request_metrics import build_layer_attribution, build_layer_deltas, build_optimization_layers
 from .round2 import (
@@ -3148,37 +3169,6 @@ async def _arbitrage_alias_candidates(session: AsyncSession, org_id: int) -> lis
     return candidates
 
 
-def _candidate_channel_health(candidate: dict[str, Any], canonical: str) -> ChannelHealth:
-    """Merge a candidate's three health sources into one ChannelHealth: the in-process per-channel
-    latency/error EWMA (arbitrage_health), the persisted ByteModelCapabilityObservation (verifier
-    pass-rate / error-rate / request-count / avg-latency), and the live concurrency headroom
-    (native_adapters.headroom_for_host). The persisted observation is authoritative for request_count
-    and quality (the in-process store is latency-only and resets on restart); the EWMA contributes the
-    reactive latency signal. A candidate with no observation has request_count 0, which keeps it at the
-    cold-start parity prior so the never-worse gate will not admit it on price alone."""
-    from byte_provider_arbitrage.engine import detect_provider_channel
-
-    from byte_api.arbitrage_health import channel_health_snapshot
-    from byte_api.native_adapters import headroom_for_host
-
-    channel = detect_provider_channel(str(candidate.get("endpoint_url") or ""), str(candidate.get("adapter_profile") or ""))
-    snap = channel_health_snapshot(canonical, channel)
-    obs_count = int(candidate.get("request_count") or 0)
-    snap_count = int(snap.get("request_count") or 0)
-    # ewma latency from the in-process store, falling back to the persisted mean when the store is cold.
-    ewma_latency = float(snap.get("ewma_latency_ms") or 0.0) or float(candidate.get("avg_latency_ms") or 0.0)
-    return ChannelHealth(
-        avg_latency_ms=float(candidate.get("avg_latency_ms") or snap.get("avg_latency_ms") or 0.0),
-        ewma_latency_ms=ewma_latency,
-        error_rate=float(candidate.get("error_rate")) if candidate.get("error_rate") is not None else float(snap.get("error_rate") or 0.0),
-        verifier_pass_rate=float(candidate.get("verifier_pass_rate")) if candidate.get("verifier_pass_rate") is not None else 1.0,
-        request_count=max(obs_count, snap_count),
-        headroom=headroom_for_host(str(candidate.get("endpoint_url") or "")),
-        consecutive_failures=int(snap.get("consecutive_failures") or 0),
-        quality_drift=float(candidate.get("quality_drift") or 0.0),
-    )
-
-
 def _build_arbitrage_health(
     candidates: list[dict[str, Any]],
     canonical: str,
@@ -3186,18 +3176,22 @@ def _build_arbitrage_health(
     current_alias: str,
     current_endpoint_url: str,
     current_adapter_profile: str,
+    equivalence_overrides: dict[str, str] | None = None,
 ) -> tuple[dict[str, ChannelHealth], ChannelHealth | None]:
     """Build the per-alias ChannelHealth map + the incumbent's health for find_cheapest_channel. Only
     candidates on the SAME canonical model are scored (a cross-model alias is never an arbitrage twin).
+    When curated equivalence overrides are active, this uses the same override-aware canonicalization
+    as the registry/selection path.
     The incumbent's health is keyed by current_alias; when the incumbent is not among the same-canonical
     candidates we synthesise it from its own channel snapshot so the never-worse gate still has a real
     incumbent to compare against."""
     health_by_alias: dict[str, ChannelHealth] = {}
     incumbent_health: ChannelHealth | None = None
     for candidate in candidates:
-        if canonical_model_name(str(candidate.get("model_ref") or "")) != canonical:
+        raw_canonical = canonical_model_name(str(candidate.get("model_ref") or ""))
+        if canonical_model_name(str(candidate.get("model_ref") or ""), equivalence_overrides) != canonical:
             continue
-        health = _candidate_channel_health(candidate, canonical)
+        health = _candidate_channel_health(candidate, canonical, raw_canonical=raw_canonical)
         health_by_alias[str(candidate.get("alias") or "")] = health
         if str(candidate.get("alias") or "") == current_alias:
             incumbent_health = health
@@ -3711,26 +3705,23 @@ def compute_value_share_micro(
     savings_status: str,
     savings_eligible: bool,
     monthly_accrued_micro_usd: int,
+    signed_savings_micro_usd: int | None = None,
+    byte_supplier_cost_micro_usd: int = 0,
+    provider_mode: str = byte_bcu.PROVIDER_MODE_BYOK,
 ) -> int:
-    """The per-request value-share in integer micro-USD. PURE (the monthly accrual is passed in).
-
-    ``qualified = max(0, direct_counterfactual - customer_bill)`` (the customer's net advantage so far) ONLY
-    when the request clears the confidence floor and is savings-eligible; ``value_share = min(rate *
-    qualified, monthly_cap_remaining)``. The cap is SOFT (minor overshoot acceptable for a discount rider):
-    a 0 cap means uncapped. Everything stays on the integer money path."""
-    if not _value_share_qualifies(savings_status, savings_eligible):
-        return 0
-    qualified = max(0, int(direct_counterfactual_micro_usd) - int(customer_bill_micro_usd))
-    if qualified <= 0:
-        return 0
+    """Per-request value-share in integer micro-USD; pure except reading settings."""
     settings = get_settings()
-    share = money.micro_usd_mul(qualified, Decimal(str(settings.value_share_rate)))
-    cap_usd = float(settings.value_share_monthly_cap_usd or 0.0)
-    if cap_usd > 0:
-        cap_micro = money.to_micro_usd(Decimal(str(cap_usd)))
-        remaining = max(0, cap_micro - max(0, int(monthly_accrued_micro_usd)))
-        share = min(share, remaining)
-    return max(0, int(share))
+    return _compute_value_share_micro(
+        direct_counterfactual_micro_usd=direct_counterfactual_micro_usd,
+        customer_bill_micro_usd=customer_bill_micro_usd,
+        qualifies=_value_share_qualifies(savings_status, savings_eligible),
+        monthly_accrued_micro_usd=monthly_accrued_micro_usd,
+        value_share_rate=settings.value_share_rate,
+        monthly_cap_usd=settings.value_share_monthly_cap_usd,
+        signed_savings_micro_usd=signed_savings_micro_usd,
+        byte_supplier_cost_micro_usd=byte_supplier_cost_micro_usd,
+        provider_mode=provider_mode,
+    )
 
 
 async def _month_accrued_value_share_micro(session: AsyncSession, org_id: int) -> int:
@@ -3754,18 +3745,11 @@ async def _month_accrued_value_share_micro(session: AsyncSession, org_id: int) -
 
 
 # ===========================================================================
-# Wave 2: the SKU-itemized BCU meter + invoice-grade micro-USD record fields.
-# A single shared helper computes the meter + the integer micro-USD revenue fields and is applied at EVERY
-# ByteRequest construction site so metering is uniform across chat / compare / media / embeddings. MONEY IS
-# INTEGER MICRO-UNITS: a float never reaches a stored money column - every value below comes from
-# byte_bcu/money (Decimal -> int micro-units).
+# Wave 2: SKU-itemized BCU meter + invoice-grade integer micro-USD record fields.
 # ===========================================================================
 
 
-# Surfaces that are internal/sandbox/dev/comparison-probe traffic and are NEVER billed (0 BCU, excluded
-# from the invoice). is_comparison probes (BOTH the direct and the byte side) are measurement, not billable
-# usage - the byte compare side runs through execute_chat under the ``byte_compare`` surface, so it is
-# listed here too, keeping both probe sides at 0 BCU (memo invariant).
+# Internal/sandbox/dev/comparison-probe traffic is measurement, not billable usage.
 _NON_BILLABLE_SURFACES = frozenset(
     {"byte_sandbox", "byte_internal", "byte_dev", "byte_warmup", "byte_probe", "byte_eval", "byte_compare", "byte_compare_direct",
      # Measurement traffic (dominance benchmark both sides, cache probe, run-diff replay) is proof/diagnostics, not billable usage.
@@ -12558,8 +12542,9 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 settings_now.provider_arbitrage_viability_enabled
                 and bool(getattr(opt_settings, "provider_arbitrage_viability_enabled", True))
             )
-            canonical = canonical_model_name(model_ref)
-            equivalence_overrides = await _arbitrage_equivalence_overrides(session, selected_org_id, canonical) if viability_on else None
+            raw_canonical = canonical_model_name(model_ref)
+            equivalence_overrides = await _arbitrage_equivalence_overrides(session, selected_org_id, raw_canonical) if viability_on else None
+            canonical = canonical_model_name(model_ref, equivalence_overrides)
             arb_registry = build_arbitrage_registry(arb_aliases, equivalence_overrides)
             health_by_alias = None
             incumbent_health = None
@@ -12567,6 +12552,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                 health_by_alias, incumbent_health = _build_arbitrage_health(
                     arb_aliases, canonical, current_alias=alias.alias,
                     current_endpoint_url=endpoint_url, current_adapter_profile=endpoint.adapter_profile or "",
+                    equivalence_overrides=equivalence_overrides,
                 )
             arb_result = find_cheapest_channel(
                 arb_registry,
@@ -13603,7 +13589,7 @@ def _endpoint_host(url: str) -> str:
 async def _ready_provider_fallbacks(
     session: AsyncSession, org_id: int, selected_alias: str, *, failed_endpoint_url: str = ""
 ) -> list[tuple[ByteEngineProfile, dict[str, Any]]]:
-    await ensure_provider_fallback_from_enabled_alias(session, org_id, exclude_alias=selected_alias)
+    await ensure_provider_fallback_from_enabled_alias(session, org_id, exclude_alias=selected_alias, commit=False)
     result = await session.execute(
         select(ByteEngineProfile)
         .where(ByteEngineProfile.org_id == org_id)
@@ -13613,10 +13599,10 @@ async def _ready_provider_fallbacks(
     )
     # The profile rows carry SNAPSHOT ciphers; their auto_alias must still be a live enabled alias
     # on this org or the ladder serves an operator-disabled model from a stale snapshot.
-    enabled_alias_names = {
-        str(name)
-        for name in (await session.execute(
-            select(ByteAlias.alias).where(ByteAlias.org_id == org_id, ByteAlias.enabled.is_(True))
+    enabled_aliases = {
+        str(alias.alias): alias
+        for alias in (await session.execute(
+            select(ByteAlias).where(ByteAlias.org_id == org_id, ByteAlias.enabled.is_(True))
         )).scalars()
     }
     failed_host = _endpoint_host(failed_endpoint_url)
@@ -13625,9 +13611,12 @@ async def _ready_provider_fallbacks(
         plan = _provider_fallback_plan(profile)
         if not plan["ready"] or plan["alias"] == selected_alias:
             continue
-        if plan["alias"] and plan["alias"] not in enabled_alias_names:
+        fallback_alias = enabled_aliases.get(str(plan["alias"] or ""))
+        if plan["alias"] and fallback_alias is None:
             continue
         config = provider_fallback_config(profile)
+        if fallback_alias is not None:
+            config["alias_snapshot"] = _provider_fallback_alias_snapshot(fallback_alias)
         # Same-host skip: the ladder used to exclude only the alias NAME, so the "fallback" could
         # retry the exact host that just failed. A candidate on the failed endpoint's host is no
         # fallback at all.
@@ -13671,13 +13660,26 @@ def _required_terms_preserved(request: ChatRequest, content: str, intent_class: 
         quoted_terms.extend(match.strip() for match in re.findall(pattern, prompt) if match.strip())
     return all(not (term and term not in output) for term in quoted_terms[:12])
 
-async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, org_id: int, original: ByteAlias, fallback: dict[str, Any] | None = None) -> ByteAlias:
+async def _alias_for_optional_fallback(
+    session: AsyncSession,
+    alias_name: str,
+    org_id: int,
+    original: ByteAlias,
+    fallback: dict[str, Any] | None = None,
+    alias_snapshot: Any = None,
+) -> ByteAlias:
     if not alias_name:
         return original
     try:
         fallback_alias, _ = await resolve_alias(session, alias_name, org_id=org_id)
         return fallback_alias
     except LookupError:
+        snapshot_alias = _provider_fallback_alias_from_snapshot(alias_snapshot, org_id, alias_name)
+        if snapshot_alias is not None:
+            if fallback is not None:
+                fallback["alias_attribution"] = "fallback_snapshot"
+                fallback["unresolved_alias"] = str(alias_name)
+            return snapshot_alias
         # The serving fallback alias no longer resolves (disabled/renamed between the readiness
         # check and the serve). The result was produced by the FALLBACK provider's snapshot, so
         # attributing it to the original alias is a misattribution — never do it silently: stamp
@@ -13686,6 +13688,9 @@ async def _alias_for_optional_fallback(session: AsyncSession, alias_name: str, o
         if fallback is not None:
             fallback["alias_attribution"] = "fallback_alias_unresolved"
             fallback["unresolved_alias"] = str(alias_name)
+            fallback["accounting_failure"] = "fallback_alias_unresolved"
+            if str(fallback.get("status") or "") == "used":
+                fallback["status"] = "accounting_failed"
         return original
 
 _BUDGET_FINISH_REASONS = {"length", "max_tokens", "max_output_tokens"}
@@ -13760,7 +13765,14 @@ async def _complete_with_provider_fallback(
         if tool_calls:
             telemetry["tool_calls"] = tool_calls
         fallback["status"] = "used"
-        selected_alias = await _alias_for_optional_fallback(session, str(config["alias"]), org_id, original_alias, fallback)
+        selected_alias = await _alias_for_optional_fallback(
+            session,
+            str(config["alias"]),
+            org_id,
+            original_alias,
+            fallback,
+            alias_snapshot=config.get("alias_snapshot"),
+        )
         return result.content, telemetry, "", fallback, selected_alias
 
     fallback["status"] = "failed" if fallback["attempts"] else "unavailable"
@@ -13869,7 +13881,7 @@ async def _complete_with_slo_scheduler(
 
     if not leader:
         content, telemetry, error_code, fallback, selected_alias_name = await future
-        selected_alias = await _alias_for_optional_fallback(session, selected_alias_name, org_id, original_alias)
+        selected_alias = await _alias_for_optional_fallback(session, selected_alias_name, org_id, original_alias, fallback)
         queue_wait_ms = int((time.perf_counter() - started) * 1000)
         prompt_tokens = sum(approx_tokens(_message_text_for_core(item)) for item in payload.get("messages", []) if isinstance(item, dict))
         completion_tokens = approx_tokens(content)
@@ -15986,6 +15998,9 @@ async def _record_chat_metrics(
             savings_status=savings_status,
             savings_eligible=bool(savings_eligible),
             monthly_accrued_micro_usd=_accrued_vs_micro,
+            signed_savings_micro_usd=money.to_micro_usd(Decimal(str(billing_summary["savings_usd"]))),
+            byte_supplier_cost_micro_usd=int(_record_fields.get("byte_supplier_cost_micro_usd", 0)),
+            provider_mode=_org_mode,
         )
         if _value_share_micro > 0:
             _meter = replace(
@@ -16064,6 +16079,7 @@ async def _record_chat_metrics(
             or (optimizations.get("model_capability_profile") or {}).get("adapter_profile")
             or ""
         ),
+        "fallback": _fallback_accounting_payload(fallback),
         "agentic_carveout": bool(optimizations.get("agentic_carveout")),
     }
     record = ByteRequest(
@@ -16519,6 +16535,7 @@ async def _record_chat_metrics(
         "fallback_alias": str(fallback.get("alias") or ""),
         "fallback_reason": str(fallback.get("reason") or ""),
         "fallback_status": str(fallback.get("status") or ""),
+        **_fallback_metric_fields(fallback),
         "work_fingerprint": work_fingerprint,
         "work_graph_status": str(optimizations.get("work_graph_status") or ""),
         "claims_reused": int(optimizations.get("claims_reused") or 0),
@@ -18125,7 +18142,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                         telemetry.update(dict(item.get("telemetry") or {}))
                         error_code = str(item.get("error_code") or "")
                         fallback = dict(item.get("fallback") or fallback)
-                        selected_alias = await _alias_for_optional_fallback(session, str(item.get("selected_alias") or ""), int(org_id or alias.org_id), alias)
+                        selected_alias = await _alias_for_optional_fallback(session, str(item.get("selected_alias") or ""), int(org_id or alias.org_id), alias, fallback)
                         queue_wait_ms = int((time.perf_counter() - wait_started) * 1000)
                         optimizations["provider_call_skipped"] = True
                         optimizations["input_tokens_removed"] = prompt_tokens
@@ -18293,7 +18310,14 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                             if index == 0 and bool(optimizations.get("provider_fallback", True)):
                                 for _profile, config in await _ready_provider_fallbacks(session, int(org_id or alias.org_id), alias.alias, failed_endpoint_url=str(payload.get("endpoint_url") or "")):
                                     fallback_alias = str(config["alias"])
-                                    resolved_alias = await _alias_for_optional_fallback(session, fallback_alias, int(org_id or alias.org_id), alias, fallback)
+                                    resolved_alias = await _alias_for_optional_fallback(
+                                        session,
+                                        fallback_alias,
+                                        int(org_id or alias.org_id),
+                                        alias,
+                                        fallback,
+                                        alias_snapshot=config.get("alias_snapshot"),
+                                    )
                                     attempts.append((_fallback_payload(payload, config), resolved_alias, fallback_alias))
                             if index + 1 >= len(attempts):
                                 fallback["status"] = "failed" if fallback["attempts"] else "unavailable"
@@ -19415,42 +19439,15 @@ async def accrue_usage_meter(
     high-water mark. The period is the current calendar month (it crosses mid-month naturally because the
     cumulative is per period). Atomic upsert (col=col+delta UPDATE, else INSERT) for sqlite/postgres."""
     period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    _bcu_delta = max(0, int(bcu_micro))
-    _bill_delta = max(0, int(customer_bill_micro))
-    # ATOMIC accrual: a single col = col + delta UPDATE (with committed = max(committed, new metered))
-    # so two concurrent requests for the same (org, period) can't lose an accrual via read-modify-write.
-    # committed is recomputed from the post-increment value in the same statement. sqlite + postgres both
-    # honor the self-referential update. 0 rows affected => the row doesn't exist yet, so INSERT it (the
-    # caller wraps this in a savepoint, so a first-of-period UNIQUE race rolls back only the insert).
-    # committed == metered always holds here: metered is monotonic (deltas are clamped >= 0) and
-    # committed is its high-water, so the new committed is simply the new metered. This sidesteps a
-    # SQL two-arg max (sqlite MAX vs postgres GREATEST aren't portable) while preserving the semantics.
-    result = await session.execute(
-        update(ByteUsageMeter)
-        .where(ByteUsageMeter.org_id == int(org_id), ByteUsageMeter.period_start == period_start)
-        .values(
-            metered_bcu_micro=ByteUsageMeter.metered_bcu_micro + _bcu_delta,
-            metered_customer_bill_micro_usd=ByteUsageMeter.metered_customer_bill_micro_usd + _bill_delta,
-            committed_bcu_micro=ByteUsageMeter.metered_bcu_micro + _bcu_delta,
-            updated_at=datetime.now(UTC),
-        )
-        .execution_options(synchronize_session=False)
+    # Atomic col = col + delta UPDATE, else savepoint INSERT/retry for first-of-period races.
+    return await _accrue_usage_meter_atomic(
+        session,
+        org_id=int(org_id),
+        period_start=period_start,
+        period_end=billing_period_end(period_start),
+        bcu_micro=bcu_micro,
+        customer_bill_micro=customer_bill_micro,
     )
-    if int(result.rowcount or 0) == 0:
-        meter = ByteUsageMeter(org_id=int(org_id), period_start=period_start, period_end=billing_period_end(period_start))
-        meter.metered_bcu_micro = _bcu_delta
-        meter.metered_customer_bill_micro_usd = _bill_delta
-        meter.committed_bcu_micro = _bcu_delta
-        session.add(meter)
-        await session.flush()
-        return meter
-    return (
-        await session.execute(
-            select(ByteUsageMeter).where(
-                ByteUsageMeter.org_id == int(org_id), ByteUsageMeter.period_start == period_start
-            )
-        )
-    ).scalar_one()
 
 
 def overage_micro_usd(*, metered_bcu_micro: int, included_bcu_micro: int, overage_rate_micro_usd: int) -> int:
