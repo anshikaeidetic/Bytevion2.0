@@ -206,6 +206,7 @@ export interface CompareStreamRequest {
   direct_messages?: CompareTurnMessage[];
   byte_messages?: CompareTurnMessage[];
   attachment_ids?: string[];
+  optimization_overrides?: { preset?: string };
 }
 
 export interface RequestSummary {

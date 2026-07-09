@@ -780,6 +780,14 @@ def test_health_store_keys_are_isolated() -> None:
     assert channel_health_snapshot("model-a", "chan-y")["request_count"] == 0
 
 
+def test_health_store_scopes_organizations() -> None:
+    reset_channel_health()
+    record_channel_outcome("model-a", "chan-x", 500.0, ok=True, scope_id=7)
+
+    assert channel_health_snapshot("model-a", "chan-x", scope_id=7)["request_count"] == 1
+    assert channel_health_snapshot("model-a", "chan-x", scope_id=8)["request_count"] == 0
+
+
 def test_health_store_empty_key_is_noop() -> None:
     reset_channel_health()
     record_channel_outcome("", "", 500.0, ok=True)  # nothing useful to key on

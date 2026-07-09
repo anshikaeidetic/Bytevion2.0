@@ -1071,7 +1071,7 @@ def test_account_reset_clears_local_workspace_data() -> None:
         assert client.get("/api/v1/keys", headers=headers).json() == []
 
 
-def test_auto_connection_continues_after_rejected_probe(monkeypatch: Any) -> None:
+def test_auto_connection_does_not_probe_unrelated_provider_after_rejection(monkeypatch: Any) -> None:
     with _RejectingModelServer() as rejected_url, _ModelServer() as compatible_url:
         monkeypatch.setenv("BYTE_MODEL_GATEWAY_URL", rejected_url)
         monkeypatch.setattr(services, "_public_compatible_bases", lambda: [compatible_url])
@@ -1086,10 +1086,10 @@ def test_auto_connection_continues_after_rejected_probe(monkeypatch: Any) -> Non
                 )
                 assert created.status_code == 200
                 body = created.json()
-                assert body["status"] == "ready"
-                assert body["models_fetched"] == 2
-                assert body["fetch_result"]["status"] == "ok"
-                assert body["fetch_result"]["last_error"] is None
+                assert body["status"] == "error"
+                assert body["models_fetched"] == 0
+                assert body["fetch_result"]["status"] == "error"
+                assert body["fetch_result"]["last_error"] == "BYTE_MODEL_KEY_REJECTED"
         finally:
             get_settings.cache_clear()
 
@@ -1406,6 +1406,19 @@ def test_model_connection_invalid_gateway_mode_returns_byte_error() -> None:
         assert created.json()["detail"] == "BYTE_GATEWAY_PROFILE_INVALID"
 
 
+def test_model_connection_ambiguous_auto_key_requires_provider() -> None:
+    with TestClient(create_app()) as client:
+        headers, _ = _signup(client)
+        created = client.post(
+            "/api/v1/model-connections",
+            headers=headers,
+            json={"api_key": "sk-ambiguous-provider-key", "gateway_mode": "byte_auto", "auto_fetch": False},
+        )
+
+        assert created.status_code == 400
+        assert created.json()["detail"] == "BYTE_GATEWAY_PROVIDER_REQUIRED"
+
+
 def test_model_connection_keeps_connection_when_auto_fetch_fails() -> None:
     with TestClient(create_app()) as client:
         headers, _ = _signup(client)
@@ -1619,7 +1632,7 @@ def test_auto_connection_fetch_uses_current_gateway_override(monkeypatch: Any) -
             get_settings.cache_clear()
 
 
-def test_auto_connection_prefers_public_probe_before_dev_gateway(monkeypatch: Any) -> None:
+def test_auto_connection_ignores_public_probe_for_ambiguous_key(monkeypatch: Any) -> None:
     with _ModelServer() as base_url:
         monkeypatch.setenv("BYTE_MODEL_GATEWAY_URL", "http://127.0.0.1:8011/api/v1/model-gateway")
         monkeypatch.setattr(services, "_public_compatible_bases", lambda: [base_url])
@@ -1632,11 +1645,8 @@ def test_auto_connection_prefers_public_probe_before_dev_gateway(monkeypatch: An
                     headers=headers,
                     json={"api_key": _fake_compatible_key(), "gateway_mode": "byte_auto"},
                 )
-                assert created.status_code == 200
-                body = created.json()
-                assert body["models_fetched"] == 2
-                assert body["fetch_result"]["verified"] == 1
-                assert body["models"][0]["model_id"] != "byte-dev"
+                assert created.status_code == 400
+                assert created.json()["detail"] == "BYTE_GATEWAY_PROVIDER_REQUIRED"
         finally:
             get_settings.cache_clear()
 
@@ -2037,13 +2047,13 @@ def test_auto_pair_compare_streams_and_persists_signed_savings() -> None:
                 final = _final_compare_metrics(text)
                 _assert_compare_summary_matches_lanes(final)
                 summary = final["byte"]["compare_summary"]
-                assert summary["direct_model_alias"] == summary["byte_model_alias"]
+                assert summary["direct_model_alias"] != summary["byte_model_alias"]
 
                 latest = asyncio.run(_latest_byte_compare_request(auth["org"]["id"]))
                 assert latest.compare_side == "byte"
-                assert latest.baseline_alias == latest.byte_alias
-                assert latest.routing_savings_usd == 0
-                assert latest.multi_model_savings_usd == 0
+                assert latest.baseline_alias != latest.byte_alias
+                assert latest.routing_savings_usd > 0
+                assert latest.multi_model_savings_usd > 0
                 assert isinstance(latest.savings_usd, float)
                 assert latest.dominance_status in {"dominant", "partial", "neutral", "regressed"}
         finally:

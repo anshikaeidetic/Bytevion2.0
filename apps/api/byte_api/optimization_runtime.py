@@ -31,12 +31,12 @@ def merge_channel_health_snapshots(*snapshots: dict[str, Any]) -> dict[str, Any]
     return merged
 
 
-def candidate_channel_health(candidate: dict[str, Any], canonical: str, *, raw_canonical: str | None = None) -> ChannelHealth:
+def candidate_channel_health(candidate: dict[str, Any], canonical: str, *, raw_canonical: str | None = None, scope_id: int = 0) -> ChannelHealth:
     channel = detect_provider_channel(str(candidate.get("endpoint_url") or ""), str(candidate.get("adapter_profile") or ""))
-    snap = channel_health_snapshot(canonical, channel)
+    snap = channel_health_snapshot(canonical, channel, scope_id=scope_id)
     raw = str(raw_canonical or "").strip()
     if raw and raw != canonical:
-        snap = merge_channel_health_snapshots(snap, channel_health_snapshot(raw, channel))
+        snap = merge_channel_health_snapshots(snap, channel_health_snapshot(raw, channel, scope_id=scope_id))
     persisted_error = float(candidate.get("error_rate")) if candidate.get("error_rate") is not None else 0.0
     return ChannelHealth(
         avg_latency_ms=float(candidate.get("avg_latency_ms") or snap.get("avg_latency_ms") or 0.0),

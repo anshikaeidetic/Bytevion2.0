@@ -60,7 +60,11 @@ def _tiktoken_for(model_ref: str) -> Any | None:
     try:
         encoder = tiktoken.encoding_for_model(model_ref)
     except Exception:
-        encoder = tiktoken.get_encoding("cl100k_base")
+        try:
+            encoder = tiktoken.get_encoding("cl100k_base")
+        except Exception:
+            _TIKTOKEN_IMPORT_FAILED = True
+            return None
     _TIKTOKEN_ENCODERS[model_ref] = encoder
     return encoder
 

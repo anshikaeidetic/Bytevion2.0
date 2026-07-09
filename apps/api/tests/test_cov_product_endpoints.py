@@ -1415,7 +1415,7 @@ def test_gateway_mode_and_label_for_adapters() -> None:
 
 def test_resolve_gateway_profile_modes_and_invalid() -> None:
     for mode in ("byte_auto", "byte_compatible", "byte_messages", "byte_generative", "byte_reasoning"):
-        payload = ModelConnectionCreate(api_key="sk-test-key", gateway_mode=mode, auto_fetch=False)
+        payload = ModelConnectionCreate(api_key="sk-proj-test-key", gateway_mode=mode, auto_fetch=False)
         profile = _resolve_gateway_profile(payload)
         assert profile.mode == mode
         assert profile.label

@@ -100,7 +100,7 @@ def _is_allowed(path: Path, root: Path, legal_allowlist: set[str]) -> bool:
 
 def _should_scan(path: Path, root: Path) -> bool:
     relative_parts = path.relative_to(root).parts
-    if any(part in _SKIP_DIRS for part in relative_parts):
+    if any(part in _SKIP_DIRS or part == ".pytest-tmp" for part in relative_parts):
         return False
     if path.name in _SKIP_FILENAMES:
         return False
@@ -119,7 +119,7 @@ def scan_brand(root: str | Path, legal_allowlist: set[str] | None = None) -> dic
             continue
         try:
             text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+        except (OSError, UnicodeDecodeError):
             continue
         lowered = text.lower()
         for term in terms:

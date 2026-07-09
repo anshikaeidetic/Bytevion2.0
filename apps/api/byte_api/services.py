@@ -854,27 +854,6 @@ async def ensure_optimization_settings(session: AsyncSession, org_id: int | None
     result = await session.execute(select(ByteOptimizationSettings).where(ByteOptimizationSettings.org_id == selected_org_id))
     settings = result.scalar_one_or_none()
     if settings:
-        _apply_retired_settings_defaults(settings)
-        if bool(getattr(settings, "section_reuse_enabled", True)):
-            settings.work_graph_enabled = True
-            settings.answer_change_detector_enabled = True
-            settings.deterministic_verifier_enabled = True
-            settings.quality_guard_enabled = True
-        if bool(getattr(settings, "context_distill_enabled", True)) or bool(getattr(settings, "output_bound_enabled", True)):
-            settings.deterministic_verifier_enabled = True
-            settings.quality_guard_enabled = True
-        if bool(getattr(settings, "rag_budget_controller_enabled", True)) or bool(getattr(settings, "tool_contract_gate_enabled", True)):
-            settings.quality_guard_enabled = True
-        if bool(getattr(settings, "runtime_evidence_enabled", True)):
-            settings.context_reuse_enabled = True
-            settings.provider_cache_signals_enabled = True
-            settings.native_outcomes_enabled = True
-            settings.prefix_cache_enabled = True
-        if bool(getattr(settings, "gateway_slo_scheduler_enabled", True)):
-            settings.provider_fallback_enabled = True
-        settings.updated_at = datetime.now(UTC)
-        await session.commit()
-        await session.refresh(settings)
         return settings
     settings = ByteOptimizationSettings(
         org_id=selected_org_id,
@@ -1110,6 +1089,12 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
             raise ValueError("BYTE_OPTIMIZATION_MODE_INVALID")
         settings.default_mode = str(mode)
         apply_mode_runtime_defaults(settings, settings.default_mode)
+        if settings.default_mode == "maximum":
+            for key, field in OPTIMIZATION_FIELDS.items():
+                if key not in RETIRED_OPTIMIZATION_KEYS:
+                    setattr(settings, field, True)
+            for key in PROOF_OPTIMIZATION_FIELDS:
+                _apply_virtual_proof_setting(settings, key, True)
     cache_mode = values.get("cache_mode")
     if cache_mode is not None:
         if str(cache_mode) not in CACHE_MODES:
@@ -1130,9 +1115,8 @@ async def update_optimization_settings(session: AsyncSession, org_id: int, value
                 setattr(settings, field, False)
                 continue
             setattr(settings, field, bool(values[key]))
-            # Downward cascades: turning a prerequisite OFF must also turn off every dependent
-            # layer that ensure_optimization_settings() heals upward, or the heal silently
-            # reverts the toggle on the next read and the org's setting never sticks.
+            # Turning a prerequisite off also disables its parent policy. Reads never repair
+            # dependencies, so explicit opt-outs remain stable until the next settings write.
             if key in {"work_graph", "answer_change_detector", "deterministic_verifier", "quality_guard"} and not bool(values[key]):
                 settings.section_reuse_enabled = False
             if key in {"deterministic_verifier", "quality_guard"} and not bool(values[key]):
@@ -2236,14 +2220,7 @@ def _model_fetch_candidates(connection: ByteModelConnection, base_url: str, sett
             elif secret_adapter == BYTE_GENERATIVE:
                 candidates.append(_model_fetch_candidate(_native_default_generate_url(), BYTE_GENERATIVE))
             elif secret_adapter == BYTE_COMPATIBLE:
-                candidates.extend(_model_fetch_candidate(value, _native_adapter_from_url(value, BYTE_COMPATIBLE)) for value in _public_compatible_bases())
-            else:
-                candidates.extend(
-                    [
-                        _model_fetch_candidate(native_default_base_url(BYTE_COMPATIBLE), BYTE_COMPATIBLE),
-                        _model_fetch_candidate(native_default_base_url(BYTE_REASONING), BYTE_REASONING),
-                    ]
-                )
+                candidates.append(_model_fetch_candidate(native_default_base_url(BYTE_COMPATIBLE), BYTE_COMPATIBLE))
         return _unique_model_fetch_candidates(candidates)
     if adapter_profile == BYTE_COMPATIBLE and connection.adapter_profile == "byte_adapter":
         candidates: list[str] = []
@@ -3177,6 +3154,7 @@ def _build_arbitrage_health(
     current_endpoint_url: str,
     current_adapter_profile: str,
     equivalence_overrides: dict[str, str] | None = None,
+    org_id: int = 0,
 ) -> tuple[dict[str, ChannelHealth], ChannelHealth | None]:
     """Build the per-alias ChannelHealth map + the incumbent's health for find_cheapest_channel. Only
     candidates on the SAME canonical model are scored (a cross-model alias is never an arbitrage twin).
@@ -3191,7 +3169,7 @@ def _build_arbitrage_health(
         raw_canonical = canonical_model_name(str(candidate.get("model_ref") or ""))
         if canonical_model_name(str(candidate.get("model_ref") or ""), equivalence_overrides) != canonical:
             continue
-        health = _candidate_channel_health(candidate, canonical, raw_canonical=raw_canonical)
+        health = _candidate_channel_health(candidate, canonical, raw_canonical=raw_canonical, scope_id=org_id)
         health_by_alias[str(candidate.get("alias") or "")] = health
         if str(candidate.get("alias") or "") == current_alias:
             incumbent_health = health
@@ -3199,6 +3177,7 @@ def _build_arbitrage_health(
         incumbent_health = _candidate_channel_health(
             {"endpoint_url": current_endpoint_url, "adapter_profile": current_adapter_profile, "verifier_pass_rate": None, "error_rate": None},
             canonical,
+            scope_id=org_id,
         )
         health_by_alias.setdefault(current_alias, incumbent_health)
     return health_by_alias, incumbent_health
@@ -12051,6 +12030,7 @@ async def _update_capability_observation(
         record_channel_outcome(
             canonical_model_name(model_ref), provider_channel, float(max(0, latency_ms)), ok,
             ttft_ms=float(max(0, ttft_ms)) if ttft_ms else None,
+            scope_id=org_id,
         )
     return "observed local model capability", score
 
@@ -12553,6 +12533,7 @@ async def prepare_chat_payload(session: AsyncSession, request: ChatRequest, surf
                     arb_aliases, canonical, current_alias=alias.alias,
                     current_endpoint_url=endpoint_url, current_adapter_profile=endpoint.adapter_profile or "",
                     equivalence_overrides=equivalence_overrides,
+                    org_id=selected_org_id,
                 )
             arb_result = find_cheapest_channel(
                 arb_registry,

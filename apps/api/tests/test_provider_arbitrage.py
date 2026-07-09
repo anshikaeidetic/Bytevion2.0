@@ -54,6 +54,8 @@ def test_canonical_gemini_models() -> None:
 
 
 def test_canonical_deepseek_models() -> None:
+    assert canonical_model_name("deepseek-v4-flash") == "deepseek-v4-flash"
+    assert canonical_model_name("deepseek-v4-pro") == "deepseek-v4-pro"
     assert canonical_model_name("deepseek-v3") == "deepseek-v3"
     assert canonical_model_name("deepseek-r1") == "deepseek-r1"
     assert canonical_model_name("deepseek-chat") == "deepseek-chat"
@@ -108,7 +110,14 @@ def test_detect_provider_google() -> None:
 
 def test_detect_provider_deepseek() -> None:
     assert detect_provider_channel("https://api.deepseek.com/v1", "") == "deepseek_direct"
+    assert detect_provider_channel("https://api.deepseek.com/v1", "byte_compatible") == "deepseek_direct"
     assert detect_provider_channel("", "byte_reasoning") == "deepseek_direct"
+
+
+def test_compatible_provider_hosts_override_adapter_shape() -> None:
+    assert detect_provider_channel("https://api.together.xyz/v1", "byte_compatible") == "together_ai"
+    assert detect_provider_channel("https://api.fireworks.ai/inference/v1", "byte_compatible") == "fireworks_ai"
+    assert detect_provider_channel("https://api.groq.com/openai/v1", "byte_compatible") == "groq"
 
 
 def test_detect_provider_azure() -> None:

@@ -353,7 +353,7 @@ def secret_profile_hint(secret_key: str) -> str:
         return BYTE_GENERATIVE
     if lowered.startswith("sk-ant-"):
         return BYTE_MESSAGES
-    if lowered.startswith("sk-"):
+    if lowered.startswith(("sk-proj-", "sk-svcacct-")):
         return BYTE_COMPATIBLE
     return ""
 

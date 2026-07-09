@@ -240,7 +240,7 @@ def test_provider_secret_rotate_updates_last4() -> None:
         headers = _signup(client)
         created = client.post(
             "/api/v1/model-connections",
-            json={"api_key": "sk-old-provider-aaaa", "gateway_mode": "byte_auto", "auto_fetch": False, "label": "Prov"},
+            json={"api_key": "sk-old-provider-aaaa", "gateway_mode": "byte_compatible", "auto_fetch": False, "label": "Prov"},
             headers=headers,
         )
         assert created.status_code == 200, created.text

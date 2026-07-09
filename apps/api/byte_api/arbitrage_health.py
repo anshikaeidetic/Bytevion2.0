@@ -1,8 +1,8 @@
 """In-process per-channel health store for Byte provider arbitrage (best-execution layer).
 
 Mirrors the per-host circuit-breaker store in native_adapters: a process-local dict keyed by
-(canonical_model, provider_channel), updated on every finalized request, read when the arbitrage layer
-ranks channels by viability-adjusted price.
+(organization, canonical_model, provider_channel), updated on every finalized request and read when
+the arbitrage layer ranks channels by viability-adjusted price.
 
 What this store holds is the latency / error / consecutive-failure EWMA only. It deliberately does NOT
 hold headroom (live concurrency/rate headroom is owned by native_adapters; the parent feeds a
@@ -32,15 +32,16 @@ _EWMA_ALPHA_DOWN = 0.2
 # Error-rate EWMA smoothing (symmetric; a single failure should move it meaningfully but not pin it).
 _ERROR_ALPHA = 0.2
 
-# (canonical_model, provider_channel) -> mutable health dict. Process-local, like _BREAKER_STATE.
-_CHANNEL_HEALTH: dict[tuple[str, str], dict[str, Any]] = {}
+# (scope_id, canonical_model, provider_channel) -> mutable health dict. Scope zero preserves the
+# standalone helper contract; production callers use the organization id.
+_CHANNEL_HEALTH: dict[tuple[int, str, str], dict[str, Any]] = {}
 # Guards _CHANNEL_HEALTH against concurrent finalize() callers (the gateway finalizes requests from a
 # threadpool). Cheap: held only for the dict mutation, never across I/O.
 _LOCK = threading.Lock()
 
 
-def _key(canonical: str, channel: str) -> tuple[str, str]:
-    return (str(canonical or ""), str(channel or ""))
+def _key(canonical: str, channel: str, scope_id: int = 0) -> tuple[int, str, str]:
+    return (int(scope_id or 0), str(canonical or ""), str(channel or ""))
 
 
 def _peak_ewma(prev: float, sample: float) -> float:
@@ -61,6 +62,8 @@ def record_channel_outcome(
     latency_ms: float,
     ok: bool,
     ttft_ms: float | None = None,
+    *,
+    scope_id: int = 0,
 ) -> None:
     """Fold one finalized request outcome into the (canonical, channel) health.
 
@@ -82,7 +85,7 @@ def record_channel_outcome(
         lat = 0.0
     success = bool(ok)
 
-    key = _key(canonical_s, channel_s)
+    key = _key(canonical_s, channel_s, scope_id)
     with _LOCK:
         state = _CHANNEL_HEALTH.setdefault(
             key,
@@ -123,12 +126,12 @@ def record_channel_outcome(
         state["request_count"] = next_count
 
 
-def channel_health_snapshot(canonical: str, channel: str) -> dict[str, Any]:
+def channel_health_snapshot(canonical: str, channel: str, *, scope_id: int = 0) -> dict[str, Any]:
     """Return a plain copy of the (canonical, channel) health, or an empty/cold snapshot when the
     channel has not been observed in this process. The shape matches the fields ChannelHealth consumes
     from this store (the parent merges in headroom, verifier_pass_rate and quality_drift before
     constructing ChannelHealth)."""
-    key = _key(canonical, channel)
+    key = _key(canonical, channel, scope_id)
     with _LOCK:
         state = _CHANNEL_HEALTH.get(key)
         if state is None:

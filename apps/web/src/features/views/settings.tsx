@@ -1,7 +1,7 @@
 "use client";
 
 import { type ReactNode, useEffect, useState } from "react";
-import { CaretRight, FileText, Key, ShieldCheck } from "@/components/ui/icon";
+import { CaretRight, FileText, Gauge, Key, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ApiKeyRecord, HealthResponse, JsonRecord, MediaOptimizationsResponse, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
 import { BUTTON_ICON, Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
@@ -139,6 +139,24 @@ export function SettingsView() {
       // the org follows whatever the global kill switch says (currently on).
       const desired = enabled ? "unset" : "off";
       await ByteAPI.media.updateOptimizations({ media_pipeline_override: desired });
+      await reload();
+    } catch (err) {
+      setError(asText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runOptimizationBenchmark = async () => {
+    setBusy("optimization-benchmark");
+    setError(null);
+    try {
+      await ByteAPI.optimizations.benchmark({
+        suite: "client_smoke",
+        preset: activePreset(overview?.settings),
+        same_model: pricedModels < 2,
+        replicates: 1,
+      });
       await reload();
     } catch (err) {
       setError(asText(err));
@@ -410,7 +428,13 @@ export function SettingsView() {
                 );
               })}
             </div>
-            <div className="mt-4">
+            <div className="mt-4 flex justify-end">
+              <Button variant="outline" busy={busy === "optimization-benchmark"} disabled={pricedModels === 0} onClick={() => void runOptimizationBenchmark()}>
+                <Gauge size={BUTTON_ICON} />
+                Run smoke gate
+              </Button>
+            </div>
+            <div className="mt-3">
               {settingsPresetModeGates.length ? (
                 <StatusRows
                   rows={settingsPresetModeGates.map((gate) => ({

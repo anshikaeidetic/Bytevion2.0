@@ -168,6 +168,8 @@ def test_secret_profile_hint() -> None:
     assert na.secret_profile_hint("AIzaSyXYZ") == BYTE_GENERATIVE
     assert na.secret_profile_hint("sk-ant-1234") == BYTE_MESSAGES
     assert na.secret_profile_hint("sk-proj-abc") == BYTE_COMPATIBLE
+    assert na.secret_profile_hint("sk-svcacct-abc") == BYTE_COMPATIBLE
+    assert na.secret_profile_hint("sk-ambiguous-provider-key") == ""
     assert na.secret_profile_hint("nope") == ""
 
 

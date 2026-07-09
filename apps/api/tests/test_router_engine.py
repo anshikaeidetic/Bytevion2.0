@@ -90,3 +90,11 @@ def test_brand_scan_blocks_default_external_terms(tmp_path: Path) -> None:
     failed = scan_brand(tmp_path)
     assert failed["ok"] is False
     assert failed["findings"][0]["term"].lower() == denied.lower()
+
+
+def test_brand_scan_ignores_pytest_scratch_directory(tmp_path: Path) -> None:
+    scratch = tmp_path / ".pytest-tmp"
+    scratch.mkdir()
+    (scratch / "provider-output.txt").write_text("Chat" + "G" + "PT", encoding="utf-8")
+
+    assert scan_brand(tmp_path)["ok"] is True

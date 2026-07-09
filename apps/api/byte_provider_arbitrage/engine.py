@@ -54,6 +54,9 @@ _CANONICAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"gemini[- _]?2[- _.]?0[- _]?flash", re.I), "gemini-2.0-flash"),
     (re.compile(r"gemini[- _]?1[- _.]?5[- _]?pro", re.I), "gemini-1.5-pro"),
     (re.compile(r"gemini[- _]?1[- _.]?5[- _]?flash", re.I), "gemini-1.5-flash"),
+    (re.compile(r"deepseek[- _]?v4[- _]?flash", re.I), "deepseek-v4-flash"),
+    (re.compile(r"deepseek[- _]?v4[- _]?pro", re.I), "deepseek-v4-pro"),
+    (re.compile(r"deepseek[- _]?v4", re.I), "deepseek-v4"),
     (re.compile(r"deepseek[- _]?v3", re.I), "deepseek-v3"),
     (re.compile(r"deepseek[- _]?r1", re.I), "deepseek-r1"),
     (re.compile(r"deepseek[- _]?chat", re.I), "deepseek-chat"),
@@ -146,19 +149,19 @@ def detect_provider_channel(endpoint_url: str, adapter_profile: str) -> str:
     lowered = (endpoint_url or "").lower()
     profile = (adapter_profile or "").lower()
 
+    # Provider hostnames are authoritative. Several providers expose an OpenAI-compatible
+    # transport, so classifying by adapter shape first reports the wrong execution channel.
     if "bedrock" in lowered or "bedrock" in profile:
         return "aws_bedrock"
     if "vertex" in lowered or "aiplatform" in lowered:
         return "gcp_vertex"
-    if "anthropic" in lowered or profile == "byte_messages":
+    if "anthropic" in lowered:
         return "anthropic_direct"
     if "azure" in lowered:
         return "azure_openai"
-    if "openai" in lowered or profile in {"byte_compatible", "byte_private"}:
-        return "openai_direct"
-    if "generativelanguage" in lowered or profile == "byte_generative":
+    if "generativelanguage" in lowered:
         return "google_direct"
-    if "deepseek" in lowered or profile == "byte_reasoning":
+    if "deepseek" in lowered:
         return "deepseek_direct"
     if "together" in lowered:
         return "together_ai"
@@ -166,6 +169,17 @@ def detect_provider_channel(endpoint_url: str, adapter_profile: str) -> str:
         return "fireworks_ai"
     if "groq" in lowered:
         return "groq"
+    if "openai" in lowered:
+        return "openai_direct"
+
+    if profile == "byte_messages":
+        return "anthropic_direct"
+    if profile == "byte_generative":
+        return "google_direct"
+    if profile == "byte_reasoning":
+        return "deepseek_direct"
+    if profile in {"byte_compatible", "byte_private"}:
+        return "openai_direct"
 
     return "unknown"
 

@@ -114,6 +114,7 @@ from .native_adapters import (
     BYTE_VERTEX,
     ByteNativeError,
     normalize_adapter_profile,
+    secret_profile_hint,
 )
 from .native_adapters import (
     default_base_url as native_default_base_url,
@@ -404,6 +405,8 @@ def _resolve_gateway_profile(payload: ModelConnectionCreate) -> GatewayProfile:
     configured_url = str(getattr(settings, profile["settings_key"], "") or "").strip().rstrip("/")
     if mode != "byte_private" and _is_local_model_gateway(configured_url):
         configured_url = ""
+    if mode == "byte_auto" and not payload.base_url and not configured_url and not secret_profile_hint(payload.api_key):
+        raise ValueError("BYTE_GATEWAY_PROVIDER_REQUIRED")
     if mode != "byte_private" and not configured_url:
         configured_url = native_default_base_url(profile["adapter_profile"])
     base_url = (payload.base_url or configured_url).strip().rstrip("/")
@@ -1086,8 +1089,6 @@ def _compare_optimization_overrides(overrides: OptimizationOverrides | None, *, 
     base: dict[str, Any] = {}
     if overrides is not None:
         base = overrides.model_dump(exclude_unset=True)
-    base.setdefault("preset", "balanced")
-    base.setdefault("cache_mode", "hybrid")
     if routed:
         base["routing"] = True
     else:
@@ -4361,10 +4362,10 @@ def register_product_routes(app: FastAPI) -> None:
                     })
 
             async with SessionLocal() as direct_session, SessionLocal() as byte_session:
-                tasks = [asyncio.create_task(run_lane("byte", _byte_chat_stream_to_queue(byte_session, payload, pair_id, current.org_id, queue)))]
-                direct_pending = compare_mode == "routed_auto"
-                if not direct_pending:
-                    tasks.append(asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue))))
+                tasks = [
+                    asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue))),
+                    asyncio.create_task(run_lane("byte", _byte_chat_stream_to_queue(byte_session, payload, pair_id, current.org_id, queue))),
+                ]
                 try:
                     while len(completed) < 2:
                         item = await queue.get()
@@ -4374,10 +4375,6 @@ def register_product_routes(app: FastAPI) -> None:
                             continue
                         if item.get("complete"):
                             completed[panel] = item
-                            if direct_pending and panel == "byte":
-                                direct_pending = False
-                                routed_alias = str((completed["byte"].get("metrics") or {}).get("selected_alias") or "")
-                                tasks.append(asyncio.create_task(run_lane("direct", _direct_chat_stream_to_queue(direct_session, payload, pair_id, current.org_id, queue, alias_override=routed_alias))))
                             continue
                         if item.get("error"):
                             yield f"data: {json.dumps({'panel': panel, 'error': item['error'], 'done': False})}\n\n".encode()

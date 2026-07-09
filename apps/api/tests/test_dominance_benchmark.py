@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+from byte_api.byte_utils import OPTIMIZATION_FIELDS, PROOF_OPTIMIZATION_FIELDS, RETIRED_OPTIMIZATION_KEYS
 from byte_api.dominance_benchmark import (
+    _aggregate_quality,
     _benchmark_accuracy_lift_pct,
     _benchmark_attribution,
     _benchmark_gate_status,
+    _direct_overrides,
+    _dominance_benchmark_prompts,
     _measured_sample,
+    _optimized_overrides,
     _sample_tokens_saved,
+    _scenario_matrix,
     evaluate_answer_quality,
 )
 from byte_api.schemas import ChatRequest
@@ -47,7 +55,7 @@ def test_accuracy_lift_uses_verifier_confidence_when_direct_is_already_high_qual
     assert result["no_regression"] is True
 
 
-def test_dominance_gate_requires_cost_latency_accuracy_and_pass_rates() -> None:
+def test_dominance_gate_requires_cost_latency_accuracy_and_measured_opportunity() -> None:
     failed = _benchmark_gate_status(
         {
             "cost_reduction_pct": 24.9,
@@ -55,6 +63,7 @@ def test_dominance_gate_requires_cost_latency_accuracy_and_pass_rates() -> None:
             "accuracy_lift_pct": 20.0,
             "dominance_pass_rate": 0.95,
             "quality_pass_rate": 0.95,
+            "eligible_sample_count": 1,
         }
     )
     passed = _benchmark_gate_status(
@@ -64,12 +73,72 @@ def test_dominance_gate_requires_cost_latency_accuracy_and_pass_rates() -> None:
             "accuracy_lift_pct": 20.0,
             "dominance_pass_rate": 0.95,
             "quality_pass_rate": 0.95,
+            "eligible_sample_count": 1,
         }
     )
 
     assert failed["passed"] is False
     assert "cost" in failed["failed"]
     assert passed["passed"] is True
+
+    no_opportunity = _benchmark_gate_status({"cost_reduction_pct": 30.0, "latency_reduction_pct": 25.0, "accuracy_lift_pct": 0.0, "eligible_sample_count": 0})
+    assert "optimization_opportunity" in no_opportunity["failed"]
+
+
+def test_dominance_gate_rejects_measured_verifier_regression() -> None:
+    result = _benchmark_gate_status(
+        {
+            "cost_reduction_pct": 30.0,
+            "latency_reduction_pct": 25.0,
+            "measured_accuracy_lift_pct": -1.0,
+            "verifier_regression_count": 1,
+        }
+    )
+
+    assert result["passed"] is False
+    assert {"accuracy", "verifier_regression"} <= set(result["failed"])
+
+
+def test_client_smoke_is_bounded_and_respects_selected_scenario() -> None:
+    payload = SimpleNamespace(suite="client_smoke", sample_prompts=[], workload_family=None, same_model=False, preset="lowest_latency", mode=None)
+
+    assert len(_dominance_benchmark_prompts(payload)) <= 8
+    assert _scenario_matrix(payload, "balanced") == [(False, "lowest_latency")]
+
+    custom = SimpleNamespace(suite="client_smoke", sample_prompts=["first", "second", "first"], workload_family=None)
+    custom_rows = _dominance_benchmark_prompts(custom)
+    assert [row["prompt"] for row in custom_rows] == ["first", "second", "first"]
+    assert [row["family"] for row in custom_rows] == ["custom_1", "custom_2", "custom_1"]
+
+
+def test_direct_baseline_disables_every_request_optimization() -> None:
+    overrides = _direct_overrides("hybrid")
+    for key in set(OPTIMIZATION_FIELDS) | set(PROOF_OPTIMIZATION_FIELDS):
+        assert getattr(overrides, key) is False
+
+
+def test_benchmark_overrides_match_preset_runtime_behavior() -> None:
+    reliability = _optimized_overrides(True, "reliability_first", "normal")
+    assert reliability.context_distill is False
+    assert reliability.output_bound is False
+    assert reliability.semantic_reuse is False
+    assert reliability.claim_level_cascade is False
+
+    lowest_latency = _optimized_overrides(False, "lowest_latency", "hybrid")
+    assert lowest_latency.context_distill is False
+    assert lowest_latency.output_bound is True
+    assert lowest_latency.code_delta is True
+    assert lowest_latency.claim_level_cascade is False
+
+    maximum = _optimized_overrides(False, "maximum", "hybrid")
+    for key in set(OPTIMIZATION_FIELDS) - RETIRED_OPTIMIZATION_KEYS:
+        if key not in {"routing", "multi_model_routing", "provider_fallback"}:
+            assert getattr(maximum, key) is True
+
+
+def test_aggregate_quality_never_masks_a_non_pass_state() -> None:
+    assert _aggregate_quality(["quality_held", "failed_verification"]) == "failed_verification"
+    assert _aggregate_quality(["quality_held", "provider_not_reported"]) == "review"
 
 
 def test_benchmark_attribution_carries_byte_methods_fields() -> None:
@@ -239,7 +308,10 @@ def test_reasoning_token_delta_is_credited_additively_and_never_negative() -> No
     assert _sample_tokens_saved(direct, byte_heavy) == 40
 
     # With no reasoning telemetry the value equals today's input-only figure (never-worse floor).
-    assert _sample_tokens_saved(
-        _pricier_slower_direct_metrics(tokens_in=50),
-        _cheaper_faster_byte_metrics(tokens_in=10),
-    ) == 40
+    assert (
+        _sample_tokens_saved(
+            _pricier_slower_direct_metrics(tokens_in=50),
+            _cheaper_faster_byte_metrics(tokens_in=10),
+        )
+        == 40
+    )

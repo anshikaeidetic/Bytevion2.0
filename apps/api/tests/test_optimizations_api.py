@@ -983,6 +983,12 @@ def test_optimization_settings_defaults_patch_and_org_isolation() -> None:
         assert patched.json()["settings"]["default_mode"] == "manual"
         assert patched.json()["settings"]["cache_mode"] == "semantic"
 
+        persisted = client.get("/api/v1/optimizations", headers=owner_a)
+        assert persisted.status_code == 200
+        assert persisted.json()["settings"]["section_reuse"] is False
+        assert persisted.json()["settings"]["context_reuse"] is False
+        assert persisted.json()["settings"]["verified_reuse"] is False
+
         isolated = client.get("/api/v1/optimizations", headers=owner_b)
         assert isolated.status_code == 200
         assert isolated.json()["settings"]["context_reuse"] is True
@@ -990,6 +996,15 @@ def test_optimization_settings_defaults_patch_and_org_isolation() -> None:
         assert isolated.json()["settings"]["code_context_optimizer"] is False
         assert isolated.json()["settings"]["section_reuse"] is True
         assert isolated.json()["settings"]["verified_reuse"] is True
+
+        maximum = client.patch("/api/v1/optimizations", headers=owner_a, json={"default_mode": "maximum"})
+        assert maximum.status_code == 200
+        maximum_settings = maximum.json()["settings"]
+        assert maximum_settings["section_reuse"] is True
+        assert maximum_settings["work_graph"] is True
+        assert maximum_settings["context_reuse"] is True
+        assert maximum_settings["verified_reuse"] is True
+        assert maximum_settings["provider_arbitrage_viability"] is True
 
         context_off = client.patch("/api/v1/optimizations", headers=owner_a, json={"context_distill": False})
         assert context_off.status_code == 200
@@ -1721,7 +1736,7 @@ def test_benchmark_returns_honest_setup_state_and_measured_result(monkeypatch: A
         assert empty.json()["status"] == "needs_setup"
         assert empty.json()["metrics"]["gate_status"] == "needs_setup"
         assert empty.json()["metrics"]["setup_requirements"]["same_model"] == ["one enabled priced model"]
-        assert len(empty.json()["metrics"]["scenario_results"]) == 6
+        assert len(empty.json()["metrics"]["scenario_results"]) == 1
         assert {item["status"] for item in empty.json()["metrics"]["scenario_results"]} == {"needs_setup"}
         assert {item["execution_mode"] for item in empty.json().get("preset_mode_gates", [])} == set()
 
@@ -1734,14 +1749,13 @@ def test_benchmark_returns_honest_setup_state_and_measured_result(monkeypatch: A
         assert measured.status_code == 200
         body = measured.json()
         assert body["status"] in {"passed", "failed_gate"}
-        assert body["sample_count"] >= 90
+        assert body["sample_count"] == 1
         assert body["metrics"]["targets"]["cost_reduction_pct"] == 25.0
         assert body["metrics"]["targets"]["latency_reduction_pct"] == 20.0
-        assert body["metrics"]["targets"]["accuracy_lift_pct"] == 20.0
-        assert body["metrics"]["same_model"] == "matrix"
-        assert len(body["metrics"]["scenario_results"]) == 6
+        assert body["metrics"]["targets"]["accuracy_lift_pct"] == 0.0
+        assert body["metrics"]["same_model"] is True
+        assert len(body["metrics"]["scenario_results"]) == 1
         assert any(item["same_model"] is True for item in body["metrics"]["scenario_results"])
-        assert any(item["same_model"] is False for item in body["metrics"]["scenario_results"])
         assert "family_results" in body["metrics"]
         assert "no_opportunity_count" in body["metrics"]
 

@@ -11,6 +11,20 @@ import { StatTile } from "./dashboard-parts";
 import { readString } from "../runtime-records";
 import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, useLoadEffect, valueOf } from "./shared";
 
+const GATEWAY_MODES = [
+  ["byte_auto", "Auto-detect provider"],
+  ["byte_compatible", "OpenAI-compatible"],
+  ["byte_reasoning", "DeepSeek"],
+  ["byte_messages", "Anthropic"],
+  ["byte_generative", "Google Gemini"],
+  ["byte_private", "Private endpoint"],
+] as const;
+
+function autoModeNeedsProvider(apiKey: string, baseUrl: string) {
+  if (baseUrl.trim()) return false;
+  return !/^(AIza|sk-ant-|sk-proj-|sk-svcacct-)/i.test(apiKey.trim());
+}
+
 type SetupStep = { label: string; detail: string; complete: boolean; href: string };
 
 // Readiness hero: the accent marks exactly one step, the current task (first incomplete one).
@@ -113,6 +127,10 @@ export function SetupView() {
 
   const createConnection = async (event: FormEvent) => {
     event.preventDefault();
+    if (gatewayMode === "byte_auto" && autoModeNeedsProvider(apiKey, baseUrl)) {
+      setError("Choose the provider for this key or enter its base URL.");
+      return;
+    }
     setBusy("connection");
     setError(null);
     setSuccess(null);
@@ -241,9 +259,9 @@ export function SetupView() {
               <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.78fr)]">
                 <Field label="Connection label" value={label} onChange={(event) => setLabel(event.target.value)} helper="Name for this saved native API connection." />
                 <GatewayModeField value={gatewayMode} onChange={(event) => setGatewayMode(event.target.value)}>
-                  {["byte_auto", "byte_compatible", "byte_reasoning", "byte_messages", "byte_generative", "byte_private"].map((mode) => (
+                  {GATEWAY_MODES.map(([mode, modeLabel]) => (
                     <option key={mode} value={mode}>
-                      {mode}
+                      {modeLabel}
                     </option>
                   ))}
                 </GatewayModeField>

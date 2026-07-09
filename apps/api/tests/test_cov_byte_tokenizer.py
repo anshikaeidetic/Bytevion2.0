@@ -227,6 +227,25 @@ def test_count_tokens_encoding_for_model_falls_back_to_cl100k() -> None:
         _reset_tiktoken_state()
 
 
+def test_count_tokens_encoding_download_failure_uses_local_estimate() -> None:
+    _reset_tiktoken_state()
+    module = _install_fake_tiktoken(encoder=_FakeEncoder(), model_raises=True)
+
+    def unavailable_encoding(name: str) -> Any:
+        raise OSError(name)
+
+    module.get_encoding = unavailable_encoding  # type: ignore[attr-defined]
+    try:
+        messages = [{"role": "user", "content": "offline compatible model"}]
+        assert bt.count_tokens(messages, model_ref="private-model", adapter_profile="byte_compatible") == bt._approx_tokens(
+            bt._flat_text(messages)
+        )
+        assert bt._TIKTOKEN_IMPORT_FAILED is True
+    finally:
+        sys.modules.pop("tiktoken", None)
+        _reset_tiktoken_state()
+
+
 def test_count_tokens_encode_exception_falls_back_to_heuristic() -> None:
     _reset_tiktoken_state()
     _install_fake_tiktoken(encoder=_RaisingEncoder())

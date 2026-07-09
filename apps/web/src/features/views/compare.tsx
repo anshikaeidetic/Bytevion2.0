@@ -9,6 +9,7 @@ import { BUTTON_ICON, Button, InlineError, Panel, RichText, SelectField, SignalR
 import { EMPTY, asText, currency, ms, runtimeStatus } from "@/lib/format";
 import { RequestMetricsSection } from "../runtime-evidence-panel";
 import { displayState, readString } from "../runtime-records";
+import { OPTIMIZATION_PRESETS } from "./layer-meta";
 import { AttachmentChips, compareDiagnosticsValue, comparePanelKey, compareProofMetrics, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta } from "./shared";
 import type { CompareMetricState } from "./shared";
 
@@ -44,6 +45,7 @@ export function CompareView() {
   // Initialize to a value that is always rendered as an <option> (the auto-route sentinel),
   // so the select's first paint matches an option before models load and getModelChoice runs.
   const [model, setModel] = useState("byte-router/auto");
+  const [preset, setPreset] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("You are precise and concise.");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);
@@ -113,7 +115,14 @@ export function CompareView() {
     const directMessages = laneHistory((t) => t.directContent || t.byteContent);
     const appendDelta = (field: "directContent" | "byteContent", delta: string) => setTurns((prev) => { const c = [...prev]; const l = c[c.length - 1]; c[c.length - 1] = { ...l, [field]: l[field] + delta }; return c; });
     try {
-      const body = { model, messages: byteMessages, direct_messages: directMessages, byte_messages: byteMessages, attachment_ids: attachmentIds } satisfies CompareStreamRequest;
+      const body = {
+        model,
+        messages: byteMessages,
+        direct_messages: directMessages,
+        byte_messages: byteMessages,
+        attachment_ids: attachmentIds,
+        ...(preset ? { optimization_overrides: { preset } } : {}),
+      } satisfies CompareStreamRequest;
       for await (const item of streamSSE(ByteAPI.compare.streamUrl(), body, getToken())) {
         const parsed = parseDelta(item.data);
         const panelKey = comparePanelKey(parsed.panel);
@@ -192,6 +201,10 @@ export function CompareView() {
                 <SelectField label="Model" helper="Auto uses the routed comparison path." value={model} onChange={(event) => setModel(event.target.value)}>
                   <option value="byte-router/auto">auto route</option>
                   {models.map((item) => <option key={item.id} value={modelRouteValue(item)}>{nativeModelName(item)}</option>)}
+                </SelectField>
+                <SelectField label="Preset" helper="Workspace default uses the saved optimization preset." value={preset} onChange={(event) => setPreset(event.target.value)}>
+                  <option value="">Workspace default</option>
+                  {OPTIMIZATION_PRESETS.map((item) => <option key={item.key} value={item.key}>{item.title}</option>)}
                 </SelectField>
                 <TextareaField label="System" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} />
                 <Button variant="outline" className="w-full" onClick={() => { setTurns([]); setCompareMetrics({}); setLaneErrors({}); setError(null); setSessionAttachments([]); }} disabled={running || !turns.length}>
