@@ -11,8 +11,7 @@ lock the converted shapes:
 * generative dialect: assistant tool_calls -> ``functionCall`` parts on role "model"; tool
   answers -> ``functionResponse`` parts keyed by FUNCTION NAME (the synthetic ``call_N`` ids
   never reach the provider); consecutive same-role turns parts-merged.
-* the two flattening builders (cohere/bedrock dialects) get the safety pass: normalizer +
-  empty-assistant drop + same-role merge.
+* Cohere and Bedrock preserve tool calls and results in their native request shapes.
 * execute path: a request with a tool transcript on a byte_messages connection reaches the
   provider with the converted body (captured via a ``_request_json`` stub).
 """
@@ -224,20 +223,19 @@ def test_generate_payload_plain_transcript_unchanged() -> None:
 
 
 # ---------------------------------------------------------------------------
-# safety pass on the two flattening builders
+# Cohere and Bedrock native tool transcripts
 # ---------------------------------------------------------------------------
 
-def test_cohere_payload_safety_pass_drops_empty_assistant_and_merges() -> None:
+def test_cohere_payload_preserves_tool_call_binding() -> None:
     body = na._cohere_payload(TOOL_TRANSCRIPT, {}, "model-x")
     roles = [m["role"] for m in body["messages"]]
-    # The tool_calls-only assistant turn flattens to empty -> dropped; the flattened tool answer
-    # and both user texts merge into valid role runs (no consecutive duplicates).
-    assert all(role in {"system", "user", "assistant"} for role in roles)
-    assert all(not (roles[i] == roles[i + 1] != "system") for i in range(len(roles) - 1))
-    assert all(m["content"].strip() for m in body["messages"] if m["role"] == "assistant")
-    joined_users = "\n".join(m["content"] for m in body["messages"] if m["role"] == "user")
-    assert "result text" in joined_users
-    assert "now answer" in joined_users
+    assert roles == ["system", "user", "assistant", "tool", "user"]
+    assistant = body["messages"][2]
+    result = body["messages"][3]
+    assert assistant["tool_calls"][0]["id"] == "call_1"
+    assert result["tool_call_id"] == "call_1"
+    assert result["content"] == [{"type": "document", "document": {"data": "result text"}}]
+    assert body["messages"][4]["content"] == "now answer"
 
 
 def test_cohere_payload_drops_orphan_tool_turn() -> None:
@@ -252,15 +250,19 @@ def test_cohere_payload_drops_orphan_tool_turn() -> None:
     assert body["messages"] == [{"role": "user", "content": "hi"}]
 
 
-def test_bedrock_payload_safety_pass_keeps_roles_alternating() -> None:
+def test_bedrock_payload_preserves_tool_call_binding_and_alternation() -> None:
     body = na._bedrock_payload(TOOL_TRANSCRIPT, {})
     roles = [m["role"] for m in body["messages"]]
-    # Converse requires strictly alternating user/assistant turns.
+    assert roles == ["user", "assistant", "user"]
     assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1))
-    assert all(m["content"] for m in body["messages"])
-    merged_user_texts = [blk["text"] for m in body["messages"] if m["role"] == "user" for blk in m["content"]]
-    assert "result text" in merged_user_texts
-    assert "now answer" in merged_user_texts
+    tool_use = body["messages"][1]["content"][0]["toolUse"]
+    assert tool_use == {"toolUseId": "call_1", "name": "lookup", "input": {"q": "x"}}
+    final_content = body["messages"][2]["content"]
+    assert final_content[0]["toolResult"] == {
+        "toolUseId": "call_1",
+        "content": [{"text": "result text"}],
+    }
+    assert final_content[1] == {"text": "now answer"}
     assert body["system"] == [{"text": "be terse"}]
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from datetime import datetime
@@ -252,8 +253,9 @@ def normalize_tool_message_pairing(messages: list[Any]) -> list[Any]:
       following tool block (an assistant turn whose answers were truncated away is rewritten to keep
       only the answered calls, or has ``tool_calls`` stripped entirely when none survive).
 
-    A transcript that is already well paired passes through with identical message content (only the
-    container dicts are rebuilt), so this is never-worse for correct callers. Pure and synchronous."""
+    A transcript that is already well paired passes through with identical message content except for
+    stream-only tool-call indexes and non-string arguments, which are normalized to the provider input
+    contract. Pure and synchronous."""
     msgs = [m for m in (messages or [])]
     out: list[Any] = []
     i = 0
@@ -266,7 +268,28 @@ def normalize_tool_message_pairing(messages: list[Any]) -> list[Any]:
             i += 1
             continue
         if role == "assistant" and isinstance(m, dict) and m.get("tool_calls"):
-            calls = [c for c in (m.get("tool_calls") or []) if isinstance(c, dict)]
+            calls: list[dict[str, Any]] = []
+            for call in m.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                # ``index`` belongs to streamed deltas, not historical assistant messages. Some
+                # harnesses replay gateway chunks verbatim and strict providers reject that field.
+                normalized_call = {key: value for key, value in call.items() if key != "index"}
+                if normalized_call.get("id") is not None:
+                    normalized_call["id"] = str(normalized_call["id"])
+                function = normalized_call.get("function")
+                if isinstance(function, dict):
+                    function = dict(function)
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, dict | list):
+                        function["arguments"] = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+                    elif arguments is None:
+                        function["arguments"] = "{}"
+                    elif not isinstance(arguments, str):
+                        function["arguments"] = str(arguments)
+                    normalized_call["function"] = function
+                    normalized_call.setdefault("type", "function")
+                calls.append(normalized_call)
             j = i + 1
             answered: dict[str, Any] = {}
             while j < n and isinstance(msgs[j], dict) and msgs[j].get("role") == "tool":
@@ -277,7 +300,12 @@ def normalize_tool_message_pairing(messages: list[Any]) -> list[Any]:
             kept_calls = [c for c in calls if str(c.get("id") or "") in answered]
             kept_ids = {str(c.get("id") or "") for c in kept_calls}
             if kept_calls:
-                out.append({**m, "tool_calls": kept_calls})
+                assistant = {**m, "tool_calls": kept_calls}
+                # Chat Completions requires the assistant content field even on a tool-only turn;
+                # its value is nullable. Internal exclude-none serialization can remove it, so
+                # restore the explicit null before any strict provider sees the transcript.
+                assistant.setdefault("content", None)
+                out.append(assistant)
                 for k in range(i + 1, j):
                     tm = msgs[k]
                     if isinstance(tm, dict) and str(tm.get("tool_call_id") or "") in kept_ids:

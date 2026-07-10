@@ -407,6 +407,7 @@ from .single_model_governor import (
     verifier_receipts_v3,
 )
 
+logger = logging.getLogger("byte_api.services")
 _sidecar_process: subprocess.Popen[bytes] | None = None
 AUTO_ROUTER_SELECTOR = "byte-router/auto"
 AUTO_ROUTER_PROFILE = "auto"
@@ -12233,17 +12234,19 @@ def _apply_code_delta(payload: dict[str, Any], request: ChatRequest, optimizatio
     real prices + a learned/shadow acceptance) whether injecting that prediction is net-positive and is
     the ONE place the prediction is written. Behaviour is preserved: when token economics is disabled,
     it still injects the staged source as a fallback (see _apply_token_economics)."""
-    # Edit turns are detected from the code context OR from tool-call shape (a
-    # harness edit/apply tool), decoupled from the max-preset-only flag so a coding
-    # harness on the plain gateway still engages prediction.
-    is_edit_turn = context_kind == "code" or _has_tool_structure(request) or _request_has_code_block(request)
+    # A completed tool call is not necessarily a code edit. Browser, shell, search,
+    # database, and API tools all use the same protocol shape. Only stage a code
+    # prediction when the request carries an actual code signal.
+    is_edit_turn = context_kind == "code" or _intent_class(request) == "code_edit" or _request_has_code_block(request)
     if not is_edit_turn or not bool(optimizations.get("code_delta", True)):
         optimizations["code_delta_metrics"] = {"status": "skipped", "prediction_accepted_tokens": 0, "prediction_rejected_tokens": 0}
         return
     active_content = str((request.metadata or {}).get("active_content") or (request.metadata or {}).get("content") or "")
     if not active_content:
         for message in request.messages:
-            text_value = message.content if hasattr(message, "content") else ""
+            if getattr(message, "role", "") not in {"user", "assistant"}:
+                continue
+            text_value = message.content if isinstance(getattr(message, "content", None), str) else ""
             if len(text_value) > len(active_content):
                 active_content = text_value
     if len(active_content) < 120:
@@ -18338,8 +18341,11 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
                         },
                         final=True,
                     )
+                except ByteNativeError as exc:
+                    await _stream_coalescing_fail(stream_key, exc.code)
+                    raise
                 except Exception:
-                    await _stream_coalescing_fail(stream_key, "BYTE_NATIVE_UNAVAILABLE")
+                    await _stream_coalescing_fail(stream_key, "BYTE_INTERNAL_ERROR")
                     raise
             streamed_content = "".join(content_parts)
             # B11: same relaxation as the non-streaming site — the verifier's own toggle is enough.
@@ -18415,10 +18421,18 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
         error_detail = getattr(exc, "provider_message", "") or exc.detail
         error_status = int(getattr(exc, "status", 0) or 0)
         yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
-    except Exception:
+    except Exception as exc:
+        logger.exception(
+            "BYTE_STREAM_UNHANDLED surface=%s org_id=%s model=%s",
+            surface,
+            org_id,
+            requested_model,
+        )
         status = "error"
-        error_code = "BYTE_NATIVE_UNAVAILABLE"
-        yield {"done": False, "error": error_code}
+        error_code = "BYTE_INTERNAL_ERROR"
+        error_detail = type(exc).__name__
+        error_status = 500
+        yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
     finally:
         metrics: dict[str, Any] = {
             "latency_ms": int((time.perf_counter() - started) * 1000),
@@ -18533,9 +18547,7 @@ async def execute_chat_stream_events(session: AsyncSession, request: ChatRequest
             except asyncio.CancelledError:
                 pass
             except Exception:
-                import logging
-
-                logging.getLogger("byte_api.services").warning(
+                logger.warning(
                     "BYTE_STREAM_FINALIZE_FAILED surface=%s org_id=%s", surface, org_id, exc_info=True
                 )
             if surface == "byte_compare":

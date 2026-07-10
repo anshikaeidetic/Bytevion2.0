@@ -69,6 +69,28 @@ def test_normalizer_passes_well_paired_transcript() -> None:
     assert out[2]["tool_call_id"] == "c1"
 
 
+def test_normalizer_canonicalizes_replayed_stream_tool_calls() -> None:
+    out = normalize_tool_message_pairing([
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "index": 0,
+                "id": 7,
+                "function": {"name": "run_commands", "arguments": {"commands": ["Get-Date"]}},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "7", "content": "ok"},
+    ])
+
+    call = out[0]["tool_calls"][0]
+    assert call == {
+        "id": "7",
+        "type": "function",
+        "function": {"name": "run_commands", "arguments": '{"commands":["Get-Date"]}'},
+    }
+    assert out[0]["content"] is None
+
+
 def test_normalizer_keeps_parallel_calls_together_and_trims_unanswered() -> None:
     parallel = [
         {"role": "assistant", "tool_calls": [

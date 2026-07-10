@@ -17,6 +17,36 @@ from byte_api.native_adapters import (
 )
 
 
+def test_native_message_and_generative_dialects_mark_failed_tool_results() -> None:
+    messages = [
+        {"role": "user", "content": "Run a check."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_failed",
+                "type": "function",
+                "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'},
+            }],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_failed",
+            "content": '[{"success":false,"error":"Command exited with code 1"}]',
+        },
+    ]
+
+    messages_body = na._messages_payload(messages, {}, "claude-test")
+    generative_body = na._generate_payload(messages, {})
+
+    anthropic_result = messages_body["messages"][2]["content"][0]
+    assert anthropic_result["tool_use_id"] == "call_failed"
+    assert anthropic_result["is_error"] is True
+    gemini_result = generative_body["contents"][2]["parts"][0]["functionResponse"]
+    assert gemini_result["name"] == "run_commands"
+    assert gemini_result["response"]["result"][0]["success"] is False
+
+
 # ---------------------------------------------------------------------------
 # Fake httpx primitives -- no real sockets are touched. Mirrors the helpers in
 # test_cov_native_adapters.py so the advanced-provider transport paths are
@@ -210,6 +240,44 @@ def test_cohere_body_shape() -> None:
     assert body["stream"] is True
 
 
+def test_cohere_preserves_parallel_tool_results() -> None:
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "run_commands",
+            "description": "Run commands.",
+            "parameters": {"type": "object", "properties": {"commands": {"type": "array"}}},
+        },
+    }]
+    body = na._cohere_payload(
+        [
+            {"role": "user", "content": "Run both checks."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_ok", "type": "function", "function": {"name": "run_commands", "arguments": '{"commands":["Get-Date"]}'}},
+                    {"id": "call_fail", "type": "function", "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_ok", "content": '[{"success":true,"result":"ok"}]'},
+            {"role": "tool", "tool_call_id": "call_fail", "content": '[{"success":false,"error":"exit 1"}]'},
+        ],
+        {"tools": tools, "tool_choice": "required"},
+        "command-r",
+    )
+
+    assert body["messages"][1]["tool_calls"][0]["id"] == "call_ok"
+    assert body["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_ok",
+        "content": [{"type": "document", "document": {"data": '[{"success":true,"result":"ok"}]'}}],
+    }
+    assert body["messages"][3]["tool_call_id"] == "call_fail"
+    assert body["tools"] == tools
+    assert body["tool_choice"] == "REQUIRED"
+
+
 def test_cohere_complete_normalizes_content_and_usage(monkeypatch: Any) -> None:
     _reset_state()
     client = FakeClient()
@@ -240,6 +308,57 @@ def test_cohere_complete_normalizes_content_and_usage(monkeypatch: Any) -> None:
     assert result.usage["total_tokens"] == 12
     assert client.requests[0]["url"] == "https://api.cohere.com/v2/chat"
     _reset_state()
+
+
+def test_cohere_complete_surfaces_tool_calls(monkeypatch: Any) -> None:
+    _reset_state()
+    client = FakeClient()
+    client.request_result = FakeResponse(
+        200,
+        {
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_cohere",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": '{"query":"Byte"}'},
+                }],
+            },
+            "finish_reason": "TOOL_CALL",
+            "usage": {"tokens": {"input_tokens": 4, "output_tokens": 3}},
+        },
+    )
+    _install_client(monkeypatch, client)
+
+    result = asyncio.run(na.complete({
+        "adapter_profile": BYTE_COHERE,
+        "endpoint_url": "https://api.cohere.com",
+        "secret_key": "co-key",
+        "model_ref": "command-r",
+        "messages": [{"role": "user", "content": "search"}],
+    }))
+
+    assert result.content == ""
+    assert result.finish_reason == "TOOL_CALL"
+    assert result.tool_calls[0]["id"] == "call_cohere"
+    _reset_state()
+
+
+def test_cohere_stream_reassembles_parallel_tool_calls() -> None:
+    state = na._CohereStreamState()
+    events = [
+        {"type": "tool-call-start", "index": 0, "delta": {"message": {"tool_calls": {"id": "call_a", "function": {"name": "search", "arguments": ""}}}}},
+        {"type": "tool-call-delta", "index": 0, "delta": {"message": {"tool_calls": {"function": {"arguments": '{"q":"A"}'}}}}},
+        {"type": "tool-call-start", "index": 1, "delta": {"message": {"tool_calls": {"id": "call_b", "function": {"name": "search", "arguments": ""}}}}},
+        {"type": "tool-call-delta", "index": 1, "delta": {"message": {"tool_calls": {"function": {"arguments": '{"q":"B"}'}}}}},
+        {"type": "tool-call-end", "index": 0},
+        {"type": "tool-call-end", "index": 1},
+    ]
+
+    calls = [call for event in events for call in state.feed(event).tool_calls]
+
+    assert [call["id"] for call in calls] == ["call_a", "call_b"]
+    assert [json.loads(call["function"]["arguments"])["q"] for call in calls] == ["A", "B"]
 
 
 def test_cohere_stream_translates_sse_deltas(monkeypatch: Any) -> None:
@@ -344,6 +463,21 @@ def test_vertex_complete_uses_generative_body_and_bearer(monkeypatch: Any) -> No
     _reset_state()
 
 
+def test_vertex_surfaces_generative_tool_calls() -> None:
+    calls = na._extract_tool_calls(
+        {
+            "candidates": [{
+                "content": {"parts": [{"functionCall": {"name": "search", "args": {"query": "Byte"}}}]},
+                "finishReason": "STOP",
+            }]
+        },
+        BYTE_VERTEX,
+    )
+
+    assert calls[0]["function"]["name"] == "search"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"query": "Byte"}
+
+
 def test_vertex_token_minted_and_cached(monkeypatch: Any) -> None:
     _reset_state()
     monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
@@ -421,6 +555,61 @@ def test_bedrock_body_converse_shape(monkeypatch: Any) -> None:
     assert body["inferenceConfig"] == {"maxTokens": 20, "temperature": 0.3, "topP": 0.8}
 
 
+def test_bedrock_preserves_tool_calls_results_and_failure_status(monkeypatch: Any) -> None:
+    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "run_commands",
+            "description": "Run commands.",
+            "parameters": {"type": "object", "properties": {"commands": {"type": "array"}}},
+        },
+    }
+    body = na._bedrock_payload(
+        [
+            {"role": "user", "content": "Run the command."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_failed",
+                    "type": "function",
+                    "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'},
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_failed",
+                "content": '[{"success":false,"error":"Command exited with code 1"}]',
+            },
+        ],
+        {"tools": [tool], "tool_choice": "required"},
+    )
+
+    assert body["messages"][1] == {
+        "role": "assistant",
+        "content": [{
+            "toolUse": {
+                "toolUseId": "call_failed",
+                "name": "run_commands",
+                "input": {"commands": ["exit 1"]},
+            }
+        }],
+    }
+    result = body["messages"][2]["content"][0]["toolResult"]
+    assert result["toolUseId"] == "call_failed"
+    assert result["status"] == "error"
+    assert result["content"][0]["json"][0]["success"] is False
+    assert body["toolConfig"]["tools"][0]["toolSpec"]["name"] == "run_commands"
+    assert body["toolConfig"]["toolChoice"] == {"any": {}}
+
+    text_only = na._bedrock_payload(
+        [{"role": "user", "content": "Answer without tools."}],
+        {"tools": [tool], "tool_choice": "none"},
+    )
+    assert "toolConfig" not in text_only
+
+
 def test_bedrock_complete_signs_and_normalizes(monkeypatch: Any) -> None:
     _reset_state()
     monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
@@ -457,6 +646,48 @@ def test_bedrock_complete_signs_and_normalizes(monkeypatch: Any) -> None:
     # Body is the Converse shape.
     body = json.loads(sent["content"])
     assert body["messages"] == [{"role": "user", "content": [{"text": "hi"}]}]
+    _reset_state()
+
+
+def test_bedrock_complete_and_stream_fallback_surface_tool_calls(monkeypatch: Any) -> None:
+    _reset_state()
+    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+    client = FakeClient()
+    client.request_result = FakeResponse(
+        200,
+        {
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "toolUse": {
+                            "toolUseId": "call_bedrock",
+                            "name": "search",
+                            "input": {"query": "Byte"},
+                        }
+                    }],
+                }
+            },
+            "stopReason": "tool_use",
+            "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
+        },
+    )
+    _install_client(monkeypatch, client)
+    payload = {
+        "adapter_profile": BYTE_BEDROCK,
+        "endpoint_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "secret_key": "AKIAEXAMPLE:secretkeyvalue",
+        "model_ref": "acme.model-v1",
+        "messages": [{"role": "user", "content": "search"}],
+    }
+
+    complete = asyncio.run(na.complete(payload))
+    streamed = _collect(lambda: na.stream(payload))
+
+    assert complete.tool_calls[0]["id"] == "call_bedrock"
+    stream_calls = [call for event in streamed for call in event.tool_calls]
+    assert stream_calls[0]["function"]["name"] == "search"
+    assert json.loads(stream_calls[0]["function"]["arguments"]) == {"query": "Byte"}
     _reset_state()
 
 

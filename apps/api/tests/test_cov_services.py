@@ -594,6 +594,62 @@ def test_apply_code_delta_branches() -> None:
     assert optimizations2["_code_delta_active_content"].startswith("def f():")
 
 
+def test_code_delta_ignores_generic_tool_transcripts_and_null_content() -> None:
+    request = ChatRequest(
+        model="byte-default",
+        messages=[
+            {"role": "system", "content": "Harness instructions. " * 100},
+            {"role": "user", "content": "Open the browser."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_browser",
+                    "type": "function",
+                    "function": {"name": "run_commands", "arguments": '{"commands":["Start-Process chrome"]}'},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call_browser", "content": "Command exited with code 1"},
+        ],
+        tools=[{
+            "type": "function",
+            "function": {"name": "run_commands", "parameters": {"type": "object"}},
+        }],
+    )
+    optimizations: dict[str, Any] = {"code_delta": True}
+
+    svc._apply_code_delta({}, request, optimizations, "general")
+
+    assert optimizations["code_delta_metrics"]["status"] == "skipped"
+    assert "_code_delta_active_content" not in optimizations
+
+
+def test_code_delta_uses_text_content_when_code_tool_turn_is_null() -> None:
+    source = "def render_panel():\n" + "    return build_panel()\n" * 20
+    request = ChatRequest(
+        model="byte-default",
+        messages=[
+            {"role": "user", "content": source},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_edit",
+                    "type": "function",
+                    "function": {"name": "edit_file", "arguments": "{}"},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call_edit", "content": "updated"},
+        ],
+    )
+    optimizations: dict[str, Any] = {"code_delta": True}
+
+    svc._apply_code_delta({}, request, optimizations, "code")
+
+    assert optimizations["code_delta_metrics"]["status"] == "prepared"
+    assert optimizations["_code_delta_active_content"] == source
+
+
 def test_apply_prefix_forge_carries_the_legacy_hint_behaviours() -> None:
     optimizations: dict[str, Any] = {"prefix_cache": False}
     payload: dict[str, Any] = {"messages": [{"role": "user", "content": "x"}], "adapter_profile": "byte_compatible"}

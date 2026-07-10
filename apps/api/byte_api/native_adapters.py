@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 import urllib.parse
 from collections.abc import AsyncIterator
@@ -823,6 +824,51 @@ def _tool_call_specs(message: dict[str, Any]) -> list[dict[str, Any]]:
     return specs
 
 
+def _decoded_tool_result(text: str) -> Any:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
+def _tool_result_failed(message: dict[str, Any], text: str) -> bool:
+    """Recognize explicit harness failures so native providers can recover instead of treating
+    command/API errors as successful tool output. Plain OpenAI tool messages have no status field,
+    so common structured result envelopes are inspected conservatively."""
+    if message.get("is_error") is True or str(message.get("status") or "").lower() in {"error", "failed", "failure"}:
+        return True
+
+    def failed(value: Any) -> bool:
+        if isinstance(value, list):
+            return any(failed(item) for item in value)
+        if not isinstance(value, dict):
+            return False
+        if value.get("success") is False or value.get("ok") is False:
+            return True
+        status = str(value.get("status") or "").lower()
+        if status in {"error", "failed", "failure"}:
+            return True
+        if value.get("error") not in (None, "", False):
+            return True
+        return any(failed(item) for key, item in value.items() if key in {"result", "results", "output", "outputs"})
+
+    decoded = _decoded_tool_result(text)
+    if failed(decoded):
+        return True
+    match = re.search(r"command exited with code\s+(-?\d+)", text or "", flags=re.IGNORECASE)
+    return bool(match and int(match.group(1)) != 0)
+
+
+def _bedrock_tool_result_content(text: str) -> list[dict[str, Any]]:
+    decoded = _decoded_tool_result(text)
+    if isinstance(decoded, dict | list):
+        return [{"json": decoded}]
+    return [{"text": text}]
+
+
 def _as_content_blocks(content: Any) -> list[dict[str, Any]]:
     """Coerce a messages-dialect turn's content (string or block list) into a block list. An empty
     string yields no blocks so merging never fabricates empty text blocks."""
@@ -868,9 +914,16 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
             system_parts.append(text)
             continue
         if role == "tool":
+            result_block: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": str(item.get("tool_call_id") or ""),
+                "content": text,
+            }
+            if _tool_result_failed(item, text):
+                result_block["is_error"] = True
             body_messages.append({
                 "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": str(item.get("tool_call_id") or ""), "content": text}],
+                "content": [result_block],
             })
             continue
         if role == "assistant":
@@ -969,14 +1022,11 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
 def _function_response_payload(text: str) -> dict[str, Any]:
     """The generative dialect requires ``functionResponse.response`` to be a JSON object. A tool
     answer that already is one passes through verbatim; anything else is wrapped under ``result``."""
-    raw = (text or "").strip()
-    if raw.startswith("{"):
-        try:
-            decoded = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
-            decoded = None
-        if isinstance(decoded, dict):
-            return decoded
+    decoded = _decoded_tool_result(text)
+    if isinstance(decoded, dict):
+        return decoded
+    if decoded is not None:
+        return {"result": decoded}
     return {"result": text}
 
 
@@ -1288,34 +1338,41 @@ def _attach_voice_audio(body: dict[str, Any], profile: str, audio: dict[str, Any
 
 
 def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], model_ref: str, *, stream: bool = False) -> dict[str, Any]:
-    """Cohere v2 /chat body. The v2 surface speaks {model, messages:[{role, content}], ...} with the
-    same role vocabulary as OpenAI (system/user/assistant), so we pass messages through with the text
-    flattened and map the standard sampling knobs.
-
-    Tool-turn safety pass (this builder still flattens tool transcripts to text; full native tool
-    conversion is a flagged follow-up): the transcript is paired/trimmed first, an assistant turn
-    left empty by the flattening (tool_calls-only) is dropped instead of sent as a rejected empty
-    turn, and consecutive same-role turns are merged so the flattened tool answers cannot produce
-    an invalid role run."""
+    """Build a Cohere v2 chat body while preserving native tool-call and result messages."""
     body_messages: list[dict[str, Any]] = []
     for item in normalize_tool_message_pairing(messages):
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "user")
+        text = _message_text(item.get("content"))
+        if role == "tool":
+            body_messages.append({
+                "role": "tool",
+                "tool_call_id": str(item.get("tool_call_id") or ""),
+                "content": [{"type": "document", "document": {"data": text}}],
+            })
+            continue
+        if role == "assistant" and item.get("tool_calls"):
+            turn: dict[str, Any] = {"role": "assistant", "tool_calls": list(item.get("tool_calls") or [])}
+            if text.strip():
+                turn["tool_plan"] = text
+            body_messages.append(turn)
+            continue
         if role not in {"system", "user", "assistant"}:
             role = "user"
-        text = _message_text(item.get("content"))
         if role == "assistant" and not text.strip():
-            continue
-        if body_messages and role != "system" and body_messages[-1]["role"] == role:
-            joined = f"{body_messages[-1]['content']}\n\n{text}".strip("\n")
-            body_messages[-1] = {"role": role, "content": joined}
             continue
         body_messages.append({"role": role, "content": text})
     body: dict[str, Any] = {
         "model": model_ref,
         "messages": body_messages or [{"role": "user", "content": ""}],
     }
+    tools = _openai_tool_defs(generation)
+    if tools:
+        body["tools"] = tools
+        choice = generation.get("tool_choice")
+        if isinstance(choice, str) and choice in {"required", "none"}:
+            body["tool_choice"] = choice.upper()
     if generation.get("max_tokens") is not None:
         body["max_tokens"] = int(generation["max_tokens"])
     if generation.get("temperature") is not None:
@@ -1329,17 +1386,34 @@ def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], 
     return body
 
 
-def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any]) -> dict[str, Any]:
-    """AWS Bedrock Converse body translated from OpenAI messages. System turns are hoisted into the
-    top-level ``system`` array; user/assistant turns become content blocks of ``{"text": ...}``;
-    sampling knobs land in ``inferenceConfig``.
+def _bedrock_tool_choice(choice: Any) -> dict[str, Any] | None:
+    if choice is None or choice == "auto":
+        return None
+    if choice == "required":
+        return {"any": {}}
+    if choice == "none":
+        return None
+    if isinstance(choice, dict):
+        function = choice.get("function") if isinstance(choice.get("function"), dict) else {}
+        name = function.get("name") or choice.get("name")
+        if name:
+            return {"tool": {"name": str(name)}}
+    return {"auto": {}}
 
-    Tool-turn safety pass (this builder still flattens tool transcripts to text; full native tool
-    conversion is a flagged follow-up): pair/trim first, drop assistant turns left empty by the
-    flattening, and merge consecutive same-role turns — the Converse surface requires strictly
-    alternating roles, which flattened tool answers would otherwise violate."""
+
+def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any]) -> dict[str, Any]:
+    """Build an AWS Bedrock Converse body with native toolUse and toolResult blocks."""
     system_parts: list[str] = []
     body_messages: list[dict[str, Any]] = []
+
+    def append_turn(role: str, blocks: list[dict[str, Any]]) -> None:
+        if not blocks:
+            return
+        if body_messages and body_messages[-1]["role"] == role:
+            body_messages[-1]["content"] = [*body_messages[-1]["content"], *blocks]
+        else:
+            body_messages.append({"role": role, "content": blocks})
+
     for item in normalize_tool_message_pairing(messages):
         if not isinstance(item, dict):
             continue
@@ -1348,17 +1422,49 @@ def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any])
         if role == "system":
             system_parts.append(text)
             continue
-        mapped = "assistant" if role == "assistant" else "user"
-        if mapped == "assistant" and not text.strip():
+        if role == "tool":
+            result: dict[str, Any] = {
+                "toolUseId": str(item.get("tool_call_id") or ""),
+                "content": _bedrock_tool_result_content(text),
+            }
+            if _tool_result_failed(item, text):
+                result["status"] = "error"
+            append_turn("user", [{"toolResult": result}])
             continue
-        if body_messages and body_messages[-1]["role"] == mapped:
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
             if text:
-                body_messages[-1]["content"] = [*body_messages[-1]["content"], {"text": text}]
+                blocks.append({"text": text})
+            blocks.extend(
+                {"toolUse": {"toolUseId": spec["id"], "name": spec["name"], "input": spec["input"]}}
+                for spec in _tool_call_specs(item)
+            )
+            append_turn("assistant", blocks)
             continue
-        body_messages.append({"role": mapped, "content": [{"text": text}]})
+        append_turn("user", [{"text": text}])
     body: dict[str, Any] = {"messages": body_messages or [{"role": "user", "content": [{"text": ""}]}]}
     if system_parts:
         body["system"] = [{"text": part} for part in system_parts if part]
+    tool_specs: list[dict[str, Any]] = []
+    for tool in _openai_tool_defs(generation):
+        function = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+        if not function.get("name"):
+            continue
+        parameters = function.get("parameters")
+        tool_specs.append({
+            "toolSpec": {
+                "name": str(function["name"]),
+                "description": str(function.get("description") or ""),
+                "inputSchema": {
+                    "json": parameters if isinstance(parameters, dict) else {"type": "object", "properties": {}}
+                },
+            }
+        })
+    if tool_specs and generation.get("tool_choice") != "none":
+        body["toolConfig"] = {"tools": tool_specs}
+        choice = _bedrock_tool_choice(generation.get("tool_choice"))
+        if choice is not None:
+            body["toolConfig"]["toolChoice"] = choice
     inference: dict[str, Any] = {}
     if generation.get("max_tokens") is not None:
         inference["maxTokens"] = int(generation["max_tokens"])
@@ -1650,7 +1756,30 @@ def _extract_tool_calls(payload: dict[str, Any], profile: str) -> list[dict[str,
                 })
                 position += 1
         return calls
-    if profile == BYTE_GENERATIVE:
+    if profile == BYTE_COHERE:
+        message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+        raw_calls = message.get("tool_calls") if isinstance(message.get("tool_calls"), list) else []
+        return [call for call in raw_calls if isinstance(call, dict)]
+    if profile == BYTE_BEDROCK:
+        output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
+        message = output.get("message") if isinstance(output.get("message"), dict) else {}
+        blocks = message.get("content") if isinstance(message.get("content"), list) else []
+        calls = []
+        for block in blocks:
+            tool_use = block.get("toolUse") if isinstance(block, dict) else None
+            if not isinstance(tool_use, dict):
+                continue
+            calls.append({
+                "index": len(calls),
+                "id": str(tool_use.get("toolUseId") or f"call_{len(calls)}"),
+                "type": "function",
+                "function": {
+                    "name": str(tool_use.get("name") or ""),
+                    "arguments": json.dumps(tool_use.get("input") or {}, ensure_ascii=False),
+                },
+            })
+        return calls
+    if profile in {BYTE_GENERATIVE, BYTE_VERTEX}:
         candidates = payload.get("candidates") if isinstance(payload.get("candidates"), list) else []
         calls = []
         if candidates and isinstance(candidates[0], dict):
@@ -1698,7 +1827,14 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
             raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
         content, finish_reason = _bedrock_content(response)
         usage = _bedrock_usage(response)
-        return ByteNativeResult(content=content, usage=usage, model=model_ref, finish_reason=finish_reason, raw=response)
+        return ByteNativeResult(
+            content=content,
+            usage=usage,
+            model=model_ref,
+            finish_reason=finish_reason,
+            raw=response,
+            tool_calls=_extract_tool_calls(response, profile),
+        )
     url = _chat_url(base_url, profile, model_ref, secret_key)
     response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     if not isinstance(response, dict):
@@ -1768,6 +1904,7 @@ async def _empty_compatible_stream_fallback(payload: dict[str, Any], timeout_sec
     parts: list[str] = []
     usage: dict[str, Any] = {}
     finish_reason = ""
+    tool_calls: list[dict[str, Any]] = []
     fallback_payload = {**payload, "stream": True, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}
     async for event in stream(fallback_payload, timeout_seconds):
         if event.delta:
@@ -1776,7 +1913,16 @@ async def _empty_compatible_stream_fallback(payload: dict[str, Any], timeout_sec
             usage = _merge_usage(usage, event.usage)
         if event.finish_reason:
             finish_reason = event.finish_reason
-    return ByteNativeResult(content="".join(parts), usage=usage, model=model_ref, finish_reason=finish_reason, raw={"fallback": "stream"})
+        if event.tool_calls:
+            tool_calls.extend(event.tool_calls)
+    return ByteNativeResult(
+        content="".join(parts),
+        usage=usage,
+        model=model_ref,
+        finish_reason=finish_reason,
+        raw={"fallback": "stream"},
+        tool_calls=tool_calls,
+    )
 
 
 def _messages_delta(payload: dict[str, Any]) -> ByteNativeDelta:
@@ -1881,6 +2027,54 @@ def _cohere_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     return ByteNativeDelta()
 
 
+class _CohereStreamState:
+    """Reassemble Cohere v2 tool-call start/delta/end events into OpenAI tool calls."""
+
+    __slots__ = ("calls",)
+
+    def __init__(self) -> None:
+        self.calls: dict[int, dict[str, str]] = {}
+
+    @staticmethod
+    def _raw_call(payload: dict[str, Any]) -> dict[str, Any]:
+        delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+        message = delta.get("message") if isinstance(delta.get("message"), dict) else {}
+        raw = message.get("tool_calls")
+        if isinstance(raw, list):
+            return next((item for item in raw if isinstance(item, dict)), {})
+        return raw if isinstance(raw, dict) else {}
+
+    def feed(self, payload: dict[str, Any]) -> ByteNativeDelta:
+        event_type = str(payload.get("type") or "")
+        index = int(payload.get("index") or 0)
+        raw_call = self._raw_call(payload)
+        function = raw_call.get("function") if isinstance(raw_call.get("function"), dict) else {}
+        if event_type == "tool-call-start":
+            self.calls[index] = {
+                "id": str(raw_call.get("id") or f"call_{index}"),
+                "name": str(function.get("name") or ""),
+                "arguments": str(function.get("arguments") or ""),
+            }
+            return ByteNativeDelta()
+        if event_type == "tool-call-delta":
+            call = self.calls.setdefault(index, {"id": f"call_{index}", "name": "", "arguments": ""})
+            if function.get("name"):
+                call["name"] = str(function["name"])
+            call["arguments"] += str(function.get("arguments") or "")
+            return ByteNativeDelta()
+        if event_type == "tool-call-end":
+            call = self.calls.pop(index, None)
+            if call is None:
+                return ByteNativeDelta()
+            return ByteNativeDelta(tool_calls=[{
+                "index": index,
+                "id": call["id"],
+                "type": "function",
+                "function": {"name": call["name"], "arguments": call["arguments"] or "{}"},
+            }])
+        return _cohere_delta(payload)
+
+
 def _gateway_execute_url(payload: dict[str, Any]) -> str:
     root = str(payload.get("byte_gateway_url") or "").strip().rstrip("/")
     return f"{root}/byte/execute" if root else ""
@@ -1903,7 +2097,7 @@ def _gateway_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[s
 def _delta_from_payload(profile: str, payload: dict[str, Any]) -> ByteNativeDelta:
     if isinstance(payload.get("choices"), list):
         event = _compatible_delta(payload)
-        if event.delta or event.usage or event.finish_reason:
+        if event.delta or event.usage or event.finish_reason or event.tool_calls:
             return event
     if profile == BYTE_MESSAGES:
         event = _messages_delta(payload)
@@ -1915,6 +2109,14 @@ def _delta_from_payload(profile: str, payload: dict[str, Any]) -> ByteNativeDelt
         return _generate_delta(payload)
     if profile == BYTE_COHERE:
         return _cohere_delta(payload)
+    if profile == BYTE_BEDROCK:
+        content, finish_reason = _bedrock_content(payload)
+        return ByteNativeDelta(
+            delta=content,
+            usage=_bedrock_usage(payload),
+            finish_reason=finish_reason,
+            tool_calls=_extract_tool_calls(payload, profile),
+        )
     return _compatible_delta(payload)
 
 
@@ -1925,13 +2127,24 @@ def _result_from_gateway_payload(payload: dict[str, Any], *, model_ref: str) -> 
     byte = payload.get("byte") if isinstance(payload.get("byte"), dict) else {}
     telemetry = _merge_usage(dict(usage), dict(byte))
     content = str(payload.get("content") or "")
-    finish_reason = ""
+    finish_reason = str(payload.get("finish_reason") or "")
+    raw_tool_calls = payload.get("tool_calls") if isinstance(payload.get("tool_calls"), list) else []
+    tool_calls = [call for call in raw_tool_calls if isinstance(call, dict)]
     if not content:
         delta = _compatible_delta(payload)
         content = delta.delta
         telemetry = _merge_usage(telemetry, delta.usage)
-        finish_reason = delta.finish_reason
-    return ByteNativeResult(content=content, usage=telemetry, model=str(payload.get("model") or model_ref), finish_reason=finish_reason, raw=payload)
+        finish_reason = finish_reason or delta.finish_reason
+        if not tool_calls:
+            tool_calls = delta.tool_calls
+    return ByteNativeResult(
+        content=content,
+        usage=telemetry,
+        model=str(payload.get("model") or model_ref),
+        finish_reason=finish_reason,
+        raw=payload,
+        tool_calls=tool_calls,
+    )
 
 
 async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult | None:
@@ -1970,18 +2183,37 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
         body = response.json()
     except Exception as exc:
         raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID") from exc
-    if isinstance(body, dict) and not body.get("content") and profile in {BYTE_MESSAGES, BYTE_GENERATIVE}:
+    if isinstance(body, dict) and not body.get("content") and profile in {BYTE_MESSAGES, BYTE_GENERATIVE, BYTE_VERTEX, BYTE_COHERE, BYTE_BEDROCK}:
         delta = _delta_from_payload(profile, body)
-        return ByteNativeResult(content=delta.delta, usage=delta.usage, model=model_ref, finish_reason=delta.finish_reason, raw=body)
+        tool_calls = delta.tool_calls or _extract_tool_calls(body, profile)
+        if delta.delta or tool_calls:
+            return ByteNativeResult(
+                content=delta.delta,
+                usage=delta.usage,
+                model=model_ref,
+                finish_reason=delta.finish_reason,
+                raw=body,
+                tool_calls=tool_calls,
+            )
     result = _result_from_gateway_payload(body, model_ref=model_ref)
-    if not result.content and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
+    if not result.content and not result.tool_calls and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
         return None
     return result
 
 
 async def _single_completion_delta(payload: dict[str, Any], timeout_seconds: float) -> AsyncIterator[ByteNativeDelta]:
     result = await complete({**payload, "stream": False, "byte_gateway_url": ""}, timeout_seconds)
-    yield ByteNativeDelta(delta=result.content, usage=result.usage, finish_reason=result.finish_reason)
+    tool_calls = [
+        {**call, "index": call.get("index", index)}
+        for index, call in enumerate(result.tool_calls)
+        if isinstance(call, dict)
+    ]
+    yield ByteNativeDelta(
+        delta=result.content,
+        usage=result.usage,
+        finish_reason=result.finish_reason,
+        tool_calls=tool_calls,
+    )
     yield ByteNativeDelta(done=True)
 
 
@@ -1994,14 +2226,16 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     gateway_url = _gateway_execute_url(payload)
     allow_empty_fallback = not bool(payload.get("_byte_no_empty_stream_fallback"))
     emitted_content = False
-    # Anthropic Messages needs cross-event state to reassemble streamed tool calls; every other dialect
-    # is stateless. Hold ONE state object per stream (local, so concurrent streams stay independent) and
-    # route Messages SSE frames through it while all other profiles keep the stateless reader.
+    # Anthropic and Cohere split tool calls across multiple stream events. Keep one state object per
+    # request so parallel streams cannot mix call ids or argument fragments.
     _messages_state = _MessagesStreamState() if profile == BYTE_MESSAGES else None
+    _cohere_state = _CohereStreamState() if profile == BYTE_COHERE else None
 
     def _translate(data: dict[str, Any]) -> ByteNativeDelta:
         if _messages_state is not None:
             return _messages_state.feed(data)
+        if _cohere_state is not None:
+            return _cohere_state.feed(data)
         return _delta_from_payload(profile, data)
 
     if gateway_url and not breaker_is_open(gateway_url, breaker_scope):

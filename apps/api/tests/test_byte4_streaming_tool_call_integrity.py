@@ -476,3 +476,82 @@ def test_tool_only_stream_is_not_rerun_as_completion(monkeypatch: Any) -> None:
     assert tool_events
     parsed = json.loads(tool_events[0]["tool_calls"][0]["function"]["arguments"])
     assert parsed == {"path": "a.txt"}
+
+
+def test_cline_failed_command_result_reaches_next_provider_turn(monkeypatch: Any) -> None:
+    captured: list[dict[str, Any]] = []
+
+    async def fake_stream(payload: dict[str, Any], timeout_seconds: float):
+        captured.append(payload)
+        yield ByteNativeDelta(delta="The failed command was handled.")
+        yield ByteNativeDelta(
+            usage={"prompt_tokens": 40, "completion_tokens": 8},
+            finish_reason="stop",
+            done=True,
+        )
+
+    monkeypatch.setattr(services, "native_stream", fake_stream)
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        alias_name = f"byte-cline-{uuid4().hex[:8]}"
+        _create_alias(client, alias_name)
+
+        async def collect_events() -> list[dict[str, Any]]:
+            async with SessionLocal() as session:
+                request = ChatRequest(
+                    model=alias_name,
+                    messages=[
+                        {"role": "system", "content": "Cline harness instructions. " * 40},
+                        {"role": "user", "content": "Open Chrome."},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": "call_failed_command",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_commands",
+                                    "arguments": '{"commands":["Start-Process chrome"]}',
+                                },
+                            }],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_failed_command",
+                            "content": '[{"result":"[Command exited with code 1]","error":"Command exited with code 1","success":false}]',
+                        },
+                    ],
+                    tools=[{
+                        "type": "function",
+                        "function": {
+                            "name": "run_commands",
+                            "description": "Run shell commands.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"commands": {"type": "array", "items": {"type": "string"}}},
+                                "required": ["commands"],
+                            },
+                        },
+                    }],
+                    tool_choice="auto",
+                    preset="maximum",
+                    stream=True,
+                )
+                return [event async for event in services.execute_chat_stream_events(session, request)]
+
+        events = asyncio.run(collect_events())
+
+    assert not [event for event in events if event.get("error")]
+    assert "".join(str(event.get("delta") or "") for event in events) == "The failed command was handled."
+    assert len(captured) == 1
+    provider_messages = captured[0]["messages"]
+    assistant = next(item for item in provider_messages if item.get("role") == "assistant" and item.get("tool_calls"))
+    tool_result = next(item for item in provider_messages if item.get("role") == "tool")
+    assert assistant.get("content") is None
+    assert assistant["tool_calls"][0]["id"] == "call_failed_command"
+    assert tool_result["tool_call_id"] == "call_failed_command"
+    assert "Command exited with code 1" in tool_result["content"]
+    assert "prediction" not in captured[0]
+    done = next(event for event in events if event.get("done"))
+    assert done["metrics"]["status"] == "ok"
+    assert done["metrics"]["error_code"] == ""
