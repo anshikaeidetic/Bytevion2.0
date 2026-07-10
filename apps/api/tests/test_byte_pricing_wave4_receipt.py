@@ -205,7 +205,7 @@ def test_mixed_v1_then_v2_chain_verifies_under_one_chain() -> None:
 # DB-backed: seal a MIXED chain (v1 prefix already sealed, v2 suffix appended) + a v2 checkpoint.
 # --------------------------------------------------------------------------------------
 
-async def _seed_request(session: Any, org_id: int, *, second: int, raw: float, byte_cost: float, status: str, billable: bool = True, savings_status: str = "verified", bcu_fee_micro: int = 0, customer_bill_micro: int = 0, supplier_micro: int = 0, confidence: float = 0.0, policy: int = 0) -> ByteRequest:
+async def _seed_request(session: Any, org_id: int, *, second: int, raw: float, byte_cost: float, status: str, billable: bool = True, savings_status: str = "verified", bcu_fee_micro: int = 0, customer_bill_micro: int = 0, supplier_micro: int = 0, confidence: float = 0.0, policy: int = 0, created_at: datetime | None = None) -> ByteRequest:
     row = ByteRequest(
         org_id=org_id,
         surface="byte",
@@ -228,7 +228,7 @@ async def _seed_request(session: Any, org_id: int, *, second: int, raw: float, b
         byte_supplier_cost_micro_usd=supplier_micro,
         confidence_score=confidence,
         baseline_policy_version=policy,
-        created_at=datetime(2026, 6, 9, 12, 0, second, tzinfo=UTC),
+        created_at=created_at or datetime(2026, 6, 9, 12, 0, second, tzinfo=UTC),
     )
     session.add(row)
     await session.flush()
@@ -413,13 +413,14 @@ def test_certificate_endpoint_signs_and_excludes_unverified_traffic() -> None:
 
         async def _seed_proof_rows() -> None:
             async with SessionLocal() as session:
+                certificate_time = datetime.now(UTC).replace(day=1, hour=12, minute=0, microsecond=0)
                 # 3 verified/sampled rows (the proof sample) + excluded rows of each kind.
-                await _seed_request(session, int(org_id), second=0, raw=0.10, byte_cost=0.04, status="improved", savings_status="verified")
-                await _seed_request(session, int(org_id), second=1, raw=0.20, byte_cost=0.06, status="improved", savings_status="sampled")
-                await _seed_request(session, int(org_id), second=2, raw=0.15, byte_cost=0.05, status="improved", savings_status="verified")
-                await _seed_request(session, int(org_id), second=3, raw=0.10, byte_cost=0.09, status="neutral", savings_status="unverified")
-                await _seed_request(session, int(org_id), second=4, raw=0.10, byte_cost=0.10, status="neutral", savings_status="no_baseline")
-                await _seed_request(session, int(org_id), second=5, raw=0.10, byte_cost=0.04, status="improved", savings_status="verified", billable=False)
+                await _seed_request(session, int(org_id), second=0, raw=0.10, byte_cost=0.04, status="improved", savings_status="verified", created_at=certificate_time.replace(second=0))
+                await _seed_request(session, int(org_id), second=1, raw=0.20, byte_cost=0.06, status="improved", savings_status="sampled", created_at=certificate_time.replace(second=1))
+                await _seed_request(session, int(org_id), second=2, raw=0.15, byte_cost=0.05, status="improved", savings_status="verified", created_at=certificate_time.replace(second=2))
+                await _seed_request(session, int(org_id), second=3, raw=0.10, byte_cost=0.09, status="neutral", savings_status="unverified", created_at=certificate_time.replace(second=3))
+                await _seed_request(session, int(org_id), second=4, raw=0.10, byte_cost=0.10, status="neutral", savings_status="no_baseline", created_at=certificate_time.replace(second=4))
+                await _seed_request(session, int(org_id), second=5, raw=0.10, byte_cost=0.04, status="improved", savings_status="verified", billable=False, created_at=certificate_time.replace(second=5))
                 await session.commit()
 
         asyncio.run(_seed_proof_rows())

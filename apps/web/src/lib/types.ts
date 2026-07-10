@@ -71,6 +71,11 @@ export interface DashboardSummary {
   verified_savings_requests?: number;
   sampled_savings_requests?: number;
   estimated_savings_requests?: number;
+  harness_requests?: number;
+  harness_optimized_requests?: number;
+  harness_optimization_rate_pct?: number;
+  harness_wins?: number;
+  harness_errors?: number;
 }
 
 export interface MetricsSummary extends DashboardSummary {
@@ -155,6 +160,7 @@ export interface ApiKeyRecord {
   name: string;
   key_prefix?: string;
   active: boolean;
+  preset?: string | null;
   last_used_at?: string | null;
   expires_at?: string | null;
   created_at?: string;
@@ -213,6 +219,13 @@ export interface RequestSummary {
   id: string;
   status: string;
   model?: string;
+  surface?: string;
+  client_integration?: string;
+  client_key_name?: string;
+  client_key_prefix?: string;
+  client_key_preset?: string;
+  optimization_preset?: string;
+  client_scope?: JsonRecord;
   cache_hit?: boolean;
   latency_ms?: number;
   tokens_in?: number;

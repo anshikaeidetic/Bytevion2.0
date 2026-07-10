@@ -77,6 +77,10 @@ export function DashboardView() {
   const breakdown = readRecord(costs, "breakdown");
   const verified = readNumber(summaryRec, "verified_savings_requests") > 0;
   const hasCostBasis = raw > 0 || byteCost > 0 || (summary?.total_requests ?? 0) > 0;
+  const harnessRequests = summary?.harness_requests ?? 0;
+  const harnessOptimized = summary?.harness_optimized_requests ?? 0;
+  const harnessWins = summary?.harness_wins ?? 0;
+  const harnessErrors = summary?.harness_errors ?? 0;
 
   const channels = [
     { label: "Compression", value: readNumber(breakdown, "compression_savings_usd"), hint: "Context compression, distillation, and trimming." },
@@ -171,6 +175,8 @@ export function DashboardView() {
             <SignalRow label="Dominance gate" status={displayState(readString(optSummary, "dominance_gate_status", "not measured"))} detail="Same-model and multi-model proof gate." />
             <SignalRow label="No opportunity" value={compactNumber(readNumber(optSummary, "triad_no_opportunity"))} detail="Passthrough cases with no savings claim." />
             <SignalRow label="Activated actions" value={compactNumber(readNumber(optSummary, "activated_actions_recorded"))} detail={`${compactNumber(readNumber(optSummary, "action_router_requests"))} routed requests`} />
+            <SignalRow label="Harness traffic" value={compactNumber(harnessRequests)} detail={`${compactNumber(harnessOptimized)} recorded with optimization methods`} />
+            <SignalRow label="Harness wins" value={compactNumber(harnessWins)} detail={harnessErrors ? `${compactNumber(harnessErrors)} errors` : "No gateway errors recorded"} />
           </div>
         </Panel>
 

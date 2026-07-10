@@ -552,10 +552,10 @@ def test_compatible_models_lists_org_aliases() -> None:
     with TestClient(create_app()) as client:
         headers = _signup(client)
         key = _client_key(client, headers)
-        # No enabled aliases yet -> the managed sentinel 'auto' (always resolvable) is returned.
+        # Do not advertise a managed selector until the account has a model it can resolve to.
         empty = client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
         assert empty.status_code == 200
-        assert empty.json()["data"][0]["id"] == "auto"
+        assert empty.json()["data"] == []
 
 
 def test_compatible_chat_unknown_pinned_model_is_404(monkeypatch: Any) -> None:
@@ -645,7 +645,7 @@ def test_compatible_chat_completion_and_request_listing(monkeypatch: Any) -> Non
         # /v1/models now lists the configured alias (normalized id).
         models = client.get("/v1/models", headers=key_headers)
         assert models.status_code == 200
-        assert any(item["owned_by"] == "bytevion" for item in models.json()["data"])
+        assert any(item["owned_by"] == "byte" for item in models.json()["data"])
 
         completion = client.post(
             "/v1/chat/completions",
@@ -800,6 +800,29 @@ def test_apply_key_profile_precedence() -> None:
     bad = ChatRequest(model="byte", messages=[{"role": "user", "content": "x"}])
     _apply_key_profile(bad, _BadKey())
     assert bad.optimization_overrides is None
+
+    # Scope and preset are stored together. The scope must not suppress the key preset.
+    class _ScopedKey:
+        id = 42
+        name = "OpenCode key"
+        key_prefix = "byte_sk_live_example"
+        optimization_overrides_json = '{"scope": {"tool": "opencode", "workspace": "byte"}}'
+        preset = "maximum"
+
+    scoped = ChatRequest(model="byte", messages=[{"role": "user", "content": "x"}])
+    _apply_key_profile(scoped, _ScopedKey())
+    assert scoped.optimization_overrides is not None
+    assert scoped.optimization_overrides.preset == "maximum"
+    assert scoped.optimization_overrides.scope == {"tool": "opencode", "workspace": "byte"}
+    assert scoped.metadata is not None
+    assert scoped.metadata["_byte_client"] == {
+        "key_id": 42,
+        "key_name": "OpenCode key",
+        "key_prefix": "byte_sk_live_example",
+        "key_preset": "maximum",
+        "integration": "opencode",
+        "scope": {"tool": "opencode", "workspace": "byte"},
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -978,7 +1001,7 @@ def test_compatible_models_lists_enabled_alias_ids() -> None:
         # not the synthetic fallback model.
         assert alias.lower() in normalized
         assert "byte-router-auto" not in normalized
-        assert all(item["owned_by"] == "bytevion" for item in data)
+        assert all(item["owned_by"] == "byte" for item in data)
 
 
 # --------------------------------------------------------------------------- #
@@ -1263,6 +1286,9 @@ async def _drive_routes_body(routes: dict[Any, Any]) -> None:
             passed = {k: v for k, v in kwargs.items() if k in params}
             if "session" in params:
                 passed["session"] = session
+            for request_name in ("request", "http_request"):
+                if request_name in params and request_name not in passed:
+                    passed[request_name] = None
             # Resolve FastAPI parameter markers (Header/Query/Cookie/Path) the test
             # does not pass to their declared default, so a direct call sees the value
             # FastAPI would inject (for example idempotency_key -> None) rather than the

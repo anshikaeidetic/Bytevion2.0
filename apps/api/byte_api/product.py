@@ -549,10 +549,19 @@ def _request_summary(row: ByteRequest) -> dict[str, Any]:
     decision_trace = _json_dict(getattr(row, "decision_trace_json", "{}"))
     quality_fallback = decision_trace.get("quality_fallback") if isinstance(decision_trace, dict) else {}
     quality_fallback = quality_fallback if isinstance(quality_fallback, dict) else {}
+    forensics = _json_dict(getattr(row, "forensics_json", "{}"))
+    client = forensics.get("client") if isinstance(forensics.get("client"), dict) else {}
     return {
         "id": row.id,
         "received_at": serialize_dt(row.created_at),
         "surface": row.surface,
+        "client_integration": str(client.get("integration") or ""),
+        "client_key_id": int(client.get("key_id") or 0),
+        "client_key_name": str(client.get("key_name") or ""),
+        "client_key_prefix": str(client.get("key_prefix") or ""),
+        "client_key_preset": str(client.get("key_preset") or ""),
+        "optimization_preset": str(client.get("optimization_preset") or ""),
+        "client_scope": client.get("scope") if isinstance(client.get("scope"), dict) else {},
         "alias": _safe_visible_ref(row.alias),
         "status": "success" if row.status == "ok" else row.status,
         "latency_ms": row.latency_ms,
@@ -3279,6 +3288,8 @@ def register_product_routes(app: FastAPI) -> None:
         def _psum(column: Any) -> Any:
             return func.coalesce(func.sum(case((ByteRequest.is_comparison.is_(False), column), else_=0)), 0.0)
 
+        harness_surface = ByteRequest.surface.in_(("byte_compatible", "byte_completion", "byte_messages_compat", "byte_responses"))
+
         agg = (
             await session.execute(
                 select(
@@ -3305,6 +3316,10 @@ def register_product_routes(app: FastAPI) -> None:
                     func.coalesce(func.sum(case((ByteRequest.pricing_status == "verified", 1), else_=0)), 0),
                     func.coalesce(func.sum(case((ByteRequest.pricing_status.in_(["pending", "stale"]), 1), else_=0)), 0),
                     func.coalesce(func.sum(case((ByteRequest.usage_source == "estimated", 1), else_=0)), 0),
+                    _bsum(case((harness_surface, 1), else_=0)),
+                    _bsum(case((and_(harness_surface, func.coalesce(ByteRequest.method_ids_json, "[]") != "[]"), 1), else_=0)),
+                    _bsum(case((and_(harness_surface, ByteRequest.opportunity_state == "won"), 1), else_=0)),
+                    _bsum(case((and_(harness_surface, ByteRequest.status == "error"), 1), else_=0)),
                 ).where(ByteRequest.org_id == current.org_id)
             )
         ).one()
@@ -3314,6 +3329,7 @@ def register_product_routes(app: FastAPI) -> None:
             context_trimmed, raw_cost, byte_cost, savings, single_model_sum,
             provider_discounted, provider_discount_usd, _latency_sum,
             _verified_priced, _pricing_pending, _estimated_usage,
+            _harness_requests, _harness_optimized, _harness_wins, _harness_errors,
         ) = agg
         total = int(total)
         comparison_requests = int(all_rows) - total
@@ -3397,6 +3413,11 @@ def register_product_routes(app: FastAPI) -> None:
             "verified_priced_requests": int(_verified_priced),
             "pricing_pending_requests": int(_pricing_pending),
             "estimated_usage_requests": int(_estimated_usage),
+            "harness_requests": int(_harness_requests),
+            "harness_optimized_requests": int(_harness_optimized),
+            "harness_optimization_rate_pct": round((int(_harness_optimized) / int(_harness_requests)) * 100, 2) if int(_harness_requests) else 0.0,
+            "harness_wins": int(_harness_wins),
+            "harness_errors": int(_harness_errors),
             "verified_savings_requests": verified_savings_requests,
             "sampled_savings_requests": sampled_savings_requests,
             "estimated_savings_requests": estimated_savings_requests,

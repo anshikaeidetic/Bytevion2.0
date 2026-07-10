@@ -674,6 +674,7 @@ Resources:
         - Field: path-pattern
           Values:
             - /api/*
+            - /v1
             - /v1/*
       Actions:
         - Type: forward

@@ -58,7 +58,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   return (
     <html lang="en" suppressHydrationWarning className={`${appSans.variable} ${appMono.variable}`}>
       <body className="min-h-[100dvh] font-sans antialiased">
-        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: runtimeConfigScript() }} />
+        <script suppressHydrationWarning nonce={nonce} dangerouslySetInnerHTML={{ __html: runtimeConfigScript() }} />
         <a href="#main-content" className="skip-link">
           Skip to content
         </a>

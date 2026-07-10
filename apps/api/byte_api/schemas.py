@@ -164,7 +164,7 @@ def _parse_inline_image_ref(url: str) -> dict[str, Any] | None:
 
 
 class ByteMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "tool"]
+    role: Literal["system", "developer", "user", "assistant", "tool"]
     # Accept both plain text and the OpenAI/Anthropic multimodal content array.
     # The validator flattens the array to text (so the whole optimization pipeline
     # keeps seeing a string) and stashes the images on a private attr that
@@ -184,6 +184,8 @@ class ByteMessage(BaseModel):
 
     @model_validator(mode="after")
     def _flatten_multimodal_content(self) -> ByteMessage:
+        if self.role == "developer":
+            self.role = "system"
         if not isinstance(self.content, list):
             return self
         texts: list[str] = []

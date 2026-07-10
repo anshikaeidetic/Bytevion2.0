@@ -8066,6 +8066,11 @@ def _apply_interceptor_stop_sequences(payload: dict[str, Any], optimizations: di
 
 
 def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> None:
+    provider_metadata = {
+        key: value
+        for key, value in dict(request.metadata or {}).items()
+        if key != "_byte_client"
+    }
     fields = {
         "temperature": request.temperature,
         "max_tokens": request.max_tokens,
@@ -8075,7 +8080,7 @@ def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> 
         "response_format": request.response_format,
         "tools": request.tools,
         "tool_choice": request.tool_choice,
-        "metadata": request.metadata,
+        "metadata": provider_metadata,
         "store": getattr(request, "store", None),
     }
     for key, value in fields.items():
@@ -10165,7 +10170,7 @@ async def _apply_agentic_memory(
         "recall_handle": handle,
         "cache_gate": gate_reason,
     }
-    return items[:sink] + [condensed] + kept_tail
+    return [*items[:sink], condensed, *kept_tail]
 
 
 async def _load_toolspace_page(session: AsyncSession, org_id: int, handle: str) -> str | None:
@@ -13772,8 +13777,9 @@ def _slo_class_for_request(surface: str, request: ChatRequest) -> str:
     # streaming-default coding traffic does not misclassify as interactive.
     if getattr(request, "stream", False) or "stream" in surface:
         return "streaming"
-    scope = metadata.get("scope") if isinstance(metadata.get("scope"), dict) else {}
-    integration = str(metadata.get("integration") or "").lower()
+    client = metadata.get("_byte_client") if isinstance(metadata.get("_byte_client"), dict) else {}
+    scope = client.get("scope") if isinstance(client.get("scope"), dict) else metadata.get("scope") if isinstance(metadata.get("scope"), dict) else {}
+    integration = str(client.get("integration") or metadata.get("integration") or "").lower()
     if "code" in surface or bool(scope.get("tool")) or "code" in integration:
         return "code"
     if "repair" in surface:
@@ -15033,7 +15039,7 @@ async def _record_chat_metrics(
     if _sent_estimate > 0 and _provider_sent > 0 and direct_baseline_tokens > _sent_estimate:
         _removed_estimate = direct_baseline_tokens - _sent_estimate
         _basis_ratio = min(2.0, max(0.5, _provider_sent / _sent_estimate))
-        direct_baseline_tokens = _provider_sent + int(round(_removed_estimate * _basis_ratio))
+        direct_baseline_tokens = _provider_sent + round(_removed_estimate * _basis_ratio)
     original_tokens = max(direct_baseline_tokens, response_prompt_tokens)
     # When the context engine engaged, seed the basis from the provider-confirmed billed
     # count PLUS the crush token delta (the compressor's own original-vs-crushed region),
@@ -16040,6 +16046,11 @@ async def _record_chat_metrics(
         "verifier_receipt_count": verifier_receipt_count,
         "verifier_receipt_status": verifier_receipt_status,
     }
+    client_context = dict((request.metadata or {}).get("_byte_client") or {}) if isinstance((request.metadata or {}).get("_byte_client"), dict) else {}
+    if client_context:
+        client_context["optimization_preset"] = str(optimizations.get("preset") or "")
+        client_context["method_count"] = len(byte_method_trace.get("method_ids") or [])
+        client_context["opportunity_state"] = str(byte_method_trace.get("opportunity_state") or "")
     request_forensics = {
         "mutations": {
             "style_mutations": list(optimizations.get("style_mutations") or []),
@@ -16062,6 +16073,7 @@ async def _record_chat_metrics(
         ),
         "fallback": _fallback_accounting_payload(fallback),
         "agentic_carveout": bool(optimizations.get("agentic_carveout")),
+        "client": client_context,
     }
     record = ByteRequest(
         org_id=selected_org_id,

@@ -13,6 +13,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -707,15 +708,26 @@ async def _gateway_validation_error(request: Request, exc: RequestValidationErro
     return JSONResponse(status_code=400, content={"error": error_obj, "detail": code})
 
 
-def _apply_key_profile(payload: ChatRequest, key: ByteClientKey) -> None:
+def _client_integration(request: Request | None) -> str:
+    if request is None:
+        return ""
+    explicit = request.headers.get("x-byte-client", "").strip().lower()
+    if explicit:
+        return "".join(char for char in explicit if char.isalnum() or char in {"-", "_", "."})[:80]
+    user_agent = request.headers.get("user-agent", "").lower()
+    for label in ("opencode", "cline", "cursor", "continue", "aider", "litellm", "openai"):
+        if label in user_agent:
+            return label
+    return "openai-compatible"
+
+
+def _apply_key_profile(payload: ChatRequest, key: ByteClientKey, request: Request | None = None) -> None:
     """Apply a Byte key's stored optimization profile when the caller sent none.
 
     Precedence: an explicit per-request optimization_overrides wins; otherwise the
     key's profile applies; otherwise the org default. This lets env-only harnesses
     (Claude Code, Codex, Cursor) get a per-integration profile via their key.
     """
-    if payload.optimization_overrides is not None:
-        return
     data: dict[str, Any] = {}
     raw = getattr(key, "optimization_overrides_json", "") or ""
     if raw:
@@ -725,8 +737,28 @@ def _apply_key_profile(payload: ChatRequest, key: ByteClientKey) -> None:
                 data = loaded
         except Exception:
             data = {}
-    if not data and getattr(key, "preset", None):
-        data = {"preset": key.preset}
+    key_preset = str(getattr(key, "preset", None) or "")
+    if key_preset and not data.get("preset"):
+        data["preset"] = key_preset
+    raw_scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+    scope = {
+        field: str(raw_scope.get(field) or "")[:160]
+        for field in ("tool", "workspace", "session", "model")
+        if raw_scope.get(field)
+    }
+    integration = str(scope.get("tool") or _client_integration(request))[:80]
+    metadata = dict(payload.metadata or {})
+    metadata["_byte_client"] = {
+        "key_id": int(getattr(key, "id", 0) or 0),
+        "key_name": str(getattr(key, "name", "") or "")[:160],
+        "key_prefix": str(getattr(key, "key_prefix", "") or "")[:32],
+        "key_preset": key_preset,
+        "integration": integration,
+        "scope": scope,
+    }
+    payload.metadata = metadata
+    if payload.optimization_overrides is not None:
+        return
     if data:
         try:
             payload.optimization_overrides = OptimizationOverrides(**data)
@@ -765,6 +797,13 @@ class RequestOutBilled(RequestOut):
     baseline_policy_version: int = 0
     invoice_currency: str = ""
     effective_price_per_mtok: float = 0.0
+    client_integration: str = ""
+    client_key_id: int = 0
+    client_key_name: str = ""
+    client_key_prefix: str = ""
+    client_key_preset: str = ""
+    optimization_preset: str = ""
+    client_scope: dict[str, Any] = Field(default_factory=dict)
 
 
 def _request_billing_fields(item: ByteRequest) -> dict[str, Any]:
@@ -798,8 +837,19 @@ def request_out(item: ByteRequest) -> RequestOutBilled:
     decision_trace = _json_value(getattr(item, "decision_trace_json", "{}"), {})
     quality_fallback = decision_trace.get("quality_fallback") if isinstance(decision_trace, dict) else {}
     quality_fallback = quality_fallback if isinstance(quality_fallback, dict) else {}
+    forensics = _json_value(getattr(item, "forensics_json", "{}"), {})
+    client_context = forensics.get("client") if isinstance(forensics, dict) else {}
+    client_context = client_context if isinstance(client_context, dict) else {}
+    client_scope = client_context.get("scope") if isinstance(client_context.get("scope"), dict) else {}
     return RequestOutBilled(
         **_request_billing_fields(item),
+        client_integration=str(client_context.get("integration") or ""),
+        client_key_id=int(client_context.get("key_id") or 0),
+        client_key_name=str(client_context.get("key_name") or ""),
+        client_key_prefix=str(client_context.get("key_prefix") or ""),
+        client_key_preset=str(client_context.get("key_preset") or ""),
+        optimization_preset=str(client_context.get("optimization_preset") or ""),
+        client_scope=client_scope,
         id=item.id,
         surface=item.surface,
         alias=item.alias,
@@ -1088,21 +1138,23 @@ def kv_cache_event_out(item: ByteKVCacheEvent) -> KVCacheEventOut:
     )
 
 
-def _extract_bearer_token(authorization: str | None, x_api_key: str | None) -> tuple[str | None, bool]:
+def _extract_bearer_token(authorization: str | None, x_api_key: str | None, api_key_header: str | None = None) -> tuple[str | None, bool]:
     """Resolve the raw API key the caller presented and whether any credential was present.
 
     Auth scheme contract (BV-073):
       * Authorization must use the ``Bearer`` scheme, CASE-INSENSITIVELY (``Bearer`` /
         ``bearer`` / ``BEARER`` all accepted) -- the bare ``Authorization: <key>`` form is
         rejected, and a non-Bearer scheme is a malformed (present) credential.
-      * The ``x-api-key`` header carries the raw key with no scheme (the OpenAI/Anthropic
-        convention) and is accepted as-is.
+      * The ``x-api-key`` and ``api-key`` headers carry the raw key with no scheme and are
+        accepted as-is.
 
     Returns (token, credential_present). ``token`` is None when no usable key was supplied;
     ``credential_present`` is True when the caller DID send an Authorization/x-api-key value
     (so the route can answer "wrong key" (invalid_api_key) vs "no key" (BYTE_KEY_REQUIRED))."""
     if x_api_key and x_api_key.strip():
         return x_api_key.strip(), True
+    if api_key_header and api_key_header.strip():
+        return api_key_header.strip(), True
     if authorization and authorization.strip():
         parts = authorization.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
@@ -1115,9 +1167,10 @@ def _extract_bearer_token(authorization: str | None, x_api_key: str | None) -> t
 async def require_api_key(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
+    api_key_header: str | None = Header(default=None, alias="api-key"),
     session: AsyncSession = Depends(get_session),
 ) -> ByteClientKey:
-    token, credential_present = _extract_bearer_token(authorization, x_api_key)
+    token, credential_present = _extract_bearer_token(authorization, x_api_key, api_key_header)
     if token is None:
         # No usable key at all -> BYTE_KEY_REQUIRED; a present-but-malformed credential
         # (bare key, wrong scheme) is reported as an invalid key, not as "no key".
@@ -2001,8 +2054,8 @@ def create_app() -> FastAPI:
         deriving a synthetic provider id from the base URL. The ids are the org's
         REAL alias names so a discovery-driven harness pins a model that round-trips
         back through resolve_alias (exact match); a slug-mangled id would not resolve
-        and would 404 the very model the listing advertised. Empty org -> the managed
-        sentinel ``auto`` (the universal managed selector, always resolvable)."""
+        and would 404 the very model the listing advertised. Accounts without an enabled
+        alias return an empty list so discovery never claims an unroutable model is ready."""
         result = await session.execute(
             select(ByteAlias)
             .where(ByteAlias.org_id == api_key.org_id)
@@ -2016,17 +2069,36 @@ def create_app() -> FastAPI:
                 "id": alias.alias,
                 "object": "model",
                 "created": created,
-                "owned_by": "bytevion",
+                "owned_by": "byte",
             }
             for alias in aliases
         ]
-        if not data:
-            data.append({"id": "auto", "object": "model", "created": created, "owned_by": "bytevion"})
+        if data:
+            data.insert(0, {"id": "auto", "object": "model", "created": created, "owned_by": "byte"})
         return {"object": "list", "data": data}
 
+    @app.get("/v1/models/{model_id:path}", response_model=None)
+    async def compatible_model(
+        model_id: str,
+        session: AsyncSession = Depends(get_session),
+        api_key: ByteClientKey = Depends(require_api_key),
+    ) -> dict[str, Any] | JSONResponse:
+        query = select(ByteAlias).where(ByteAlias.org_id == api_key.org_id, ByteAlias.enabled.is_(True))
+        if model_id != "auto":
+            query = query.where(ByteAlias.alias == model_id)
+        alias = (await session.execute(query.order_by(ByteAlias.id.asc()).limit(1))).scalar_one_or_none()
+        if alias is None:
+            return _openai_error("BYTE_MODEL_NOT_FOUND", 404, message="the requested model is not enabled for this account")
+        return {
+            "id": model_id if model_id == "auto" else alias.alias,
+            "object": "model",
+            "created": int(datetime.now(UTC).timestamp()),
+            "owned_by": "byte",
+        }
+
     @app.post("/v1/chat/completions", response_model=None)
-    async def compatible_chat(payload: ChatRequest, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
-        _apply_key_profile(payload, api_key)
+    async def compatible_chat(payload: ChatRequest, request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
+        _apply_key_profile(payload, api_key, request)
         if payload.stream:
             try:
                 return await _stream_chat_response(session, payload, "byte_compatible", api_key.org_id)
@@ -2060,7 +2132,7 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/completions", response_model=None)
-    async def compatible_completion(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | JSONResponse:
+    async def compatible_completion(payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | JSONResponse:
         prompt = payload.get("prompt", "")
         if isinstance(prompt, list):
             prompt = "\n".join(str(item) for item in prompt)
@@ -2082,7 +2154,7 @@ def create_app() -> FastAPI:
             # we do not invent one (legacy text_completion stream shape is unused elsewhere).
             stream=bool(payload.get("stream")),
         )
-        _apply_key_profile(request, api_key)
+        _apply_key_profile(request, api_key, http_request)
         try:
             content, metrics = await _run_chat_pipeline(session, request, "byte_completion", api_key.org_id)
         except LookupError as exc:
@@ -2105,12 +2177,12 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/messages", response_model=None)
-    async def compatible_messages(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
+    async def compatible_messages(payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
         try:
             request = anthropic_to_chat_request(payload)
         except ValueError as exc:
             return _anthropic_error(str(exc), 400)
-        _apply_key_profile(request, api_key)
+        _apply_key_profile(request, api_key, http_request)
         if request.stream:
             try:
                 return await _stream_messages_response(session, request, api_key.org_id)
@@ -2156,7 +2228,7 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/responses", response_model=None)
-    async def compatible_responses(payload: dict[str, Any], session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
+    async def compatible_responses(payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
         """OpenAI Responses surface. Normalizes the Responses body into a ChatRequest and routes
         through the SAME pipeline as chat/completions (quota + agentic-on-tools + streaming-agentic),
         then re-shapes the result into a Responses object. Streaming returns the chat-style SSE stream
@@ -2165,7 +2237,7 @@ def create_app() -> FastAPI:
             request = _responses_to_chat_request(payload)
         except ValueError as exc:
             return _openai_error(str(exc), 400)
-        _apply_key_profile(request, api_key)
+        _apply_key_profile(request, api_key, http_request)
         if request.stream:
             try:
                 return await _stream_chat_response(session, request, "byte_responses", api_key.org_id)

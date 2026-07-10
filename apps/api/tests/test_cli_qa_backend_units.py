@@ -39,6 +39,17 @@ def test_chat_request_accepts_user_turn() -> None:
     assert req.messages[0].role == "user"
 
 
+def test_chat_request_normalizes_developer_role() -> None:
+    req = ChatRequest(
+        model="auto",
+        messages=[
+            {"role": "developer", "content": "Keep code changes focused."},
+            {"role": "user", "content": "Fix the failing test."},
+        ],
+    )
+    assert req.messages[0].role == "system"
+
+
 def test_chat_request_accepts_tool_result_turn() -> None:
     # A system + assistant(tool_call) + tool(result) turn is a legitimate follow-up.
     req = ChatRequest(

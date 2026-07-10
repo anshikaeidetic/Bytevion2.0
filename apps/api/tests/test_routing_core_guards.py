@@ -455,7 +455,7 @@ def test_capability_observation_records_real_channel(monkeypatch: pytest.MonkeyP
     channel, cross-contaminating both EWMAs."""
     captured: list[tuple[str, str]] = []
 
-    def fake_record(canonical: str, channel: str, _latency: float, _ok: bool, *, ttft_ms: Any = None) -> None:
+    def fake_record(canonical: str, channel: str, _latency: float, _ok: bool, *, ttft_ms: Any = None, scope_id: Any = None) -> None:
         captured.append((canonical, channel))
 
     import byte_api.arbitrage_health as arb_health

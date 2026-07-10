@@ -11,7 +11,11 @@ const nextConfig: NextConfig = {
   async rewrites() {
     if (process.env.NODE_ENV !== "development") return [];
     const api = process.env.BYTE_DEV_API_ORIGIN || "http://127.0.0.1:8010";
-    return [{ source: "/api/:path*", destination: `${api}/api/:path*` }];
+    return [
+      { source: "/api/:path*", destination: `${api}/api/:path*` },
+      { source: "/v1", destination: `${api}/v1` },
+      { source: "/v1/:path*", destination: `${api}/v1/:path*` },
+    ];
   },
   async headers() {
     return [

@@ -140,6 +140,11 @@ export function RequestsView() {
                   <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
                   <Metric label="Verdict" value={readString(selected, "dominance_status") || EMPTY} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
                 </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                  <span className="rounded-md border border-line bg-background/60 px-2 py-1">Client: {displayState(readString(selected, "client_integration") || readString(selected, "surface") || "unknown")}</span>
+                  <span className="rounded-md border border-line bg-background/60 px-2 py-1">Key: {readString(selected, "client_key_name") || EMPTY}</span>
+                  <span className="rounded-md border border-line bg-background/60 px-2 py-1">Preset: {displayState(readString(selected, "optimization_preset") || readString(selected, "client_key_preset") || "workspace default")}</span>
+                </div>
                 {layers.length ? (
                   <div className="flex flex-wrap gap-2">
                     {layers.map((layer, index) => {
@@ -200,6 +205,7 @@ export function RequestsView() {
             { key: "id", header: "ID", render: (row: RequestSummary) => <span className="font-mono text-xs text-foreground">{row.id.slice(0, 12)}</span> },
             { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
             { key: "model", header: "Model", render: (row) => <span className="text-foreground">{row.model ?? "not recorded"}</span> },
+            { key: "client", header: "Client", render: (row) => displayState(row.client_integration || row.client_key_name || row.surface || "unknown") },
             { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
             { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
             { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : EMPTY },

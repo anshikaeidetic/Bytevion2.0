@@ -27,8 +27,38 @@ CSP_VALUE = (
 
 
 _CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-_CORS_ALLOW_HEADERS = "Authorization, Content-Type, Accept, Origin, X-Requested-With"
+_CORS_ALLOW_HEADERS = "Authorization, API-Key, X-API-Key, X-Byte-Client, Content-Type, Accept, Origin, X-Requested-With"
 _CORS_MAX_AGE = "600"
+
+_GATEWAY_PATHS = {
+    "/v1",
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/messages",
+    "/v1/responses",
+    "/v1/embeddings",
+}
+_LEGACY_GATEWAY_PATHS = {
+    "/api/v1/chat/completions": "/v1/chat/completions",
+    "/api/v1/completions": "/v1/completions",
+    "/api/v1/messages": "/v1/messages",
+    "/api/v1/responses": "/v1/responses",
+    "/api/v1/embeddings": "/v1/embeddings",
+}
+
+
+def _has_byte_client_key(request: Request) -> bool:
+    authorization = request.headers.get("authorization", "").strip()
+    parts = authorization.split(None, 1)
+    bearer = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
+    raw = request.headers.get("x-api-key", "").strip() or request.headers.get("api-key", "").strip() or bearer
+    return raw.startswith("byte_sk_live_")
+
+
+def _set_request_path(request: Request, path: str) -> None:
+    request.scope["path"] = path
+    request.scope["raw_path"] = path.encode("utf-8")
 
 
 def allowed_cors_origins(settings: Settings) -> set[str]:
@@ -122,3 +152,27 @@ def configure_security(app: FastAPI, settings: Settings) -> None:
         if settings.hsts_enabled:
             response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
         return response
+
+    @app.middleware("http")
+    async def canonical_gateway_paths(request: Request, call_next):
+        """Keep previously copied portal URLs working without a redirect.
+
+        The portal historically advertised /api/v1 as the OpenAI base. Most gateway routes do not
+        overlap the control plane and can be rewritten directly. /api/v1/models is shared, so it is
+        rewritten only when the credential is unmistakably a Byte client key. Known trailing-slash
+        variants are canonicalized in place to avoid a proxy-generated 307 carrying the key.
+        """
+        path = request.url.path
+        stripped = path[:-1] if len(path) > 1 and path.endswith("/") else path
+        target = _LEGACY_GATEWAY_PATHS.get(stripped)
+        if target is None and stripped == "/api/v1/models" and _has_byte_client_key(request):
+            target = "/v1/models"
+        elif target is None and stripped.startswith("/api/v1/models/") and _has_byte_client_key(request):
+            target = "/v1/models/" + stripped.removeprefix("/api/v1/models/")
+        elif target is None and stripped.startswith("/v1/models/"):
+            target = stripped
+        elif target is None and stripped in _GATEWAY_PATHS:
+            target = stripped
+        if target is not None and target != path:
+            _set_request_path(request, target)
+        return await call_next(request)

@@ -175,6 +175,20 @@ def _api_key(client: TestClient, headers: dict[str, str]) -> str:
     return client.post("/api/v1/keys", headers=headers, json={"name": "qa-key"}).json()["key"]
 
 
+def _scoped_api_key(client: TestClient, headers: dict[str, str], tool: str = "opencode") -> str:
+    response = client.post(
+        "/api/v1/keys",
+        headers=headers,
+        json={
+            "name": f"{tool} harness",
+            "preset": "maximum",
+            "scope": {"tool": tool, "workspace": "byte-admin-portal"},
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["key"]
+
+
 # --------------------------------------------------------------------------- #
 # BV-033 + BV-038: model gating + resolved-model echo
 # --------------------------------------------------------------------------- #
@@ -326,6 +340,15 @@ def test_x_api_key_header_accepted_without_scheme() -> None:
         assert resp.status_code == 200, resp.text
 
 
+def test_api_key_header_accepted_without_scheme() -> None:
+    with _ServerOf(_OkHandler) as base_url, TestClient(create_app()) as client:
+        headers = _signup(client)
+        _enable_model(client, headers, base_url)
+        key = _api_key(client, headers)
+        resp = client.get("/v1/models", headers={"api-key": key})
+        assert resp.status_code == 200, resp.text
+
+
 def test_response_has_created_and_opaque_id() -> None:
     with _ServerOf(_OkHandler) as base_url, TestClient(create_app()) as client:
         headers = _signup(client)
@@ -383,6 +406,49 @@ def test_streaming_stable_id_role_first_and_created() -> None:
         # role:assistant in the FIRST delta.
         first_delta = chunks[0]["choices"][0]["delta"]
         assert first_delta.get("role") == "assistant"
+
+
+def test_scoped_streaming_key_applies_optimizations_and_records_harness_telemetry() -> None:
+    with _ServerOf(_OkHandler) as base_url, TestClient(create_app()) as client:
+        headers = _signup(client)
+        alias_name, _ = _enable_model(client, headers, base_url)
+        key = _scoped_api_key(client, headers)
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}", "X-Byte-Client": "opencode"},
+            json={
+                "model": alias_name,
+                "messages": [
+                    {"role": "developer", "content": "Return a concise answer."},
+                    {"role": "user", "content": "Say hello."},
+                ],
+                "stream": True,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert "data: [DONE]" in resp.text
+
+        listing = client.get("/api/v1/requests", headers=headers).json()
+        rows = listing.get("requests", listing) if isinstance(listing, dict) else listing
+        assert rows
+        request_row = rows[0]
+        assert request_row["surface"] == "byte_compatible"
+        assert request_row["client_integration"] == "opencode"
+        assert request_row["client_key_name"] == "opencode harness"
+        assert request_row["client_key_preset"] == "maximum"
+        assert request_row["optimization_preset"] == "maximum"
+        assert request_row["client_scope"] == {"tool": "opencode", "workspace": "byte-admin-portal"}
+        assert request_row["method_ids"]
+
+        detail = client.get(f"/api/v1/requests/{request_row['id']}", headers=headers).json()
+        assert detail["forensics"]["client"]["integration"] == "opencode"
+        assert detail["forensics"]["client"]["method_count"] > 0
+
+        summary = client.get("/api/v1/dashboard/summary", headers=headers).json()
+        assert summary["harness_requests"] >= 1
+        assert summary["harness_optimized_requests"] >= 1
+        assert summary["harness_optimization_rate_pct"] > 0
+        assert summary["harness_errors"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -483,17 +549,39 @@ def test_oversized_body_is_413() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_trailing_slash_does_not_307_downgrade() -> None:
-    with TestClient(create_app()) as client:
-        key_required = client.post(
-            "/v1/chat/completions/",
-            headers={"Authorization": "Bearer x"},
-            json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+def test_legacy_portal_base_and_trailing_slashes_are_canonicalized_without_redirect() -> None:
+    with _ServerOf(_OkHandler) as base_url, TestClient(create_app()) as client:
+        headers = _signup(client)
+        alias_name, _ = _enable_model(client, headers, base_url)
+        key = _scoped_api_key(client, headers, tool="cline")
+        client_headers = {"Authorization": f"Bearer {key}"}
+
+        models = client.get("/api/v1/models/", headers=client_headers, follow_redirects=False)
+        assert models.status_code == 200, models.text
+        assert {item["id"] for item in models.json()["data"]} == {"auto", alias_name}
+        assert "location" not in {name.lower() for name in models.headers}
+
+        model = client.get(f"/api/v1/models/{alias_name}/", headers=client_headers, follow_redirects=False)
+        assert model.status_code == 200, model.text
+        assert model.json()["id"] == alias_name
+
+        canonical_model = client.get(f"/v1/models/{alias_name}/", headers=client_headers, follow_redirects=False)
+        assert canonical_model.status_code == 200, canonical_model.text
+        assert "location" not in {name.lower() for name in canonical_model.headers}
+
+        completion = client.post(
+            "/api/v1/chat/completions/",
+            headers=client_headers,
+            json={"model": alias_name, "messages": [{"role": "user", "content": "hi"}]},
             follow_redirects=False,
         )
-        # No 307/308 redirect (which would re-send the key, downgraded to http); a 404 is returned.
-        assert key_required.status_code not in {301, 302, 307, 308}
-        assert "location" not in {k.lower() for k in key_required.headers}
+        assert completion.status_code == 200, completion.text
+        assert "location" not in {name.lower() for name in completion.headers}
+
+        # The JWT-authenticated control-plane route retains its original response contract.
+        admin_models = client.get("/api/v1/models", headers=headers)
+        assert admin_models.status_code == 200, admin_models.text
+        assert "models" in admin_models.json()
 
 
 def test_forwarded_proto_keeps_location_https() -> None:

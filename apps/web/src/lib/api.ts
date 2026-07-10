@@ -39,6 +39,7 @@ const CLIENT_BASE =
 
 export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;
+export const GATEWAY_BASE = `${API_BASE}/v1`;
 
 // Encode any id before it lands in a URL path so a hostile value can't reshape the route (BV-041).
 const seg = (id: string | number): string => encodeURIComponent(String(id));
@@ -111,6 +112,13 @@ function normalizeRequestList(payload: unknown): RequestListResponse {
       id: String(row.id ?? ""),
       status: String(row.status ?? "unknown"),
       model: String(row.model ?? row.routed_model ?? row.requested_model ?? "unknown"),
+      surface: typeof row.surface === "string" ? row.surface : undefined,
+      client_integration: typeof row.client_integration === "string" ? row.client_integration : undefined,
+      client_key_name: typeof row.client_key_name === "string" ? row.client_key_name : undefined,
+      client_key_prefix: typeof row.client_key_prefix === "string" ? row.client_key_prefix : undefined,
+      client_key_preset: typeof row.client_key_preset === "string" ? row.client_key_preset : undefined,
+      optimization_preset: typeof row.optimization_preset === "string" ? row.optimization_preset : undefined,
+      client_scope: row.client_scope && typeof row.client_scope === "object" && !Array.isArray(row.client_scope) ? row.client_scope as JsonRecord : undefined,
       cache_hit: Boolean(row.cache_hit ?? false),
       latency_ms: Number(row.latency_ms ?? row.total_latency_ms ?? 0),
       tokens_in: Number(row.tokens_in ?? row.original_tokens ?? 0),
@@ -455,8 +463,28 @@ export const ByteAPI = {
   },
   keys: {
     list: async () => unwrapArray<ApiKeyRecord>(await request<unknown>("/keys"), "keys"),
-    create: (name: string) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body: { name } }),
+    create: (body: { name: string; preset: string; scope?: JsonRecord }) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body }),
     remove: (id: string) => request<void>(`/keys/${seg(id)}`, { method: "DELETE" }),
+  },
+  gateway: {
+    models: async (key: string) => {
+      let response: Response;
+      try {
+        response = await fetch(`${GATEWAY_BASE}/models`, {
+          headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "X-Byte-Client": "portal-check" },
+          cache: "no-store",
+        });
+      } catch (error) {
+        normalizeFetchError(error);
+      }
+      const raw = await response.text();
+      if (!response.ok) {
+        const parsed = parseErrorDetail(raw, `HTTP_${response.status}`);
+        throw new ByteAPIError({ status: response.status, code: parsed.code, detail: parsed.detail });
+      }
+      const payload = raw ? JSON.parse(raw) as JsonRecord : {};
+      return unwrapArray<JsonRecord>(payload, "data");
+    },
   },
   mcp: {
     list: async () => unwrapArray<JsonRecord>(await request<unknown>("/mcp/servers"), "servers"),
