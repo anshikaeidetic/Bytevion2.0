@@ -85,13 +85,13 @@ _KNOWN: list[tuple[str, str | None, ProviderCapability]] = [
     ("gemini-1.0",    "byte_generative", ProviderCapability(vision=True,  reasoning=False, prompt_caching=False, max_context_tokens=32_000)),
 
     # --- xAI grok ------------------------------------------------------------
-    ("grok",     None, ProviderCapability(vision=True,  reasoning=False, prompt_caching=False, max_context_tokens=131_072)),
+    ("grok",     None, ProviderCapability(vision=True,  reasoning=False, prompt_caching=True,  max_context_tokens=131_072)),
 
     # --- Mistral -------------------------------------------------------------
-    ("pixtral",       None, ProviderCapability(vision=True,  reasoning=False, prompt_caching=False, max_context_tokens=131_072)),
-    ("mistral-small-3", None, ProviderCapability(vision=True, reasoning=False, prompt_caching=False, max_context_tokens=128_000)),
-    ("mistral-medium-3", None, ProviderCapability(vision=True, reasoning=False, prompt_caching=False, max_context_tokens=128_000)),
-    ("mistral",       None, ProviderCapability(vision=False, reasoning=False, prompt_caching=False, max_context_tokens=32_000)),
+    ("pixtral",       None, ProviderCapability(vision=True,  reasoning=False, prompt_caching=True,  max_context_tokens=131_072)),
+    ("mistral-small-3", None, ProviderCapability(vision=True, reasoning=False, prompt_caching=True,  max_context_tokens=128_000)),
+    ("mistral-medium-3", None, ProviderCapability(vision=True, reasoning=False, prompt_caching=True,  max_context_tokens=128_000)),
+    ("mistral",       None, ProviderCapability(vision=False, reasoning=False, prompt_caching=True,  max_context_tokens=32_000)),
 
     # --- Cohere --------------------------------------------------------------
     ("command-r",     None, ProviderCapability(vision=False, reasoning=False, prompt_caching=False, max_context_tokens=128_000)),
@@ -182,12 +182,15 @@ def prompt_cache_control(
     model_ref: str,
     endpoint_url: str,
 ) -> str:
-    profile = str(adapter_profile or "")
+    profile = str(adapter_profile or "").strip().lower()
     if profile == "byte_messages":
         return "messages"
     host = str(urlsplit(endpoint_url).hostname or "").lower()
     model = str(model_ref or "").lower()
-    if host == "api.openai.com":
+    if host == "api.x.ai":
+        return "header" if model else "none"
+    key_control_hosts = {"api.openai.com", "api.mistral.ai"}
+    if host in key_control_hosts:
         return "key" if model else "none"
     return "none"
 

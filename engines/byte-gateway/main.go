@@ -27,30 +27,33 @@ type byteMessage struct {
 }
 
 type byteExecuteRequest struct {
-	EndpointURL          string         `json:"endpoint_url"`
-	SecretKey            string         `json:"secret_key"`
-	ModelRef             string         `json:"model_ref"`
-	AdapterProfile       string         `json:"adapter_profile,omitempty"`
-	Messages             []byteMessage  `json:"messages"`
-	Temperature          *float64       `json:"temperature,omitempty"`
-	MaxTokens            *int           `json:"max_tokens,omitempty"`
-	Stream               bool           `json:"stream,omitempty"`
-	TopP                 *float64       `json:"top_p,omitempty"`
-	Stop                 any            `json:"stop,omitempty"`
-	ResponseFormat       map[string]any `json:"response_format,omitempty"`
-	Tools                []any          `json:"tools,omitempty"`
-	ToolChoice           any            `json:"tool_choice,omitempty"`
-	Metadata             map[string]any `json:"metadata,omitempty"`
-	Prediction           any            `json:"prediction,omitempty"`
-	PromptCacheKey       string         `json:"prompt_cache_key,omitempty"`
-	PromptCacheRetention string         `json:"prompt_cache_retention,omitempty"`
-	PromptCacheEnabled   bool           `json:"prompt_cache_enabled,omitempty"`
-	ReasoningEffort      string         `json:"reasoning_effort,omitempty"`
-	Verbosity            string         `json:"verbosity,omitempty"`
-	ThinkingBudget       *int           `json:"thinking_budget,omitempty"`
-	ThinkingLevel        string         `json:"thinking_level,omitempty"`
-	AdaptiveEffort       string         `json:"adaptive_effort,omitempty"`
-	CachedContentName    string         `json:"cached_content_name,omitempty"`
+	EndpointURL            string           `json:"endpoint_url"`
+	SecretKey              string           `json:"secret_key"`
+	ModelRef               string           `json:"model_ref"`
+	AdapterProfile         string           `json:"adapter_profile,omitempty"`
+	Messages               []byteMessage    `json:"messages"`
+	Temperature            *float64         `json:"temperature,omitempty"`
+	MaxTokens              *int             `json:"max_tokens,omitempty"`
+	Stream                 bool             `json:"stream,omitempty"`
+	TopP                   *float64         `json:"top_p,omitempty"`
+	Stop                   any              `json:"stop,omitempty"`
+	ResponseFormat         map[string]any   `json:"response_format,omitempty"`
+	Tools                  []any            `json:"tools,omitempty"`
+	ToolChoice             any              `json:"tool_choice,omitempty"`
+	Metadata               map[string]any   `json:"metadata,omitempty"`
+	Prediction             any              `json:"prediction,omitempty"`
+	PromptCacheKey         string           `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention   string           `json:"prompt_cache_retention,omitempty"`
+	PromptCacheEnabled     bool             `json:"prompt_cache_enabled,omitempty"`
+	PromptCacheBreakpoints []map[string]any `json:"prompt_cache_breakpoints,omitempty"`
+	PromptCacheTTL         string           `json:"prompt_cache_ttl,omitempty"`
+	PromptCacheAffinity    string           `json:"prompt_cache_affinity,omitempty"`
+	ReasoningEffort        string           `json:"reasoning_effort,omitempty"`
+	Verbosity              string           `json:"verbosity,omitempty"`
+	ThinkingBudget         *int             `json:"thinking_budget,omitempty"`
+	ThinkingLevel          string           `json:"thinking_level,omitempty"`
+	AdaptiveEffort         string           `json:"adaptive_effort,omitempty"`
+	CachedContentName      string           `json:"cached_content_name,omitempty"`
 }
 
 type byteExecuteResponse struct {
@@ -437,68 +440,9 @@ func buildChatOutbound(request byteExecuteRequest) (*http.Request, error) {
 	if request.SecretKey != "" {
 		outbound.Header.Set("Authorization", "Bearer "+request.SecretKey)
 	}
-	return outbound, nil
-}
-
-func buildMessagesOutbound(request byteExecuteRequest) (*http.Request, error) {
-	messages := make([]byteMessage, 0, len(request.Messages))
-	systemParts := []string{}
-	for _, message := range request.Messages {
-		if message.Role == "system" {
-			systemParts = append(systemParts, message.Content)
-			continue
-		}
-		role := message.Role
-		if role != "assistant" {
-			role = "user"
-		}
-		messages = append(messages, byteMessage{Role: role, Content: message.Content})
+	if outbound.URL.Hostname() == "api.x.ai" && request.PromptCacheAffinity != "" {
+		outbound.Header.Set("x-grok-conv-id", request.PromptCacheAffinity)
 	}
-	maxTokens := 1024
-	if request.MaxTokens != nil && *request.MaxTokens > 0 {
-		maxTokens = *request.MaxTokens
-	}
-	body := map[string]any{
-		"model":      request.ModelRef,
-		"max_tokens": maxTokens,
-		"messages":   messages,
-	}
-	if len(systemParts) > 0 {
-		systemText := strings.Join(systemParts, "\n\n")
-		if request.PromptCacheEnabled {
-			body["system"] = []map[string]any{{
-				"type":          "text",
-				"text":          systemText,
-				"cache_control": map[string]any{"type": "ephemeral"},
-			}}
-		} else {
-			body["system"] = systemText
-		}
-	}
-	if request.Temperature != nil {
-		body["temperature"] = *request.Temperature
-	}
-	if request.TopP != nil {
-		body["top_p"] = *request.TopP
-	}
-	if request.Stop != nil {
-		body["stop_sequences"] = request.Stop
-	}
-	if request.AdaptiveEffort != "" {
-		body["output_config"] = map[string]any{"effort": request.AdaptiveEffort}
-	}
-	if tools := anthropicToolDefs(request.Tools); len(tools) > 0 {
-		body["tools"] = tools
-		if choice := anthropicToolChoice(request.ToolChoice); choice != nil {
-			body["tool_choice"] = choice
-		}
-	}
-	outbound, err := jsonRequest(strings.TrimRight(request.EndpointURL, "/")+"/messages", body)
-	if err != nil {
-		return nil, err
-	}
-	outbound.Header.Set(fromCodes([]int{120, 45, 97, 112, 105, 45, 107, 101, 121}), request.SecretKey)
-	outbound.Header.Set(fromCodes([]int{97, 110, 116, 104, 114, 111, 112, 105, 99, 45, 118, 101, 114, 115, 105, 111, 110}), "2023-06-01")
 	return outbound, nil
 }
 

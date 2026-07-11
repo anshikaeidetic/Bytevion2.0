@@ -21,13 +21,18 @@ from .exact_optimization import (
 )
 from .harness_catalog import HARNESS_BY_KEY, catalog_payload, is_supported_harness, render_configuration
 from .models import ByteOptimizationGateCell, ByteOptimizationPairedSample, ByteRequest, ByteRequestMethodEffect
+from .optimization_reporting import rollup_method_effects
 from .schemas import ChatRequest
 
 
 class ExactMatrixIn(BaseModel):
     model: str = Field(min_length=1, max_length=120)
     harness: str = Field(min_length=1, max_length=80)
-    method_ids: list[str] = Field(default_factory=lambda: list(METHOD_REGISTRY), min_length=1, max_length=6)
+    method_ids: list[str] = Field(
+        default_factory=lambda: list(METHOD_REGISTRY),
+        min_length=1,
+        max_length=len(METHOD_REGISTRY),
+    )
     samples_per_cell: int = Field(default=1, ge=1, le=30)
     requests: list[dict[str, Any]] = Field(min_length=1, max_length=30)
 
@@ -107,7 +112,17 @@ def _sample_payload(row: ByteOptimizationPairedSample) -> dict[str, Any]:
 
 
 async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
-    gates = list((await session.execute(select(ByteOptimizationGateCell).where(ByteOptimizationGateCell.org_id == org_id))).scalars())
+    gates = list(
+        (
+            await session.execute(
+                select(ByteOptimizationGateCell).where(
+                    ByteOptimizationGateCell.org_id == org_id,
+                    ByteOptimizationGateCell.method_version == METHOD_VERSION,
+                )
+            )
+        ).scalars()
+    )
+    current_gate_ids = {gate.id for gate in gates}
     samples = list(
         (
             await session.execute(
@@ -119,6 +134,7 @@ async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
             )
         ).scalars()
     )
+    samples = [sample for sample in samples if sample.gate_cell_id in current_gate_ids]
     eligible = [sample for sample in samples if sample.eligible]
     measured = [
         sample
@@ -137,37 +153,8 @@ async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
         if not sample.eligible:
             reason = str(sample.no_opportunity_reason or "unspecified")
             no_opportunity[reason] = no_opportunity.get(reason, 0) + 1
-    effects = list((await session.execute(select(ByteRequestMethodEffect).where(ByteRequestMethodEffect.org_id == org_id).order_by(ByteRequestMethodEffect.id.desc()).limit(2000))).scalars())
-    method_rollup: dict[str, dict[str, Any]] = {
-        method_id: {
-            "method_id": method_id,
-            "label": spec.label,
-            "eligible_requests": 0,
-            "applied_requests": 0,
-            "measured_savings_usd": 0.0,
-            "physical_input_tokens_removed": 0,
-            "cache_skipped_input_tokens": 0,
-            "provider_cached_input_tokens": 0,
-            "provider_cache_write_input_tokens": 0,
-            "overhead_ms": 0.0,
-        }
-        for method_id, spec in METHOD_REGISTRY.items()
-    }
-    for effect in effects:
-        rollup = method_rollup.get(effect.method_id)
-        if rollup is None:
-            continue
-        rollup["eligible_requests"] += int(effect.eligibility_state == "eligible")
-        rollup["applied_requests"] += int(bool(effect.applied))
-        if effect.measurement_basis in {"provider_reported", "cache_skipped", "paired_measured"} and effect.usage_state == "trusted":
-            rollup["measured_savings_usd"] += float(effect.measured_savings_usd or 0.0)
-        rollup["physical_input_tokens_removed"] += int(effect.physical_input_tokens_removed or 0)
-        rollup["cache_skipped_input_tokens"] += int(effect.cache_skipped_input_tokens or 0)
-        rollup["provider_cached_input_tokens"] += int(effect.provider_cached_input_tokens or 0)
-        rollup["provider_cache_write_input_tokens"] += int(
-            effect.provider_cache_write_input_tokens or 0
-        )
-        rollup["overhead_ms"] += float(effect.overhead_ms or 0.0)
+    effects = list((await session.execute(select(ByteRequestMethodEffect).where(ByteRequestMethodEffect.org_id == org_id, ByteRequestMethodEffect.method_version == METHOD_VERSION).order_by(ByteRequestMethodEffect.id.desc()).limit(2000))).scalars())
+    method_rollup = rollup_method_effects(effects)
     direct_latencies = [float(sample.direct_latency_ms or 0.0) for sample in measured]
     byte_latencies = [float(sample.byte_latency_ms or 0.0) for sample in measured]
     direct_ttft = [float(sample.direct_ttft_ms or 0.0) for sample in measured]
@@ -197,7 +184,7 @@ async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
             "direct_p95_ms": percentile(direct_latencies, 0.95),
             "byte_p95_ms": percentile(byte_latencies, 0.95),
         },
-        "methods": list(method_rollup.values()),
+        "methods": method_rollup,
         "gates": [_gate_payload(gate) for gate in gates],
         "no_opportunity_reasons": [{"reason": reason, "count": count} for reason, count in sorted(no_opportunity.items(), key=lambda item: (-item[1], item[0]))],
     }
@@ -246,7 +233,7 @@ def register_exact_routes(app: FastAPI) -> None:
 
     @app.get("/api/v1/optimizations/gates")
     async def optimization_gates(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        rows = list((await session.execute(select(ByteOptimizationGateCell).where(ByteOptimizationGateCell.org_id == current.org_id).order_by(ByteOptimizationGateCell.id.desc()))).scalars())
+        rows = list((await session.execute(select(ByteOptimizationGateCell).where(ByteOptimizationGateCell.org_id == current.org_id, ByteOptimizationGateCell.method_version == METHOD_VERSION).order_by(ByteOptimizationGateCell.id.desc()))).scalars())
         return {"items": [_gate_payload(row) for row in rows]}
 
     @app.get("/api/v1/optimizations/paired-samples")

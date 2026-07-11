@@ -20,8 +20,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import ByteOptimizationGateCell
+from .provider_cache import provider_prefix_hint as provider_prefix_hint
+from .workload_classification import (
+    canonical_api_surface as canonical_api_surface,
+)
+from .workload_classification import (
+    classify_workload,
+    context_size_bucket,
+    has_tool_history,
+)
 
-METHOD_VERSION = "1"
+METHOD_VERSION = "2"
 MIN_GATE_SAMPLES = 30
 MAX_GATE_SAMPLES = 100
 GATE_WINDOW_DAYS = 30
@@ -148,6 +157,32 @@ METHOD_REGISTRY: dict[str, MethodSpec] = {
         telemetry_fields=("duplicate_tool_results_suppressed", "recall_handles", "physical_input_tokens_removed"),
         quality_validator="tool_trace",
     ),
+    "byte_coding_context_graph": MethodSpec(
+        method_id="byte_coding_context_graph",
+        label="Coding context state graph",
+        version=METHOD_VERSION,
+        supported_surfaces=("chat", "responses", "messages", "stream", "batch"),
+        required_capabilities=("tools",),
+        safety_invariants=(
+            "same_endpoint_identity",
+            "tool_pairing_preserved",
+            "one_hop_reconstruction",
+            "local_sha256_verification",
+            "prefix_stable_encoding",
+            "forward_only_block_references",
+            "risky_atoms_verbatim",
+        ),
+        telemetry_fields=(
+            "state_nodes",
+            "delta_nodes",
+            "checkpoint_nodes",
+            "anchored_blocks",
+            "verified_reconstructions",
+            "physical_input_tokens_removed",
+            "component_effects",
+        ),
+        quality_validator="tool_trace_and_task_oracle",
+    ),
 }
 
 
@@ -170,8 +205,12 @@ def method_supports_request(
             capabilities.get("prompt_cache_control") or "none"
         ) == "none":
             return False
-        if capability == "tools" and not bool(getattr(request, "tools", None)):
-            return False
+        if capability == "tools":
+            messages = getattr(request, "messages", None) or []
+            if not bool(getattr(request, "tools", None)) and not has_tool_history(
+                messages
+            ):
+                return False
     return True
 
 
@@ -415,57 +454,6 @@ class GateDimensions:
         return _sha256(asdict(self))
 
 
-def classify_workload(request: Any, *, api_surface: str) -> tuple[str, str]:
-    if api_surface == "embeddings":
-        return "embeddings", "text"
-    metadata = getattr(request, "metadata", None) or {}
-    messages = getattr(request, "messages", None) or []
-    tools = getattr(request, "tools", None) or []
-    text_parts: list[str] = []
-    modality = "text"
-    for message in messages:
-        content = getattr(message, "content", None)
-        if content is None and isinstance(message, dict):
-            content = message.get("content")
-        text_parts.append(str(content or ""))
-        images = getattr(message, "_byte_images", None) or []
-        if images:
-            modality = "image"
-    if metadata.get("byte_video_frames"):
-        modality = "video"
-    elif metadata.get("byte_audio") or metadata.get("audio_attachment"):
-        modality = "audio"
-    text = "\n".join(text_parts).lower()
-    if tools:
-        return "agent_tools", modality
-    if metadata.get("rag_chunks") or re.search(r"\bcitation|sources?|retriev|rag\b", text):
-        return "rag", modality
-    if getattr(request, "response_format", None):
-        return "structured_output", modality
-    if re.search(r"\b(diff|patch|compile|tests?|function|class|repository|code)\b", text):
-        return "coding", modality
-    if re.search(r"\b(calculate|equation|numeric|percentage|sum|average)\b", text):
-        return "numeric", modality
-    if modality != "text":
-        return f"{modality}_understanding", modality
-    return "general", modality
-
-
-def canonical_api_surface(surface: str, *, stream: bool = False) -> str:
-    value = str(surface or "").lower()
-    if "embedding" in value:
-        return "embeddings"
-    if "response" in value:
-        return "responses"
-    if "message" in value:
-        return "messages"
-    if "batch" in value:
-        return "batch"
-    if "completion" in value and "chat" not in value and "compatible" not in value:
-        return "completions"
-    return "chat"
-
-
 def gate_dimensions(
     *,
     payload: dict[str, Any],
@@ -476,6 +464,18 @@ def gate_dimensions(
     capabilities: dict[str, Any] | None = None,
 ) -> GateDimensions:
     workload_family, modality = classify_workload(request, api_surface=api_surface)
+    messages = getattr(request, "messages", None) or []
+    if api_surface != "embeddings":
+        prompt_tokens = estimated_tokens(
+            {
+                "messages": [_message_dict(message) for message in messages],
+                "tools": getattr(request, "tools", None) or [],
+            }
+        )
+        workload_family = (
+            f"{workload_family}:{context_size_bucket(prompt_tokens)}"
+        )
+    tool_history = has_tool_history(messages)
     return GateDimensions(
         adapter_profile=str(payload.get("adapter_profile") or ""),
         endpoint_fingerprint=endpoint_capability_fingerprint(payload, capabilities),
@@ -483,7 +483,11 @@ def gate_dimensions(
         api_surface=api_surface,
         workload_family=workload_family,
         stream_mode="stream" if bool(getattr(request, "stream", False)) else "nonstream",
-        tool_mode="tools" if bool(getattr(request, "tools", None)) else "no_tools",
+        tool_mode=(
+            "tools"
+            if bool(getattr(request, "tools", None)) or tool_history
+            else "no_tools"
+        ),
         modality=modality,
         harness=(harness or "unknown")[:80],
     )
@@ -839,43 +843,6 @@ def deduplicate_embedding_inputs(inputs: str | Sequence[str]) -> tuple[list[str]
 
 def restore_embedding_order(unique_vectors: Sequence[Any], expansion: Sequence[int]) -> list[Any]:
     return [unique_vectors[index] for index in expansion]
-
-
-def provider_prefix_hint(
-    payload: dict[str, Any],
-    *,
-    cache_control: str = "none",
-) -> dict[str, Any]:
-    started = time.perf_counter()
-    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
-    stable = messages[:-1] if len(messages) > 1 else messages
-    stable_tokens = estimated_tokens(stable)
-    control = str(cache_control or "none")
-    result = {"status": "no_safe_opportunity", "stable_tokens": stable_tokens, "overhead_ms": 0.0}
-    if stable_tokens < 256:
-        result["reason"] = "prefix_below_provider_floor"
-    elif control == "messages" and any(
-        str(message.get("role") or "") == "system" for message in messages
-    ):
-        payload["prompt_cache_enabled"] = True
-        payload["prompt_cache_breakpoints"] = [
-            {"segment": "system"},
-            {"segment": "tools"},
-        ]
-        payload["prompt_cache_ttl"] = "5m"
-        result["status"] = "applied"
-    elif control == "messages" and payload.get("tools"):
-        payload["prompt_cache_enabled"] = True
-        payload["prompt_cache_breakpoints"] = [{"segment": "tools"}]
-        payload["prompt_cache_ttl"] = "5m"
-        result["status"] = "applied"
-    elif control == "key":
-        payload["prompt_cache_key"] = _sha256(stable)[:64]
-        result["status"] = "applied"
-    else:
-        result["reason"] = "provider_cache_control_unavailable"
-    result["overhead_ms"] = (time.perf_counter() - started) * 1000.0
-    return result
 
 
 @dataclass(frozen=True, slots=True)

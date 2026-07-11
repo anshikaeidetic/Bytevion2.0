@@ -39,6 +39,7 @@ from .native_breaker import (
 from .native_breaker import (
     breaker_reset as breaker_reset,
 )
+from .provider_cache import apply_messages_history_cache_breakpoint, cache_affinity_headers, content_blocks
 
 logger = logging.getLogger("byte.native_adapters")
 
@@ -887,6 +888,7 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "metadata",
         "prediction",
         "prompt_cache_key",
+        "prompt_cache_affinity",
         "prompt_cache_retention",
         "prompt_cache_enabled",
         "prompt_cache_boundary",
@@ -1059,15 +1061,6 @@ def _bedrock_tool_result_content(text: str) -> list[dict[str, Any]]:
     return [{"text": text}]
 
 
-def _as_content_blocks(content: Any) -> list[dict[str, Any]]:
-    """Coerce a messages-dialect turn's content (string or block list) into a block list. An empty
-    string yields no blocks so merging never fabricates empty text blocks."""
-    if isinstance(content, list):
-        return [block for block in content if isinstance(block, dict)]
-    text = str(content or "")
-    return [{"type": "text", "text": text}] if text else []
-
-
 def _merge_messages_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive same-role messages-dialect turns into one turn of content blocks.
 
@@ -1080,7 +1073,7 @@ def _merge_messages_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not merged or merged[-1].get("role") != turn.get("role"):
             merged.append(turn)
             continue
-        blocks = _as_content_blocks(merged[-1].get("content")) + _as_content_blocks(turn.get("content"))
+        blocks = content_blocks(merged[-1].get("content")) + content_blocks(turn.get("content"))
         if turn.get("role") == "user":
             blocks = [b for b in blocks if b.get("type") == "tool_result"] + [b for b in blocks if b.get("type") != "tool_result"]
         merged[-1] = {"role": str(turn.get("role") or "user"), "content": blocks}
@@ -1132,7 +1125,7 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
             body_messages.append({"role": "assistant", "content": text})
             continue
         body_messages.append({"role": "user", "content": text})
-    body_messages = _merge_messages_turns(body_messages)
+    body_messages = apply_messages_history_cache_breakpoint(_merge_messages_turns(body_messages), generation)
     body: dict[str, Any] = {
         "model": model_ref,
         "messages": body_messages or [{"role": "user", "content": ""}],
@@ -1358,7 +1351,7 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         "messages": _restore_reasoning_history(normalize_tool_message_pairing(raw_messages), model_ref, str(payload.get("endpoint_url") or "")),
     }
     body.update(generation)
-    for unsupported in ("prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name", "response_schema", "response_mime_type"):
+    for unsupported in ("prompt_cache_affinity", "prompt_cache_enabled", "prompt_cache_boundary", "prompt_cache_breakpoints", "prompt_cache_ttl", "thinking_budget", "thinking_level", "adaptive_effort", "cached_content_name", "response_schema", "response_mime_type"):
         body.pop(unsupported, None)
     # The thinking toggle is a provider-specific body param (verified on DeepSeek); hosts that
     # do not document it reject unknown fields, so it only travels to providers that take it.
@@ -2059,7 +2052,7 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
         secret_key,
         api_surface=str(payload.get("native_api_surface") or "chat"),
     )
-    response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
+    response = await _request_json("POST", url, headers={**_headers(profile, secret_key), **cache_affinity_headers(payload)}, payload=_request_body(payload), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     if not isinstance(response, dict):
         raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
     if profile == BYTE_MESSAGES:
@@ -2504,7 +2497,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
     client = await _get_client(url)
     try:
-        async with client.stream("POST", url, headers=_headers(profile, secret_key), json=body, timeout=timeout_seconds) as response:
+        async with client.stream("POST", url, headers={**_headers(profile, secret_key), **cache_affinity_headers(payload)}, json=body, timeout=timeout_seconds) as response:
             if response.status_code in {401, 403}:
                 raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", await _stream_error_body(response), status=response.status_code)
             if response.status_code in {400, 404, 405, 406, 415, 422, 501}:

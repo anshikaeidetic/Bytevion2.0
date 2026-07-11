@@ -635,6 +635,7 @@ def _validator_for_request(
     modality: str,
     method_id: str,
 ) -> str:
+    workload_kind = workload_family.split(":", 1)[0]
     configured = str((request.metadata or {}).get("quality_validator") or "").strip()
     if configured:
         return configured
@@ -644,11 +645,11 @@ def _validator_for_request(
         return "exact_response"
     if request.response_format:
         return "json_schema"
-    if workload_family == "numeric" and (request.metadata or {}).get("expected") is not None:
+    if workload_kind == "numeric" and (request.metadata or {}).get("expected") is not None:
         return "numeric"
-    if workload_family == "rag" and (request.metadata or {}).get("allowed_citations"):
+    if workload_kind == "rag" and (request.metadata or {}).get("allowed_citations"):
         return "rag_citations"
-    if workload_family == "coding":
+    if workload_kind == "coding":
         task = _task_text(request).lower()
         if re.search(r"\b(unified diff|diff|patch)\b", task):
             return "unified_diff"
@@ -978,8 +979,6 @@ async def _persist_pair(
         immediate_reason = "accounting_inconsistency"
     elif direct_quality_passed and not byte_quality_passed:
         immediate_reason = "quality_regression"
-    elif byte.ttft_ms > direct.ttft_ms or byte.wall_latency_ms > direct.wall_latency_ms:
-        immediate_reason = "latency_failure"
     if immediate_reason:
         gate.activation_state = "demoted" if gate.activation_state == "active" else "observing"
         gate.consecutive_passing_windows = 0

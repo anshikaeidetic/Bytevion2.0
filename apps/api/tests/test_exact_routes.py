@@ -9,7 +9,7 @@ import byte_api.services as services
 import pytest
 from byte_api.app import create_app
 from byte_api.db import SessionLocal
-from byte_api.exact_optimization import estimated_tokens
+from byte_api.exact_optimization import METHOD_REGISTRY, estimated_tokens
 from byte_api.models import ByteRequest
 from byte_api.native_adapters import ByteNativeEmbeddingResult, ByteNativeResult
 from fastapi.testclient import TestClient
@@ -190,6 +190,7 @@ def _method_requests() -> dict[str, dict[str, Any]]:
         "byte_reversible_compaction": standard,
         "byte_exact_payload_dedup": {**standard, "tools": [tool, tool]},
         "byte_agent_loop_recall": agent,
+        "byte_coding_context_graph": agent,
     }
 
 
@@ -274,7 +275,7 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
 
         registry = client.get("/api/v1/optimizations/registry", headers=headers)
         assert registry.status_code == 200
-        assert len(registry.json()["methods"]) == 6
+        assert len(registry.json()["methods"]) == len(METHOD_REGISTRY)
         gates = client.get("/api/v1/optimizations/gates", headers=headers)
         assert gates.status_code == 200
         assert len(gates.json()["items"]) >= 7
@@ -287,7 +288,14 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
         overview = client.get("/api/v1/optimizations", headers=headers)
         assert overview.status_code == 200
         assert overview.json()["summary"]["paired_samples"] >= 7
-        assert len(overview.json()["methods"]) == 6
+        assert len(overview.json()["methods"]) == len(METHOD_REGISTRY)
+        coding_graph = next(
+            method
+            for method in overview.json()["methods"]
+            if method["method_id"] == "byte_coding_context_graph"
+        )
+        assert coding_graph["anchored_blocks"] > 0
+        assert coding_graph["verified_reconstructions"] > 0
 
         async def latest_request_id() -> int:
             async with SessionLocal() as session:

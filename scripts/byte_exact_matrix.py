@@ -15,6 +15,7 @@ API_DIR = ROOT / "apps" / "api"
 sys.path.insert(0, str(API_DIR))
 
 from byte_api.app import create_app
+from byte_api.context_state_graph import optimize_context_state_graph
 from byte_api.exact_optimization import (
     METHOD_REGISTRY,
     PairedMeasurement,
@@ -31,6 +32,7 @@ EXPECTED_METHODS = {
     "byte_reversible_compaction",
     "byte_exact_payload_dedup",
     "byte_agent_loop_recall",
+    "byte_coding_context_graph",
 }
 
 REQUIRED_PATHS = {
@@ -116,7 +118,7 @@ def _validator_cases() -> list[tuple[str, Any, Any, dict[str, Any]]]:
 
 def run_static_matrix() -> list[str]:
     failures: list[str] = []
-    _check(set(METHOD_REGISTRY) == EXPECTED_METHODS, "method registry is not the six-method Byte policy", failures)
+    _check(set(METHOD_REGISTRY) == EXPECTED_METHODS, "method registry is not the exact-endpoint Byte policy", failures)
     _check(len(HARNESS_CATALOG) == 53, "harness catalog must contain 53 entries", failures)
     _check(len({item.key for item in HARNESS_CATALOG}) == 53, "harness keys are not unique", failures)
 
@@ -150,6 +152,43 @@ def run_static_matrix() -> list[str]:
     _check(identity == endpoint_identity(dict(payload), api_surface="chat"), "stable endpoint identity failed", failures)
     changed = {**payload, "model_ref": "different-model"}
     _check(identity != endpoint_identity(changed, api_surface="chat"), "model mismatch did not change endpoint identity", failures)
+
+    base_state = "\n".join(
+        f"line_{index} = {index}" for index in range(400)
+    )
+    next_state = base_state.replace("line_10 = 10", "line_10 = 777")
+    state_messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "read-1",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path":"src/state.py"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-1", "content": base_state},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "read-2",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path":"src/state.py"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-2", "content": next_state},
+    ]
+    _optimized, graph = optimize_context_state_graph(state_messages)
+    _check(graph["status"] == "applied", "coding state graph did not apply", failures)
+    _check(graph["verified_reconstructions"] == 1, "coding state graph reconstruction was not verified", failures)
+    _check(bool(graph["prefix_stable"]), "coding state graph rewrote the request prefix", failures)
 
     gate = evaluate_gate_window(_passing_samples())
     _check(gate.passed, f"passing gate window failed: {gate.reason}", failures)
@@ -239,6 +278,64 @@ def _live_corpus() -> list[tuple[str, dict[str, Any]]]:
         "temperature": 0,
         "max_tokens": 64,
     }
+    read_tool = {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }
+    base_state = "\n".join(
+        f"line_{index} = {index}" for index in range(600)
+    )
+    next_state = base_state.replace("line_10 = 10", "line_10 = 777")
+    coding_graph = {
+        "api_surface": "chat",
+        "messages": [
+            {"role": "user", "content": "Inspect both file revisions."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "read-1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"path":"src/state.py"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "read-1", "content": base_state},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "read-2",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"path":"src/state.py"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "read-2", "content": next_state},
+            {"role": "user", "content": "Return only the integer assigned to line_10 in the newest revision."},
+        ],
+        "tools": [read_tool],
+        "tool_choice": "none",
+        "temperature": 0,
+        "max_tokens": 32,
+        "metadata": {"quality_validator": "numeric", "expected": 777},
+    }
     return [
         ("byte_exact_reuse", standard),
         ("byte_request_coalescing", standard),
@@ -246,6 +343,7 @@ def _live_corpus() -> list[tuple[str, dict[str, Any]]]:
         ("byte_reversible_compaction", standard),
         ("byte_exact_payload_dedup", {**standard, "tools": [tool, tool]}),
         ("byte_agent_loop_recall", agent),
+        ("byte_coding_context_graph", coding_graph),
     ]
 
 

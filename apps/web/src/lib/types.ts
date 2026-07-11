@@ -284,6 +284,11 @@ export interface OptimizationMethod {
   provider_cached_input_tokens: number;
   provider_cache_write_input_tokens: number;
   overhead_ms: number;
+  state_nodes: number;
+  delta_nodes: number;
+  checkpoint_nodes: number;
+  anchored_blocks: number;
+  verified_reconstructions: number;
 }
 
 export interface OptimizationGate {

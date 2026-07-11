@@ -202,6 +202,33 @@ def test_headers_compatible_bearer() -> None:
     assert headers["Authorization"] == "Bearer secret-3"
 
 
+def test_xai_cache_affinity_uses_header_not_request_body() -> None:
+    payload = {
+        "endpoint_url": "https://api.x.ai/v1",
+        "prompt_cache_affinity": "byte-affinity",
+    }
+
+    headers = {**na._headers(BYTE_COMPATIBLE, "secret"), **na.cache_affinity_headers(payload)}
+    body = na._chat_payload(
+        {
+            **payload,
+            "model_ref": "grok-4.5",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    )
+
+    assert headers["x-grok-conv-id"] == "byte-affinity"
+    assert "prompt_cache_affinity" not in body
+    gateway = na._gateway_payload(
+        {
+            **payload,
+            "model_ref": "grok-4.5",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    )
+    assert gateway["prompt_cache_affinity"] == "byte-affinity"
+
+
 def test_models_url_compatible_and_generative() -> None:
     assert na._models_url("https://host/v1", BYTE_COMPATIBLE, "k") == "https://host/v1/models"
     # Generative/messages listings pin the provider's max page size so the catalog is complete.
@@ -321,6 +348,29 @@ def test_messages_payload_prompt_cache_blocks() -> None:
     cached = [block for block in body["system"] if "cache_control" in block]
     assert len(cached) == 1
     assert cached[0]["text"] == "s1"
+
+
+def test_messages_payload_places_stable_history_cache_breakpoint() -> None:
+    body = na._messages_payload(
+        [
+            {"role": "system", "content": "policy"},
+            {"role": "user", "content": "first task"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "next task"},
+        ],
+        {
+            "prompt_cache_enabled": True,
+            "prompt_cache_breakpoints": [{"segment": "stable_history"}],
+            "prompt_cache_ttl": "5m",
+        },
+        "claude-x",
+    )
+
+    stable_content = body["messages"][-1]["content"]
+    assert isinstance(stable_content, list)
+    assert stable_content[-1]["text"] == "next task"
+    assert stable_content[-1]["cache_control"] == {"type": "ephemeral"}
+    assert body["messages"][-2]["content"] == "first answer"
 
 
 # ---------------------------------------------------------------------------

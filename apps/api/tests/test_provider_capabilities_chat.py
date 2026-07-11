@@ -1,6 +1,10 @@
 ﻿from __future__ import annotations
 
-from byte_api.provider_capabilities import filter_candidates_by_capability, is_non_chat_model
+from byte_api.provider_capabilities import (
+    filter_candidates_by_capability,
+    is_non_chat_model,
+    prompt_cache_control,
+)
 from byte_api.schemas import ChatRequest
 
 
@@ -45,3 +49,21 @@ def test_capabilities_window_overridden_by_tokenizer_authority() -> None:
     assert capabilities_for(None, "deepseek-chat").max_context_tokens == 131_072
     # Unknown families keep the permissive ceiling so they are never filtered out.
     assert capabilities_for(None, "totally-unknown-model").max_context_tokens == 2_000_000
+
+
+def test_prompt_cache_controls_are_limited_to_supported_native_dialects() -> None:
+    assert prompt_cache_control(
+        "byte_messages", "claude-sonnet-4-6", "https://api.anthropic.com"
+    ) == "messages"
+    for endpoint in ("https://api.openai.com/v1", "https://api.mistral.ai/v1"):
+        assert prompt_cache_control("byte_compatible", "model", endpoint) == "key"
+    assert (
+        prompt_cache_control("byte_compatible", "grok-4.5", "https://api.x.ai/v1")
+        == "header"
+    )
+    assert (
+        prompt_cache_control(
+            "byte_compatible", "deepseek-chat", "https://api.deepseek.com/v1"
+        )
+        == "none"
+    )

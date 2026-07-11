@@ -201,6 +201,85 @@ def test_verified_quality_regression_immediately_demotes_active_gate() -> None:
         client.portal.call(scenario)
 
 
+def test_single_slower_pair_does_not_reset_a_passing_gate_window() -> None:
+    async def scenario() -> None:
+        async with SessionLocal() as session:
+            org = await ensure_org(session)
+            method_id = "byte_coding_context_graph"
+            gate = await ensure_gate_cell(
+                session,
+                org.id,
+                _dimensions(uuid4().hex[:8]),
+                method_id,
+            )
+            gate.activation_state = "observing"
+            gate.consecutive_passing_windows = 1
+            await session.commit()
+            direct = LaneResult(
+                content="777",
+                tool_calls=[],
+                metrics={
+                    "status": "ok",
+                    "usage_state": "trusted",
+                    "byte_cost_usd": 1.0,
+                    "optimizations": {
+                        "measurement_lane": "direct",
+                        "endpoint_identity": "same",
+                        "direct_payload_snapshot": {"payload_hash": "direct"},
+                    },
+                },
+                wall_latency_ms=500,
+                ttft_ms=100,
+            )
+            byte = LaneResult(
+                content="777",
+                tool_calls=[],
+                metrics={
+                    "status": "ok",
+                    "usage_state": "trusted",
+                    "byte_cost_usd": 0.5,
+                    "optimizations": {
+                        "endpoint_identity": "same",
+                        "byte_payload_hash": "byte",
+                        "method_effects": {
+                            method_id: {
+                                "eligible": True,
+                                "applied": True,
+                                "gate_cell_id": gate.id,
+                                "physical_input_tokens_removed": 100,
+                            }
+                        },
+                    },
+                },
+                wall_latency_ms=510,
+                ttft_ms=110,
+            )
+
+            await _persist_pair(
+                session,
+                org_id=org.id,
+                gate=gate,
+                method_id=method_id,
+                randomized_order="direct_first",
+                direct=direct,
+                byte=byte,
+                eligible=True,
+                no_opportunity_reason="",
+                measurement_basis="paired_measured",
+                direct_quality_passed=True,
+                byte_quality_passed=True,
+                quality_result={"validator": "numeric", "passed": True},
+            )
+
+            assert gate.activation_state == "observing"
+            assert gate.consecutive_passing_windows == 1
+            assert gate.last_failure_reason == ""
+
+    with TestClient(create_app()) as client:
+        assert client.portal is not None
+        client.portal.call(scenario)
+
+
 def test_direct_lane_bypasses_byte_persistence_and_retries_only_same_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -272,7 +351,7 @@ def test_direct_lane_bypasses_byte_persistence_and_retries_only_same_endpoint(
 
 
 def test_registry_version_is_bound_to_persisted_method_effect() -> None:
-    assert METHOD_REGISTRY["byte_reversible_compaction"].version == "1"
+    assert METHOD_REGISTRY["byte_reversible_compaction"].version == "2"
 
 
 def test_tool_quality_does_not_pass_on_equal_empty_tool_traces(

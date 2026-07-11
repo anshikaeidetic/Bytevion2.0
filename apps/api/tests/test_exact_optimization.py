@@ -4,12 +4,18 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+from byte_api.context_state_graph import (
+    apply_byte_unified_patch,
+    optimize_context_state_graph,
+    optimize_exact_block_anchors,
+)
 from byte_api.exact_optimization import (
     METHOD_REGISTRY,
     PairedMeasurement,
     capture_direct_payload,
     compact_agent_loop_duplicates,
     compact_exact_duplicates,
+    context_size_bucket,
     deduplicate_embedding_inputs,
     deduplicate_exact_media,
     deduplicate_exact_tools,
@@ -35,6 +41,7 @@ EXPECTED_METHODS = {
     "byte_reversible_compaction",
     "byte_exact_payload_dedup",
     "byte_agent_loop_recall",
+    "byte_coding_context_graph",
 }
 
 
@@ -68,7 +75,7 @@ def _passing_samples(count: int = 30) -> list[PairedMeasurement]:
     ]
 
 
-def test_registry_contains_only_six_exact_methods() -> None:
+def test_registry_contains_only_gated_exact_endpoint_methods() -> None:
     assert set(METHOD_REGISTRY) == EXPECTED_METHODS
     for method in METHOD_REGISTRY.values():
         assert method.version
@@ -91,6 +98,15 @@ def test_method_eligibility_respects_surface_and_capabilities() -> None:
         api_surface="embeddings",
         request=request,
         capabilities={"tools": True},
+    )
+    assert method_supports_request(
+        "byte_coding_context_graph",
+        api_surface="chat",
+        request=SimpleNamespace(
+            tools=None,
+            messages=[{"role": "tool", "tool_call_id": "call-1"}],
+        ),
+        capabilities={},
     )
     assert method_supports_request(
         "byte_provider_prefix_cache",
@@ -213,6 +229,14 @@ def test_preflight_budget_is_bounded_by_direct_p50() -> None:
     assert preflight_budget_ms(1) == 1.0
 
 
+def test_context_size_buckets_prevent_cross_scale_gate_activation() -> None:
+    assert context_size_bucket(2_047) == "context_lt2k"
+    assert context_size_bucket(2_048) == "context_2k_8k"
+    assert context_size_bucket(8_192) == "context_8k_32k"
+    assert context_size_bucket(32_768) == "context_32k_128k"
+    assert context_size_bucket(131_072) == "context_gte128k"
+
+
 def test_exact_context_compaction_only_replaces_long_byte_identical_content() -> None:
     repeated = "same exact context " * 80
     messages = [
@@ -295,7 +319,7 @@ def test_exact_schema_media_and_embedding_dedup_restore_order() -> None:
 
 
 def test_prefix_cache_hints_only_use_declared_provider_control() -> None:
-    long_system = {"role": "system", "content": "stable " * 300}
+    long_system = {"role": "system", "content": "stable " * 1_000}
     direct = {"messages": [long_system, {"role": "user", "content": "question"}]}
     unavailable = provider_prefix_hint(direct, cache_control="none")
     assert unavailable["status"] == "no_safe_opportunity"
@@ -307,13 +331,203 @@ def test_prefix_cache_hints_only_use_declared_provider_control() -> None:
     assert applied["status"] == "applied"
     assert compatible["prompt_cache_key"]
 
+    xai = {"messages": [long_system, {"role": "user", "content": "question"}]}
+    applied_header = provider_prefix_hint(xai, cache_control="header")
+    assert applied_header["status"] == "applied"
+    assert xai["prompt_cache_affinity"]
+    assert "prompt_cache_key" not in xai
+
+    mistral = {
+        "endpoint_url": "https://api.mistral.ai/v1",
+        "messages": [
+            {"role": "system", "content": "stable " * 80},
+            {"role": "user", "content": "question"},
+        ],
+    }
+    mistral_result = provider_prefix_hint(mistral, cache_control="key")
+    assert mistral_result["status"] == "applied"
+    assert mistral_result["provider_floor_tokens"] == 64
+
     messages_dialect = {"messages": [long_system, {"role": "user", "content": "question"}]}
     applied_messages = provider_prefix_hint(messages_dialect, cache_control="messages")
     assert applied_messages["status"] == "applied"
     assert messages_dialect["prompt_cache_breakpoints"] == [
         {"segment": "system"},
-        {"segment": "tools"},
     ]
+
+
+def test_prefix_affinity_key_is_stable_as_a_harness_appends_turns() -> None:
+    system = {"role": "system", "content": "coding policy " * 500}
+    first_task = {"role": "user", "content": "Fix src/main.py"}
+    first = {
+        "secret_key": "endpoint-secret",
+        "adapter_profile": "byte_compatible",
+        "model_ref": "gpt-5.4",
+        "messages": [system, first_task, {"role": "assistant", "content": "working"}],
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+    }
+    second = {
+        **first,
+        "messages": [
+            system,
+            first_task,
+            {"role": "assistant", "content": "working"},
+            {"role": "user", "content": "continue"},
+        ],
+    }
+
+    assert provider_prefix_hint(first, cache_control="key")["status"] == "applied"
+    assert provider_prefix_hint(second, cache_control="key")["status"] == "applied"
+    assert first["prompt_cache_key"] == second["prompt_cache_key"]
+    assert len(first["prompt_cache_key"]) == 64
+
+
+def test_context_state_graph_reconstructs_changed_code_byte_for_byte() -> None:
+    base = "\n".join(f"line_{index} = {index}" for index in range(600))
+    target = base.replace("line_301 = 301", "line_301 = calculate_total(value)")
+    messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "read-1",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path":"src/main.py"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-1", "content": base},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "read-2",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path":"src/main.py"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-2", "content": target},
+    ]
+
+    optimized, metrics = optimize_context_state_graph(messages)
+    encoded = str(optimized[-1]["content"])
+    patch_start = encoded.index("--- byte-base:")
+    patch_end = encoded.rindex("\n[/Byte exact state delta]")
+    patch = encoded[patch_start:patch_end]
+
+    assert apply_byte_unified_patch(base, patch) == target
+    assert metrics["verified_reconstructions"] == 1
+    assert metrics["max_reconstruction_depth"] == 1
+    assert metrics["prefix_stable"] is True
+    assert metrics["invariant_atoms_preserved"] is True
+    assert metrics["physical_input_tokens_removed"] > 1_000
+    assert optimized[1] == messages[1]
+    assert optimized[-1]["tool_call_id"] == "read-2"
+
+
+def test_context_state_graph_does_not_rewrite_an_existing_prefix() -> None:
+    base = "\n".join(f"value_{index} = {index}" for index in range(500))
+    second = base.replace("value_200 = 200", "value_200 = 201")
+    third = second.replace("value_300 = 300", "value_300 = 301")
+
+    def turn(call_id: str, content: str) -> list[dict[str, object]]:
+        return [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"path":"src/state.py"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": content},
+        ]
+
+    first_two = [*turn("one", base), *turn("two", second)]
+    extended = [*first_two, *turn("three", third)]
+    initial, _ = optimize_context_state_graph(first_two)
+    appended, _ = optimize_context_state_graph(extended)
+
+    assert appended[: len(initial)] == initial
+
+
+def test_context_state_graph_fails_closed_for_unbound_and_malformed_tools() -> None:
+    content = "stable output\n" * 500
+    messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "bad",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{malformed",
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "bad", "content": content},
+        {"role": "tool", "tool_call_id": "missing", "content": content},
+    ]
+
+    optimized, metrics = optimize_context_state_graph(messages)
+
+    assert optimized == messages
+    assert metrics["status"] == "no_safe_opportunity"
+    assert metrics["skipped"]["resource_identity_unavailable"] == 2
+
+
+def test_exact_block_anchors_cover_overlapping_failed_tool_outputs() -> None:
+    shared = "\n".join(
+        f"Error: BYTE_NATIVE_UNAVAILABLE module_{index} path=C:/repo/src/{index}.py"
+        for index in range(500)
+    )
+    first = f"{shared}\nCommand exited with code 1: first"
+    second = f"{shared}\nCommand exited with code 1: second"
+    messages = [
+        {"role": "tool", "tool_call_id": "first", "content": first},
+        {"role": "tool", "tool_call_id": "second", "content": second},
+    ]
+
+    optimized, metrics = optimize_exact_block_anchors(messages)
+
+    assert optimized[0] == messages[0]
+    assert "Byte exact block recall" in str(optimized[1]["content"])
+    assert "Command exited with code 1: second" in str(optimized[1]["content"])
+    assert metrics["anchored_blocks"] > 0
+    assert metrics["verified_reconstructions"] == 1
+    assert metrics["hash_collisions"] == 0
+    assert metrics["physical_input_tokens_removed"] > 1_000
+
+
+def test_exact_block_anchor_prefix_is_stable_when_new_turns_arrive() -> None:
+    shared = "\n".join(f"result line {index}" for index in range(600))
+    first_two = [
+        {"role": "tool", "tool_call_id": "one", "content": f"{shared}\none"},
+        {"role": "tool", "tool_call_id": "two", "content": f"{shared}\ntwo"},
+    ]
+    extended = [
+        *first_two,
+        {"role": "tool", "tool_call_id": "three", "content": f"{shared}\nthree"},
+    ]
+
+    initial, _ = optimize_exact_block_anchors(first_two)
+    appended, _ = optimize_exact_block_anchors(extended)
+
+    assert appended[:2] == initial
 
 
 def test_usage_validation_rejects_missing_and_structurally_impossible_counts() -> None:

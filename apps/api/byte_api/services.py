@@ -37,6 +37,7 @@ from .byte_utils import (
     usage_count,
 )
 from .config import get_settings
+from .context_policy import apply_payload_methods, automatic_policy_flags
 from .crypto import (
     decrypt_text,
     encrypt_text,
@@ -48,11 +49,7 @@ from .exact_optimization import (
     active_methods_for_cell,
     canonical_api_surface,
     capture_direct_payload,
-    compact_agent_loop_duplicates,
-    compact_exact_duplicates,
     current_exact_measurement,
-    deduplicate_exact_media,
-    deduplicate_exact_tools,
     endpoint_identity,
     gate_dimensions,
     initial_method_effects,
@@ -60,7 +57,6 @@ from .exact_optimization import (
     method_supports_request,
     payload_hash,
     preflight_budget_ms,
-    provider_prefix_hint,
     validate_provider_usage,
     validate_task_output,
 )
@@ -2267,21 +2263,6 @@ async def _single_enabled_alias(session: AsyncSession, org_id: int) -> ByteAlias
         raise LookupError("BYTE_MODEL_SCOPE_REQUIRED")
     return aliases[0]
 
-def _automatic_policy_flags(active_methods: dict[str, tuple[int, str, float]]) -> dict[str, Any]:
-    exact_reuse = "byte_exact_reuse" in active_methods
-    coalescing = "byte_request_coalescing" in active_methods
-    prefix_cache = "byte_provider_prefix_cache" in active_methods
-    return {
-        "automatic_policy": True,
-        "cache_mode": "exact",
-        "exact_reuse": exact_reuse,
-        "prefix_cache": prefix_cache,
-        "provider_cache_signals": prefix_cache,
-        "request_coalescing": coalescing,
-        "streaming_coalescing": coalescing,
-    }
-
-
 async def _demote_effect_gates(
     session: AsyncSession,
     org_id: int,
@@ -2413,7 +2394,7 @@ async def _prepare_exact_endpoint_payload(
             capabilities=provider_capabilities,
         ):
             effect.reason = "surface_or_capability_unsupported"
-    flags = _automatic_policy_flags(active_methods)
+    flags = automatic_policy_flags(active_methods)
     active_budgets = [
         float(gate[2])
         for gate in active_methods.values()
@@ -2424,67 +2405,7 @@ async def _prepare_exact_endpoint_payload(
         if active_budgets
         else preflight_budget_ms((request.metadata or {}).get("direct_p50_ms"))
     )
-    transformation_applied = False
-
-    compaction_effect = effects["byte_agent_loop_recall"] if request.tools else effects["byte_reversible_compaction"]
-    if compaction_effect.eligible:
-        compacted, metrics = (
-            compact_agent_loop_duplicates(payload["messages"])
-            if request.tools
-            else compact_exact_duplicates(payload["messages"])
-        )
-        if metrics["status"] == "applied":
-            payload["messages"] = compacted
-            compaction_effect.applied = True
-            compaction_effect.reason = "exact_duplicates_compacted"
-            compaction_effect.measurement_basis = "paired_measured"
-            compaction_effect.physical_input_tokens_removed = int(metrics["physical_input_tokens_removed"])
-        else:
-            compaction_effect.reason = "no_exact_duplicate_content"
-        compaction_effect.overhead_ms = float(metrics["overhead_ms"])
-        compaction_effect.telemetry = metrics
-        transformation_applied = compaction_effect.applied
-
-    dedup_effect = effects["byte_exact_payload_dedup"]
-    if dedup_effect.eligible and not transformation_applied:
-        tools, tool_metrics = deduplicate_exact_tools(payload.get("tools"))
-        if tools is not None:
-            payload["tools"] = tools
-        media_messages, media_items, media_metrics = deduplicate_exact_media(
-            payload["messages"],
-            payload.get("byte_vision_images"),
-        )
-        payload["messages"] = media_messages
-        if payload.get("byte_vision_images") is not None:
-            payload["byte_vision_images"] = media_items
-        tool_applied = tool_metrics["status"] == "applied"
-        media_applied = media_metrics["status"] == "applied"
-        if tool_applied or media_applied:
-            dedup_effect.applied = True
-            dedup_effect.reason = "exact_duplicate_payload_removed"
-            dedup_effect.measurement_basis = "paired_measured"
-            dedup_effect.physical_input_tokens_removed = int(tool_metrics["physical_input_tokens_removed"])
-        else:
-            dedup_effect.reason = "no_exact_duplicate_payload"
-        dedup_effect.overhead_ms = float(tool_metrics["overhead_ms"]) + float(media_metrics["overhead_ms"])
-        dedup_effect.telemetry = {"tools": tool_metrics, "media": media_metrics}
-        transformation_applied = dedup_effect.applied
-    elif dedup_effect.eligible:
-        dedup_effect.reason = "mutually_exclusive_method_applied"
-
-    prefix_effect = effects["byte_provider_prefix_cache"]
-    if prefix_effect.eligible and not transformation_applied:
-        metrics = provider_prefix_hint(
-            payload,
-            cache_control=str(provider_capabilities["prompt_cache_control"]),
-        )
-        prefix_effect.applied = metrics["status"] == "applied"
-        prefix_effect.reason = "provider_prefix_hint_applied" if prefix_effect.applied else str(metrics.get("reason") or "no_cacheable_prefix")
-        prefix_effect.measurement_basis = "provider_reported" if prefix_effect.applied else "none"
-        prefix_effect.overhead_ms = float(metrics["overhead_ms"])
-        prefix_effect.telemetry = metrics
-    elif prefix_effect.eligible:
-        prefix_effect.reason = "mutually_exclusive_method_applied"
+    apply_payload_methods(payload, effects, request, provider_capabilities)
 
     preflight_ms = (time.perf_counter() - optimization_started) * 1000.0
     identity_match = endpoint_identity(payload, api_surface=surface) == direct_snapshot["endpoint_identity"]
@@ -2971,6 +2892,7 @@ async def _record_exact_endpoint_metrics(
                 "byte_reversible_compaction",
                 "byte_exact_payload_dedup",
                 "byte_agent_loop_recall",
+                "byte_coding_context_graph",
             }
             and isinstance(effect, dict)
             and bool(effect.get("eligible"))

@@ -124,7 +124,7 @@ export function DashboardView() {
           <SignalRow label="API" status={health?.status ?? "checking"} />
         </Panel>
 
-        <Panel className="xl:col-span-7" title="Measured methods" eyebrow="six Byte methods">
+        <Panel className="xl:col-span-7" title="Measured methods" eyebrow="automatic Byte policy">
           <DataTable
             rows={optimizations?.methods ?? []}
             empty="No method effects measured yet."
@@ -133,6 +133,8 @@ export function DashboardView() {
               { key: "eligible", header: "Eligible", render: (row) => compactNumber(row.eligible_requests) },
               { key: "applied", header: "Applied", render: (row) => compactNumber(row.applied_requests) },
               { key: "tokens", header: "Physical tokens", render: (row) => compactNumber(row.physical_input_tokens_removed) },
+              { key: "graph", header: "Graph", render: (row) => `${compactNumber(row.delta_nodes)} deltas / ${compactNumber(row.anchored_blocks)} anchors` },
+              { key: "verified", header: "Verified", render: (row) => compactNumber(row.verified_reconstructions) },
               { key: "saved", header: "Measured savings", render: (row) => currency(row.measured_savings_usd) },
             ]}
           />
