@@ -130,7 +130,6 @@ async def ingest(
 
     attachment.image_phash = phash_hex
     attachment.image_classification = classification.label
-    attachment.image_tier_last = -1
     attachment.image_artifact_id = int(artifact.id)
     await session.flush()
 

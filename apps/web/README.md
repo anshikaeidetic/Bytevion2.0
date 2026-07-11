@@ -1,6 +1,6 @@
 # Byte console
 
-The web app is the operator console for Byte. It connects providers, mints client keys, maps aliases, tunes the optimization actions, and renders the per-request evidence the API records.
+The web app is the operator console for Byte. It connects providers, scopes client keys to one harness and model, runs exact-endpoint proof matrices, and renders per-request evidence.
 
 ## Stack
 
@@ -25,21 +25,22 @@ The console uses the App Router under `src/`.
 | `lib/api.ts` | The `ByteAPI` client, the single place HTTP, streaming, and socket calls are made. |
 | `lib/types.ts` | Shared TypeScript types. |
 
-Screens: dashboard, setup, CLI onboarding, models, keys, chat, compare, code assist, requests, operations, MCP, and settings.
+Screens: dashboard, setup, integrations, models, keys, chat, compare, code assist, requests, operations, MCP, and settings.
 
 | Screen | What it shows |
 |---|---|
 | Dashboard | Build, operate, and verify panels with cost movement and the next recommended action. |
-| Setup | Provider intake, compatible endpoints, and alias mapping. |
-| Models | The workspace inventory with enable and compare toggles, pricing, and the route id per model. |
-| Keys | Client API keys: create, reveal once, rotate, revoke. |
+| Setup | Provider intake, same-endpoint diagnostics, and pricing refresh. |
+| Integrations | Searchable setup and downloadable configuration for all registered harnesses. |
+| Models | The workspace model inventory with enablement and verified pricing. |
+| Keys | Harness- and model-scoped API keys: create, reveal once, rotate, revoke. |
 | Chat | Streaming chat with per-message Byte evidence. |
-| Compare | Side-by-side direct and Byte lanes with cost, latency, and quality deltas. |
+| Compare | Same-endpoint direct and Byte lanes with cost, latency, and quality deltas. |
 | Code Assist | Streamed code help with an optional sandbox run. |
 | Requests | The filterable request log with per-request evidence and diagnostics. |
-| Operations | Readiness, optimization, execution, batch, and diagnostics tabs. |
-| MCP | Byte-hosted MCP servers and the tool optimization layers. |
-| Settings | Account, members and roles, sessions, multi-factor, retention, and media optimizations. |
+| Operations | Readiness, exact gate coverage, proof samples, batch, and diagnostics. |
+| MCP | Byte-hosted MCP servers and tool diagnostics. |
+| Settings | Account, members and roles, sessions, multi-factor, and retention. |
 
 ## Talking to the API
 

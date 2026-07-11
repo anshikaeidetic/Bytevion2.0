@@ -1,7 +1,7 @@
 """Process-wide LRU for embedding vectors with an optional persistent L2.
 
-Embeddings are deterministic functions of (text, model). Bytevion currently
-re-embeds on every RAG query and every semantic-cache write -- pure waste. This
+Embeddings are deterministic functions of (text, model). Without this cache,
+Byte re-embeds on every RAG query and every cache population. This
 module wraps the slow call: lookup first, compute-and-store on miss. Bounded
 LRU per (provider, model) so memory stays predictable.
 

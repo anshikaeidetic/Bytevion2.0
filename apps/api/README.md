@@ -1,93 +1,67 @@
 # Byte API
 
-The API is the control plane and the provider-compatible gateway. It is a FastAPI service backed by async SQLAlchemy, and it owns provider configuration, alias routing, the optimization actions, telemetry, and the measurement spine.
+The Byte API is the control plane, compatible gateway, exact-endpoint runtime, and measurement service. It uses FastAPI, async SQLAlchemy, Alembic, and `httpx`.
 
-The application object is built by `create_app()` in `byte_api/app.py` and exported as `main:app` for uvicorn.
+`byte_api.app:create_app` builds the application. `main:app` is the uvicorn entry point.
 
-## Stack
-
-- FastAPI on Starlette, served by uvicorn.
-- Async SQLAlchemy 2.0 with `asyncpg` for PostgreSQL and `aiosqlite` for local SQLite. Migrations via Alembic.
-- `cryptography` (Fernet) for encryption at rest, `pyjwt` (HS256) for tokens. Password hashing and TOTP are implemented in `crypto.py` without extra dependencies.
-- `httpx` for outbound provider and federated-sign-in calls. `tiktoken` for token counting.
-- Document and media extraction libraries for attachments (PDF, Office formats, OCR, audio transcription).
-
-Pinned versions live in `apps/api/requirements.txt`.
-
-## Layout
-
-Core modules under `byte_api/`:
+## Core modules
 
 | Module | Responsibility |
 |---|---|
-| `app.py` | Builds the app, the lifespan, the control-plane infra routes, and the `/v1` gateway routes. |
-| `config.py` | `Settings`, read from `BYTE_*` env vars and cached by `get_settings()`. |
-| `db.py` | Async engine, session dependency, and SQLite startup reconciliation. |
-| `models.py` | All ORM models and the `EncryptedText` column type. |
-| `schemas.py` | Pydantic request and response models. |
-| `crypto.py` | Fernet keys, per-workspace key derivation, password hashing, JWT, TOTP. |
-| `auth.py` | Sessions, refresh tokens, RBAC, federated sign-in, device-code, CLI tokens. |
-| `security.py` | CORS and the security-headers middleware. |
-| `services.py` | The orchestration core: request preparation, execution, telemetry, training. |
-| `product.py` | Control-plane product routes (auth, setup, dashboards, optimizations, batch, chat, code). |
-| `native_adapters.py` | Outbound provider client, adapter profiles, retries, and the per-host circuit breaker. |
+| `app.py` | Application lifecycle, control-plane routes, and `/v1` gateway surfaces. |
+| `auth.py` | Sessions, refresh tokens, role checks, and federated sign-in. |
+| `config.py` | Active `BYTE_*` environment settings. |
+| `db.py` | Async engine, sessions, and local SQLite startup reconciliation. |
+| `models.py` | Current ORM schema and encrypted column types. |
+| `services.py` | Endpoint resolution, payload preparation, execution, and request accounting. |
+| `native_adapters.py` | Native request/response translation and same-endpoint transport. |
+| `exact_optimization.py` | Six-method registry, eligibility, endpoint identity, compaction, usage trust, validators, and gate math. |
+| `exact_benchmark.py` | Randomized paired direct/Byte execution and normalized sample persistence. |
+| `exact_routes.py` | Integrations, registry, gate cells, paired samples, request effects, and matrix execution. |
+| `harness_catalog.py` | The 53 supported harness definitions and configuration renderer. |
 
-The `byte_*` packages that sit next to `byte_api` (for example `byte_router`, `byte_compressor`, `byte_rag`, `byte_verifier`, `byte_semantic_cache`, `byte_kv_cache`) are the optimization engines. They are plain functions and dataclasses, imported into `services.py` and called in sequence on the request path. There is no plugin discovery; wiring is explicit.
+## Exact request path
 
-## Request path
+1. The Byte key resolves its required harness and model scope.
+2. `prepare_chat_payload` captures the untouched direct payload and endpoint identity.
+3. The runtime classifies the gate cell and loads only active methods for that exact cell.
+4. Eligible methods run inside `min(25 ms, 10% of observed direct p50)`; timeout or uncertainty returns the untouched payload.
+5. The native adapter calls the same configured endpoint and model, preserving generation parameters, tools, stream mode, and modality.
+6. Provider usage is checked against structural and tokenizer bounds. Suspicious usage becomes `usage_untrusted` and cannot create a savings claim.
+7. Request effects and trusted physical/cache movement are persisted after the caller-visible response path.
 
-A gateway request flows through `services.py`:
+Same-endpoint retry is the only retry policy. Native errors retain their status and body in the gateway-specific error envelope. There is no endpoint or model substitution.
 
-1. `require_api_key` resolves the Byte API key and applies any optimization profile stored on the key.
-2. `prepare_chat_payload` expands attachments, resolves the optimization flags for the workspace and request, and calls the action router (`byte_action_router.build_action_router_plan` / `apply_action_router_plan`) to decide which canonical actions fire and which have no opportunity.
-3. `execute_chat` runs reuse lookup, the verification cascade, the provider call through the SLO scheduler (with provider fallback), self-consistency where enabled, deterministic repair and verification, output-contract expansion, and metrics recording.
+## Proof
 
-The decision and the signed deltas are written to the `byte_requests` row, with method attribution and a decision trace.
+`run_exact_pair` randomizes direct/Byte order and measures planning, lookup, TTFT, full latency, retries, caller-visible persistence, usage, cost, endpoint identity, and task quality. Direct execution calls the native adapter without Byte request persistence.
 
-### Adapter profiles
+Gate cells are keyed by adapter, endpoint capability fingerprint, model, API surface, workload family, stream mode, tool mode, modality, harness, method, and method version. Two independent windows of at least 30 eligible pairs are required for activation. The gate evaluates at most the latest 100 samples from 30 days.
 
-`native_adapters.py` abstracts providers behind adapter profiles: `byte_auto`, `byte_compatible`, `byte_reasoning`, `byte_messages`, `byte_generative`, and `byte_private`. `normalize_adapter_profile` canonicalizes input and maps legacy names. Provider hostnames, endpoint secrets, and model references stay server-side; the public surface only sees Byte aliases.
+Deterministic validators cover code compilation/tests, unified diffs, JSON schema, numeric answers, RAG citations, tool traces, embeddings, audio WER, and media answers. Blinded judging is reserved for tasks without a deterministic oracle.
 
-## Data model
+## Data and identity
 
-Every tenant-scoped table is prefixed `byte_` and carries an indexed `org_id` foreign key to `byte_organizations`. Queries filter on `org_id`, and administrative routes require an elevated role.
+Tenant rows carry `org_id`. Provider secrets use encrypted `*_cipher` columns. Content columns use `EncryptedText`. `BYTE_SECRET` signs sessions and derives workspace encryption keys.
 
-Encryption at rest is applied two ways. The `EncryptedText` column type transparently encrypts content columns and tolerates legacy plaintext on read, so rollout needs no downtime. Provider secrets and other sensitive fields are stored in explicit `*_cipher` columns encrypted through `crypto.encrypt_text`. The global key derives from `BYTE_SECRET`; per-workspace keys derive as `HMAC-SHA256(BYTE_SECRET, "byte-org-<id>")`, so one workspace's derived key cannot read another's data.
+Each gateway key stores only a hash and is bound to one harness and model. `/v1/models` exposes only that model. `model: auto` resolves to it; a scope mismatch fails before provider transport.
 
-`byte_requests` is the central telemetry table: raw cost, Byte cost, signed savings split by source, cost and latency reduction, quality-gate state, route and cache layers, and the decision trace.
+Migration `0112` removes retired policy, training, terminal-authentication, and multi-model data, then creates:
 
-## Authentication
+- `byte_optimization_gate_cells`
+- `byte_optimization_paired_samples`
+- `byte_request_method_effects`
 
-Implemented in `auth.py` and `crypto.py`.
+The migration is intentionally irreversible.
 
-- Passwords: PBKDF2-HMAC-SHA256, 600k iterations, per-user salt, transparent rehash on login.
-- Sessions: 15-minute HS256 access tokens plus rotating refresh tokens. Refresh tokens are hashed at rest, carry IP and user-agent, ride in an httponly cookie, and are individually revocable.
-- Federated sign-in: OAuth 2.0 authorization-code flow, enabled when the client id and secret are configured, with signed short-lived state.
-- Multi-factor: TOTP (RFC 6238), enroll then verify then enforce. The secret is stored server-side only.
-- Terminal login: OAuth device-code flow issues a CLI token after the device is approved in the browser.
-- Gateway keys: `byte_sk_live_*` keys stored as a SHA-256 hash, resolved by `require_api_key`.
-- Roles: `owner > admin > member > billing > viewer`, enforced by capability-rank dependencies, with last-owner protection.
+## Run and test
 
-With `BYTE_REQUIRE_AUTH=0` (the development default) control-plane routes run as a synthetic owner in the default workspace. Production sets this to `1` and routes return 401 without a valid token. See `SECURITY.md` for the full control map.
-
-## Optimization layers and training
-
-Learned layers (router, compressor, reranker, reasoning budget, verifier confidence, reuse validity, triad value, adaptive temperature, self-consistency, token economics, output compiler) each have a versioned per-workspace model row with a `status` of `shadow` or `active`, and an env mode (`off`, `shadow`, `active`). Shadow logs the prediction without acting on it; active lets it influence the decision; an absent or cold-start model falls back to the heuristic. Retraining is an offline job (`retrain_job.py` calling `services.retrain_learned_models`), run on a schedule in managed deployments.
-
-`dominance_benchmark.py` runs the offline comparison: each corpus prompt goes down a direct lane and an optimized lane through the real execution path, and the run reports cost, latency, accuracy, and quality deltas against fixed targets. Accuracy is scored by the production verifier, not a proxy.
-
-## Configuration
-
-`config.py` reads every setting from `BYTE_*` env vars at startup. Notable groups: core and identity (`BYTE_SECRET`, `BYTE_DATABASE_URL`, `BYTE_ENV`, `BYTE_REQUIRE_AUTH`), sessions and sign-in, networking and CORS, pricing and margin, the gateway and sidecar, provider fallback, the per-layer optimization modes, the Byte Frontier layer modes (`BYTE_SALVAGE_MODE`, `BYTE_TOOLSPACE_MODE`, `BYTE_PREFIX_FORGE_MODE`, `BYTE_LOOP_SENTINEL_MODE`, `BYTE_LOOP_SHORT_CIRCUIT_MODE`, `BYTE_CONVERSATION_FUTURES_MODE`, `BYTE_EXCHANGE_MODE` — all `off|shadow|active`, default shadow, each paired with a per-org opt-out toggle), and the feature kill switches. `.env.example` at the repository root lists the full set with defaults. `scripts/byte_frontier_benchmark.py` runs the three-lane dominance proof (direct vs orchestration vs frontier) through the real execute path.
-
-## Migrations
-
-Alembic versions run from `0001` to the current head in a single linear chain. `alembic/env.py` reads the database URL from `BYTE_DATABASE_URL`. On SQLite, `db.init_db()` also reconciles the schema at startup with idempotent additive statements, so local development needs no manual migration step. Managed PostgreSQL deployments run `alembic upgrade head` on start. The migration graph and schema drift are checked in CI (`npm run check:migrations`).
-
-## Running and testing
-
+```powershell
+npm run dev:api
+npm run check:migrations
+npm run lint:python
+npm run test:api
+npm run exact:matrix
 ```
-npm run dev:api        # uvicorn on 127.0.0.1:8010
-npm run test:api       # pytest with coverage
-npm run lint:python    # ruff
-```
+
+Live credentials must come from process environment or the deployment secret store. Tests and scripts must never print or persist them.

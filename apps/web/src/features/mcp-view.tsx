@@ -1,150 +1,171 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 
-import { Circuitry, Faders, PlugsConnected, Terminal } from "@/components/ui/icon";
-import { CopyButton, DataTable, EmptyState, InlineError, Panel, StatusPill } from "@/components/ui/primitives";
+import { Circuitry, Faders, PlugsConnected, Trash } from "@/components/ui/icon";
+import { BUTTON_ICON, Button, DataTable, Field, InlineError, Panel, SelectField, StatusPill, SuccessNote, TextareaField } from "@/components/ui/primitives";
 import { ByteAPI } from "@/lib/api";
-import type { JsonRecord, OptimizationLayer, OptimizationsResponse } from "@/lib/types";
-import { EMPTY, compactNumber } from "@/lib/format";
+import { asText, compactNumber } from "@/lib/format";
+import type { JsonRecord, OptimizationsResponse } from "@/lib/types";
+
 import { StatTile } from "./views/dashboard-parts";
 import { SectionGrid, pageTitle } from "./views/shared";
 
-const ADD_COMMAND = "bytevion mcp add <name> --url https://your-server.example/mcp";
-
-// Copy of the registration command for the empty/info state. Registration is a CLI action
-// (`bytevion mcp`), so the surface points at it rather than faking a form.
-function AddCommand() {
-  return (
-    <div className="flex min-w-0 items-center gap-2 rounded-md border border-line bg-background/60 px-3 py-2">
-      <Terminal size={15} className="shrink-0 text-subtle" />
-      <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{ADD_COMMAND}</code>
-      <CopyButton text={ADD_COMMAND} minor />
-    </div>
-  );
-}
-
-// Tools & MCP analytics: the org's Byte-hosted MCP servers plus the tool/MCP optimization
-// layers (gating, tool-result cache, MCP-aware). Read-only; registration is via `bytevion mcp`.
 export function McpView() {
   const [servers, setServers] = useState<JsonRecord[]>([]);
   const [optimizations, setOptimizations] = useState<OptimizationsResponse | null>(null);
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [transport, setTransport] = useState("http");
+  const [headers, setHeaders] = useState("{}");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const reload = async () => {
+    const [serverList, overview] = await Promise.all([ByteAPI.mcp.list(), ByteAPI.optimizations.overview()]);
+    setServers(serverList);
+    setOptimizations(overview);
+  };
+
   useEffect(() => {
-    let alive = true;
-    (async () => {
+    let cancelled = false;
+    const run = async () => {
       try {
-        const [serverList, overview] = await Promise.all([
-          ByteAPI.mcp.list(),
-          ByteAPI.optimizations.overview().catch(() => null),
-        ]);
-        if (!alive) return;
-        setServers(serverList);
-        setOptimizations(overview);
-      } catch (err) {
-        if (alive) setError(err instanceof Error ? err.message : "Failed to load MCP data.");
+        const [serverList, overview] = await Promise.all([ByteAPI.mcp.list(), ByteAPI.optimizations.overview()]);
+        if (!cancelled) {
+          setServers(serverList);
+          setOptimizations(overview);
+        }
+      } catch (reason) {
+        if (!cancelled) setError(asText(reason));
       } finally {
-        if (alive) setLoading(false);
+        if (!cancelled) setLoading(false);
       }
-    })();
+    };
+    void run();
     return () => {
-      alive = false;
+      cancelled = true;
     };
   }, []);
 
-  const toolLayers: OptimizationLayer[] = (optimizations?.layers ?? []).filter((layer) =>
-    /tool|mcp/i.test(`${layer.key} ${layer.plain_label ?? ""}`),
-  );
-  const enabledServers = servers.filter((server) => Boolean(server.enabled)).length;
-  const toolLayersOn = toolLayers.filter((layer) => layer.enabled).length;
-  const mode = optimizations?.settings && typeof optimizations.settings.default_mode === "string" ? optimizations.settings.default_mode : EMPTY;
-  const noServers = !loading && servers.length === 0;
+  const add = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy("add");
+    setError(null);
+    setNotice(null);
+    try {
+      const parsed = JSON.parse(headers || "{}") as JsonRecord;
+      await ByteAPI.mcp.add({ name, url, transport, headers: parsed, upsert: true });
+      setName("");
+      setUrl("");
+      setHeaders("{}");
+      await reload();
+      setNotice("MCP server saved.");
+    } catch (reason) {
+      setError(reason instanceof SyntaxError ? "Headers must be a JSON object." : asText(reason));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const test = async (id: string) => {
+    setBusy(`test-${id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await ByteAPI.mcp.test(id);
+      const toolNames = Array.isArray(result.tool_names) ? result.tool_names.join(", ") : "";
+      setNotice(`${compactNumber(Number(result.tools ?? 0))} tools${toolNames ? `: ${toolNames}` : ""}`);
+    } catch (reason) {
+      setError(asText(reason));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const remove = async (id: string) => {
+    setBusy(`remove-${id}`);
+    setError(null);
+    try {
+      await ByteAPI.mcp.remove(id);
+      await reload();
+    } catch (reason) {
+      setError(asText(reason));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const enabled = servers.filter((server) => Boolean(server.enabled)).length;
+  const toolMethods = (optimizations?.methods ?? []).filter((method) => /payload|agent|tool/i.test(`${method.method_id} ${method.label}`));
 
   return (
     <div>
-      {pageTitle("Tools & MCP", "Byte-hosted MCP servers and the tool-path optimizations that govern every request.")}
+      {pageTitle("Tools & MCP", "Workspace tool servers and measured method effects.")}
       <InlineError message={error} />
+      <SuccessNote message={notice} />
 
-      {/* Hero focal is the count of hosted servers in neutral foreground (a quantity, not a
-          status). A zero reads "none yet" with the action, never a misleading metric. */}
-      <section className="surface-in rounded-2xl border border-line bg-panel p-6 shadow-sm sm:p-7">
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1fr)] lg:items-center lg:gap-10">
-          <div className="min-w-0">
-            <p className="eyebrow">MCP servers hosted</p>
-            {loading ? (
-              <div className="mt-3 h-12 w-28 rounded-md shimmer" />
-            ) : (
-              <p className="mt-2 font-mono text-[2.6rem] font-semibold leading-none tracking-tight text-foreground sm:text-5xl">
-                {compactNumber(servers.length)}
-              </p>
-            )}
-            <p className="mt-4 max-w-[46ch] text-sm leading-6 text-muted">
-              {noServers
-                ? "No MCP servers registered yet. Byte hosts these tool servers so every workspace shares the same governed tool path."
-                : `${enabledServers} of ${servers.length} enabled. Byte hosts these tool servers and applies the tool-path optimizations on every routed request.`}
-            </p>
-            {noServers ? <div className="mt-4 max-w-md"><AddCommand /></div> : null}
-          </div>
-
-          <div className="grid min-w-0 grid-cols-2 gap-3">
-            <StatTile icon={PlugsConnected} label="Servers" value={loading ? EMPTY : compactNumber(servers.length)} sub="Byte-hosted endpoints" loading={loading} />
-            <StatTile icon={Circuitry} label="Enabled" value={loading ? EMPTY : compactNumber(enabledServers)} sub="Reachable for traffic" loading={loading} />
-            <StatTile icon={Faders} label="Tool layers on" value={loading ? EMPTY : compactNumber(toolLayersOn)} sub={`of ${toolLayers.length} tool/MCP layers`} loading={loading} />
-            <StatTile icon={Terminal} label="Mode" value={loading ? EMPTY : mode} sub="Applies to every request" loading={loading} />
-          </div>
-        </div>
-      </section>
+      <div className="grid grid-cols-3 gap-3">
+        <StatTile icon={PlugsConnected} label="Servers" value={compactNumber(servers.length)} sub="Registered" loading={loading} />
+        <StatTile icon={Circuitry} label="Enabled" value={compactNumber(enabled)} sub="Available" loading={loading} />
+        <StatTile icon={Faders} label="Tool methods" value={compactNumber(toolMethods.length)} sub="Measured registry" loading={loading} />
+      </div>
 
       <SectionGrid className="mt-4">
-        <Panel className="xl:col-span-7" title="MCP servers" eyebrow="Byte-hosted">
-          {noServers ? (
-            <EmptyState
-              title="No MCP servers registered yet"
-              body="Register a server from the CLI and it appears here with its transport and status. Byte hosts the endpoint so every workspace shares one governed tool path."
-              action={<AddCommand />}
-            />
-          ) : (
-            <DataTable
-              rows={servers}
-              empty="No MCP servers registered yet."
-              columns={[
-                { key: "name", header: "Name", render: (row) => <span className="font-medium text-foreground">{String(row.name ?? "")}</span> },
-                { key: "url", header: "URL", render: (row) => <span className="font-mono text-xs text-muted">{String(row.url ?? EMPTY)}</span> },
-                { key: "transport", header: "Transport", render: (row) => <span className="text-muted">{String(row.transport ?? "http")}</span> },
-                { key: "enabled", header: "Status", render: (row) => <StatusPill status={row.enabled ? "active" : "inactive"} /> },
-              ]}
-            />
-          )}
+        <Panel className="xl:col-span-5" title="Add MCP server" eyebrow="admin registration">
+          <form className="grid gap-4" onSubmit={add}>
+            <Field label="Name" value={name} onChange={(event) => setName(event.target.value)} required />
+            <Field label="URL" type="url" value={url} onChange={(event) => setUrl(event.target.value)} required />
+            <SelectField label="Transport" value={transport} onChange={(event) => setTransport(event.target.value)}>
+              <option value="http">HTTP</option>
+              <option value="sse">SSE</option>
+            </SelectField>
+            <TextareaField label="Headers (JSON)" rows={5} value={headers} onChange={(event) => setHeaders(event.target.value)} spellCheck={false} />
+            <Button type="submit" className="justify-self-start" busy={busy === "add"} disabled={!name.trim() || !url.trim()}>
+              <PlugsConnected size={BUTTON_ICON} />
+              Save server
+            </Button>
+          </form>
         </Panel>
 
-        <Panel className="xl:col-span-5" title="Tool & MCP optimization" eyebrow="Request-path layers">
-          {toolLayers.length === 0 ? (
-            <EmptyState
-              title="No tool layers reported yet"
-              body="Tool gating, tool-result cache, and MCP-aware layers appear here once the optimization overview loads from live traffic."
-            />
-          ) : (
-            <div className="grid gap-2">
-              {toolLayers.map((layer) => (
-                <div
-                  key={layer.key}
-                  className="grid gap-1.5 rounded-md border border-line bg-background/40 px-3 py-2.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start sm:gap-3"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-foreground">{layer.plain_label ?? layer.key}</p>
-                    {(layer.reason ?? layer.help) ? (
-                      <p className="mt-0.5 text-xs leading-5 text-muted">{layer.reason ?? layer.help}</p>
-                    ) : null}
+        <Panel className="xl:col-span-7" title="MCP servers" eyebrow="test and remove">
+          <DataTable
+            rows={servers}
+            empty="No MCP servers registered."
+            columns={[
+              { key: "name", header: "Name", render: (row) => <span className="font-medium text-foreground">{String(row.name ?? "")}</span> },
+              { key: "url", header: "URL", render: (row) => <span className="font-mono text-xs">{String(row.url ?? "")}</span> },
+              { key: "transport", header: "Transport", render: (row) => String(row.transport ?? "http") },
+              { key: "status", header: "Status", render: (row) => <StatusPill status={Boolean(row.enabled)} /> },
+              {
+                key: "actions",
+                header: "",
+                render: (row) => (
+                  <div className="flex justify-end gap-2">
+                    <Button size="minor" variant="quiet" busy={busy === `test-${row.id}`} onClick={() => void test(String(row.id))}>Test</Button>
+                    <Button size="minor" variant="danger" busy={busy === `remove-${row.id}`} onClick={() => void remove(String(row.id))} aria-label={`Remove ${String(row.name ?? "server")}`}>
+                      <Trash size={BUTTON_ICON} />
+                    </Button>
                   </div>
-                  <div className="sm:justify-self-end">
-                    <StatusPill status={layer.enabled ? layer.status || "active" : "inactive"} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+                ),
+              },
+            ]}
+          />
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Tool workload methods" eyebrow="request effects">
+          <DataTable
+            rows={toolMethods}
+            empty="No tool method effects measured yet."
+            columns={[
+              { key: "method", header: "Method", render: (row) => <span className="font-medium text-foreground">{row.label}</span> },
+              { key: "eligible", header: "Eligible", render: (row) => compactNumber(row.eligible_requests) },
+              { key: "applied", header: "Applied", render: (row) => compactNumber(row.applied_requests) },
+              { key: "tokens", header: "Physical tokens", render: (row) => compactNumber(row.physical_input_tokens_removed) },
+            ]}
+          />
         </Panel>
       </SectionGrid>
     </div>

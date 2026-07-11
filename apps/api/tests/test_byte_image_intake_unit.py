@@ -35,7 +35,6 @@ class _FakeAttachment:
     content_sha256: str = "deadbeef" * 8
     image_phash: str = ""
     image_classification: str = ""
-    image_tier_last: int = 0
     image_artifact_id: int = 0
 
 
@@ -100,11 +99,10 @@ def test_ingest_persists_artifact_and_fingerprint_and_updates_attachment() -> No
         assert fingerprint_row.org_id == attachment.org_id
         assert fingerprint_row.attachment_id == attachment.id
 
-        # Attachment got its 4 indexed columns populated.
+        # Attachment got its indexed columns populated.
         assert attachment.image_phash == result.phash_8x8
         assert attachment.image_classification == result.image_class
         assert attachment.image_artifact_id == result.artifact_id
-        assert attachment.image_tier_last == -1
 
     asyncio.run(go())
 

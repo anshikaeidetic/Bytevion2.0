@@ -79,7 +79,7 @@ def configure_security(app: FastAPI, settings: Settings) -> None:
 
     @app.middleware("http")
     async def cors(request: Request, call_next):
-        # Explicit CORS so the contract is exact and testable (BV-056):
+        # Explicit CORS so the contract is exact and testable (BYTE-056):
         #   * a VALID preflight (OPTIONS + Origin + Access-Control-Request-Method) from an
         #     allow-listed origin returns 204 with the echoed ACAO + allowed methods/headers;
         #   * Access-Control-Allow-Credentials: true is emitted ONLY alongside a concrete
@@ -169,9 +169,7 @@ def configure_security(app: FastAPI, settings: Settings) -> None:
             target = "/v1/models"
         elif target is None and stripped.startswith("/api/v1/models/") and _has_byte_client_key(request):
             target = "/v1/models/" + stripped.removeprefix("/api/v1/models/")
-        elif target is None and stripped.startswith("/v1/models/"):
-            target = stripped
-        elif target is None and stripped in _GATEWAY_PATHS:
+        elif (target is None and stripped.startswith("/v1/models/")) or (target is None and stripped in _GATEWAY_PATHS):
             target = stripped
         if target is not None and target != path:
             _set_request_path(request, target)

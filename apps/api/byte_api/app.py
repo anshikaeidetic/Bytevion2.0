@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from byte_router import ROUTER_KIND_LABELS, router_runtime_status
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -18,70 +19,54 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from byte_api.byte_utils import billing_period_end, native_kv_tier
-
 from . import byte_attest, byte_bcu, byte_prove, byte_recorder, byte_run_diff, money
 from .attachments import AttachmentNotReady, register_attachment_routes
 from .auth import CurrentUser, optional_user, require_billing_role, require_user_or_dev
 from .byte_billing import billing_enabled
+from .byte_utils import billing_period_end
 from .config import get_settings
 from .crypto import decrypt_text
-from .db import SessionLocal, get_session, init_db
+from .db import get_session, init_db
+from .exact_optimization import (
+    METHOD_REGISTRY,
+    MIN_GATE_SAMPLES,
+    active_methods_for_cell,
+    capture_direct_payload,
+    deduplicate_embedding_inputs,
+    demote_gate_cell,
+    embedding_gate_dimensions,
+    restore_embedding_order,
+    validate_provider_usage,
+)
+from .exact_routes import register_exact_routes
+from .harness_catalog import is_supported_harness
 from .media_routes import register_media_routes
 from .models import (
     ByteAlias,
     ByteBillingInvoice,
-    ByteCalibrationRun,
     ByteClientKey,
-    ByteCompressorProfile,
     ByteEndpoint,
-    ByteEngineProfile,
-    ByteEvaluationRun,
-    ByteKVCacheEvent,
-    ByteKVCachePolicy,
     ByteModelConnection,
+    ByteOptimizationGateCell,
     BytePlan,
     ByteRequest,
-    ByteRouterProfile,
+    ByteRequestMethodEffect,
     ByteSubscription,
-    ByteUsageLedger,
     ByteWorkflowRun,
 )
 from .product import register_product_routes
 from .schemas import (
     AliasCreate,
     AliasOut,
-    CalibrationCreate,
-    CalibrationOut,
     ChatCompleteOut,
     ChatRequest,
-    CompressorPreviewCreate,
-    CompressorPreviewOut,
-    CompressorProfileCreate,
-    CompressorProfileOut,
     EndpointCreate,
     EndpointOut,
-    EngineLaunchPlanOut,
-    EngineProfileCreate,
-    EngineProfileOut,
-    EngineRunOut,
-    EvaluationCreate,
-    EvaluationOut,
     KeyCreate,
     KeyCreateOut,
     KeyOut,
     KeyRotate,
-    KVCacheEventOut,
-    KVCachePlanCreate,
-    KVCachePlanOut,
-    KVCachePolicyCreate,
-    KVCachePolicyOut,
-    OptimizationOverrides,
     RequestOut,
-    RouterDecisionOut,
-    RouterDecisionRequest,
-    RouterProfileCreate,
-    RouterProfileOut,
     WorkflowRunOut,
 )
 from .security import configure_security
@@ -91,32 +76,21 @@ from .services import (
     _record_fields_for_columns,
     _resolve_bcu_rate_card,
     anthropic_to_chat_request,
-    approx_tokens,
     assemble_monthly_invoice,
     assign_seat,
+    billing_ledger_totals,
+    billing_quote_for_alias,
     brand_scan_summary,
     build_workload_plan,
     collect_invoice_via_razorpay,
-    compressor_health,
     create_alias,
     create_client_key,
-    create_compressor_profile,
     create_endpoint,
-    create_engine_profile,
-    create_kv_cache_policy,
-    create_router_profile,
-    decide_route,
     enforce_usage_quota,
-    engine_profile_launch_plan,
-    engine_profile_public,
-    engine_runtime_status,
-    ensure_default_compressor_profile,
-    ensure_default_engine_profile,
-    ensure_engine_alias,
     ensure_org,
     execute_chat,
     execute_chat_stream,
-    execute_kv_cache_plan,
+    execute_chat_stream_events,
     execute_messages_stream,
     execute_workload_plan,
     get_subscription,
@@ -125,39 +99,20 @@ from .services import (
     idempotency_lookup,
     idempotency_store,
     kv_cache_health,
-    list_calibration_runs,
-    list_compressor_profiles,
-    list_engine_profiles,
-    list_evaluation_runs,
-    list_kv_cache_events,
-    list_kv_cache_policies,
-    list_router_profiles,
     list_workflow_runs,
-    maybe_run_agentic,
     metrics_summary,
-    poll_chat_batch,
     record_usage_ledger,
+    resolve_alias,
     resolve_client_key,
-    retrain_learned_models,
     revenue_rollup,
     rotate_client_key,
-    run_calibration,
-    run_evaluation,
     serialize_dt,
     sidecar_health,
-    start_engine_profile,
-    start_engine_runtime,
-    start_engine_runtime_if_configured,
     start_sidecar_if_needed,
-    stop_engine_profile,
-    stop_engine_runtime,
     stop_sidecar,
-    submit_chat_as_batch,
     subscribe_org,
-    train_global_models,
-    train_reranker_model,
-    train_router_model,
     upsert_plan,
+    usage_count,
     verify_workload_plan,
 )
 
@@ -165,31 +120,22 @@ from .services import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    async with SessionLocal() as session:
-        await ensure_engine_alias(session)
-        await ensure_default_engine_profile(session)
-        await ensure_default_compressor_profile(session)
-        await start_engine_runtime_if_configured(session)
-    async with SessionLocal() as session:
-        from .media_bootstrap import apply_overrides_from_env
-        await apply_overrides_from_env(session)
     await start_sidecar_if_needed()
-    # Train the global default learned optimizers from the offline synthetic dataset (prod, env-gated,
-    # once-if-absent). Backgrounded so it never delays readiness; no-op unless enabled.
     import asyncio as _asyncio
 
-    from .services import autotrain_global_optimizers_if_enabled
-    app.state.autotrain_task = _asyncio.create_task(autotrain_global_optimizers_if_enabled())
     # Bind the persistent embedding L2 and warm-start the in-process L1 from the hottest rows. Env-gated
     # (BYTE_EMBED_CACHE_PERSIST) and backgrounded so it never delays readiness; with persist off it is a
     # clean no-op and the embedding cache stays the pure in-process LRU.
     from byte_embedding_cache.store import install_store_and_warm
+
     app.state.embed_l2_task = _asyncio.create_task(install_store_and_warm())
     yield
+    persist_tasks = list(getattr(app.state, "embedding_persist_tasks", set()))
+    if persist_tasks:
+        await _asyncio.gather(*persist_tasks, return_exceptions=True)
     await stop_sidecar()
-    async with SessionLocal() as session:
-        await stop_engine_runtime(session)
     from .native_adapters import aclose_clients
+
     await aclose_clients()
 
 
@@ -216,16 +162,13 @@ def alias_out(item: ByteAlias) -> AliasOut:
     )
 
 
-async def engine_profile_out(item: ByteEngineProfile) -> EngineProfileOut:
-    return EngineProfileOut(**await engine_profile_public(item))
-
-
 def key_out(item: ByteClientKey) -> KeyOut:
     return KeyOut(
         id=item.id,
         name=item.name,
         key_prefix=item.key_prefix,
-        preset=item.preset,
+        harness=str(getattr(item, "harness", "") or "legacy"),
+        model_alias=str(getattr(item, "model_alias", "") or ""),
         active=item.active,
         last_used_at=serialize_dt(item.last_used_at) if item.last_used_at else None,
         expires_at=serialize_dt(item.expires_at) if item.expires_at else None,
@@ -236,7 +179,7 @@ def key_out(item: ByteClientKey) -> KeyOut:
 # Byte error code -> HTTP status for the gateway (/v1/*) surface. Anything not listed
 # is treated as a provider/upstream failure (502 Bad Gateway). This lets the
 # OpenAI/Anthropic-compatible non-streaming endpoints return a correct non-200 instead
-# of a 200 carrying a placeholder body, so clients (and the Byte CLI) reliably detect
+# of a 200 carrying a placeholder body, so clients reliably detect
 # failure and the right remediation fires.
 _BYTE_ERROR_STATUS: dict[str, int] = {
     "BYTE_ALIAS_NOT_CONFIGURED": 503,
@@ -261,7 +204,7 @@ _BYTE_ERROR_STATUS: dict[str, int] = {
     "BYTE_BILLABLE_ORG_UNRESOLVED": 500,
     "BYTE_MODEL_KEY_REJECTED": 401,
     "BYTE_MODEL_KEY_INVALID": 401,
-    "BYTE_NATIVE_ROUTE_UNAVAILABLE": 404,
+    "BYTE_NATIVE_ENDPOINT_NOT_FOUND": 404,
     "BYTE_NATIVE_BAD_REQUEST": 400,
     "BYTE_NATIVE_EMPTY_RESPONSE": 502,
     "BYTE_NATIVE_RESPONSE_INVALID": 502,
@@ -289,8 +232,7 @@ def _openai_error(code: str, status_code: int, *, message: str = "", upstream_st
     that union, which is what leaves Cline/Cursor/opencode showing an unparseable error.
     ``message`` carries the real upstream reason when available (so users see *why* it
     failed, not just the code); ``code`` stays machine-readable. The legacy ``detail`` key
-    is kept alongside so first-party callers that read it (the Byte CLI, existing tooling)
-    keep working unchanged."""
+    is kept alongside for first-party request inspection."""
     error_obj: dict[str, Any] = {"message": message or code, "type": "byte_gateway_error", "code": code}
     if upstream_status:
         error_obj["param"] = f"upstream_status={upstream_status}"
@@ -341,13 +283,6 @@ def _lookup_error_response(exc: LookupError, *, anthropic: bool = False) -> JSON
     code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
     if code in {"BYTE_MODEL_DISABLED", "BYTE_MODEL_NOT_FOUND"}:
         message = "the requested model is disabled for this account" if code == "BYTE_MODEL_DISABLED" else "the requested model does not exist"
-        if anthropic:
-            return _anthropic_error(code, 404, message=message)
-        return _openai_error(code, 404, message=message)
-    if code == "BYTE_ROUTER_PROFILE_NOT_FOUND":
-        # A router selector naming an unknown profile is a permanent 404, not a transient 503:
-        # a 503 invites client retries on a misconfiguration that will never resolve.
-        message = "the requested router profile does not exist"
         if anthropic:
             return _anthropic_error(code, 404, message=message)
         return _openai_error(code, 404, message=message)
@@ -418,16 +353,7 @@ def _normalize_stop_reason_anthropic(metrics: dict[str, Any], tool_calls: list[A
 
 
 async def _run_chat_pipeline(session: AsyncSession, request: ChatRequest, surface: str, org_id: int) -> tuple[str, dict[str, Any]]:
-    """Single non-streaming entry for every OpenAI-chat-shaped surface (chat/completions,
-    completions, responses, messages). Enforces quota, then runs the agentic loop whenever the
-    request carries tools (so tool/episode rollup + tool-cache fire on ANY harness tool turn, not
-    only when org MCP is present), else the plain passthrough. maybe_run_agentic returns None to
-    fall through, keeping the no-tools path byte-identical to before."""
     await enforce_usage_quota(session, org_id)
-    if request.tools:
-        agentic = await maybe_run_agentic(session, request, surface, org_id)
-        if agentic is not None:
-            return agentic
     return await execute_chat(session, request, surface, org_id=org_id)
 
 
@@ -455,7 +381,11 @@ async def _sse_from_agentic_openai(content: str, metrics: dict[str, Any], model:
     if tool_calls:
         yield _chunk({"tool_calls": tool_calls}, None)
     finish_reason = _normalize_finish_reason_openai(metrics, tool_calls)
-    usage: dict[str, Any] = {"prompt_tokens": metrics.get("tokens_in", 0), "completion_tokens": metrics.get("tokens_out", 0), "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0)}
+    usage: dict[str, Any] = {
+        "prompt_tokens": metrics.get("tokens_in", 0),
+        "completion_tokens": metrics.get("tokens_out", 0),
+        "total_tokens": int(metrics.get("tokens_in", 0) or 0) + int(metrics.get("tokens_out", 0) or 0),
+    }
     if finish_reason == "length":
         usage["byte_truncated"] = True
     yield _chunk({}, finish_reason, usage=usage)
@@ -463,16 +393,7 @@ async def _sse_from_agentic_openai(content: str, metrics: dict[str, Any], model:
 
 
 async def _stream_chat_response(session: AsyncSession, request: ChatRequest, surface: str, org_id: int) -> StreamingResponse:
-    """Streaming entry for the OpenAI-chat-shaped surfaces. When tools are present, run the agentic
-    loop FIRST; if it returns, re-emit its final answer as a single OpenAI SSE stream so the harness
-    still consumes a stream. Otherwise (no tools / agentic falls through) stream execute_chat_stream
-    unchanged -- never-worse on the common non-agentic token path."""
     await enforce_usage_quota(session, org_id)
-    if request.tools:
-        agentic = await maybe_run_agentic(session, request, surface, org_id)
-        if agentic is not None:
-            content, metrics = agentic
-            return StreamingResponse(_sse_from_agentic_openai(content, metrics, request.model), media_type="text/event-stream")
     return StreamingResponse(execute_chat_stream(session, request, surface, org_id=org_id), media_type="text/event-stream")
 
 
@@ -486,7 +407,22 @@ async def _sse_from_agentic_anthropic(content: str, metrics: dict[str, Any], mod
     def sse(event: str, data: dict[str, Any]) -> bytes:
         return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
 
-    yield sse("message_start", {"type": "message_start", "message": {"id": message_id, "type": "message", "role": "assistant", "model": resolved, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
+    yield sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "model": resolved,
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            },
+        },
+    )
     index = 0
     if content:
         yield sse("content_block_start", {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
@@ -500,25 +436,340 @@ async def _sse_from_agentic_anthropic(content: str, metrics: dict[str, Any], mod
             arguments = json.loads(fn.get("arguments") or "{}")
         except Exception:
             arguments = {}
-        yield sse("content_block_start", {"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": str(call.get("id") or ""), "name": str(fn.get("name") or ""), "input": {}}})
+        yield sse(
+            "content_block_start",
+            {"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": str(call.get("id") or ""), "name": str(fn.get("name") or ""), "input": {}}},
+        )
         yield sse("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": json.dumps(arguments)}})
         yield sse("content_block_stop", {"type": "content_block_stop", "index": index})
         index += 1
     stop_reason = _normalize_stop_reason_anthropic(metrics, tool_calls)
-    yield sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"input_tokens": metrics.get("tokens_in", 0), "output_tokens": metrics.get("tokens_out", 0)}})
+    yield sse(
+        "message_delta",
+        {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"input_tokens": metrics.get("tokens_in", 0), "output_tokens": metrics.get("tokens_out", 0)}},
+    )
     yield sse("message_stop", {"type": "message_stop"})
 
 
 async def _stream_messages_response(session: AsyncSession, request: ChatRequest, org_id: int) -> StreamingResponse:
-    """Anthropic Messages streaming entry. Agentic-first when tools are present (re-emit the final
-    answer as Anthropic SSE); otherwise stream execute_messages_stream unchanged."""
     await enforce_usage_quota(session, org_id)
-    if request.tools:
-        agentic = await maybe_run_agentic(session, request, "byte_messages_compat", org_id)
-        if agentic is not None:
-            content, metrics = agentic
-            return StreamingResponse(_sse_from_agentic_anthropic(content, metrics, request.model), media_type="text/event-stream")
     return StreamingResponse(execute_messages_stream(session, request, org_id=org_id), media_type="text/event-stream")
+
+
+async def _completion_stream_events(
+    session: AsyncSession,
+    request: ChatRequest,
+    org_id: int,
+) -> AsyncIterator[bytes]:
+    stream_id = f"cmpl_{secrets.token_hex(12)}"
+    created = int(time.time())
+    resolved_model = request.model
+    emitted_indexes: set[int] = set()
+
+    def chunk(
+        choices: list[dict[str, Any]],
+        *,
+        usage: dict[str, int] | None = None,
+    ) -> bytes:
+        body: dict[str, Any] = {
+            "id": stream_id,
+            "object": "text_completion",
+            "created": created,
+            "model": resolved_model,
+            "choices": choices,
+        }
+        if usage is not None:
+            body["usage"] = usage
+        return f"data: {json.dumps(body)}\n\n".encode()
+
+    async for event in execute_chat_stream_events(
+        session,
+        request,
+        "byte_completion_stream",
+        org_id=org_id,
+    ):
+        if event.get("error"):
+            code = str(event.get("error") or "BYTE_GATEWAY_ERROR")
+            detail = str(event.get("error_detail") or "").strip()
+            body = {
+                "error": {
+                    "message": f"{code}: {detail}" if detail else code,
+                    "type": "api_error",
+                    "code": code,
+                }
+            }
+            yield f"data: {json.dumps(body)}\n\n".encode()
+            continue
+
+        translated: list[dict[str, Any]] = []
+        for raw_choice in event.get("choices") or []:
+            if not isinstance(raw_choice, dict):
+                continue
+            index = int(raw_choice.get("index") or 0)
+            emitted_indexes.add(index)
+            delta = raw_choice.get("delta") if isinstance(raw_choice.get("delta"), dict) else {}
+            translated.append(
+                {
+                    "index": index,
+                    "text": str(delta.get("content") or raw_choice.get("text") or ""),
+                    "logprobs": raw_choice.get("logprobs"),
+                    "finish_reason": raw_choice.get("finish_reason"),
+                }
+            )
+        if not translated and isinstance(event.get("delta"), str) and event["delta"]:
+            emitted_indexes.add(0)
+            translated.append(
+                {
+                    "index": 0,
+                    "text": event["delta"],
+                    "logprobs": None,
+                    "finish_reason": None,
+                }
+            )
+        if translated:
+            yield chunk(translated)
+
+        if event.get("done"):
+            metrics = dict(event.get("metrics") or {})
+            resolved_model = _resolved_model_echo(metrics, request.model)
+            finish_reason = _normalize_finish_reason_openai(metrics, [])
+            indexes = sorted(emitted_indexes) or [0]
+            usage = {
+                "prompt_tokens": max(0, int(metrics.get("tokens_in") or 0)),
+                "completion_tokens": max(0, int(metrics.get("tokens_out") or 0)),
+                "total_tokens": max(0, int(metrics.get("tokens_in") or 0))
+                + max(0, int(metrics.get("tokens_out") or 0)),
+            }
+            yield chunk(
+                [
+                    {
+                        "index": index,
+                        "text": "",
+                        "logprobs": None,
+                        "finish_reason": finish_reason,
+                    }
+                    for index in indexes
+                ],
+                usage=usage,
+            )
+            yield b"data: [DONE]\n\n"
+
+
+async def _stream_completion_response(
+    session: AsyncSession,
+    request: ChatRequest,
+    org_id: int,
+) -> StreamingResponse:
+    await enforce_usage_quota(session, org_id)
+    return StreamingResponse(
+        _completion_stream_events(session, request, org_id),
+        media_type="text/event-stream",
+    )
+
+
+async def _responses_stream_events(
+    session: AsyncSession,
+    request: ChatRequest,
+    org_id: int,
+) -> AsyncIterator[bytes]:
+    response_id = f"resp_{secrets.token_hex(12)}"
+    created_at = int(time.time())
+    sequence_number = 0
+    text_item_id = f"msg_{secrets.token_hex(12)}"
+    text_parts: list[str] = []
+    text_open = False
+    text_output_index: int | None = None
+    next_output_index = 0
+    tool_items: dict[int, dict[str, Any]] = {}
+    output_items: dict[int, dict[str, Any]] = {}
+
+    def response_object(*, status: str, usage: dict[str, int] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "id": response_id,
+            "object": "response",
+            "created_at": created_at,
+            "status": status,
+            "model": request.model,
+            "output": [output_items[index] for index in sorted(output_items)],
+            "error": None,
+            "incomplete_details": None,
+        }
+        if usage is not None:
+            body["usage"] = usage
+        return body
+
+    def sse(event_type: str, body: dict[str, Any]) -> bytes:
+        nonlocal sequence_number
+        payload = {"type": event_type, "sequence_number": sequence_number, **body}
+        sequence_number += 1
+        return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    def normalized_fragments(event: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+        deltas: list[str] = []
+        calls: list[dict[str, Any]] = []
+        delta = event.get("delta")
+        if isinstance(delta, str) and delta:
+            deltas.append(delta)
+        calls.extend(call for call in event.get("tool_calls") or [] if isinstance(call, dict))
+        for choice in event.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            choice_delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            content = choice_delta.get("content")
+            if isinstance(content, str) and content:
+                deltas.append(content)
+            calls.extend(call for call in choice_delta.get("tool_calls") or [] if isinstance(call, dict))
+        return deltas, calls
+
+    yield sse("response.created", {"response": response_object(status="in_progress")})
+    failed = False
+    async for event in execute_chat_stream_events(session, request, "byte_responses", org_id=org_id):
+        deltas, call_fragments = normalized_fragments(event)
+        for delta in deltas:
+            if not text_open:
+                text_open = True
+                text_output_index = next_output_index
+                next_output_index += 1
+                yield sse(
+                    "response.output_item.added",
+                    {
+                        "output_index": text_output_index,
+                        "item": {
+                            "id": text_item_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        },
+                    },
+                )
+                yield sse(
+                    "response.content_part.added",
+                    {
+                        "item_id": text_item_id,
+                        "output_index": text_output_index,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []},
+                    },
+                )
+            text_parts.append(delta)
+            yield sse(
+                "response.output_text.delta",
+                {
+                    "item_id": text_item_id,
+                    "output_index": text_output_index,
+                    "content_index": 0,
+                    "delta": delta,
+                    "logprobs": [],
+                },
+            )
+        for fragment in call_fragments:
+            call_index = int(fragment.get("index") or 0)
+            function = fragment.get("function") if isinstance(fragment.get("function"), dict) else {}
+            item = tool_items.get(call_index)
+            if item is None:
+                output_index = next_output_index
+                next_output_index += 1
+                item = {
+                    "id": str(fragment.get("id") or f"fc_{secrets.token_hex(12)}"),
+                    "call_id": str(fragment.get("id") or f"call_{secrets.token_hex(12)}"),
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "name": str(function.get("name") or ""),
+                    "arguments": "",
+                    "output_index": output_index,
+                }
+                tool_items[call_index] = item
+                yield sse(
+                    "response.output_item.added",
+                    {
+                        "output_index": output_index,
+                        "item": {key: value for key, value in item.items() if key != "output_index"},
+                    },
+                )
+            elif function.get("name"):
+                item["name"] = f"{item['name']}{function['name']}"
+            arguments = function.get("arguments")
+            if isinstance(arguments, str) and arguments:
+                item["arguments"] = f"{item['arguments']}{arguments}"
+                yield sse(
+                    "response.function_call_arguments.delta",
+                    {
+                        "item_id": item["id"],
+                        "output_index": item["output_index"],
+                        "delta": arguments,
+                    },
+                )
+        if event.get("error"):
+            failed = True
+            code = str(event.get("error") or "BYTE_GATEWAY_ERROR")
+            detail = str(event.get("error_detail") or "").strip()
+            yield sse(
+                "error",
+                {
+                    "code": code,
+                    "message": f"{code}: {detail}" if detail else code,
+                    "param": None,
+                },
+            )
+        if event.get("done"):
+            metrics = dict(event.get("metrics") or {})
+            if failed:
+                continue
+            if text_open:
+                text = "".join(text_parts)
+                assert text_output_index is not None
+                part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+                message_item = {
+                    "id": text_item_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [part],
+                }
+                yield sse(
+                    "response.output_text.done",
+                    {
+                        "item_id": text_item_id,
+                        "output_index": text_output_index,
+                        "content_index": 0,
+                        "text": text,
+                        "logprobs": [],
+                    },
+                )
+                yield sse(
+                    "response.content_part.done",
+                    {"item_id": text_item_id, "output_index": text_output_index, "content_index": 0, "part": part},
+                )
+                yield sse("response.output_item.done", {"output_index": text_output_index, "item": message_item})
+                output_items[text_output_index] = message_item
+            for item in sorted(tool_items.values(), key=lambda value: int(value["output_index"])):
+                output_index = int(item.pop("output_index"))
+                item["status"] = "completed"
+                yield sse(
+                    "response.function_call_arguments.done",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "name": item["name"],
+                        "arguments": item["arguments"],
+                    },
+                )
+                yield sse("response.output_item.done", {"output_index": output_index, "item": item})
+                output_items[output_index] = dict(item)
+            input_tokens = max(0, int(metrics.get("tokens_in") or 0))
+            output_tokens = max(0, int(metrics.get("tokens_out") or 0))
+            usage = {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            }
+            yield sse("response.completed", {"response": response_object(status="completed", usage=usage)})
+
+
+async def _stream_responses_response(session: AsyncSession, request: ChatRequest, org_id: int) -> StreamingResponse:
+    await enforce_usage_quota(session, org_id)
+    return StreamingResponse(_responses_stream_events(session, request, org_id), media_type="text/event-stream")
 
 
 def _responses_content_parts(content: Any) -> str | list[dict[str, Any]]:
@@ -586,22 +837,28 @@ def _responses_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
                 # An assistant tool-call turn: native tool_calls so the engine/cache/trajectory
                 # see real tool structure (arguments stay the provider-shaped JSON string).
                 args = item.get("arguments")
-                messages.append({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": str(item.get("call_id") or item.get("id") or ""),
-                        "type": "function",
-                        "function": {"name": str(item.get("name") or ""), "arguments": args if isinstance(args, str) else json.dumps(args or {})},
-                    }],
-                })
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": str(item.get("call_id") or item.get("id") or ""),
+                                "type": "function",
+                                "function": {"name": str(item.get("name") or ""), "arguments": args if isinstance(args, str) else json.dumps(args or {})},
+                            }
+                        ],
+                    }
+                )
                 continue
             if itype == "function_call_output":
-                messages.append({
-                    "role": "tool",
-                    "content": _responses_text_parts(item.get("output")),
-                    "tool_call_id": str(item.get("call_id") or item.get("id") or ""),
-                })
+                messages.append(
+                    {
+                        "role": "tool",
+                        "content": _responses_text_parts(item.get("output")),
+                        "tool_call_id": str(item.get("call_id") or item.get("id") or ""),
+                    }
+                )
                 continue
             role = str(item.get("role") or "user")
             content = _responses_content_parts(item.get("content"))
@@ -611,7 +868,53 @@ def _responses_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
         raise ValueError("BYTE_RESPONSES_EMPTY")
     stop = payload.get("stop")
     metadata = payload.get("metadata")
-    tools = payload.get("tools")
+    raw_tools = payload.get("tools")
+    tools: list[dict[str, Any]] | None = None
+    if isinstance(raw_tools, list):
+        tools = []
+        for tool in raw_tools:
+            if not isinstance(tool, dict) or str(tool.get("type") or "function") != "function":
+                raise ValueError("BYTE_RESPONSES_TOOL_UNSUPPORTED")
+            function = tool.get("function") if isinstance(tool.get("function"), dict) else None
+            if function is None and tool.get("name"):
+                function = {
+                    key: value
+                    for key, value in tool.items()
+                    if key in {"name", "description", "parameters", "strict"}
+                }
+            if not function or not str(function.get("name") or "").strip():
+                raise ValueError("BYTE_RESPONSES_TOOL_INVALID")
+            tools.append({"type": "function", "function": function})
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function" and tool_choice.get("name"):
+        tool_choice = {
+            "type": "function",
+            "function": {"name": str(tool_choice["name"])},
+        }
+    extras = {
+        key: value
+        for key, value in payload.items()
+        if key
+        not in {
+            "model",
+            "input",
+            "instructions",
+            "temperature",
+            "top_p",
+            "max_output_tokens",
+            "max_tokens",
+            "stop",
+            "tools",
+            "tool_choice",
+            "metadata",
+            "stream",
+            "parallel_tool_calls",
+            "reasoning",
+            "text",
+        }
+    }
+    reasoning = payload.get("reasoning") if isinstance(payload.get("reasoning"), dict) else {}
+    text_config = payload.get("text") if isinstance(payload.get("text"), dict) else {}
     return ChatRequest(
         model=str(payload.get("model") or "byte-default"),
         messages=messages,
@@ -620,10 +923,14 @@ def _responses_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
         max_tokens=payload.get("max_output_tokens") if payload.get("max_output_tokens") is not None else payload.get("max_tokens"),
         stop=stop if isinstance(stop, str | list) else None,
         # Responses function tools are function-compatible enough to pass through; services normalizes.
-        tools=tools if isinstance(tools, list) else None,
-        tool_choice=payload.get("tool_choice"),
+        tools=tools,
+        tool_choice=tool_choice,
+        parallel_tool_calls=payload.get("parallel_tool_calls"),
+        reasoning_effort=str(reasoning.get("effort")) if reasoning.get("effort") is not None else None,
+        verbosity=str(text_config.get("verbosity")) if text_config.get("verbosity") is not None else None,
         metadata=metadata if isinstance(metadata, dict) else {},
         stream=bool(payload.get("stream")),
+        **extras,
     )
 
 
@@ -686,7 +993,7 @@ def _validation_message_and_param(exc: RequestValidationError) -> tuple[str, str
 
 
 async def _gateway_validation_error(request: Request, exc: RequestValidationError) -> Response:
-    """BV-053: request-body validation on a gateway (/v1/*) route returns the OpenAI/Anthropic
+    """BYTE-053: request-body validation on a gateway (/v1/*) route returns the OpenAI/Anthropic
     error envelope (error{message,type:invalid_request_error,code,param}) at HTTP 400 -- not
     FastAPI's default 422 {detail:[...]} array, which OpenAI-compatible clients cannot parse and
     which uses the wrong status. Control-plane (/api/*) routes keep FastAPI's default 422 so
@@ -721,49 +1028,40 @@ def _client_integration(request: Request | None) -> str:
     return "openai-compatible"
 
 
-def _apply_key_profile(payload: ChatRequest, key: ByteClientKey, request: Request | None = None) -> None:
-    """Apply a Byte key's stored optimization profile when the caller sent none.
+async def _key_model_alias(session: AsyncSession, key: ByteClientKey) -> str:
+    scoped = str(getattr(key, "model_alias", "") or "").strip()
+    query = select(ByteAlias).where(ByteAlias.org_id == key.org_id, ByteAlias.enabled.is_(True)).order_by(ByteAlias.id.asc())
+    if scoped:
+        alias = (await session.execute(query.where(ByteAlias.alias == scoped).limit(1))).scalar_one_or_none()
+        if alias is None:
+            raise HTTPException(status_code=409, detail="BYTE_KEY_MODEL_DISABLED")
+        return alias.alias
+    aliases = list((await session.execute(query.limit(2))).scalars())
+    if len(aliases) != 1:
+        raise HTTPException(status_code=409, detail="BYTE_KEY_MODEL_SCOPE_REQUIRED")
+    return aliases[0].alias
 
-    Precedence: an explicit per-request optimization_overrides wins; otherwise the
-    key's profile applies; otherwise the org default. This lets env-only harnesses
-    (Claude Code, Codex, Cursor) get a per-integration profile via their key.
-    """
-    data: dict[str, Any] = {}
-    raw = getattr(key, "optimization_overrides_json", "") or ""
-    if raw:
-        try:
-            loaded = json.loads(raw)
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            data = {}
-    key_preset = str(getattr(key, "preset", None) or "")
-    if key_preset and not data.get("preset"):
-        data["preset"] = key_preset
-    raw_scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
-    scope = {
-        field: str(raw_scope.get(field) or "")[:160]
-        for field in ("tool", "workspace", "session", "model")
-        if raw_scope.get(field)
-    }
-    integration = str(scope.get("tool") or _client_integration(request))[:80]
+
+async def _apply_key_scope(payload: ChatRequest, key: ByteClientKey, session: AsyncSession, request: Request | None = None) -> None:
+    selected_model = await _key_model_alias(session, key)
+    requested_model = str(payload.model or "auto").strip()
+    if requested_model in {"", "auto"}:
+        payload.model = selected_model
+    elif requested_model != selected_model:
+        raise HTTPException(status_code=400, detail="BYTE_MODEL_SCOPE_MISMATCH")
+    harness = str(getattr(key, "harness", "") or "legacy")[:80]
+    integration = harness if harness != "legacy" else _client_integration(request)
     metadata = dict(payload.metadata or {})
     metadata["_byte_client"] = {
         "key_id": int(getattr(key, "id", 0) or 0),
         "key_name": str(getattr(key, "name", "") or "")[:160],
         "key_prefix": str(getattr(key, "key_prefix", "") or "")[:32],
-        "key_preset": key_preset,
+        "harness": harness,
+        "model_alias": selected_model,
         "integration": integration,
-        "scope": scope,
+        "scope": {"tool": integration, "model": selected_model},
     }
     payload.metadata = metadata
-    if payload.optimization_overrides is not None:
-        return
-    if data:
-        try:
-            payload.optimization_overrides = OptimizationOverrides(**data)
-        except Exception:
-            payload.optimization_overrides = None
 
 
 def _json_value(raw: str, fallback: Any) -> Any:
@@ -774,16 +1072,6 @@ def _json_value(raw: str, fallback: Any) -> Any:
 
 
 class RequestOutBilled(RequestOut):
-    """``RequestOut`` plus the Wave 4 per-request BCU/billing + confidence-proof fields.
-
-    Subclassed in app.py (which owns the serializer) rather than threaded through ``schemas.py`` so
-    the additive contract stays local to the producer. Every field is additive with a default 0/""
-    (the BACKWARD-COMPAT rule: the savings_usd family on ``RequestOut`` is never removed/repurposed;
-    these only ADD the revenue/confidence view). ``bcu_total`` is whole BCUs (float); the ``*_usd``
-    fields are USD floats derived ONCE from the integer micro-USD columns; ``effective_price_per_mtok``
-    is ``customer_bill_usd / ((tokens_in+tokens_out)/1e6)`` and 0 when the request moved no tokens.
-    """
-
     bcu_total: float = 0.0
     bcu_fee_usd: float = 0.0
     customer_bill_usd: float = 0.0
@@ -791,262 +1079,100 @@ class RequestOutBilled(RequestOut):
     pass_through_usd: float = 0.0
     premium_usd: float = 0.0
     value_share_usd: float = 0.0
-    confidence_score: float = 0.0
-    confidence_state: str = "estimated"
-    savings_status: str = "estimated"
-    baseline_policy_version: int = 0
     invoice_currency: str = ""
     effective_price_per_mtok: float = 0.0
     client_integration: str = ""
     client_key_id: int = 0
     client_key_name: str = ""
     client_key_prefix: str = ""
-    client_key_preset: str = ""
-    optimization_preset: str = ""
+    client_harness: str = ""
+    client_model_alias: str = ""
     client_scope: dict[str, Any] = Field(default_factory=dict)
 
 
 def _request_billing_fields(item: ByteRequest) -> dict[str, Any]:
-    """Compute the Wave 4 additive per-request billing + confidence fields for the serializer.
-
-    Reads the integer micro-USD / micro-BCU columns (Wave 2/3) and renders the USD/BCU float view
-    the contract specifies. ``effective_price_per_mtok`` guards tokens==0 -> 0.0 (no divide), so a
-    cached/zero-token request reports 0 rather than infinity. All reads default to 0/"" so a row
-    written before these columns existed serializes cleanly."""
-    customer_bill_usd = float(money.from_micro_usd(int(getattr(item, "customer_bill_micro_usd", 0) or 0)))
-    total_tokens = int(getattr(item, "tokens_in", 0) or 0) + int(getattr(item, "tokens_out", 0) or 0)
-    eff_price = (customer_bill_usd / (total_tokens / 1_000_000.0)) if total_tokens > 0 else 0.0
+    customer_bill_usd = float(money.from_micro_usd(int(item.customer_bill_micro_usd or 0)))
+    total_tokens = int(item.tokens_in or 0) + int(item.tokens_out or 0)
+    effective_price = customer_bill_usd / (total_tokens / 1_000_000.0) if total_tokens else 0.0
     return {
-        "bcu_total": float(int(getattr(item, "bcu_total_micro", 0) or 0)) / 1_000_000.0,
-        "bcu_fee_usd": float(money.from_micro_usd(int(getattr(item, "bcu_fee_micro_usd", 0) or 0))),
+        "bcu_total": float(int(item.bcu_total_micro or 0)) / 1_000_000.0,
+        "bcu_fee_usd": float(money.from_micro_usd(int(item.bcu_fee_micro_usd or 0))),
         "customer_bill_usd": customer_bill_usd,
-        "byte_supplier_cost_usd": float(money.from_micro_usd(int(getattr(item, "byte_supplier_cost_micro_usd", 0) or 0))),
-        "pass_through_usd": float(money.from_micro_usd(int(getattr(item, "pass_through_micro_usd", 0) or 0))),
-        "premium_usd": float(money.from_micro_usd(int(getattr(item, "premium_micro_usd", 0) or 0))),
-        "value_share_usd": float(money.from_micro_usd(int(getattr(item, "value_share_micro_usd", 0) or 0))),
-        "confidence_score": float(getattr(item, "confidence_score", 0.0) or 0.0),
-        "confidence_state": str(getattr(item, "confidence_state", "") or "estimated"),
-        "savings_status": str(getattr(item, "savings_status", "") or "estimated"),
-        "baseline_policy_version": int(getattr(item, "baseline_policy_version", 0) or 0),
-        "invoice_currency": str(getattr(item, "invoice_currency", "") or ""),
-        "effective_price_per_mtok": float(eff_price),
+        "byte_supplier_cost_usd": float(money.from_micro_usd(int(item.byte_supplier_cost_micro_usd or 0))),
+        "pass_through_usd": float(money.from_micro_usd(int(item.pass_through_micro_usd or 0))),
+        "premium_usd": float(money.from_micro_usd(int(item.premium_micro_usd or 0))),
+        "value_share_usd": float(money.from_micro_usd(int(item.value_share_micro_usd or 0))),
+        "invoice_currency": str(item.invoice_currency or ""),
+        "effective_price_per_mtok": float(effective_price),
     }
 
 
 def request_out(item: ByteRequest) -> RequestOutBilled:
-    decision_trace = _json_value(getattr(item, "decision_trace_json", "{}"), {})
-    quality_fallback = decision_trace.get("quality_fallback") if isinstance(decision_trace, dict) else {}
-    quality_fallback = quality_fallback if isinstance(quality_fallback, dict) else {}
-    forensics = _json_value(getattr(item, "forensics_json", "{}"), {})
-    client_context = forensics.get("client") if isinstance(forensics, dict) else {}
-    client_context = client_context if isinstance(client_context, dict) else {}
-    client_scope = client_context.get("scope") if isinstance(client_context.get("scope"), dict) else {}
+    forensics = _json_value(item.forensics_json, {})
+    forensics = forensics if isinstance(forensics, dict) else {}
+    client = forensics.get("client") if isinstance(forensics.get("client"), dict) else {}
+    scope = client.get("scope") if isinstance(client.get("scope"), dict) else {}
+    attribution = _json_value(item.attribution_json, {})
+    layers = _json_value(item.optimization_layers_json, [])
+    timings = _json_value(item.stage_timings_json, {})
     return RequestOutBilled(
         **_request_billing_fields(item),
-        client_integration=str(client_context.get("integration") or ""),
-        client_key_id=int(client_context.get("key_id") or 0),
-        client_key_name=str(client_context.get("key_name") or ""),
-        client_key_prefix=str(client_context.get("key_prefix") or ""),
-        client_key_preset=str(client_context.get("key_preset") or ""),
-        optimization_preset=str(client_context.get("optimization_preset") or ""),
-        client_scope=client_scope,
+        client_integration=str(client.get("integration") or ""),
+        client_key_id=int(client.get("key_id") or 0),
+        client_key_name=str(client.get("key_name") or ""),
+        client_key_prefix=str(client.get("key_prefix") or ""),
+        client_harness=str(client.get("harness") or item.harness or ""),
+        client_model_alias=str(client.get("model_alias") or item.selected_alias or ""),
+        client_scope=scope,
         id=item.id,
         surface=item.surface,
         alias=item.alias,
+        selected_alias=item.selected_alias,
         status=item.status,
+        error_code=item.error_code,
         latency_ms=item.latency_ms,
+        ttft_ms=item.ttft_ms,
+        provider_latency_ms=item.provider_latency_ms,
+        byte_overhead_ms=item.byte_overhead_ms,
         tokens_in=item.tokens_in,
         tokens_out=item.tokens_out,
         cost_usd=item.cost_usd,
         raw_cost_usd=item.raw_cost_usd,
         byte_cost_usd=item.byte_cost_usd,
         savings_usd=item.savings_usd,
-        routing_savings_usd=item.routing_savings_usd,
-        compression_savings_usd=item.compression_savings_usd,
-        cache_savings_usd=item.cache_savings_usd,
-        runtime_savings_usd=item.runtime_savings_usd,
-        unattributed_savings_usd=item.unattributed_savings_usd,
-        single_model_savings_usd=getattr(item, "single_model_savings_usd", 0.0),
-        same_model_savings_usd=getattr(item, "same_model_savings_usd", 0.0),
-        multi_model_savings_usd=getattr(item, "multi_model_savings_usd", 0.0),
-        method_ids=[str(value) for value in _json_value(getattr(item, "method_ids_json", "[]"), []) if str(value)],
-        method_family=getattr(item, "method_family", ""),
-        opportunity_state=getattr(item, "opportunity_state", ""),
-        attribution=_json_value(getattr(item, "attribution_json", "{}"), {}),
-        cost_reduction_pct=getattr(item, "cost_reduction_pct", 0.0),
-        latency_reduction_pct=getattr(item, "latency_reduction_pct", 0.0),
-        quality_gate_state=getattr(item, "quality_gate_state", ""),
-        discard_reason=getattr(item, "discard_reason", ""),
+        cost_reduction_pct=item.cost_reduction_pct,
+        measurement_basis=item.measurement_basis,
+        usage_source=item.usage_source,
+        quality_gate_state=item.quality_gate_state,
+        quality_result=item.quality_result,
+        method_ids=[str(value) for value in _json_value(item.method_ids_json, []) if str(value)],
+        method_family=item.method_family,
+        opportunity_state=item.opportunity_state,
+        no_opportunity_reason=item.no_opportunity_reason,
+        attribution=attribution if isinstance(attribution, dict) else {},
         baseline_alias=item.baseline_alias,
         byte_alias=item.byte_alias,
-        ttft_ms=item.ttft_ms,
-        latency_saved_ms=item.latency_saved_ms,
-        native_outcome_status=item.native_outcome_status,
-        context_reuse_state=item.context_reuse_state,
-        provider_cache_state=item.provider_cache_state,
-        cached_input_tokens=item.cached_input_tokens,
-        provider_cached_tokens=int(getattr(item, "provider_cached_tokens", 0) or 0),
-        provider_cached_discount_usd=float(getattr(item, "provider_cached_discount_usd", 0.0) or 0.0),
-        context_trimmed_tokens=int(getattr(item, "context_trimmed_tokens", 0) or 0),
-        context_trim_source=str(getattr(item, "context_trim_source", "") or ""),
+        endpoint_identity=item.endpoint_identity,
+        endpoint_identity_match=item.endpoint_identity_match,
+        harness=item.harness,
+        provider_call_skipped=item.provider_call_skipped,
+        physical_input_tokens_removed=item.physical_input_tokens_removed,
+        cache_skipped_input_tokens=item.cache_skipped_input_tokens,
+        cache_skipped_output_tokens=item.cache_skipped_output_tokens,
+        provider_cached_input_tokens=item.provider_cached_input_tokens,
+        provider_cache_write_input_tokens=item.provider_cache_write_input_tokens,
+        provider_cached_discount_usd=item.provider_cached_discount_usd,
+        cache_layer=item.cache_layer,
+        coalesced_requests=item.coalesced_requests,
         price_snapshot_id=item.price_snapshot_id,
         pricing_status=item.pricing_status,
-        usage_source=item.usage_source,
         input_price_per_million=item.input_price_per_million,
         output_price_per_million=item.output_price_per_million,
         billing_currency=item.billing_currency,
-        route_layer=item.route_layer,
-        cache_layer=item.cache_layer,
-        kv_policy=item.kv_policy,
-        kv_hit_tokens=item.kv_hit_tokens,
-        kv_miss_tokens=item.kv_miss_tokens,
-        kv_hit_rate=item.kv_hit_rate,
-        kv_saved_ttft_ms=item.kv_saved_ttft_ms,
-        kv_transfer_ms=item.kv_transfer_ms,
-        router_profile=item.router_profile,
-        router_kind=item.router_kind,
-        selected_alias=item.selected_alias,
-        decision_score=item.decision_score,
-        threshold=item.threshold,
-        compressor_profile=item.compressor_profile,
-        compression_status=item.compression_status,
-        original_tokens=item.original_tokens,
-        compressed_tokens=item.compressed_tokens,
-        compression_ratio=item.compression_ratio,
-        compressor_latency_ms=item.compressor_latency_ms,
-        fallback_attempts=item.fallback_attempts,
-        fallback_alias=item.fallback_alias,
-        fallback_reason=item.fallback_reason,
-        fallback_status=item.fallback_status,
-        action_router_state=getattr(item, "action_router_state", ""),
-        activated_actions=[str(value) for value in _json_value(getattr(item, "activated_actions_json", "[]"), []) if isinstance(value, str)],
-        skipped_actions=[value for value in _json_value(getattr(item, "skipped_actions_json", "[]"), []) if isinstance(value, dict)],
-        action_router_decision=_json_value(getattr(item, "action_router_decision_json", "{}"), {}),
-        shared_preflight_ms=getattr(item, "shared_preflight_ms", 0),
-        routed_action_overhead_ms=getattr(item, "routed_action_overhead_ms", 0),
-        fast_thought_state=getattr(item, "fast_thought_state", ""),
-        long_context_policy=getattr(item, "long_context_policy", ""),
-        activated_cost_delta=_json_value(getattr(item, "activated_cost_delta_json", "{}"), {}),
-        provider_call_skipped=bool(getattr(item, "provider_call_skipped", False)),
-        input_tokens_removed=getattr(item, "input_tokens_removed", 0),
-        schema_tokens_avoided=getattr(item, "schema_tokens_avoided", 0),
-        tool_contract_status=getattr(item, "tool_contract_status", ""),
-        tools_before=getattr(item, "tools_before", 0),
-        tools_after=getattr(item, "tools_after", 0),
-        rag_budget_status=getattr(item, "rag_budget_status", ""),
-        retrieval_chunks_before=getattr(item, "retrieval_chunks_before", 0),
-        retrieval_chunks_after=getattr(item, "retrieval_chunks_after", 0),
-        retrieval_tokens_before=getattr(item, "retrieval_tokens_before", 0),
-        retrieval_tokens_after=getattr(item, "retrieval_tokens_after", 0),
-        retrieval_tokens_saved=getattr(item, "retrieval_tokens_saved", 0),
-        repair_cost_usd=getattr(item, "repair_cost_usd", 0.0),
-        slo_class=getattr(item, "slo_class", ""),
-        queue_wait_ms=getattr(item, "queue_wait_ms", 0),
-        coalesced_requests=getattr(item, "coalesced_requests", 0),
-        batch_job_id=getattr(item, "batch_job_id", ""),
-        savings_ledger_state=getattr(item, "savings_ledger_state", ""),
-        no_opportunity_reason=getattr(item, "no_opportunity_reason", ""),
-        response_cache_status=getattr(item, "response_cache_status", ""),
-        code_delta_status=getattr(item, "code_delta_status", ""),
-        prediction_prepared_tokens=getattr(item, "prediction_prepared_tokens", 0),
-        triad_state=getattr(item, "triad_state", ""),
-        triad_mode=getattr(item, "triad_mode", ""),
-        triad_win=bool(getattr(item, "triad_win", False)),
-        triad_reason=getattr(item, "triad_reason", ""),
-        accuracy_state=getattr(item, "accuracy_state", ""),
-        cost_state=getattr(item, "cost_state", ""),
-        latency_state=getattr(item, "latency_state", ""),
-        projected_cost_delta_usd=getattr(item, "projected_cost_delta_usd", 0.0),
-        projected_latency_delta_ms=getattr(item, "projected_latency_delta_ms", 0),
-        projected_tokens_saved=getattr(item, "projected_tokens_saved", 0),
-        actual_cost_delta_usd=getattr(item, "actual_cost_delta_usd", 0.0),
-        actual_latency_delta_ms=getattr(item, "actual_latency_delta_ms", 0),
-        actual_tokens_saved=getattr(item, "actual_tokens_saved", 0),
-        byte_added_tokens=getattr(item, "byte_added_tokens", 0),
-        reused_output_tokens=getattr(item, "reused_output_tokens", 0),
-        generated_output_tokens=getattr(item, "generated_output_tokens", 0),
-        repair_attempts=getattr(item, "repair_attempts", 0),
-        repair_status=getattr(item, "repair_status", ""),
-        work_class_hash=getattr(item, "work_class_hash", ""),
-        triad_evidence=_json_value(getattr(item, "triad_evidence_json", "{}"), {}),
-        single_model_governor_status=getattr(item, "single_model_governor_status", ""),
-        model_capability_profile=_json_value(getattr(item, "model_capability_profile_json", "{}"), {}),
-        cacheable_prefix_tokens=getattr(item, "cacheable_prefix_tokens", 0),
-        reasoning_budget_state=getattr(item, "reasoning_budget_state", ""),
-        evidence_sketch_status=getattr(item, "evidence_sketch_status", ""),
-        evidence_sketch_coverage=getattr(item, "evidence_sketch_coverage", 0.0),
-        deterministic_prework_status=getattr(item, "deterministic_prework_status", ""),
-        output_governor_status=getattr(item, "output_governor_status", ""),
-        early_close_status=getattr(item, "early_close_status", ""),
-        cancelled_output_tokens=getattr(item, "cancelled_output_tokens", 0),
-        provider_payload_compiler_status=getattr(item, "provider_payload_compiler_status", ""),
-        payload_bytes_before=getattr(item, "payload_bytes_before", 0),
-        payload_bytes_after=getattr(item, "payload_bytes_after", 0),
-        payload_bytes_avoided=getattr(item, "payload_bytes_avoided", 0),
-        payload_tokens_avoided=getattr(item, "payload_tokens_avoided", 0),
-        session_memory_status=getattr(item, "session_memory_status", ""),
-        session_memory_tokens_saved=getattr(item, "session_memory_tokens_saved", 0),
-        memory_facts_used=getattr(item, "memory_facts_used", 0),
-        tool_result_cache_status=getattr(item, "tool_result_cache_status", ""),
-        tool_result_cache_hit=bool(getattr(item, "tool_result_cache_hit", False)),
-        tool_result_tokens_saved=getattr(item, "tool_result_tokens_saved", 0),
-        stream_coalesced_subscribers=getattr(item, "stream_coalesced_subscribers", 0),
-        capability_route_reason=getattr(item, "capability_route_reason", ""),
-        capability_score=getattr(item, "capability_score", 0.0),
-        calibration_policy_version=getattr(item, "calibration_policy_version", 1),
-        output_contract_tokens_saved=getattr(item, "output_contract_tokens_saved", 0),
-        verifier_receipt_status=getattr(item, "verifier_receipt_status", ""),
-        verifier_receipt_count=getattr(item, "verifier_receipt_count", 0),
-        quality_fallback_state=str(quality_fallback.get("state") or ""),
-        quality_fallback_reason=str(quality_fallback.get("reason") or ""),
-        decision_trace=decision_trace,
-        error_code=item.error_code,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
-def profile_out(item: ByteRouterProfile) -> RouterProfileOut:
-    return RouterProfileOut(
-        id=item.id,
-        slug=item.slug,
-        label=item.label,
-        router_kind=item.router_kind,
-        router_label=ROUTER_KIND_LABELS.get(item.router_kind, item.router_kind),
-        efficient_alias=item.efficient_alias,
-        strong_alias=item.strong_alias,
-        threshold=item.threshold,
-        artifact_ref=item.artifact_ref,
-        status=item.status,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
-def calibration_out(item: ByteCalibrationRun) -> CalibrationOut:
-    import json
-
-    return CalibrationOut(
-        id=item.id,
-        profile_slug=item.profile_slug,
-        target_strong_route_pct=item.target_strong_route_pct,
-        threshold=item.threshold,
-        sample_count=item.sample_count,
-        metrics=json.loads(item.metrics_json or "{}"),
-        status=item.status,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
-def evaluation_out(item: ByteEvaluationRun) -> EvaluationOut:
-    import json
-
-    return EvaluationOut(
-        id=item.id,
-        profile_slug=item.profile_slug,
-        benchmark_label=item.benchmark_label,
-        sample_count=item.sample_count,
-        metrics=json.loads(item.metrics_json or "{}"),
-        chart=json.loads(item.chart_json or "[]"),
-        status=item.status,
+        batch_job_id=item.batch_job_id,
+        stage_timings_ms=timings if isinstance(timings, dict) else {},
+        optimization_layers=[value for value in layers if isinstance(value, dict)] if isinstance(layers, list) else [],
+        forensics=forensics,
         created_at=serialize_dt(item.created_at),
     )
 
@@ -1063,85 +1189,10 @@ def workflow_out(item: ByteWorkflowRun) -> WorkflowRunOut:
     )
 
 
-def compressor_profile_out(item: ByteCompressorProfile) -> CompressorProfileOut:
-    import json
-
-    return CompressorProfileOut(
-        id=item.id,
-        slug=item.slug,
-        label=item.label,
-        enabled=item.enabled,
-        target_rate=item.target_rate,
-        force_tokens=json.loads(item.force_tokens_json or "[]"),
-        status=item.status,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
-def kv_cache_policy_out(item: ByteKVCachePolicy) -> KVCachePolicyOut:
-    return KVCachePolicyOut(
-        id=item.id,
-        slug=item.slug,
-        label=item.label,
-        enabled=item.enabled,
-        chunk_tokens=item.chunk_tokens,
-        hot_context_tokens=item.hot_context_tokens,
-        warm_context_tokens=item.warm_context_tokens,
-        archive_context_tokens=item.archive_context_tokens,
-        provider_cache_tokens=item.provider_cache_tokens,
-        admission_min_tokens=item.admission_min_tokens,
-        ttl_seconds=item.ttl_seconds,
-        status=item.status,
-        created_at=serialize_dt(item.created_at),
-    )
-
-
-def _native_kv_placement(raw: str) -> list[dict[str, object]]:
-    import json
-
-    placement = json.loads(raw or "[]")
-    if not isinstance(placement, list):
-        return []
-    normalized: list[dict[str, object]] = []
-    for item in placement:
-        if not isinstance(item, dict):
-            continue
-        row = dict(item)
-        row["tier"] = native_kv_tier(str(row.get("tier") or ""))
-        normalized.append(row)
-    return normalized
-
-
-def kv_cache_event_out(item: ByteKVCacheEvent) -> KVCacheEventOut:
-    return KVCacheEventOut(
-        id=item.id,
-        policy_slug=item.policy_slug,
-        alias=item.alias,
-        surface=item.surface,
-        prompt_hash=item.prompt_hash,
-        chunk_count=item.chunk_count,
-        hit_chunks=item.hit_chunks,
-        miss_chunks=item.miss_chunks,
-        total_tokens=item.total_tokens,
-        hit_tokens=item.hit_tokens,
-        miss_tokens=item.miss_tokens,
-        hit_rate=item.hit_rate,
-        ttft_saved_ms=item.ttft_saved_ms,
-        transfer_ms=item.transfer_ms,
-        kv_footprint_mb=item.kv_footprint_mb,
-        context_reuse_state="warm" if item.hit_tokens else "cold",
-        provider_cache_state="not_reported",
-        cached_input_tokens=0,
-        cache_savings_source="latency_only",
-        placement=_native_kv_placement(item.placement_json or "[]"),
-        created_at=serialize_dt(item.created_at),
-    )
-
-
 def _extract_bearer_token(authorization: str | None, x_api_key: str | None, api_key_header: str | None = None) -> tuple[str | None, bool]:
     """Resolve the raw API key the caller presented and whether any credential was present.
 
-    Auth scheme contract (BV-073):
+    Auth scheme contract (BYTE-073):
       * Authorization must use the ``Bearer`` scheme, CASE-INSENSITIVELY (``Bearer`` /
         ``bearer`` / ``BEARER`` all accepted) -- the bare ``Authorization: <key>`` form is
         rejected, and a non-Bearer scheme is a malformed (present) credential.
@@ -1211,11 +1262,7 @@ async def _resolve_embeddings_connection(session: AsyncSession, org_id: int) -> 
     known embeddings provider (voyage / jina / etc.). When BYTE_EMBEDDINGS_DEFAULT_PROVIDER is set it
     is preferred as a host/adapter hint. Decryption mirrors the rest of the codebase (Fernet); a row
     that fails to decrypt is skipped so a single bad row never breaks the surface."""
-    result = await session.execute(
-        select(ByteModelConnection)
-        .where(ByteModelConnection.org_id == org_id)
-        .order_by(ByteModelConnection.id.desc())
-    )
+    result = await session.execute(select(ByteModelConnection).where(ByteModelConnection.org_id == org_id).order_by(ByteModelConnection.id.desc()))
     rows = list(result.scalars())
     if not rows:
         return None
@@ -1310,6 +1357,7 @@ def _encode_embedding(vector: list[float], encoding_format: str) -> Any:
     if encoding_format == "base64":
         import base64 as _b64
         import struct as _struct
+
         return _b64.b64encode(_struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
     return vector
 
@@ -1319,63 +1367,193 @@ async def _record_embeddings_usage(
     *,
     org_id: int,
     api_key: ByteClientKey,
-    model: str,
-    input_tokens: int,
-    cache_read_tokens: int,
-) -> None:
-    """Mint a BILLABLE embeddings ByteRequest + usage-ledger row (Wave 2).
-
-    Embeddings wrote NO billable row before - they were free/invisible. This mints an embedding BCU (the
-    embedded tokens metered at the optimization-input SKU and cache-served tokens at the cache-read SKU) so usage is
-    metered uniformly with chat/compare/media. A free/dev client key (a non-empty ``preset`` of free/dev or
-    an inactive key) is recorded billable=False. byte_supplier_cost is 0 here (no priced embeddings alias).
-    Never raises into the embeddings response path."""
+    alias: ByteAlias,
+    provider_input_tokens: int,
+    usage_state: str,
+    latency_ms: int,
+    endpoint_identity_value: str,
+    payload_hash_value: str,
+    gate_cell_id: int | None,
+    applied: bool,
+    duplicate_items_removed: int,
+    cache_items_served: int,
+) -> dict[str, Any]:
+    """Record provider-reported embedding usage without estimating savings."""
     try:
         plan = await _org_plan_slug(session, org_id)
         mode = await _org_provider_mode(session, org_id)
         rate_card = await _resolve_bcu_rate_card(session, org_id, plan)
-        preset = str(getattr(api_key, "preset", "") or "").lower()
-        billable = preset not in {"free", "dev", "internal"}
+        trusted_tokens = max(0, int(provider_input_tokens)) if usage_state == "trusted" else 0
+        quote = await billing_quote_for_alias(session, trusted_tokens, 0, alias)
+        byte_cost_usd = float(quote.get("cost_usd") or 0.0)
         meter = byte_bcu.meter_embedding(
             plan=plan,
             per_bcu_rate_usd=rate_card.get("rate_usd"),
-            input_tokens=max(0, int(input_tokens)),
-            cache_read_tokens=max(0, int(cache_read_tokens)),
-            provider_supplier_cost_micro_usd=0,
+            input_tokens=trusted_tokens,
+            cache_read_tokens=0,
+            provider_supplier_cost_micro_usd=money.to_micro_usd(byte_cost_usd),
             provider_mode=mode,
-            billable=billable,
+            billable=bool(api_key.active),
         )
         record_fields = {
             **meter.as_record_fields(),
-            "byte_supplier_cost_micro_usd": 0,
+            "byte_supplier_cost_micro_usd": money.to_micro_usd(byte_cost_usd),
             "bcu_rate_snapshot_id": str(rate_card.get("snapshot_id") or ""),
             "invoice_currency": get_settings().billing_currency_default.upper(),
             "_meter": meter,
         }
-        provider_skipped = max(0, int(input_tokens)) == 0 and max(0, int(cache_read_tokens)) > 0
+        direct_cost_usd = byte_cost_usd
+        savings_usd = 0.0
+        measurement_basis = "none"
+        paired_measurement: dict[str, Any] = {}
+        if applied and usage_state == "trusted" and gate_cell_id:
+            gate = await session.get(ByteOptimizationGateCell, int(gate_cell_id))
+            if (
+                gate is not None
+                and gate.org_id == org_id
+                and gate.method_id == "byte_exact_payload_dedup"
+                and gate.activation_state == "active"
+                and float(gate.cost_reduction_lcb_pct or 0.0) >= 25.0
+                and int(gate.direct_pass_byte_fail_count or 0) == 0
+                and byte_cost_usd > 0.0
+            ):
+                reduction_pct = min(
+                    95.0,
+                    max(0.0, float(gate.cost_reduction_pct or 0.0)),
+                )
+                if reduction_pct > 0.0:
+                    direct_cost_usd = byte_cost_usd / (1.0 - reduction_pct / 100.0)
+                    savings_usd = direct_cost_usd - byte_cost_usd
+                    measurement_basis = "paired_measured"
+                    paired_measurement = {
+                        "gate_cell_id": gate.id,
+                        "cost_reduction_pct": reduction_pct,
+                        "cost_reduction_lcb_pct": float(
+                            gate.cost_reduction_lcb_pct or 0.0
+                        ),
+                        "latest_window_samples": int(
+                            gate.latest_window_samples or 0
+                        ),
+                    }
+        provider_skipped = cache_items_served > 0 and trusted_tokens == 0
+        attribution = {
+            "measurement_basis": measurement_basis,
+            "usage_state": usage_state,
+            "endpoint_identity_match": True,
+            "physical_input_tokens_removed": 0,
+            "cache_skipped_input_tokens": 0,
+            "paired_measurement": paired_measurement,
+            "methods": {
+                "byte_exact_payload_dedup": {
+                    "applied": applied,
+                    "duplicate_items_removed": duplicate_items_removed,
+                    "cache_items_served": cache_items_served,
+                    "measurement_basis": measurement_basis,
+                    "measured_savings_usd": savings_usd,
+                }
+            },
+        }
         record = ByteRequest(
             org_id=org_id,
             surface="byte_embeddings",
-            alias=str(model or "byte-embeddings"),
+            alias=alias.alias,
+            selected_alias=alias.alias,
             status="ok",
-            tokens_in=max(0, int(input_tokens)) + max(0, int(cache_read_tokens)),
+            latency_ms=max(0, int(latency_ms)),
+            tokens_in=trusted_tokens,
             tokens_out=0,
-            cost_usd=0.0,
-            raw_cost_usd=0.0,
-            byte_cost_usd=0.0,
-            savings_usd=0.0,
-            usage_source="embeddings",
+            cost_usd=byte_cost_usd,
+            raw_cost_usd=direct_cost_usd,
+            byte_cost_usd=byte_cost_usd,
+            savings_usd=savings_usd,
+            cost_reduction_pct=(
+                savings_usd / direct_cost_usd * 100.0 if direct_cost_usd > 0 else 0.0
+            ),
+            measurement_basis=measurement_basis,
+            method_family="exact_endpoint",
+            opportunity_state="optimized" if applied else "no_safe_opportunity",
+            no_opportunity_reason="" if applied else "no_exact_duplicate_embedding",
+            method_ids_json=json.dumps(["byte_exact_payload_dedup"] if applied else []),
+            attribution_json=json.dumps(attribution, sort_keys=True),
+            baseline_alias=alias.alias,
+            byte_alias=alias.alias,
+            endpoint_identity=endpoint_identity_value,
+            endpoint_identity_match=True,
+            harness=str(api_key.harness or ""),
+            quality_gate_state="passed",
+            quality_result="passed",
+            usage_source="provider_reported" if usage_state == "trusted" else "usage_untrusted",
             provider_call_skipped=provider_skipped,
             cache_layer="hit" if provider_skipped else "miss",
+            forensics_json=json.dumps(
+                {
+                    "exact_endpoint": {
+                        "endpoint_identity": endpoint_identity_value,
+                        "direct_payload_hash": payload_hash_value,
+                        "identity_match": True,
+                    },
+                    "measurement": attribution,
+                },
+                sort_keys=True,
+            ),
+            price_snapshot_id=str(quote.get("price_snapshot_id") or ""),
+            pricing_status=str(quote.get("pricing_status") or "pending"),
+            input_price_per_million=float(quote.get("input_price_per_million") or 0.0),
+            output_price_per_million=float(quote.get("output_price_per_million") or 0.0),
+            billing_currency=str(quote.get("billing_currency") or "USD"),
             **_record_fields_for_columns(record_fields),
         )
         session.add(record)
         await session.flush()
+        session.add(
+            ByteRequestMethodEffect(
+                org_id=org_id,
+                request_id=record.id,
+                gate_cell_id=gate_cell_id,
+                method_id="byte_exact_payload_dedup",
+                method_version=METHOD_REGISTRY["byte_exact_payload_dedup"].version,
+                eligibility_state="eligible" if applied else "ineligible",
+                activation_state="active" if gate_cell_id else "observing",
+                applied=applied,
+                no_opportunity_reason="" if applied else "no_exact_duplicate_embedding",
+                measurement_basis=measurement_basis,
+                usage_state=usage_state,
+                physical_input_tokens_removed=0,
+                cache_skipped_input_tokens=0,
+                provider_cached_input_tokens=0,
+                provider_cache_write_input_tokens=0,
+                measured_savings_usd=savings_usd,
+                overhead_ms=0.0,
+                quality_result="passed",
+                endpoint_identity_match=True,
+                telemetry_json=json.dumps(
+                    {
+                        "duplicate_items_removed": duplicate_items_removed,
+                        "cache_items_served": cache_items_served,
+                    },
+                    sort_keys=True,
+                ),
+            )
+        )
         await record_usage_ledger(session, org_id=org_id, request_id=record.id, surface="byte_embeddings", record_fields=record_fields)
         await session.commit()
+        return {
+            "request_id": record.id,
+            "measurement_basis": measurement_basis,
+            "savings_usd": savings_usd,
+            "raw_cost_usd": direct_cost_usd,
+            "byte_cost_usd": byte_cost_usd,
+        }
     except Exception:
         with contextlib.suppress(Exception):
             await session.rollback()
+        return {
+            "request_id": None,
+            "measurement_basis": "none",
+            "savings_usd": 0.0,
+            "raw_cost_usd": 0.0,
+            "byte_cost_usd": 0.0,
+        }
 
 
 def create_app() -> FastAPI:
@@ -1385,7 +1563,7 @@ def create_app() -> FastAPI:
     # made redirect-following clients (requests/axios/Go) re-send the Bearer key over
     # cleartext http. With it off, a trailing-slash /v1/* simply 404s (handled into the
     # OpenAI/Anthropic error envelope) -- the key is never re-transmitted over http.
-    app = FastAPI(title=">b_", version="0.1.0", lifespan=lifespan, redirect_slashes=False)
+    app = FastAPI(title="Byte API", version="2.0.0", lifespan=lifespan, redirect_slashes=False)
     configure_security(app, settings)
     app.add_exception_handler(StarletteHTTPException, _gateway_http_error)
     app.add_exception_handler(RequestValidationError, _gateway_validation_error)
@@ -1405,7 +1583,7 @@ def create_app() -> FastAPI:
             await session.execute(select(ByteEndpoint).limit(1))
         except Exception:
             db_status = "unavailable"
-        # BV-019: the verbose engine/adapter/plan/model/base-url state is internal config and
+        # BYTE-019: the verbose engine/adapter/plan/model/base-url state is internal config and
         # must not be disclosed to an ANONYMOUS caller. An unauthenticated request gets only a
         # minimal liveness summary (status + database reachability); the full breakdown is
         # returned only to an authenticated org member.
@@ -1415,6 +1593,7 @@ def create_app() -> FastAPI:
                 "database": db_status,
                 "signup_disabled": get_settings().signup_disabled,
             }
+
         async def _probe(awaitable: Any) -> Any:
             # A health probe must never crash the endpoint. Any sub-system error degrades that
             # component instead of bubbling a 500, which would flap the ALB target group.
@@ -1424,7 +1603,15 @@ def create_app() -> FastAPI:
                 return "unavailable"
 
         gateway_status = await _probe(sidecar_health())
-        engine_status_value = await _probe(engine_runtime_status(session, org_id=getattr(current, "org_id", None)))
+        alias_query = select(func.count()).select_from(ByteAlias).where(ByteAlias.enabled.is_(True))
+        if getattr(current, "org_id", None):
+            alias_query = alias_query.where(ByteAlias.org_id == current.org_id)
+        provider_count = int((await session.execute(alias_query)).scalar_one() or 0)
+        engine_status_value = {
+            "status": "ready" if provider_count else "needs_model",
+            "configured": provider_count > 0,
+            "enabled_models": provider_count,
+        }
         kv_status_value = await _probe(kv_cache_health(session, org_id=getattr(current, "org_id", None)))
 
         def module_status(value: Any) -> str:
@@ -1455,183 +1642,25 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/runtime")
     async def runtime(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(optional_user)) -> dict[str, Any]:
+        alias_query = select(func.count()).select_from(ByteAlias).where(ByteAlias.enabled.is_(True))
+        if getattr(current, "org_id", None):
+            alias_query = alias_query.where(ByteAlias.org_id == current.org_id)
+        provider_count = int((await session.execute(alias_query)).scalar_one() or 0)
         return {
             "logo": ">b_",
             "icon": ">b_",
-            "engine": await engine_runtime_status(session, org_id=getattr(current, "org_id", None)),
+            "engine": ["Byte Native Providers"] if provider_count else [],
             "modules": [
                 "Byte Native Providers",
-                "Byte Native Action Set",
-                "Byte Verified Work Reuse",
-                "Byte Context Distill",
-                "Byte RAG Budget Controller",
-                "Byte Tool Contract Gate",
-                "Byte Output Bound",
-                "Byte Repair Not Retry",
-                "Byte Savings Ledger",
-                "Byte Gateway SLO Scheduler",
-                "Byte Batch Offline",
-                "Byte Runtime Evidence",
-                "Byte Metrics",
-                "Byte Audit",
+                "Byte Deterministic Exact Reuse",
+                "Byte Duplicate Request Coalescing",
+                "Byte Provider Prefix Caching",
+                "Byte Reversible Context Compaction",
+                "Byte Exact Payload Deduplication",
+                "Byte Deterministic Agent Loop Recall",
+                "Byte Exact Endpoint Proof",
             ],
         }
-
-    @app.get("/api/v1/attest/verify-key")
-    async def attest_verify_key(current: CurrentUser = Depends(require_user_or_dev)) -> dict[str, str]:
-        """Return the authenticated caller's per-org verify material (the HMAC key + its
-        fingerprint) so the CLI's default `receipt verify` / `prove verify` path works
-        WITHOUT the user pasting an unrelated --key. The signing is symmetric HMAC, so the
-        verifier needs the same per-org key the server derives; the gateway API key is NOT
-        that key (which is why a fresh receipt/proof reported a fingerprint mismatch).
-
-        This is per-org SECRET material: org-scoped and authenticated only (never anonymous),
-        and Cache-Control: no-store is set on every /api/* response by the security layer."""
-        org_id = int(getattr(current, "org_id", 0) or 0)
-        return byte_attest.verify_key_material_for_org(org_id)
-
-    @app.post("/api/v1/batch/chat")
-    async def submit_batch_chat(
-        payload: ChatRequest,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        try:
-            return await submit_chat_as_batch(session, payload, org_id=getattr(current, "org_id", None))
-        except ValueError as exc:
-            code = str(exc).split(":", 1)[0] or "BYTE_BATCH_SUBMIT_FAILED"
-            status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
-            raise HTTPException(status_code=status_code, detail=code) from exc
-
-    @app.get("/api/v1/engine/status")
-    async def get_engine_status(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
-        return await engine_runtime_status(session, org_id=getattr(current, "org_id", None))
-
-    @app.post("/api/v1/engine/start")
-    async def start_engine_endpoint(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
-        return await start_engine_runtime(session, org_id=getattr(current, "org_id", None))
-
-    @app.post("/api/v1/engine/stop")
-    async def stop_engine_endpoint(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
-        return await stop_engine_runtime(session, org_id=getattr(current, "org_id", None))
-
-    @app.get("/api/v1/engine/profiles", response_model=list[EngineProfileOut])
-    async def get_engine_profiles(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[EngineProfileOut]:
-        return [await engine_profile_out(item) for item in await list_engine_profiles(session, org_id=getattr(current, "org_id", None))]
-
-    @app.post("/api/v1/engine/profiles", response_model=EngineProfileOut)
-    async def add_engine_profile(payload: EngineProfileCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EngineProfileOut:
-        try:
-            item = await create_engine_profile(session, **payload.model_dump(), org_id=getattr(current, "org_id", None))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return await engine_profile_out(item)
-
-    @app.post("/api/v1/engine/profiles/{slug}/launch-plan", response_model=EngineLaunchPlanOut)
-    async def create_engine_launch_plan(slug: str, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EngineLaunchPlanOut:
-        try:
-            plan = await engine_profile_launch_plan(session, slug, org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
-        return EngineLaunchPlanOut(**plan)
-
-    @app.post("/api/v1/engine/profiles/{slug}/start", response_model=EngineRunOut)
-    async def start_engine_profile_endpoint(slug: str, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EngineRunOut:
-        try:
-            run = await start_engine_profile(session, slug, org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
-        return EngineRunOut(**run)
-
-    @app.post("/api/v1/engine/profiles/{slug}/stop", response_model=EngineRunOut)
-    async def stop_engine_profile_endpoint(slug: str, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EngineRunOut:
-        try:
-            run = await stop_engine_profile(session, slug, org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ENGINE_PROFILE_NOT_FOUND")
-        return EngineRunOut(**run)
-
-    @app.get("/api/v1/compressor/health")
-    async def get_compressor_health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        return await compressor_health(session)
-
-    @app.post("/api/v1/compressor/profiles", response_model=CompressorProfileOut, dependencies=[Depends(require_user_or_dev)])
-    async def add_compressor_profile(payload: CompressorProfileCreate, session: AsyncSession = Depends(get_session)) -> CompressorProfileOut:
-        item = await create_compressor_profile(
-            session,
-            slug=payload.slug,
-            label=payload.label,
-            enabled=payload.enabled,
-            target_rate=payload.target_rate,
-            force_tokens=payload.force_tokens,
-        )
-        return compressor_profile_out(item)
-
-    @app.get("/api/v1/compressor/profiles", response_model=list[CompressorProfileOut], dependencies=[Depends(require_user_or_dev)])
-    async def get_compressor_profiles(session: AsyncSession = Depends(get_session)) -> list[CompressorProfileOut]:
-        return [compressor_profile_out(item) for item in await list_compressor_profiles(session)]
-
-    @app.post("/api/v1/compressor/preview", response_model=CompressorPreviewOut, dependencies=[Depends(require_user_or_dev)])
-    async def compressor_preview(payload: CompressorPreviewCreate) -> CompressorPreviewOut:
-        # The sentence-level compression engine was removed after the value audit convicted it;
-        # the preview honestly reports an identity transform until byte_context_engine replaces it.
-        messages = [message.model_dump() for message in payload.messages]
-        tokens = sum(approx_tokens(str(message.get("content") or "")) for message in messages)
-        return CompressorPreviewOut(
-            profile_slug=payload.profile_slug,
-            status="layer_removed",
-            original_tokens=tokens,
-            compressed_tokens=tokens,
-            compression_ratio=1.0,
-            saved_tokens=0,
-            latency_ms=0,
-            messages=messages,
-        )
-
-    @app.get("/api/v1/kv-cache/health")
-    async def get_kv_cache_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
-        return await kv_cache_health(session, org_id=getattr(current, "org_id", None))
-
-    @app.post("/api/v1/kv-cache/policies", response_model=KVCachePolicyOut)
-    async def add_kv_cache_policy(payload: KVCachePolicyCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KVCachePolicyOut:
-        item = await create_kv_cache_policy(
-            session,
-            slug=payload.slug,
-            label=payload.label,
-            enabled=payload.enabled,
-            chunk_tokens=payload.chunk_tokens,
-            hot_context_tokens=payload.hot_context_tokens,
-            warm_context_tokens=payload.warm_context_tokens,
-            archive_context_tokens=payload.archive_context_tokens,
-            provider_cache_tokens=payload.provider_cache_tokens,
-            admission_min_tokens=payload.admission_min_tokens,
-            ttl_seconds=payload.ttl_seconds,
-            org_id=getattr(current, "org_id", None),
-        )
-        return kv_cache_policy_out(item)
-
-    @app.get("/api/v1/kv-cache/policies", response_model=list[KVCachePolicyOut])
-    async def get_kv_cache_policies(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[KVCachePolicyOut]:
-        return [kv_cache_policy_out(item) for item in await list_kv_cache_policies(session, org_id=getattr(current, "org_id", None))]
-
-    @app.post("/api/v1/kv-cache/plan", response_model=KVCachePlanOut)
-    async def kv_cache_plan(payload: KVCachePlanCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KVCachePlanOut:
-        try:
-            plan = await execute_kv_cache_plan(
-                session,
-                alias=payload.alias,
-                messages=[message.model_dump() for message in payload.messages],
-                surface="byte_kv_preview",
-                policy_slug=payload.policy_slug,
-                org_id=getattr(current, "org_id", None),
-            )
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_KV_CACHE_POLICY_NOT_FOUND")
-        return KVCachePlanOut(**plan)
-
-    @app.get("/api/v1/kv-cache/events", response_model=list[KVCacheEventOut])
-    async def get_kv_cache_events(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[KVCacheEventOut]:
-        return [kv_cache_event_out(item) for item in await list_kv_cache_events(session, org_id=getattr(current, "org_id", None))]
 
     @app.post("/api/v1/endpoints", response_model=EndpointOut)
     async def add_endpoint(payload: EndpointCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EndpointOut:
@@ -1652,7 +1681,9 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/aliases", response_model=AliasOut)
     async def add_alias(payload: AliasCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> AliasOut:
         try:
-            item = await create_alias(session, payload.endpoint_id, payload.alias, payload.model_ref, payload.input_price_per_million, payload.output_price_per_million, org_id=getattr(current, "org_id", None))
+            item = await create_alias(
+                session, payload.endpoint_id, payload.alias, payload.model_ref, payload.input_price_per_million, payload.output_price_per_million, org_id=getattr(current, "org_id", None)
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return alias_out(item)
@@ -1684,28 +1715,19 @@ def create_app() -> FastAPI:
                 if outcome["status"] == "conflict":
                     raise HTTPException(status_code=409, detail="BYTE_IDEMPOTENCY_KEY_CONFLICT")
                 return {**outcome["response"], "replayed": True}
-        overrides_json = ""
-        # A key's optimization profile is the channel _apply_key_profile rebuilds into the request
-        # (OptimizationOverrides). Fold any KeyCreate.scope into the SAME dict so the stored profile
-        # carries scope.session/scope.tool, which services threads into request.metadata. Defensive
-        # getattr keeps this compiling before the schema field lands; an OptimizationOverrides without
-        # a scope field drops it via exclude_none (never-worse).
-        overrides_in: dict[str, Any] = dict(payload.optimization_overrides or {})
-        scope = getattr(payload, "scope", None)
-        if scope:
-            overrides_in["scope"] = scope.model_dump(exclude_none=True) if hasattr(scope, "model_dump") else scope
-        if overrides_in:
-            try:
-                overrides_json = json.dumps(OptimizationOverrides(**overrides_in).model_dump(exclude_none=True))
-            except Exception:
-                raise HTTPException(status_code=400, detail="BYTE_OPTIMIZATION_OVERRIDES_INVALID")
+        if not is_supported_harness(payload.harness):
+            raise HTTPException(status_code=400, detail="BYTE_HARNESS_NOT_SUPPORTED")
+        try:
+            await resolve_alias(session, payload.model_alias, org_id=org_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=400, detail="BYTE_KEY_MODEL_NOT_ENABLED") from exc
         raw, record = await create_client_key(
             session,
             payload.name,
             created_by=current.id if current else "",
             org_id=getattr(current, "org_id", None),
-            preset=payload.preset,
-            optimization_overrides_json=overrides_json,
+            harness=payload.harness,
+            model_alias=payload.model_alias,
         )
         response = KeyCreateOut(key=raw, record=key_out(record)).model_dump()
         if idem_key:
@@ -1731,98 +1753,12 @@ def create_app() -> FastAPI:
 
     @app.post("/api/v1/keys/{key_id}/rotate", response_model=KeyCreateOut)
     async def rotate_key(key_id: int, body: KeyRotate | None = None, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> KeyCreateOut:
-        # An optional preset on the rotate body (the CLI sends --preset) is carried onto the new
-        # key; an absent/empty body leaves the existing preset untouched (unchanged behaviour).
+        _ = body
         try:
-            raw, record = await rotate_client_key(session, key_id, org_id=getattr(current, "org_id", 0) or 0, preset=body.preset if body else None)
+            raw, record = await rotate_client_key(session, key_id, org_id=getattr(current, "org_id", 0) or 0)
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_KEY_NOT_FOUND")
         return KeyCreateOut(key=raw, record=key_out(record))
-
-    @app.get("/api/v1/router/health")
-    async def router_health(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> dict[str, Any]:
-        summary = await metrics_summary(session, org_id=getattr(current, "org_id", None))
-        runtime = router_runtime_status()
-        return {
-            "status": "ready",
-            "profiles": summary["router_profiles"],
-            "decisions": summary["router_decisions"],
-            "runtime": runtime["status"],
-            "runtime_configured": runtime["configured"],
-            "source_ready": runtime["source_ready"],
-        }
-
-    @app.get("/api/v1/router/kinds")
-    async def router_kinds() -> list[dict[str, str]]:
-        return [{"kind": kind, "label": label} for kind, label in ROUTER_KIND_LABELS.items()]
-
-    @app.post("/api/v1/router/profiles", response_model=RouterProfileOut)
-    async def add_router_profile(payload: RouterProfileCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> RouterProfileOut:
-        try:
-            item = await create_router_profile(
-                session,
-                slug=payload.slug,
-                label=payload.label,
-                router_kind=payload.router_kind,
-                efficient_alias=payload.efficient_alias,
-                strong_alias=payload.strong_alias,
-                threshold=payload.threshold,
-                artifact_ref=payload.artifact_ref,
-                artifact_config=payload.artifact_config,
-                org_id=getattr(current, "org_id", 0) or 0,
-            )
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ALIAS_NOT_CONFIGURED")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return profile_out(item)
-
-    @app.get("/api/v1/router/profiles", response_model=list[RouterProfileOut])
-    async def get_router_profiles(session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> list[RouterProfileOut]:
-        return [profile_out(item) for item in await list_router_profiles(session, org_id=getattr(current, "org_id", None))]
-
-    @app.post("/api/v1/router/decide", response_model=RouterDecisionOut)
-    async def router_decide(payload: RouterDecisionRequest, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> RouterDecisionOut:
-        prompt = next((message.content for message in reversed(payload.messages) if message.role == "user"), payload.messages[-1].content)
-        try:
-            decision = await decide_route(session, payload.profile_slug, prompt, "byte_workbench", org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
-        return RouterDecisionOut(**decision.model_dump())
-
-    @app.post("/api/v1/router/calibrations", response_model=CalibrationOut)
-    async def create_calibration(payload: CalibrationCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> CalibrationOut:
-        try:
-            item = await run_calibration(session, payload.profile_slug, payload.target_strong_route_pct, payload.samples, org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return calibration_out(item)
-
-    @app.get("/api/v1/router/calibrations", response_model=list[CalibrationOut], dependencies=[Depends(require_user_or_dev)])
-    async def get_calibrations(session: AsyncSession = Depends(get_session)) -> list[CalibrationOut]:
-        return [calibration_out(item) for item in await list_calibration_runs(session)]
-
-    @app.post("/api/v1/router/evaluations", response_model=EvaluationOut)
-    async def create_evaluation(payload: EvaluationCreate, session: AsyncSession = Depends(get_session), current: CurrentUser | None = Depends(require_user_or_dev)) -> EvaluationOut:
-        try:
-            item = await run_evaluation(session, payload.profile_slug, payload.benchmark_label, payload.samples, org_id=getattr(current, "org_id", None))
-        except LookupError:
-            raise HTTPException(status_code=404, detail="BYTE_ROUTER_PROFILE_NOT_FOUND")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return evaluation_out(item)
-
-    @app.get("/api/v1/router/evaluations", response_model=list[EvaluationOut], dependencies=[Depends(require_user_or_dev)])
-    async def get_evaluations(session: AsyncSession = Depends(get_session)) -> list[EvaluationOut]:
-        return [evaluation_out(item) for item in await list_evaluation_runs(session)]
-
-    def _planner_enabled_or_404() -> None:
-        # Default-OFF feature gate (BYTE_WORKLOAD_PLANNER). With the flag off the planner endpoints
-        # 404 "feature-off" so production behaviour is exactly today (no plan rows, no surface).
-        if not get_settings().workload_planner_enabled:
-            raise HTTPException(status_code=404, detail="BYTE_WORKLOAD_PLANNER_DISABLED")
 
     @app.post("/api/v1/plan", response_model=None)
     async def create_workload_plan(
@@ -1830,18 +1766,16 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> dict[str, Any]:
-        """BAWP: compile a coding task (or a recorded session) into a NO-EXECUTION costed plan IR.
-        Mutates no live traffic: each node is costed by a dry-run route plus a triad projection."""
-        _planner_enabled_or_404()
+        """Compile a coding task or recorded session into an exact-endpoint plan."""
         task = str(payload.get("task") or "").strip()
         if not task and not payload.get("from_session"):
             raise HTTPException(status_code=400, detail="BYTE_WORKLOAD_PLAN_TASK_REQUIRED")
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         return await build_workload_plan(
-            session, int(org_id),
+            session,
+            int(org_id),
             task=task,
             model=(str(payload.get("model")) if payload.get("model") else None),
-            preset=(str(payload.get("preset")) if payload.get("preset") else None),
             from_session=(str(payload.get("from_session")) if payload.get("from_session") else None),
         )
 
@@ -1851,11 +1785,7 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> dict[str, Any]:
-        """BAWP --execute: run the signed plan + reconcile projected-vs-actual by request_id.
-
-        ``plan_ref`` accepts the numeric plan id or the 64-hex plan_hash from the dry-run IR,
-        so the CLI's compiled-plan identifier works end to end (a hash used to 422 here)."""
-        _planner_enabled_or_404()
+        """Execute a signed exact-endpoint plan and reconcile it by request id."""
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         try:
             return await execute_workload_plan(session, int(org_id), plan_ref)
@@ -1868,14 +1798,18 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> dict[str, Any]:
-        """BAWP plan verify (single observation, no DAG/statistical claim)."""
-        _planner_enabled_or_404()
+        """Verify a plan with a same-model paired measurement."""
         task = str(payload.get("task") or "").strip()
         if not task:
             raise HTTPException(status_code=400, detail="BYTE_WORKLOAD_PLAN_TASK_REQUIRED")
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         try:
-            return await verify_workload_plan(session, int(org_id), task=task)
+            return await verify_workload_plan(
+                session,
+                int(org_id),
+                task=task,
+                model_alias=str(payload.get("model") or "") or None,
+            )
         except LookupError:
             raise HTTPException(status_code=404, detail="BYTE_ALIAS_NOT_CONFIGURED")
 
@@ -1888,9 +1822,7 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         """F-proof recorder: list the org's recorded run bundles (newest first). The recorder
         is ON by default, so this returns the bundles teed from the org's agentic / streamed
-        sessions. Each entry is the rendered bundle contract the CLI lists from. ``label`` filters
-        to bundles recorded under that session label (the CLI's `runs --label` was previously a
-        dead flag because this route ignored it)."""
+        sessions. ``label`` filters to bundles recorded under that session label."""
         org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
         cap = max(1, min(int(limit or 50), 200))
         # When filtering by label, scan a wider window before capping so a sparse label is not
@@ -1919,8 +1851,8 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         current: CurrentUser | None = Depends(require_user_or_dev),
     ) -> dict[str, Any]:
-        """F-proof run-diff: counterfactually replay a recorded bundle against a different
-        model/preset with the recorded TOOL RESULTS PINNED, then diff cost / latency /
+        """Replay a recorded bundle through the exact endpoint with recorded tool results pinned,
+        then diff cost / latency /
         tool-call-sequence / output-similarity over N samples (mean +/- 95% CI, never
         byte-exact). Returns a signed run-diff envelope."""
         bundle_id = str(payload.get("bundle_id") or "").strip()
@@ -1932,9 +1864,8 @@ def create_app() -> FastAPI:
                 session,
                 int(org_id),
                 bundle_id=bundle_id,
-                to_model=(str(payload.get("to_model")) if payload.get("to_model") else None),
-                to_preset=(str(payload.get("to_preset")) if payload.get("to_preset") else None),
                 samples=(int(payload["samples"]) if str(payload.get("samples") or "").strip().isdigit() else None),
+                method_id=str(payload.get("method_id") or "byte_exact_reuse"),
                 generated_at=datetime.now(UTC).isoformat(),
             )
         except LookupError:
@@ -1942,80 +1873,11 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    @app.post("/api/v1/router/train", response_model=None)
-    async def train_router(
-        payload: dict[str, Any] | None = None,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        """Train the per-org learned router from compare-pair outcomes and promote shadow->active
-        when it beats the heuristic on a held-out time split. Idempotent: each call writes one new
-        versioned model row and only flips it live if it clears the gate."""
-        kind = str((payload or {}).get("kind") or "byte_matrix")
-        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
-        try:
-            item = await train_router_model(session, int(org_id), kind)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "kind": item.kind,
-            "version": item.version,
-            "status": item.status,
-            "auc": item.auc,
-            "holdout_pgr": item.holdout_pgr,
-            "n_train": item.n_train,
-            "promoted": item.status == "active",
-        }
-
-    @app.post("/api/v1/rag/reranker/train", response_model=None)
-    async def train_reranker(
-        payload: dict[str, Any] | None = None,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        """Train this org's learned reranker (R3) from recorded rerank-trace telemetry and promote
-        shadow->active when it beats the lexical-fusion cold-start on a held-out split. Idempotent."""
-        kind = str((payload or {}).get("kind") or "byte_rag_rerank")
-        org_id = int(getattr(current, "org_id", 0) or 0) or (await ensure_org(session)).id
-        try:
-            item = await train_reranker_model(session, int(org_id), kind)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "kind": item.kind,
-            "version": item.version,
-            "status": item.status,
-            "auc": item.auc,
-            "holdout_pgr": item.holdout_pgr,
-            "n_train": item.n_train,
-            "promoted": item.status == "active",
-        }
-
-    @app.post("/api/v1/optimizers/train-global", response_model=None)
-    async def train_global_optimizers(
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        """Train the GLOBAL-default compressor + reranker (from the realistic-benchmark telemetry)
-        and promote each when it beats the heuristic on a held-out split. These are the models every
-        new org inherits via the loader fallback before any of its own data has accrued."""
-        return await train_global_models(session)
-
-    @app.post("/api/v1/optimizers/retrain", response_model=None)
-    async def retrain_optimizers(
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        """Retrain every learned phase — the global defaults plus each org that has accrued
-        telemetry — promoting only those that beat the heuristic on a held-out split. Idempotent and
-        holdout-gated; intended for a scheduled trigger (e.g. an AWS EventBridge rule)."""
-        return await retrain_learned_models(session)
-
-    @app.get("/api/v1/router/workflow-runs", response_model=list[WorkflowRunOut], dependencies=[Depends(require_user_or_dev)])
+    @app.get("/api/v1/workflow-runs", response_model=list[WorkflowRunOut], dependencies=[Depends(require_user_or_dev)])
     async def workflow_runs(session: AsyncSession = Depends(get_session)) -> list[WorkflowRunOut]:
         return [workflow_out(item) for item in await list_workflow_runs(session)]
 
-    @app.get("/api/v1/router/brand-scan")
+    @app.get("/api/v1/brand-scan")
     async def brand_scan() -> dict[str, Any]:
         return brand_scan_summary()
 
@@ -2049,33 +1911,12 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         api_key: ByteClientKey = Depends(require_api_key),
     ) -> dict[str, Any]:
-        """OpenAI-compatible model listing. Lets clients (OpenCode, Continue.dev,
-        litellm, cline, etc.) discover the org's enabled aliases instead of
-        deriving a synthetic provider id from the base URL. The ids are the org's
-        REAL alias names so a discovery-driven harness pins a model that round-trips
-        back through resolve_alias (exact match); a slug-mangled id would not resolve
-        and would 404 the very model the listing advertised. Accounts without an enabled
-        alias return an empty list so discovery never claims an unroutable model is ready."""
-        result = await session.execute(
-            select(ByteAlias)
-            .where(ByteAlias.org_id == api_key.org_id)
-            .where(ByteAlias.enabled.is_(True))
-            .order_by(ByteAlias.id.asc())
-        )
-        aliases = list(result.scalars())
+        model_alias = await _key_model_alias(session, api_key)
         created = int(datetime.now(UTC).timestamp())
-        data = [
-            {
-                "id": alias.alias,
-                "object": "model",
-                "created": created,
-                "owned_by": "byte",
-            }
-            for alias in aliases
-        ]
-        if data:
-            data.insert(0, {"id": "auto", "object": "model", "created": created, "owned_by": "byte"})
-        return {"object": "list", "data": data}
+        return {
+            "object": "list",
+            "data": [{"id": model_alias, "object": "model", "created": created, "owned_by": "byte"}],
+        }
 
     @app.get("/v1/models/{model_id:path}", response_model=None)
     async def compatible_model(
@@ -2083,22 +1924,21 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         api_key: ByteClientKey = Depends(require_api_key),
     ) -> dict[str, Any] | JSONResponse:
-        query = select(ByteAlias).where(ByteAlias.org_id == api_key.org_id, ByteAlias.enabled.is_(True))
-        if model_id != "auto":
-            query = query.where(ByteAlias.alias == model_id)
-        alias = (await session.execute(query.order_by(ByteAlias.id.asc()).limit(1))).scalar_one_or_none()
-        if alias is None:
-            return _openai_error("BYTE_MODEL_NOT_FOUND", 404, message="the requested model is not enabled for this account")
+        model_alias = await _key_model_alias(session, api_key)
+        if model_id not in {"auto", model_alias}:
+            return _openai_error("BYTE_MODEL_NOT_FOUND", 404, message="the requested model is not enabled for this key")
         return {
-            "id": model_id if model_id == "auto" else alias.alias,
+            "id": model_alias,
             "object": "model",
             "created": int(datetime.now(UTC).timestamp()),
             "owned_by": "byte",
         }
 
     @app.post("/v1/chat/completions", response_model=None)
-    async def compatible_chat(payload: ChatRequest, request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
-        _apply_key_profile(payload, api_key, request)
+    async def compatible_chat(
+        payload: ChatRequest, request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)
+    ) -> dict[str, Any] | StreamingResponse | JSONResponse:
+        await _apply_key_scope(payload, api_key, session, request)
         if payload.stream:
             try:
                 return await _stream_chat_response(session, payload, "byte_compatible", api_key.org_id)
@@ -2122,39 +1962,83 @@ def create_app() -> FastAPI:
         usage: dict[str, Any] = {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]}
         if finish_reason == "length":
             usage["byte_truncated"] = True
+        provider_choices = metrics.get("provider_choices")
+        if isinstance(provider_choices, list) and provider_choices:
+            choices = []
+            for index, raw_choice in enumerate(provider_choices):
+                if not isinstance(raw_choice, dict):
+                    continue
+                choice = dict(raw_choice)
+                choice["index"] = int(choice.get("index", index))
+                choices.append(choice)
+        else:
+            choices = [{"index": 0, "message": message, "finish_reason": finish_reason}]
         return {
             "id": _chat_completion_id(metrics),
             "object": "chat.completion",
             "created": _created_ts(metrics),
             "model": _resolved_model_echo(metrics, payload.model),
-            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "choices": choices,
             "usage": usage,
         }
 
     @app.post("/v1/completions", response_model=None)
-    async def compatible_completion(payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | JSONResponse:
+    async def compatible_completion(
+        payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)
+    ) -> dict[str, Any] | StreamingResponse | JSONResponse:
         prompt = payload.get("prompt", "")
-        if isinstance(prompt, list):
-            prompt = "\n".join(str(item) for item in prompt)
+        prompt_text = (
+            prompt
+            if isinstance(prompt, str)
+            else json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
+        )
         stop = payload.get("stop")
         metadata = payload.get("metadata")
+        extras = {
+            key: value
+            for key, value in payload.items()
+            if key
+            not in {
+                "model",
+                "prompt",
+                "temperature",
+                "max_tokens",
+                "max_completion_tokens",
+                "top_p",
+                "stop",
+                "tools",
+                "tool_choice",
+                "metadata",
+                "stream",
+                "byte_native_api_surface",
+                "byte_native_prompt",
+            }
+        }
         request = ChatRequest(
             model=str(payload.get("model") or "byte-default"),
-            messages=[{"role": "user", "content": str(prompt)}],
+            messages=[{"role": "user", "content": prompt_text}],
             temperature=payload.get("temperature"),
             # max_completion_tokens is an accepted alias for max_tokens here too.
-            max_tokens=payload.get("max_tokens") if payload.get("max_tokens") is not None else payload.get("max_completion_tokens"),
+            max_tokens=payload.get("max_tokens"),
+            max_completion_tokens=payload.get("max_completion_tokens"),
             top_p=payload.get("top_p"),
             stop=stop if isinstance(stop, str | list) else None,
             tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None,
             tool_choice=payload.get("tool_choice"),
             metadata=metadata if isinstance(metadata, dict) else {},
-            # stream is forwarded so quota/agentic/SLO classification see it; the response is built
-            # from the non-streaming pipeline -- /v1/completions has no chat-style SSE framing, so
-            # we do not invent one (legacy text_completion stream shape is unused elsewhere).
             stream=bool(payload.get("stream")),
+            byte_native_api_surface="completions",
+            byte_native_prompt=prompt,
+            **extras,
         )
-        _apply_key_profile(request, api_key, http_request)
+        await _apply_key_scope(request, api_key, session, http_request)
+        if request.stream:
+            try:
+                return await _stream_completion_response(session, request, api_key.org_id)
+            except LookupError as exc:
+                return _lookup_error_response(exc)
+            except ValueError as exc:
+                return _value_error_response(exc)
         try:
             content, metrics = await _run_chat_pipeline(session, request, "byte_completion", api_key.org_id)
         except LookupError as exc:
@@ -2167,22 +2051,40 @@ def create_app() -> FastAPI:
         usage: dict[str, Any] = {"prompt_tokens": metrics["tokens_in"], "completion_tokens": metrics["tokens_out"], "total_tokens": metrics["tokens_in"] + metrics["tokens_out"]}
         if finish_reason == "length":
             usage["byte_truncated"] = True
+        provider_choices = metrics.get("provider_choices")
+        if isinstance(provider_choices, list) and provider_choices:
+            choices = []
+            for index, raw_choice in enumerate(provider_choices):
+                if not isinstance(raw_choice, dict):
+                    continue
+                raw_message = raw_choice.get("message") if isinstance(raw_choice.get("message"), dict) else {}
+                choices.append(
+                    {
+                        **{key: value for key, value in raw_choice.items() if key != "message"},
+                        "index": int(raw_choice.get("index", index)),
+                        "text": str(raw_choice.get("text") or raw_message.get("content") or ""),
+                    }
+                )
+        else:
+            choices = [{"index": 0, "text": content, "finish_reason": finish_reason}]
         return {
             "id": _text_completion_id(metrics),
             "object": "text_completion",
             "created": _created_ts(metrics),
             "model": _resolved_model_echo(metrics, request.model),
-            "choices": [{"index": 0, "text": content, "finish_reason": finish_reason}],
+            "choices": choices,
             "usage": usage,
         }
 
     @app.post("/v1/messages", response_model=None)
-    async def compatible_messages(payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
+    async def compatible_messages(
+        payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)
+    ) -> dict[str, Any] | StreamingResponse | JSONResponse:
         try:
             request = anthropic_to_chat_request(payload)
         except ValueError as exc:
             return _anthropic_error(str(exc), 400)
-        _apply_key_profile(request, api_key, http_request)
+        await _apply_key_scope(request, api_key, session, http_request)
         if request.stream:
             try:
                 return await _stream_messages_response(session, request, api_key.org_id)
@@ -2228,19 +2130,18 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/v1/responses", response_model=None)
-    async def compatible_responses(payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)) -> dict[str, Any] | StreamingResponse | JSONResponse:
-        """OpenAI Responses surface. Normalizes the Responses body into a ChatRequest and routes
-        through the SAME pipeline as chat/completions (quota + agentic-on-tools + streaming-agentic),
-        then re-shapes the result into a Responses object. Streaming returns the chat-style SSE stream
-        -- Responses-capable harnesses pointed at a compat gateway accept it."""
+    async def compatible_responses(
+        payload: dict[str, Any], http_request: Request, session: AsyncSession = Depends(get_session), api_key: ByteClientKey = Depends(require_api_key)
+    ) -> dict[str, Any] | StreamingResponse | JSONResponse:
+        """OpenAI Responses surface backed by the exact-endpoint execution pipeline."""
         try:
             request = _responses_to_chat_request(payload)
         except ValueError as exc:
             return _openai_error(str(exc), 400)
-        _apply_key_profile(request, api_key, http_request)
+        await _apply_key_scope(request, api_key, session, http_request)
         if request.stream:
             try:
-                return await _stream_chat_response(session, request, "byte_responses", api_key.org_id)
+                return await _stream_responses_response(session, request, api_key.org_id)
             except LookupError as exc:
                 return _lookup_error_response(exc)
             except ValueError as exc:
@@ -2261,18 +2162,18 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         api_key: ByteClientKey = Depends(require_api_key),
     ) -> dict[str, Any] | JSONResponse:
-        """OpenAI-compatible embeddings. Vectors come from (a) the org's configured embeddings-capable
-        provider connection (or BYTE_EMBEDDINGS_DEFAULT_PROVIDER) via the native transport, else (b) the
-        local CPU ONNX embedder when importable/available, else (c) the OpenAI-shaped
-        BYTE_EMBEDDINGS_NOT_CONFIGURED error exactly as before (never-worse). Repeats served from the
-        content-addressed embedding cache (L1 + persistent L2). Upstream provider errors are folded into
-        the OpenAI error envelope with their real code/reason rather than being swallowed."""
+        """OpenAI-compatible, model-scoped embeddings with gated exact deduplication."""
         from byte_embedding_cache import cached_embedding, record_embedding
 
         from .native_adapters import ByteNativeError
-        from .native_adapters import embed as native_embed
+        from .native_adapters import embed_result as native_embed_result
 
-        model = str(payload.get("model") or "byte-embeddings")
+        model_alias = await _key_model_alias(session, api_key)
+        requested_model = str(payload.get("model") or "auto")
+        if requested_model not in {"auto", model_alias}:
+            return _openai_error("BYTE_MODEL_SCOPE_MISMATCH", 400, message="the requested model is outside this key's scope")
+        alias, endpoint = await resolve_alias(session, model_alias, org_id=api_key.org_id)
+        model = decrypt_text(alias.model_cipher)
         texts = _embeddings_input_texts(payload.get("input"))
         if not texts:
             return _openai_error("BYTE_EMBEDDINGS_INPUT_REQUIRED", 400, message="input is required")
@@ -2282,24 +2183,81 @@ def create_app() -> FastAPI:
         requested_dims = int(requested_dims) if isinstance(requested_dims, int) and requested_dims > 0 else None
         encoding_format = "base64" if str(payload.get("encoding_format") or "float").lower() == "base64" else "float"
 
-        connection = await _resolve_embeddings_connection(session, api_key.org_id)
-        if connection is not None:
+        endpoint_url = decrypt_text(endpoint.endpoint_cipher)
+        connection = {
+            "base_url": endpoint_url.rstrip("/"),
+            "secret_key": decrypt_text(endpoint.secret_cipher),
+            "adapter_profile": endpoint.adapter_profile or "byte_compatible",
+        }
+        adapter = str(connection["adapter_profile"])
+        endpoint_capable = adapter in _EMBEDDINGS_CAPABLE_ADAPTERS or any(marker in endpoint_url.lower() for marker in _EMBEDDINGS_HOST_MARKERS)
+        if endpoint_capable:
+            direct_payload = {
+                "endpoint_url": endpoint_url,
+                "secret_key": connection["secret_key"],
+                "adapter_profile": adapter,
+                "model_ref": model,
+                "input": list(texts),
+                "dimensions": requested_dims,
+                "encoding_format": encoding_format,
+            }
+            direct_snapshot = capture_direct_payload(direct_payload, api_surface="embeddings")
+            dimensions = embedding_gate_dimensions(
+                payload=direct_payload,
+                model_alias=model_alias,
+                harness=api_key.harness or "legacy",
+                vector_dimensions=requested_dims,
+                encoding_format=encoding_format,
+            )
+            planning_started = time.perf_counter()
+            active = await active_methods_for_cell(session, api_key.org_id, dimensions)
+            gate = active.get("byte_exact_payload_dedup")
+            unique_texts, expansion, dedup_metrics = deduplicate_embedding_inputs(texts)
+            method_enabled = gate is not None
             provider = _embeddings_provider_label(str(connection.get("base_url") or ""), str(connection.get("adapter_profile") or ""))
-            cache_model = f"{model}:{requested_dims}" if requested_dims else f"{model}"
-            # Serve cache hits; collect misses to embed in one upstream call.
-            vectors: list[list[float] | None] = [None] * len(texts)
+            cache_model = f"embed:{direct_snapshot['endpoint_identity']}"
+            selected_texts = unique_texts if method_enabled else list(texts)
+            selected_expansion = expansion if method_enabled else list(range(len(texts)))
+            vectors: list[list[float] | None] = [None] * len(selected_texts)
             pending_idx: list[int] = []
             pending_text: list[str] = []
-            for i, text_value in enumerate(texts):
-                hit = cached_embedding(text_value, model=cache_model, provider=provider) if text_value else None
+            cache_items_served = 0
+            for i, text_value in enumerate(selected_texts):
+                hit = cached_embedding(text_value, model=cache_model, provider=provider) if method_enabled and text_value else None
                 if hit is not None:
                     vectors[i] = hit
+                    cache_items_served += 1
                 else:
                     pending_idx.append(i)
                     pending_text.append(text_value)
+            preflight_ms = (time.perf_counter() - planning_started) * 1000.0
+            preflight_budget = float(gate[2]) if gate is not None else 0.0
+            if method_enabled and preflight_ms > preflight_budget:
+                await demote_gate_cell(
+                    session,
+                    org_id=api_key.org_id,
+                    gate_cell_id=int(gate[0]),
+                    reason="planning_latency_failure",
+                )
+                method_enabled = False
+                selected_texts = list(texts)
+                selected_expansion = list(range(len(texts)))
+                vectors = [None] * len(selected_texts)
+                pending_idx = list(range(len(selected_texts)))
+                pending_text = list(selected_texts)
+                cache_items_served = 0
+            provider_usage: dict[str, Any] = {}
             if pending_text:
                 try:
-                    computed = await native_embed(connection, model, pending_text, timeout_seconds=settings.request_timeout_seconds, dimensions=requested_dims)
+                    result = await native_embed_result(
+                        connection,
+                        model,
+                        pending_text,
+                        timeout_seconds=settings.request_timeout_seconds,
+                        dimensions=requested_dims,
+                    )
+                    computed = result.vectors
+                    provider_usage = dict(result.usage)
                 except ByteNativeError as exc:
                     status_code = _status_for_byte_error(exc.code, exc.status)
                     message = f"{exc.code}: {exc.provider_message}" if exc.provider_message else exc.code
@@ -2308,43 +2266,76 @@ def create_app() -> FastAPI:
                     return _openai_error("BYTE_EMBEDDINGS_PROVIDER_FAILED", 502, message="embeddings provider call failed")
                 for slot, vec in zip(pending_idx, computed, strict=False):
                     vectors[slot] = vec
-                    text_value = texts[slot]
+                    text_value = selected_texts[slot]
                     if text_value and vec:
-                        record_embedding(text_value, vec, model=cache_model, provider=provider)
+                        persist_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                record_embedding,
+                                text_value,
+                                vec,
+                                model=cache_model,
+                                provider=provider,
+                            )
+                        )
+                        persist_tasks = getattr(app.state, "embedding_persist_tasks", set())
+                        persist_tasks.add(persist_task)
+                        persist_task.add_done_callback(persist_tasks.discard)
+                        app.state.embedding_persist_tasks = persist_tasks
+            unique_vectors = [vec or [] for vec in vectors]
+            restored_vectors = restore_embedding_order(unique_vectors, selected_expansion)
             data = [
-                {"object": "embedding", "embedding": _encode_embedding(vec, encoding_format) if vec else [], "index": i}
-                for i, vec in enumerate(vectors)
+                {
+                    "object": "embedding",
+                    "embedding": _encode_embedding(vec, encoding_format),
+                    "index": i,
+                }
+                for i, vec in enumerate(restored_vectors)
             ]
-            prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
-            embedded_tokens = sum(approx_tokens(text_value) for text_value in pending_text)
-            # Wave 2: bill embedded (provider-confirmed) tokens at optimization-input, cache-served tokens at cache-read.
-            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, input_tokens=embedded_tokens, cache_read_tokens=prompt_tokens - embedded_tokens)
+            provider_input_tokens = usage_count(provider_usage, "prompt_tokens", "input_tokens", "tokens_in")
+            usage_present = any(key in provider_usage for key in ("prompt_tokens", "input_tokens", "tokens_in"))
+            trust = validate_provider_usage(
+                provider_input_tokens if usage_present else None,
+                0 if usage_present else None,
+                {"input": pending_text},
+                provider_call_skipped=not pending_text,
+            )
+            applied = bool(method_enabled and (int(dedup_metrics["duplicate_items_removed"]) > 0 or cache_items_served > 0))
+            elapsed_ms = int((time.perf_counter() - planning_started) * 1000.0)
+            record = await _record_embeddings_usage(
+                session,
+                org_id=api_key.org_id,
+                api_key=api_key,
+                alias=alias,
+                provider_input_tokens=provider_input_tokens,
+                usage_state=trust.state,
+                latency_ms=elapsed_ms,
+                endpoint_identity_value=str(direct_snapshot["endpoint_identity"]),
+                payload_hash_value=str(direct_snapshot["payload_hash"]),
+                gate_cell_id=gate[0] if gate else None,
+                applied=applied,
+                duplicate_items_removed=int(dedup_metrics["duplicate_items_removed"]) if method_enabled else 0,
+                cache_items_served=cache_items_served,
+            )
             return {
                 "object": "list",
                 "data": data,
-                "model": model,
-                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+                "model": model_alias,
+                "usage": {
+                    "prompt_tokens": provider_input_tokens if trust.state == "trusted" else 0,
+                    "total_tokens": provider_input_tokens if trust.state == "trusted" else 0,
+                },
+                "byte": {
+                    "request_id": record["request_id"],
+                    "method_ids": ["byte_exact_payload_dedup"] if applied else [],
+                    "usage_state": trust.state,
+                    "duplicate_items_removed": int(dedup_metrics["duplicate_items_removed"]) if method_enabled else 0,
+                    "cache_items_served": cache_items_served,
+                    "measurement_basis": record["measurement_basis"],
+                    "savings_usd": record["savings_usd"],
+                },
             }
 
-        # Fall back to the local CPU ONNX embedder when no provider connection is configured.
-        local_vectors = _local_embed_texts(texts, model)
-        if local_vectors is not None:
-            data = [
-                {"object": "embedding", "embedding": _encode_embedding(vec, encoding_format), "index": i}
-                for i, vec in enumerate(local_vectors)
-            ]
-            prompt_tokens = sum(approx_tokens(text_value) for text_value in texts)
-            # Wave 2: mint the billable embeddings BCU row for the local-embedder path too (no cache layer).
-            await _record_embeddings_usage(session, org_id=api_key.org_id, api_key=api_key, model=model, input_tokens=prompt_tokens, cache_read_tokens=0)
-            return {
-                "object": "list",
-                "data": data,
-                "model": model,
-                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
-            }
-
-        # Neither a provider connection nor a local embedder is available: today's behaviour.
-        return _openai_error("BYTE_EMBEDDINGS_NOT_CONFIGURED", 503, message="no embeddings provider or local embedder configured")
+        return _openai_error("BYTE_EMBEDDINGS_UNSUPPORTED", 400, message="the model scoped to this key does not support embeddings")
 
     @app.get("/api/v1/requests", response_model=None)
     async def list_requests(
@@ -2373,7 +2364,6 @@ def create_app() -> FastAPI:
         if model != "all":
             rows = [row for row in rows if row.alias == model or row.selected_alias == model]
         if page is None:
-            # limit is honored without a page (the CLI always sends it); capped defensively.
             return [request_out(item) for item in rows[: max(1, min(int(limit or 50), 500))]]
         start = max(0, (page - 1) * limit)
         selected = rows[start : start + limit]
@@ -2387,16 +2377,12 @@ def create_app() -> FastAPI:
                 "status": status_value,
                 "received_at": serialize_dt(item.created_at),
                 "total_latency_ms": item.latency_ms,
-                "requested_model": item.alias,
-                "routed_model": item.selected_alias,
                 "model": item.selected_alias or item.alias,
-                "route_reason": item.router_kind or item.route_layer,
-                "route_confidence": item.decision_score,
                 "cache_hit": bool(item.provider_call_skipped),
-                "cache_hit_type": ("semantic" if int(item.semantic_hit_tokens or 0) else "exact" if int(item.exact_hit_tokens or 0) else "response") if item.provider_call_skipped else None,
+                "cache_hit_type": "exact" if item.provider_call_skipped else None,
                 "savings_pct": (item.savings_usd / raw_cost * 100.0) if raw_cost else 0.0,
-                "signed_cost_delta_usd": item.actual_cost_delta_usd or item.cost_delta_usd,
-                "signed_latency_delta_ms": item.actual_latency_delta_ms or item.latency_delta_ms,
+                "measurement_basis": item.measurement_basis,
+                "endpoint_identity_match": item.endpoint_identity_match,
             }
 
         return {
@@ -2569,15 +2555,11 @@ def create_app() -> FastAPI:
         per_bcu_rate = rate_card.get("rate_usd")
         skus = {
             "gateway": byte_bcu.SKU_GATEWAY_MICRO_BCU,
-            "route_simple": byte_bcu.SKU_ROUTE_SIMPLE_MICRO_BCU,
-            "route_quality": byte_bcu.SKU_ROUTE_QUALITY_MICRO_BCU,
-            "route_multi": byte_bcu.SKU_ROUTE_MULTI_MICRO_BCU,
-            "opt_input_per_1k": byte_bcu.SKU_OPT_INPUT_MICRO_BCU_PER_1K,
-            "opt_output_per_1k": byte_bcu.SKU_OPT_OUTPUT_MICRO_BCU_PER_1K,
+            "input_per_1k": byte_bcu.SKU_INPUT_MICRO_BCU_PER_1K,
+            "output_per_1k": byte_bcu.SKU_OUTPUT_MICRO_BCU_PER_1K,
             "cache_read_per_1k": byte_bcu.SKU_CACHE_READ_MICRO_BCU_PER_1K,
             "cache_write_per_1k": byte_bcu.SKU_CACHE_WRITE_MICRO_BCU_PER_1K,
-            "compression_per_1k": byte_bcu.SKU_COMPRESSION_MICRO_BCU_PER_1K,
-            "eval_per_1k": byte_bcu.SKU_EVAL_MICRO_BCU_PER_1K,
+            "proof_per_1k": byte_bcu.SKU_PROOF_MICRO_BCU_PER_1K,
         }
         return {
             "tier": str(rate_card.get("tier") or byte_bcu.tier_for_plan(plan)),
@@ -2602,22 +2584,12 @@ def create_app() -> FastAPI:
         org_id = current.org_id
         period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         period_end = billing_period_end(period_start)
-        sums = (
-            await session.execute(
-                select(
-                    func.coalesce(func.sum(ByteUsageLedger.pass_through_micro_usd), 0),
-                    func.coalesce(func.sum(ByteUsageLedger.bcu_fee_micro_usd), 0),
-                    func.coalesce(func.sum(ByteUsageLedger.premium_micro_usd), 0),
-                    func.coalesce(func.sum(ByteUsageLedger.value_share_micro_usd), 0),
-                    func.coalesce(func.sum(ByteUsageLedger.customer_bill_micro_usd), 0),
-                ).where(
-                    ByteUsageLedger.org_id == int(org_id),
-                    ByteUsageLedger.created_at >= period_start,
-                    ByteUsageLedger.created_at < period_end,
-                )
-            )
-        ).one()
-        pass_through_micro, bcu_micro, premium_micro, value_share_micro, customer_bill_micro = (int(value or 0) for value in sums)
+        pass_through_micro, bcu_micro, premium_micro, value_share_micro, customer_bill_micro = await billing_ledger_totals(
+            session,
+            org_id=org_id,
+            period_start=period_start,
+            period_end=period_end,
+        )
         sub = await get_subscription(session, org_id)
         currency = (sub.invoice_currency if sub is not None else get_settings().billing_currency_default).upper()
         platform_micro = 0
@@ -2664,12 +2636,8 @@ def create_app() -> FastAPI:
         session: AsyncSession = Depends(get_session),
         current: CurrentUser = Depends(require_billing_role),
     ) -> dict[str, Any]:
-        # A signed SAVINGS CERTIFICATE (Wave 4): the current-period signed-savings sample with its 95% CI, the
-        # confidence/quality floor, and the EXCLUDED traffic (unverified / no-baseline / non-billable rows that
-        # are recorded-but-kept-out-of-proof). Signed with the per-org key via byte_attest so a skeptic verifies
-        # it OFFLINE. It attests the INTEGRITY of OUR sample, not provider-countersigned ground truth.
+        # The certificate includes only trusted, same-endpoint, quality-passing measurements.
         org_id = current.org_id
-        settings = get_settings()
         period_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         period_end = billing_period_end(period_start)
         rows = list(
@@ -2684,22 +2652,31 @@ def create_app() -> FastAPI:
                 )
             ).scalars()
         )
-        # The PROOF sample is the dual-verified population only (savings_status verified|sampled); everything
-        # else is excluded-but-preserved and reported as excluded_traffic so the certificate is leak-proof.
-        proof_statuses = {"verified", "sampled"}
         sample_values: list[float] = []
-        excluded = {"unverified": 0, "no_baseline": 0, "estimated": 0, "non_billable": 0}
+        excluded = {
+            "non_billable": 0,
+            "no_measurement": 0,
+            "usage_untrusted": 0,
+            "endpoint_mismatch": 0,
+            "quality_failed": 0,
+        }
         for row in rows:
-            if not bool(getattr(row, "billable", True)):
+            if not row.billable:
                 excluded["non_billable"] += 1
                 continue
-            status = str(getattr(row, "savings_status", "") or "estimated")
-            if status in proof_statuses:
-                sample_values.append(float(getattr(row, "savings_usd", 0.0) or 0.0))
-            elif status in excluded:
-                excluded[status] += 1
-            else:
-                excluded["estimated"] += 1
+            if row.measurement_basis not in {"cache_skipped", "provider_reported", "paired_measured"}:
+                excluded["no_measurement"] += 1
+                continue
+            if row.usage_source == "usage_untrusted":
+                excluded["usage_untrusted"] += 1
+                continue
+            if not row.endpoint_identity_match:
+                excluded["endpoint_mismatch"] += 1
+                continue
+            if row.quality_result != "passed":
+                excluded["quality_failed"] += 1
+                continue
+            sample_values.append(float(row.savings_usd or 0.0))
         mean, lo, hi, half_width = byte_prove.mean_ci95(sample_values)
 
         def _finite(value: float) -> float | None:
@@ -2715,8 +2692,8 @@ def create_app() -> FastAPI:
             "savings_ci95_low_usd": _finite(lo),
             "savings_ci95_high_usd": _finite(hi),
             "savings_ci95_half_width_usd": _finite(half_width),
-            "quality_floor": str(settings.value_share_confidence_floor),
-            "min_evidence_n": int(settings.savings_confidence_min_evidence_n),
+            "quality_floor": "no_regression",
+            "min_evidence_n": MIN_GATE_SAMPLES,
             "excluded_traffic": excluded,
         }
         envelope = byte_attest.sign_for_org(
@@ -2734,7 +2711,7 @@ def create_app() -> FastAPI:
                 "high_usd": _finite(hi),
                 "half_width_usd": _finite(half_width),
             },
-            "quality_floor": str(settings.value_share_confidence_floor),
+            "quality_floor": "no_regression",
             "excluded_traffic": excluded,
             "org_fingerprint": byte_attest.key_fingerprint_for_org(org_id),
             "signed_envelope": envelope,
@@ -2756,32 +2733,9 @@ def create_app() -> FastAPI:
         await session.commit()
         return result
 
+    register_exact_routes(app)
     register_product_routes(app)
 
-    # Registered AFTER the product routes so the specific GET /api/v1/batch/jobs/{job_id}
-    # (defined in register_product_routes) is matched before this generic provider-batch
-    # poll route. Otherwise "jobs" binds to {provider} here and the handler 422s on the
-    # missing alias query — which broke `byte batch poll`.
-    @app.get("/api/v1/batch/{provider}/{batch_id}")
-    async def get_batch_status(
-        provider: str,
-        batch_id: str,
-        alias: str,
-        session: AsyncSession = Depends(get_session),
-        current: CurrentUser | None = Depends(require_user_or_dev),
-    ) -> dict[str, Any]:
-        try:
-            return await poll_chat_batch(
-                session,
-                alias_name=alias,
-                provider=provider,
-                batch_id=batch_id,
-                org_id=getattr(current, "org_id", None),
-            )
-        except ValueError as exc:
-            code = str(exc).split(":", 1)[0] or "BYTE_BATCH_POLL_FAILED"
-            status_code = 503 if code == "BYTE_BATCH_ROUTING_DISABLED" else 400
-            raise HTTPException(status_code=status_code, detail=code) from exc
     register_attachment_routes(app, require_api_key)
     register_media_routes(app)
     return app

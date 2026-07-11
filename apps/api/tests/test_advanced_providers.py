@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import struct
+import zlib
 from typing import Any
 
 import byte_api.native_adapters as na
@@ -10,7 +12,6 @@ from byte_api.native_adapters import (
     BYTE_AZURE,
     BYTE_BEDROCK,
     BYTE_COHERE,
-    BYTE_COMPATIBLE,
     BYTE_VERTEX,
     ByteNativeDelta,
     ByteNativeError,
@@ -23,11 +24,13 @@ def test_native_message_and_generative_dialects_mark_failed_tool_results() -> No
         {
             "role": "assistant",
             "content": None,
-            "tool_calls": [{
-                "id": "call_failed",
-                "type": "function",
-                "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'},
-            }],
+            "tool_calls": [
+                {
+                    "id": "call_failed",
+                    "type": "function",
+                    "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'},
+                }
+            ],
         },
         {
             "role": "tool",
@@ -78,9 +81,16 @@ class FakeStreamCtx:
 
 
 class FakeStreamResponse:
-    def __init__(self, status_code: int = 200, chunks: list[str] | None = None, text: str = "") -> None:
+    def __init__(
+        self,
+        status_code: int = 200,
+        chunks: list[str] | None = None,
+        text: str = "",
+        byte_chunks: list[bytes] | None = None,
+    ) -> None:
         self.status_code = status_code
         self._chunks = chunks or []
+        self._byte_chunks = byte_chunks or []
         self.text = text
 
     async def aread(self) -> bytes:
@@ -88,6 +98,10 @@ class FakeStreamResponse:
 
     async def aiter_text(self):  # type: ignore[no-untyped-def]
         for chunk in self._chunks:
+            yield chunk
+
+    async def aiter_bytes(self):  # type: ignore[no-untyped-def]
+        for chunk in self._byte_chunks:
             yield chunk
 
 
@@ -143,6 +157,27 @@ def _collect(agen_factory) -> list[ByteNativeDelta]:  # type: ignore[no-untyped-
         return out
 
     return asyncio.run(run())
+
+
+def _event_stream_frame(event_type: str, payload: dict[str, Any]) -> bytes:
+    def header(name: str, value: str) -> bytes:
+        raw_name = name.encode("utf-8")
+        raw_value = value.encode("utf-8")
+        return bytes([len(raw_name)]) + raw_name + bytes([7]) + struct.pack(">H", len(raw_value)) + raw_value
+
+    headers = b"".join(
+        (
+            header(":message-type", "event"),
+            header(":event-type", event_type),
+            header(":content-type", "application/json"),
+        )
+    )
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    total_length = 16 + len(headers) + len(body)
+    prelude = struct.pack(">II", total_length, len(headers))
+    prelude_crc = struct.pack(">I", zlib.crc32(prelude) & 0xFFFFFFFF)
+    message = prelude + prelude_crc + headers + body
+    return message + struct.pack(">I", zlib.crc32(message) & 0xFFFFFFFF)
 
 
 # ---------------------------------------------------------------------------
@@ -241,14 +276,16 @@ def test_cohere_body_shape() -> None:
 
 
 def test_cohere_preserves_parallel_tool_results() -> None:
-    tools = [{
-        "type": "function",
-        "function": {
-            "name": "run_commands",
-            "description": "Run commands.",
-            "parameters": {"type": "object", "properties": {"commands": {"type": "array"}}},
-        },
-    }]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "run_commands",
+                "description": "Run commands.",
+                "parameters": {"type": "object", "properties": {"commands": {"type": "array"}}},
+            },
+        }
+    ]
     body = na._cohere_payload(
         [
             {"role": "user", "content": "Run both checks."},
@@ -318,11 +355,13 @@ def test_cohere_complete_surfaces_tool_calls(monkeypatch: Any) -> None:
         {
             "message": {
                 "role": "assistant",
-                "tool_calls": [{
-                    "id": "call_cohere",
-                    "type": "function",
-                    "function": {"name": "search", "arguments": '{"query":"Byte"}'},
-                }],
+                "tool_calls": [
+                    {
+                        "id": "call_cohere",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": '{"query":"Byte"}'},
+                    }
+                ],
             },
             "finish_reason": "TOOL_CALL",
             "usage": {"tokens": {"input_tokens": 4, "output_tokens": 3}},
@@ -330,13 +369,17 @@ def test_cohere_complete_surfaces_tool_calls(monkeypatch: Any) -> None:
     )
     _install_client(monkeypatch, client)
 
-    result = asyncio.run(na.complete({
-        "adapter_profile": BYTE_COHERE,
-        "endpoint_url": "https://api.cohere.com",
-        "secret_key": "co-key",
-        "model_ref": "command-r",
-        "messages": [{"role": "user", "content": "search"}],
-    }))
+    result = asyncio.run(
+        na.complete(
+            {
+                "adapter_profile": BYTE_COHERE,
+                "endpoint_url": "https://api.cohere.com",
+                "secret_key": "co-key",
+                "model_ref": "command-r",
+                "messages": [{"role": "user", "content": "search"}],
+            }
+        )
+    )
 
     assert result.content == ""
     assert result.finish_reason == "TOOL_CALL"
@@ -369,8 +412,7 @@ def test_cohere_stream_translates_sse_deltas(monkeypatch: Any) -> None:
         chunks=[
             'data: {"type":"content-delta","delta":{"message":{"content":{"text":"Hel"}}}}\n\n',
             'data: {"type":"content-delta","delta":{"message":{"content":{"text":"lo"}}}}\n\n',
-            'data: {"type":"message-end","delta":{"finish_reason":"COMPLETE"},'
-            '"usage":{"tokens":{"input_tokens":3,"output_tokens":2}}}\n\n',
+            'data: {"type":"message-end","delta":{"finish_reason":"COMPLETE"},"usage":{"tokens":{"input_tokens":3,"output_tokens":2}}}\n\n',
         ],
     )
     _install_client(monkeypatch, client)
@@ -394,42 +436,29 @@ def test_cohere_stream_translates_sse_deltas(monkeypatch: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3) Vertex -- kill-switch + OAuth bearer + generative body + vertex URL.
+# 3) Vertex -- OAuth bearer + generative body + vertex URL.
 # ---------------------------------------------------------------------------
-def test_vertex_inert_when_disabled(monkeypatch: Any) -> None:
-    monkeypatch.delenv("BYTE_VERTEX_ENABLED", raising=False)
-    # Disabled -> normalize maps byte_vertex to the OpenAI-compatible profile (inert).
-    assert na.normalize_adapter_profile(BYTE_VERTEX) == BYTE_COMPATIBLE
-
-
-def test_vertex_active_when_enabled(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
+def test_vertex_profile_is_never_silently_changed() -> None:
     assert na.normalize_adapter_profile(BYTE_VERTEX) == BYTE_VERTEX
 
 
-def test_vertex_project_region_parsed_from_base_url(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
+def test_vertex_project_region_parsed_from_base_url() -> None:
     base = "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1"
     project, region = na._vertex_project_region(base)
     assert project == "my-proj"
     assert region == "us-central1"
 
 
-def test_vertex_chat_url_shape(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
+def test_vertex_chat_url_shape() -> None:
     base = "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1"
     url = na._chat_url(base, BYTE_VERTEX, "gemini-1.5-pro", "{}")
-    assert url == (
-        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj"
-        "/locations/us-central1/publishers/google/models/gemini-1.5-pro:generateContent"
-    )
+    assert url == ("https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-1.5-pro:generateContent")
     stream_url = na._chat_url(base, BYTE_VERTEX, "gemini-1.5-pro", "{}", stream=True)
     assert stream_url.endswith(":streamGenerateContent?alt=sse")
 
 
 def test_vertex_complete_uses_generative_body_and_bearer(monkeypatch: Any) -> None:
     _reset_state()
-    monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
     # Monkeypatch the token mint so google-auth is never actually invoked.
     monkeypatch.setattr(na, "_vertex_access_token", lambda secret_key: "fake-vertex-token")
     client = FakeClient()
@@ -466,10 +495,12 @@ def test_vertex_complete_uses_generative_body_and_bearer(monkeypatch: Any) -> No
 def test_vertex_surfaces_generative_tool_calls() -> None:
     calls = na._extract_tool_calls(
         {
-            "candidates": [{
-                "content": {"parts": [{"functionCall": {"name": "search", "args": {"query": "Byte"}}}]},
-                "finishReason": "STOP",
-            }]
+            "candidates": [
+                {
+                    "content": {"parts": [{"functionCall": {"name": "search", "args": {"query": "Byte"}}}]},
+                    "finishReason": "STOP",
+                }
+            ]
         },
         BYTE_VERTEX,
     )
@@ -480,7 +511,6 @@ def test_vertex_surfaces_generative_tool_calls() -> None:
 
 def test_vertex_token_minted_and_cached(monkeypatch: Any) -> None:
     _reset_state()
-    monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
     # google-auth is a real dependency; patch the credential factory on the installed module so the
     # mint path runs without a live token exchange. Skip cleanly if the lib is absent.
     service_account = pytest.importorskip("google.oauth2.service_account")
@@ -515,27 +545,19 @@ def test_vertex_token_minted_and_cached(monkeypatch: Any) -> None:
 
 
 def test_vertex_bad_service_account_raises(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_VERTEX_ENABLED", "1")
     with pytest.raises(ByteNativeError) as exc:
         na._vertex_access_token("not-json")
     assert exc.value.code == "BYTE_MODEL_KEY_INVALID"
 
 
 # ---------------------------------------------------------------------------
-# 4) AWS Bedrock -- kill-switch + SigV4 + Converse body/response + stream fallback.
+# 4) AWS Bedrock -- SigV4 + Converse body/response + native event stream.
 # ---------------------------------------------------------------------------
-def test_bedrock_inert_when_disabled(monkeypatch: Any) -> None:
-    monkeypatch.delenv("BYTE_BEDROCK_ENABLED", raising=False)
-    assert na.normalize_adapter_profile(BYTE_BEDROCK) == BYTE_COMPATIBLE
-
-
-def test_bedrock_active_when_enabled(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+def test_bedrock_profile_is_never_silently_changed() -> None:
     assert na.normalize_adapter_profile(BYTE_BEDROCK) == BYTE_BEDROCK
 
 
-def test_bedrock_region_and_url(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+def test_bedrock_region_and_url() -> None:
     base = "https://bedrock-runtime.us-west-2.amazonaws.com"
     assert na._bedrock_region(base) == "us-west-2"
     url = na._bedrock_url(base, "acme.model-v1", stream=False)
@@ -544,8 +566,7 @@ def test_bedrock_region_and_url(monkeypatch: Any) -> None:
     assert stream_url.endswith("/converse-stream")
 
 
-def test_bedrock_body_converse_shape(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+def test_bedrock_body_converse_shape() -> None:
     body = na._bedrock_payload(
         [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
         {"max_tokens": 20, "temperature": 0.3, "top_p": 0.8},
@@ -555,8 +576,7 @@ def test_bedrock_body_converse_shape(monkeypatch: Any) -> None:
     assert body["inferenceConfig"] == {"maxTokens": 20, "temperature": 0.3, "topP": 0.8}
 
 
-def test_bedrock_preserves_tool_calls_results_and_failure_status(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+def test_bedrock_preserves_tool_calls_results_and_failure_status() -> None:
     tool = {
         "type": "function",
         "function": {
@@ -571,11 +591,13 @@ def test_bedrock_preserves_tool_calls_results_and_failure_status(monkeypatch: An
             {
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [{
-                    "id": "call_failed",
-                    "type": "function",
-                    "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'},
-                }],
+                "tool_calls": [
+                    {
+                        "id": "call_failed",
+                        "type": "function",
+                        "function": {"name": "run_commands", "arguments": '{"commands":["exit 1"]}'},
+                    }
+                ],
             },
             {
                 "role": "tool",
@@ -588,13 +610,15 @@ def test_bedrock_preserves_tool_calls_results_and_failure_status(monkeypatch: An
 
     assert body["messages"][1] == {
         "role": "assistant",
-        "content": [{
-            "toolUse": {
-                "toolUseId": "call_failed",
-                "name": "run_commands",
-                "input": {"commands": ["exit 1"]},
+        "content": [
+            {
+                "toolUse": {
+                    "toolUseId": "call_failed",
+                    "name": "run_commands",
+                    "input": {"commands": ["exit 1"]},
+                }
             }
-        }],
+        ],
     }
     result = body["messages"][2]["content"][0]["toolResult"]
     assert result["toolUseId"] == "call_failed"
@@ -612,7 +636,6 @@ def test_bedrock_preserves_tool_calls_results_and_failure_status(monkeypatch: An
 
 def test_bedrock_complete_signs_and_normalizes(monkeypatch: Any) -> None:
     _reset_state()
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
     client = FakeClient()
     client.request_result = FakeResponse(
         200,
@@ -649,9 +672,8 @@ def test_bedrock_complete_signs_and_normalizes(monkeypatch: Any) -> None:
     _reset_state()
 
 
-def test_bedrock_complete_and_stream_fallback_surface_tool_calls(monkeypatch: Any) -> None:
+def test_bedrock_complete_and_native_stream_surface_tool_calls(monkeypatch: Any) -> None:
     _reset_state()
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
     client = FakeClient()
     client.request_result = FakeResponse(
         200,
@@ -659,19 +681,46 @@ def test_bedrock_complete_and_stream_fallback_surface_tool_calls(monkeypatch: An
             "output": {
                 "message": {
                     "role": "assistant",
-                    "content": [{
-                        "toolUse": {
-                            "toolUseId": "call_bedrock",
-                            "name": "search",
-                            "input": {"query": "Byte"},
+                    "content": [
+                        {
+                            "toolUse": {
+                                "toolUseId": "call_bedrock",
+                                "name": "search",
+                                "input": {"query": "Byte"},
+                            }
                         }
-                    }],
+                    ],
                 }
             },
             "stopReason": "tool_use",
             "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
         },
     )
+    frames = b"".join(
+        (
+            _event_stream_frame(
+                "contentBlockStart",
+                {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "call_bedrock", "name": "search"}},
+                },
+            ),
+            _event_stream_frame(
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"query"'}}},
+            ),
+            _event_stream_frame(
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"toolUse": {"input": ':"Byte"}'}}},
+            ),
+            _event_stream_frame("messageStop", {"stopReason": "tool_use"}),
+            _event_stream_frame(
+                "metadata",
+                {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}},
+            ),
+        )
+    )
+    client.stream_response = FakeStreamResponse(byte_chunks=[frames[:19], frames[19:103], frames[103:]])
     _install_client(monkeypatch, client)
     payload = {
         "adapter_profile": BYTE_BEDROCK,
@@ -686,31 +735,37 @@ def test_bedrock_complete_and_stream_fallback_surface_tool_calls(monkeypatch: An
 
     assert complete.tool_calls[0]["id"] == "call_bedrock"
     stream_calls = [call for event in streamed for call in event.tool_calls]
+    assert stream_calls[0]["id"] == "call_bedrock"
     assert stream_calls[0]["function"]["name"] == "search"
-    assert json.loads(stream_calls[0]["function"]["arguments"]) == {"query": "Byte"}
+    arguments = "".join(call["function"]["arguments"] for call in stream_calls)
+    assert json.loads(arguments) == {"query": "Byte"}
+    assert next(event.finish_reason for event in streamed if event.finish_reason) == "tool_use"
+    assert next(event.usage for event in streamed if event.usage)["input_tokens"] == 3
+    assert streamed[-1].done is True
     _reset_state()
 
 
-def test_bedrock_bad_credentials_raise(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
+def test_bedrock_bad_credentials_raise() -> None:
     with pytest.raises(ByteNativeError) as exc:
         na._bedrock_credentials("only-one-part")
     assert exc.value.code == "BYTE_MODEL_KEY_INVALID"
 
 
-def test_bedrock_stream_falls_back_to_single_converse(monkeypatch: Any) -> None:
+def test_bedrock_stream_preserves_incremental_text(monkeypatch: Any) -> None:
     _reset_state()
-    monkeypatch.setenv("BYTE_BEDROCK_ENABLED", "1")
     client = FakeClient()
-    # The fallback runs a non-streamed Converse via the signed request() path.
-    client.request_result = FakeResponse(
-        200,
-        {
-            "output": {"message": {"content": [{"text": "stream-as-one"}]}},
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 2, "outputTokens": 3, "totalTokens": 5},
-        },
+    frames = b"".join(
+        (
+            _event_stream_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "stream-"}}),
+            _event_stream_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "native"}}),
+            _event_stream_frame("messageStop", {"stopReason": "end_turn"}),
+            _event_stream_frame(
+                "metadata",
+                {"usage": {"inputTokens": 2, "outputTokens": 3, "totalTokens": 5}},
+            ),
+        )
     )
+    client.stream_response = FakeStreamResponse(byte_chunks=[frames[:7], frames[7:61], frames[61:]])
     _install_client(monkeypatch, client)
     events = _collect(
         lambda: na.stream(
@@ -724,7 +779,10 @@ def test_bedrock_stream_falls_back_to_single_converse(monkeypatch: Any) -> None:
         )
     )
     joined = "".join(e.delta for e in events)
-    assert joined == "stream-as-one"
+    assert joined == "stream-native"
+    assert [event.delta for event in events if event.delta] == ["stream-", "native"]
+    assert next(event.finish_reason for event in events if event.finish_reason) == "end_turn"
+    assert next(event.usage for event in events if event.usage)["output_tokens"] == 3
     assert events[-1].done is True
     _reset_state()
 
@@ -732,13 +790,6 @@ def test_bedrock_stream_falls_back_to_single_converse(monkeypatch: Any) -> None:
 # ---------------------------------------------------------------------------
 # 5) Cloudflare Workers -- suppress stream_options only for that host.
 # ---------------------------------------------------------------------------
-def test_cloudflare_host_detected() -> None:
-    assert na._host_rejects_stream_options("https://api.cloudflare.com/client/v4/accounts/x/ai/v1") is True
-    assert na._host_rejects_stream_options("https://gateway.ai.cloudflare.com/v1/acct/gw/openai") is True
-    assert na._host_rejects_stream_options("https://foo.workers.ai/v1") is True
-    assert na._host_rejects_stream_options("https://api.openai.com/v1") is False
-
-
 def test_cloudflare_stream_body_omits_stream_options() -> None:
     body = na._chat_payload(
         {
@@ -781,16 +832,3 @@ def test_gateway_profiles_expose_new_providers() -> None:
         assert GATEWAY_PROFILES[mode]["adapter_profile"] == mode
         assert GATEWAY_PROFILES[mode]["label"].startswith("Byte ")
         assert "settings_key" in GATEWAY_PROFILES[mode]
-
-
-def test_settings_expose_advanced_provider_controls() -> None:
-    from byte_api.config import Settings
-
-    settings = Settings()
-    assert hasattr(settings, "azure_api_version")
-    assert settings.vertex_enabled is False
-    assert settings.bedrock_enabled is False
-    assert hasattr(settings, "model_gateway_azure_url")
-    assert hasattr(settings, "model_gateway_cohere_url")
-    assert hasattr(settings, "model_gateway_vertex_url")
-    assert hasattr(settings, "model_gateway_bedrock_url")

@@ -16,6 +16,7 @@ import {
   Copy as LuCopy,
   Cpu as LuCpu,
   Database as LuDatabase,
+  Download as LuDownload,
   Eye as LuEye,
   EyeOff as LuEyeOff,
   File as LuFile,
@@ -28,6 +29,7 @@ import {
   Info as LuInfo,
   Key as LuKey,
   LayoutGrid as LuLayoutGrid,
+  Link as LuLink,
   type LucideIcon,
   MessageSquareText as LuMessageSquareText,
   Monitor as LuMonitor,
@@ -112,6 +114,7 @@ export const Copy: Icon = adapt(LuCopy, "Copy");
 export const Cpu: Icon = adapt(LuCpu, "Cpu");
 export const Database: Icon = adapt(LuDatabase, "Database");
 export const Desktop: Icon = adapt(LuMonitor, "Desktop");
+export const Download: Icon = adapt(LuDownload, "Download");
 export const Eye: Icon = adapt(LuEye, "Eye");
 export const EyeSlash: Icon = adapt(LuEyeOff, "EyeSlash");
 export const Faders: Icon = adapt(LuSlidersHorizontal, "Faders");
@@ -126,6 +129,7 @@ export const Image: Icon = adapt(LuImage, "Image");
 export const Info: Icon = adapt(LuInfo, "Info");
 export const Key: Icon = adapt(LuKey, "Key");
 export const Lightning: Icon = adapt(LuZap, "Lightning");
+export const LinkSimple: Icon = adapt(LuLink, "LinkSimple");
 export const ListMagnifyingGlass: Icon = adapt(LuSearch, "ListMagnifyingGlass");
 export const MagnifyingGlass: Icon = adapt(LuSearch, "MagnifyingGlass");
 export const Moon: Icon = adapt(LuMoon, "Moon");

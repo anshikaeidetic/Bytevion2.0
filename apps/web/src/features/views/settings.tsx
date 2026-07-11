@@ -1,14 +1,14 @@
 "use client";
 
 import { type ReactNode, useEffect, useState } from "react";
-import { CaretRight, FileText, Gauge, Key, ShieldCheck } from "@/components/ui/icon";
+import { CaretRight, FileText, Key, ShieldCheck } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
-import type { ApiKeyRecord, HealthResponse, JsonRecord, MediaOptimizationsResponse, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
-import { BUTTON_ICON, Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow, StatusPill, Switch } from "@/components/ui/primitives";
+import type { ApiKeyRecord, HealthResponse, JsonRecord, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
+import { BUTTON_ICON, Button, CommandBar, EmptyState, Field, InlineError, Panel, SignalRow } from "@/components/ui/primitives";
 import { useConfirm } from "@/components/ui/confirm";
 import { EMPTY, asText, compactNumber } from "@/lib/format";
-import { displayState, isRecord, readNumber, readString } from "../runtime-records";
-import { InfoHint, OPTIMIZATION_PRESETS, SectionGrid, StatusRows, activePreset, layerDetail, layerEvidence, layerHelp, layerNeedsSetup, layerSetupAction, layerStatusLabel, layerToggleBlocked, makeOptimizationActions, pageTitle, valueOf } from "./shared";
+import { isRecord, readString } from "../runtime-records";
+import { SectionGrid, StatusRows, pageTitle, valueOf } from "./shared";
 
 // Local collapsible grouping built on <details>: native open/close state, no effect or ref, so
 // the React-compiler rules stay satisfied. Default-open keeps every control reachable on load;
@@ -37,7 +37,6 @@ export function SettingsView() {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [overview, setOverview] = useState<OptimizationsResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [mediaOptions, setMediaOptions] = useState<MediaOptimizationsResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [members, setMembers] = useState<JsonRecord[]>([]);
@@ -54,14 +53,13 @@ export function SettingsView() {
   };
 
   const reload = async () => {
-    const [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult] = await Promise.allSettled([
+    const [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult] = await Promise.allSettled([
       ByteAPI.auth.me(),
       ByteAPI.modelConnections.list(),
       ByteAPI.models.list(),
       ByteAPI.keys.list(),
       ByteAPI.optimizations.overview(),
       ByteAPI.health.check(),
-      ByteAPI.media.optimizations(),
     ]);
     setAccount(valueOf(accountResult, null) as unknown as JsonRecord | null);
     setConnections(valueOf(connectionResult, []));
@@ -69,8 +67,7 @@ export function SettingsView() {
     setKeys(valueOf(keyResult, []));
     setOverview(valueOf(optimizationResult, null));
     setHealth(valueOf(healthResult, null));
-    setMediaOptions(valueOf(mediaResult, null) as unknown as MediaOptimizationsResponse | null);
-    const rejected = [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult, mediaResult].find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
+    const rejected = [accountResult, connectionResult, modelResult, keyResult, optimizationResult, healthResult].find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
     setError(rejected ? asText(rejected.reason) : null);
   };
 
@@ -81,13 +78,6 @@ export function SettingsView() {
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
-
-  const { applyPreset, updateLayer } = makeOptimizationActions({
-    update: ByteAPI.optimizations.update,
-    reload,
-    setBusy,
-    setError,
-  });
 
   const clearChatHistory = async () => {
     if (!(await confirm({ title: "Clear chat history?", body: "This clears every chat session and stored chat evidence for this account.", danger: true, confirmLabel: "Clear history" }))) return;
@@ -103,60 +93,12 @@ export function SettingsView() {
     }
   };
 
-  const clearMemory = async () => {
-    if (!(await confirm({ title: "Clear session memory?", body: "Chat sessions and request history stay available.", danger: true, confirmLabel: "Clear memory" }))) return;
-    setBusy("clear-session-memory");
-    setError(null);
-    try {
-      await ByteAPI.account.clearMemory();
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const resetWorkspace = async () => {
     if (!(await confirm({ title: "Reset local workspace data?", body: "Sign-in stays active, but requests, cache, keys, model setup, jobs, projects, and chat history are cleared.", danger: true, confirmLabel: "Reset workspace" }))) return;
     setBusy("reset-workspace");
     setError(null);
     try {
       await ByteAPI.account.reset();
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const updateMediaPipeline = async (enabled: boolean) => {
-    setBusy("media-pipeline");
-    setError(null);
-    try {
-      // Opt-out is sticky ("off"); opt-in returns to the default "unset" so
-      // the org follows whatever the global kill switch says (currently on).
-      const desired = enabled ? "unset" : "off";
-      await ByteAPI.media.updateOptimizations({ media_pipeline_override: desired });
-      await reload();
-    } catch (err) {
-      setError(asText(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const runOptimizationBenchmark = async () => {
-    setBusy("optimization-benchmark");
-    setError(null);
-    try {
-      await ByteAPI.optimizations.benchmark({
-        suite: "client_smoke",
-        preset: activePreset(overview?.settings),
-        same_model: pricedModels < 2,
-        replicates: 1,
-      });
       await reload();
     } catch (err) {
       setError(asText(err));
@@ -218,12 +160,6 @@ export function SettingsView() {
   const enabledModels = models.filter((item) => item.enabled).length;
   const pricedModels = models.filter((item) => item.pricing_status === "verified").length;
   const activeKeys = keys.filter((item) => item.active).length;
-  const settingsSummary = overview?.summary as JsonRecord | undefined;
-  const settingsPresetModeGates = (Array.isArray(overview?.preset_mode_gates)
-    ? overview?.preset_mode_gates
-    : Array.isArray(settingsSummary?.preset_mode_gates)
-      ? settingsSummary?.preset_mode_gates
-      : []) as JsonRecord[];
 
   return (
     <div>
@@ -352,15 +288,12 @@ export function SettingsView() {
 
         <Section title="Data & Privacy" summary="Local resets, data export and retention, and the media pipeline.">
           <Panel className="xl:col-span-12" title="Data controls" eyebrow="local account">
-            <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-center">
+            <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_auto] lg:items-center">
               <div className="min-w-0">
-                <SignalRow label="Local reset" value="available" detail="Clear chat history, session memory, or all workspace data without leaving Settings." />
+                <SignalRow label="Local reset" value="available" detail="Clear chat history or all workspace data without leaving Settings." />
               </div>
               <Button variant="outline" onClick={() => void clearChatHistory()} busy={busy === "clear-chat-history"}>
                 Clear chat history
-              </Button>
-              <Button variant="outline" onClick={() => void clearMemory()} busy={busy === "clear-session-memory"}>
-                Clear memory
               </Button>
               <Button variant="danger" onClick={() => void resetWorkspace()} busy={busy === "reset-workspace"}>
                 Reset workspace
@@ -388,101 +321,52 @@ export function SettingsView() {
             </div>
           </Panel>
 
-          <Panel className="xl:col-span-12" title="Media pipeline" eyebrow="audio + video">
-            <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
-              <div className="min-w-0">
-                <SignalRow
-                  label="Audio + video routing"
-                  status={mediaOptions ? (mediaOptions.media_pipeline_override === "off" ? "off" : "on") : "loading"}
-                  detail="Byte routes audio and video through your wired native providers with silence-gating, fingerprint caching, scene segmentation, and dominance probes. Turn off to use the legacy local Whisper path for transcription."
-                />
-              </div>
-              <Switch
-                checked={mediaOptions ? mediaOptions.media_pipeline_override !== "off" : true}
-                disabled={busy === "media-pipeline" || mediaOptions === null}
-                label={mediaOptions && mediaOptions.media_pipeline_override !== "off" ? "on" : "off"}
-                onChange={(checked) => void updateMediaPipeline(checked)}
-              />
-            </div>
-          </Panel>
         </Section>
 
-        <Section title="Optimization" summary="Default preset, benchmark gate, and wired runtime controls.">
-          <Panel className="xl:col-span-12" title="Optimization preset" eyebrow="default behavior">
-            <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
-              {OPTIMIZATION_PRESETS.map((preset) => {
-                const selected = activePreset(overview?.settings) === preset.key;
-                return (
-                  <button
-                    key={preset.key}
-                    type="button"
-                    onClick={() => void applyPreset(preset)}
-                    className={`focus-ring min-w-0 overflow-hidden rounded-lg border p-4 text-left transition-colors duration-150 ${selected ? "border-accent bg-accent-soft" : "border-line bg-background/45 hover:border-line/60 hover:bg-panel-strong"}`}
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                      <h3 className={`min-w-0 break-words text-sm font-semibold ${selected ? "text-accent" : "text-foreground"}`}>{preset.title}</h3>
-                      <StatusPill status={busy === preset.key ? "saving" : selected ? "selected" : "available"} />
-                    </div>
-                    <p className="mt-2 min-w-0 break-words text-xs leading-5 text-muted">{preset.body}</p>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-4 flex justify-end">
-              <Button variant="outline" busy={busy === "optimization-benchmark"} disabled={pricedModels === 0} onClick={() => void runOptimizationBenchmark()}>
-                <Gauge size={BUTTON_ICON} />
-                Run smoke gate
-              </Button>
-            </div>
-            <div className="mt-3">
-              {settingsPresetModeGates.length ? (
-                <StatusRows
-                  rows={settingsPresetModeGates.map((gate) => ({
-                    label: `${displayState(readString(gate, "preset", "preset"))} / ${displayState(readString(gate, "execution_mode", "mode"))}`,
-                    status: displayState(readString(gate, "status", readString(gate, "passed") === "true" ? "passed" : "failed")),
-                    detail: `${readNumber(gate, "cost_reduction_pct").toFixed(1)}% cost, ${readNumber(gate, "latency_reduction_pct").toFixed(1)}% latency, ${readNumber(gate, "accuracy_lift_pct").toFixed(1)}% accuracy`,
-                  }))}
-                />
-              ) : (
-                <EmptyState title="No preset gate yet" body="Run the optimization benchmark to show same-model and routed pass/fail here." />
-              )}
-            </div>
+        <Section title="Optimization" summary="Automatic exact-endpoint policy and activation state.">
+          <Panel className="xl:col-span-4" title="Policy" eyebrow={overview?.policy.version ?? "loading"}>
+            <SignalRow label="Mode" value="automatic" />
+            <SignalRow label="Cost target" value={`${overview?.policy.target_cost_reduction_pct ?? 25}% minimum`} />
+            <SignalRow label="Latency" status={overview?.policy.latency_contract ?? "checking"} />
+            <SignalRow label="Active gates" value={`${compactNumber(overview?.summary.active_gate_cells)} / ${compactNumber(overview?.summary.gate_cells)}`} />
           </Panel>
 
-          <Panel className="xl:col-span-12" title="Advanced controls" eyebrow="runtime">
-            <details className="overflow-hidden rounded-lg border border-line bg-background/45 p-3">
-              <summary className="cursor-pointer eyebrow">Show wired runtime controls</summary>
-              <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-2">
-                {(overview?.layers ?? []).map((layer) => {
-                  const setupAction = layerSetupAction(layer);
-                  return (
-                    <div key={layer.key} className="grid min-w-0 gap-3 rounded-md border border-line bg-panel px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
-                      <div className="min-w-0">
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <h4 className="min-w-0 break-words text-sm font-semibold text-foreground">{layer.title}</h4>
-                          <StatusPill status={layerStatusLabel(layer.status)} />
-                          <InfoHint label={layerHelp(layer)} />
-                        </div>
-                        <p className="mt-1 text-xs leading-5 text-muted">{layerDetail(layer)}</p>
-                        {layerEvidence(layer) ? <p className="mt-1 text-xs leading-5 text-subtle">{layerEvidence(layer)}</p> : null}
-                      </div>
-                      <div className="flex flex-wrap items-center justify-end gap-3">
-                        {layerNeedsSetup(layer) ? (
-                          <Button variant="outline" onClick={() => (window.location.href = setupAction.href)}>
-                            {setupAction.label}
-                          </Button>
-                        ) : null}
-                        {layer.managed_by === "platform" ? (
-                          <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-[11px] font-medium text-muted">Platform managed</span>
-                        ) : (
-                          <Switch checked={layer.enabled} disabled={layerToggleBlocked(layer)} label={layer.enabled ? "on" : "off"} onChange={(checked) => void updateLayer(layer.key, checked)} />
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </details>
+          <Panel className="xl:col-span-4" title="Proof state" eyebrow="paired measurements">
+            <SignalRow label="Eligible samples" value={compactNumber(overview?.summary.eligible_samples)} />
+            <SignalRow label="Weighted reduction" value={`${(overview?.summary.weighted_cost_reduction_pct ?? 0).toFixed(2)}%`} />
+            <SignalRow label="Quality regressions" value={compactNumber(overview?.summary.quality_regressions)} status={overview?.summary.quality_regressions ? "failed" : "clear"} />
+            <SignalRow label="Endpoint violations" value={compactNumber(overview?.summary.endpoint_identity_violations)} status={overview?.summary.endpoint_identity_violations ? "failed" : "verified"} />
+          </Panel>
+
+          <Panel className="xl:col-span-4" title="Coverage" eyebrow="eligibility">
+            <SignalRow label="Eligibility rate" value={`${(overview?.summary.eligibility_rate_pct ?? 0).toFixed(2)}%`} />
+            <SignalRow label="Observing" value={compactNumber(overview?.summary.observing_gate_cells)} />
+            <SignalRow label="Demoted" value={compactNumber(overview?.summary.demoted_gate_cells)} />
+            <SignalRow label="Usage untrusted" value={compactNumber(overview?.summary.usage_untrusted_samples)} />
+          </Panel>
+
+          <Panel className="xl:col-span-6" title="Methods" eyebrow="measured effects only">
+            <StatusRows
+              rows={(overview?.methods ?? []).map((method) => ({
+                label: method.label,
+                status: method.applied_requests > 0 ? "measured" : "observing",
+                detail: `${compactNumber(method.applied_requests)} applied ? ${compactNumber(method.physical_input_tokens_removed)} physical tokens ? $${method.measured_savings_usd.toFixed(6)}`,
+              }))}
+            />
+          </Panel>
+
+          <Panel className="xl:col-span-6" title="Gate cells" eyebrow="latest window">
+            {(overview?.gates ?? []).length ? (
+              <StatusRows
+                rows={(overview?.gates ?? []).slice(0, 12).map((gate) => ({
+                  label: `${gate.harness} ? ${gate.model_alias} ? ${gate.method_id}`,
+                  status: gate.activation_state,
+                  detail: `${compactNumber(gate.eligible_samples)} samples ? ${gate.cost_reduction_lcb_pct.toFixed(2)}% cost LCB ? ${gate.p95_delta_ucb_ms.toFixed(1)} ms p95 UCB`,
+                }))}
+              />
+            ) : (
+              <EmptyState title="No gate cells yet" body="Paired samples populate exact endpoint gate cells." />
+            )}
           </Panel>
         </Section>
       </div>

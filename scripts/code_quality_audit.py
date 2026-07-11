@@ -14,7 +14,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRACKED_DIRS = (
     Path("apps/api/byte_api"),
-    Path("apps/api/byte_router"),
     Path("apps/web/src"),
     Path("engines/byte-gateway"),
     Path("scripts"),
@@ -372,7 +371,7 @@ def write_json(path: Path, value: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Bytevion deterministic code quality audit.")
+    parser = argparse.ArgumentParser(description="Byte deterministic code quality audit.")
     parser.add_argument("--baseline", default="scripts/quality_baseline.json")
     parser.add_argument("--gate", action="store_true")
     parser.add_argument("--write-baseline", action="store_true")

@@ -48,11 +48,7 @@ BYTE_REASONING = "byte_reasoning"
 BYTE_MESSAGES = "byte_messages"
 BYTE_GENERATIVE = "byte_generative"
 BYTE_PRIVATE = "byte_private"
-# Advanced provider profiles. byte_azure / byte_cohere are OpenAI-shape transports with a
-# different header/route + (for cohere) a translated body and response, so they ship live.
-# byte_vertex / byte_bedrock need signed/OAuth crypto and an extra dependency; they stay behind
-# a default-off kill-switch (dark rollout) and normalize to byte_compatible when off so an
-# unconfigured deploy behaves exactly as today (never-worse).
+# Native profiles keep their own authentication, routes, request bodies, and response shapes.
 BYTE_AZURE = "byte_azure"
 BYTE_COHERE = "byte_cohere"
 BYTE_VERTEX = "byte_vertex"
@@ -63,7 +59,7 @@ _RETRY_STATUS = {429, 500, 502, 503, 504}
 # Transient upstream statuses (rate-limits, gateway hiccups) get more attempts than
 # permanent 4xx so a brief throttle clears instead of surfacing a hard failure. The
 # backoff is capped and honors any ``Retry-After`` the provider sends.
-_REQUEST_MAX_ATTEMPTS = 4
+_REQUEST_MAX_ATTEMPTS = 1
 _RETRY_BACKOFF_BASE = 0.25
 _RETRY_BACKOFF_CAP = 4.0
 _LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16, keepalive_expiry=20.0)
@@ -187,10 +183,8 @@ def headroom_for_host(url: str) -> float:
     """Remaining concurrency headroom for a host's provider lane, in [0, 1] (1 == fully idle).
 
     Read off the live ``asyncio.Semaphore`` for the host: available permits / the lane's configured
-    limit. A host with no seated semaphore yet (never routed to in this process) reports full headroom
-    (1.0) -- the conservative cold-start value the arbitrage viability layer treats as "no penalty",
-    matching the parity prior. Pure read, no locking, never raises: the arbitrage health build calls
-    this on the hot path and must never fail on telemetry.
+    limit. A host with no seated semaphore reports full headroom. This is a pure telemetry read and
+    never raises.
 
     The semaphore's available-permit count is read from its public ``_value`` (CPython asyncio's
     internal counter); if that attribute is ever absent we degrade to full headroom rather than raise.
@@ -225,7 +219,7 @@ class ByteNativeError(RuntimeError):
         # ``detail`` is the raw upstream body (truncated). ``status`` is the upstream
         # HTTP status when the failure originated from a provider response, and
         # ``provider_message`` is the human-readable reason parsed out of the body.
-        # All three are carried end-to-end so the gateway and CLI can show the real
+        # All three are carried end-to-end so the gateway and admin can show the real
         # reason instead of an opaque ``BYTE_NATIVE_REQUEST_FAILED``.
         self.detail = detail
         self.status = status
@@ -278,26 +272,24 @@ class ByteNativeResult:
 
 
 @dataclass(slots=True)
+class ByteNativeEmbeddingResult:
+    vectors: list[list[float]]
+    usage: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class ByteNativeDelta:
     delta: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str = ""
     done: bool = False
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    choices: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _from_codes(codes: list[int]) -> str:
     return "".join(chr(code) for code in codes)
-
-
-def _vertex_enabled() -> bool:
-    """Vertex kill-switch (dark rollout). Default off -> byte_vertex is inert."""
-    return os.getenv("BYTE_VERTEX_ENABLED", "0") == "1"
-
-
-def _bedrock_enabled() -> bool:
-    """Bedrock kill-switch (dark rollout). Default off -> byte_bedrock is inert."""
-    return os.getenv("BYTE_BEDROCK_ENABLED", "0") == "1"
 
 
 def normalize_adapter_profile(adapter_profile: str | None) -> str:
@@ -311,12 +303,6 @@ def normalize_adapter_profile(adapter_profile: str | None) -> str:
         "byte_gateway": BYTE_PRIVATE,
     }
     profile = legacy.get(profile, profile)
-    # Heavy providers are inert until their env kill-switch is set: an unconfigured deploy treats
-    # them as the OpenAI-compatible profile so nothing changes until an operator opts in.
-    if profile == BYTE_VERTEX and not _vertex_enabled():
-        return BYTE_COMPATIBLE
-    if profile == BYTE_BEDROCK and not _bedrock_enabled():
-        return BYTE_COMPATIBLE
     if profile in {
         BYTE_AUTO,
         BYTE_COMPATIBLE,
@@ -453,7 +439,15 @@ def _merge_models_page(merged: dict[str, Any], page: Any) -> None:
     merged["next_page_token"] = page.get("next_page_token")
 
 
-def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: str, *, stream: bool = False) -> str:
+def _chat_url(
+    base_url: str,
+    adapter_profile: str,
+    model_ref: str,
+    secret_key: str,
+    *,
+    stream: bool = False,
+    api_surface: str = "chat",
+) -> str:
     root = (base_url or default_base_url(adapter_profile)).strip().rstrip("/")
     profile = normalize_adapter_profile(adapter_profile)
     if profile == BYTE_MESSAGES:
@@ -468,7 +462,8 @@ def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: s
         # The base_url already carries /openai/deployments/{deployment}; we only append the
         # data-plane action plus the required api-version query string.
         separator = "&" if "?" in root else "?"
-        return f"{root}/chat/completions{separator}api-version={_azure_api_version()}"
+        action = "completions" if api_surface == "completions" else "chat/completions"
+        return f"{root}/{action}{separator}api-version={_azure_api_version()}"
     if profile == BYTE_COHERE:
         return f"{root}/v2/chat"
     if profile == BYTE_VERTEX:
@@ -479,7 +474,8 @@ def _chat_url(base_url: str, adapter_profile: str, model_ref: str, secret_key: s
             f"https://{region}-aiplatform.googleapis.com/v1/projects/{project}"
             f"/locations/{region}/publishers/google/models/{model_ref}:{action}{suffix}"
         )
-    return f"{root}/chat/completions"
+    action = "completions" if api_surface == "completions" else "chat/completions"
+    return f"{root}/{action}"
 
 
 # --- Vertex (OAuth2 service-account) ----------------------------------------------
@@ -585,8 +581,12 @@ def _bedrock_url(base_url: str, model_id: str, *, stream: bool = False) -> str:
     return f"https://bedrock-runtime.{region}.amazonaws.com/model/{urllib.parse.quote(model_id)}/{action}"
 
 
-async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any], *, stream: bool, timeout_seconds: float) -> httpx.Response:
-    """Sign a Converse request with SigV4 and send it over the shared httpx transport."""
+def _bedrock_signed_parts(
+    payload: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    stream: bool,
+) -> tuple[str, str, dict[str, str], str]:
     try:
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
@@ -600,9 +600,22 @@ async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any],
     url = _bedrock_url(base_url, model_id, stream=stream)
     breaker_scope = _payload_breaker_scope(payload)
     data = json.dumps(body)
-    aws_request = AWSRequest(method="POST", url=url, data=data, headers={"content-type": "application/json"})
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/vnd.amazon.eventstream" if stream else "application/json",
+    }
+    aws_request = AWSRequest(method="POST", url=url, data=data, headers=headers)
     SigV4Auth(Credentials(access_key, secret, session_token), "bedrock", region).add_auth(aws_request)
-    signed_headers = dict(aws_request.headers.items())
+    return url, data, dict(aws_request.headers.items()), breaker_scope
+
+
+async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any], *, stream: bool, timeout_seconds: float) -> httpx.Response:
+    """Sign a Converse request with SigV4 and send it over the shared httpx transport."""
+    url, data, signed_headers, breaker_scope = _bedrock_signed_parts(
+        payload,
+        body,
+        stream=stream,
+    )
     if breaker_is_open(url, breaker_scope):
         raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
     timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
@@ -621,7 +634,7 @@ async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any],
     if response.status_code in {401, 403}:
         raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
     if response.status_code == 404:
-        raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE", response.text[:500], status=404)
+        raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", response.text[:500], status=404)
     if response.status_code >= 500:
         breaker_record_failure(url, breaker_scope)
         raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
@@ -629,6 +642,153 @@ async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any],
         raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text[:500], status=response.status_code)
     breaker_record_success(url, breaker_scope)
     return response
+
+
+def _bedrock_event(message: Any) -> dict[str, Any]:
+    headers = message.headers if isinstance(message.headers, dict) else {}
+    message_type = str(headers.get(":message-type") or "event")
+    event_type = str(headers.get(":event-type") or "")
+    try:
+        decoded = json.loads(bytes(message.payload).decode("utf-8")) if message.payload else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID", "invalid event payload") from exc
+    body = decoded if isinstance(decoded, dict) else {}
+    if message_type in {"error", "exception"} or event_type.endswith("Exception"):
+        detail = json.dumps(body, ensure_ascii=True)[:500]
+        if event_type == "throttlingException":
+            raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", detail, status=429)
+        if event_type == "validationException":
+            raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", detail, status=400)
+        if event_type == "serviceUnavailableException":
+            raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", detail, status=503)
+        raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", detail, status=500)
+    if event_type and event_type not in body:
+        return {event_type: body}
+    return body
+
+
+def _bedrock_stream_delta(
+    event: dict[str, Any],
+    tool_state: dict[int, dict[str, str]],
+) -> ByteNativeDelta | None:
+    started = event.get("contentBlockStart")
+    if isinstance(started, dict):
+        index = int(started.get("contentBlockIndex") or 0)
+        start = started.get("start") if isinstance(started.get("start"), dict) else {}
+        tool = start.get("toolUse") if isinstance(start.get("toolUse"), dict) else None
+        if isinstance(tool, dict):
+            state = {
+                "id": str(tool.get("toolUseId") or f"call_{index}"),
+                "name": str(tool.get("name") or ""),
+            }
+            tool_state[index] = state
+            return ByteNativeDelta(
+                tool_calls=[
+                    {
+                        "index": index,
+                        "id": state["id"],
+                        "type": "function",
+                        "function": {"name": state["name"], "arguments": ""},
+                    }
+                ]
+            )
+
+    changed = event.get("contentBlockDelta")
+    if isinstance(changed, dict):
+        index = int(changed.get("contentBlockIndex") or 0)
+        delta = changed.get("delta") if isinstance(changed.get("delta"), dict) else {}
+        text = delta.get("text")
+        if isinstance(text, str):
+            return ByteNativeDelta(delta=text)
+        tool = delta.get("toolUse") if isinstance(delta.get("toolUse"), dict) else None
+        if isinstance(tool, dict):
+            state = tool_state.get(index, {"id": f"call_{index}", "name": ""})
+            return ByteNativeDelta(
+                tool_calls=[
+                    {
+                        "index": index,
+                        "id": state["id"],
+                        "type": "function",
+                        "function": {
+                            "name": state["name"],
+                            "arguments": str(tool.get("input") or ""),
+                        },
+                    }
+                ]
+            )
+
+    stopped = event.get("messageStop")
+    if isinstance(stopped, dict):
+        return ByteNativeDelta(finish_reason=str(stopped.get("stopReason") or ""))
+    metadata = event.get("metadata")
+    if isinstance(metadata, dict):
+        return ByteNativeDelta(usage=_bedrock_usage(metadata))
+    return None
+
+
+async def _bedrock_native_stream(
+    payload: dict[str, Any],
+    timeout_seconds: float,
+) -> AsyncIterator[ByteNativeDelta]:
+    try:
+        from botocore.eventstream import EventStreamBuffer
+    except ImportError as exc:  # pragma: no cover - dependency missing in a minimal install
+        raise ByteNativeError("BYTE_BEDROCK_DEPENDENCY_MISSING", "install botocore to use bedrock") from exc
+
+    url, data, signed_headers, breaker_scope = _bedrock_signed_parts(
+        payload,
+        _request_body(payload, stream=True),
+        stream=True,
+    )
+    if breaker_is_open(url, breaker_scope):
+        raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "breaker_open")
+    timeout = httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds))
+    client = await _get_client(url)
+    sem, host = await _provider_semaphore(url)
+    stream_buffer = EventStreamBuffer()
+    tool_state: dict[int, dict[str, str]] = {}
+    saw_output = False
+    async with sem:
+        try:
+            async with client.stream(
+                "POST",
+                url,
+                headers=signed_headers,
+                content=data,
+                timeout=timeout,
+            ) as response:
+                if response.status_code == 429:
+                    _on_provider_429(host)
+                    breaker_record_failure(url, breaker_scope)
+                    raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", await _stream_error_body(response), status=429)
+                if response.status_code in {401, 403}:
+                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", await _stream_error_body(response), status=response.status_code)
+                if response.status_code == 404:
+                    raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", await _stream_error_body(response), status=404)
+                if response.status_code >= 500:
+                    breaker_record_failure(url, breaker_scope)
+                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", await _stream_error_body(response), status=response.status_code)
+                if response.status_code >= 400:
+                    raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", await _stream_error_body(response), status=response.status_code)
+                async for chunk in response.aiter_bytes():
+                    stream_buffer.add_data(chunk)
+                    for message in stream_buffer:
+                        event = _bedrock_event(message)
+                        delta = _bedrock_stream_delta(event, tool_state)
+                        if delta is not None:
+                            saw_output = saw_output or bool(delta.delta) or bool(delta.tool_calls)
+                            yield delta
+        except UnicodeEncodeError as exc:
+            raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
+        except httpx.RequestError as exc:
+            breaker_record_failure(url, breaker_scope)
+            raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", str(exc)[:300]) from exc
+    if getattr(stream_buffer, "_data", b""):
+        raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID", "truncated event stream")
+    if not saw_output:
+        raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
+    breaker_record_success(url, breaker_scope)
+    yield ByteNativeDelta(done=True)
 
 
 async def _request_json(method: str, url: str, *, headers: dict[str, str] | None = None, payload: dict[str, Any] | None = None, timeout_seconds: float = 60.0, breaker_scope: str = "") -> Any:
@@ -665,7 +825,7 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
                     raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
                 if response.status_code == 404:
                     logger.debug("provider route missing: status=%s host=%s url=%s", response.status_code, host, url)
-                    raise ByteNativeError("BYTE_NATIVE_ROUTE_UNAVAILABLE", response.text[:500], status=404)
+                    raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", response.text[:500], status=404)
                 if response.status_code == 429:
                     # Survived every retry -- report as throttling, not a generic failure,
                     # and feed the breaker so a sustained rate-limit short-circuits fast.
@@ -717,7 +877,9 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "temperature",
         "max_tokens",
+        "max_completion_tokens",
         "top_p",
+        "top_k",
         "stop",
         "response_format",
         "tools",
@@ -740,13 +902,39 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "logprobs",
         "top_logprobs",
         "store",
+        "parallel_tool_calls",
+        "seed",
+        "n",
+        "frequency_penalty",
+        "presence_penalty",
+        "modalities",
+        "audio",
+        "service_tier",
+        "stream_options",
+        "user",
         # Gemini structured-output enforcement, staged by the output compiler. Inert on every other
         # family (the compatible/messages payload builders never read them); on the generative family
         # _generate_payload promotes them into generationConfig. Absent == today's behaviour.
         "response_schema",
         "response_mime_type",
     }
-    return {key: value for key, value in payload.items() if key in allowed and value is not None and value != {} and value != []}
+    generation = (
+        {
+            key: value
+            for key, value in payload["provider_parameters"].items()
+            if isinstance(key, str) and not key.startswith("_byte_") and value is not None
+        }
+        if isinstance(payload.get("provider_parameters"), dict)
+        else {}
+    )
+    generation.update(
+        {
+            key: value
+            for key, value in payload.items()
+            if key in allowed and value is not None and value != {} and value != []
+        }
+    )
+    return generation
 
 
 def _message_text(content: Any) -> str:
@@ -858,6 +1046,8 @@ def _tool_result_failed(message: dict[str, Any], text: str) -> bool:
     decoded = _decoded_tool_result(text)
     if failed(decoded):
         return True
+    if re.search(r"(?im)^\s*(?:error|failed)\s*:", text or ""):
+        return True
     match = re.search(r"command exited with code\s+(-?\d+)", text or "", flags=re.IGNORECASE)
     return bool(match and int(match.group(1)) != 0)
 
@@ -910,7 +1100,7 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
             continue
         role = str(item.get("role") or "user")
         text = _message_text(item.get("content"))
-        if role == "system":
+        if role in {"system", "developer"}:
             system_parts.append(text)
             continue
         if role == "tool":
@@ -974,8 +1164,13 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         body["temperature"] = generation["temperature"]
     if generation.get("top_p") is not None:
         body["top_p"] = generation["top_p"]
+    if generation.get("top_k") is not None:
+        body["top_k"] = generation["top_k"]
     if generation.get("stop") is not None:
         body["stop_sequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
+    for key in ("thinking", "service_tier", "metadata"):
+        if generation.get(key) is not None:
+            body[key] = generation[key]
     if stream:
         body["stream"] = True
     if generation.get("adaptive_effort") and os.getenv("BYTE_ANTHROPIC_ADAPTIVE_THINKING", "0") == "1":
@@ -1059,7 +1254,7 @@ def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
             continue
         role = str(item.get("role") or "user")
         text = _message_text(item.get("content"))
-        if role == "system":
+        if role in {"system", "developer"}:
             system_parts.append(text)
             continue
         if role == "tool":
@@ -1096,10 +1291,22 @@ def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         generation_config["temperature"] = generation["temperature"]
     if generation.get("top_p") is not None:
         generation_config["topP"] = generation["top_p"]
+    if generation.get("top_k") is not None:
+        generation_config["topK"] = generation["top_k"]
     if generation.get("max_tokens") is not None:
         generation_config["maxOutputTokens"] = generation["max_tokens"]
     if generation.get("stop") is not None:
         generation_config["stopSequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
+    for source, target in (
+        ("seed", "seed"),
+        ("n", "candidateCount"),
+        ("frequency_penalty", "frequencyPenalty"),
+        ("presence_penalty", "presencePenalty"),
+        ("logprobs", "responseLogprobs"),
+        ("top_logprobs", "logprobs"),
+    ):
+        if generation.get(source) is not None:
+            generation_config[target] = generation[source]
     thinking_config: dict[str, Any] = {}
     if generation.get("thinking_budget") is not None:
         thinking_config["thinkingBudget"] = generation["thinking_budget"]
@@ -1142,9 +1349,9 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     model_ref = str(payload.get("model_ref") or "")
     generation = _generation(payload)
     # Final outbound backstop: guarantee tool messages are paired to their assistant tool_calls
-    # turn before any provider sees the body. Every OpenAI-dialect call (main, baseline, fallback,
-    # agentic, consistency) flows through here, so no upstream optimization layer can emit an
-    # orphan tool turn and trip a provider 400. A well-paired transcript is unchanged.
+    # turn before any provider sees the body. Every OpenAI-dialect call flows through here,
+    # so no request can emit an orphan tool turn and trip a provider 400. A well-paired
+    # transcript is unchanged.
     raw_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     body: dict[str, Any] = {
         "model": model_ref,
@@ -1166,19 +1373,10 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
             logger.debug("dropped metadata for openai chat (store not enabled): keys=%s", sorted((dropped or {}).keys()) if isinstance(dropped, dict) else type(dropped).__name__)
     if stream:
         body["stream"] = True
-        # The Cloudflare Workers inference endpoint is OpenAI-compatible but 400s on
-        # stream_options.include_usage. Suppress that one line ONLY for the Cloudflare host so every
-        # other provider keeps usage streaming. The host is read off the configured endpoint_url so
-        # no caller plumbing changes.
-        if not _host_rejects_stream_options(str(payload.get("endpoint_url") or "")):
+        host = urllib.parse.urlsplit(str(payload.get("endpoint_url") or "")).hostname
+        if host == "api.openai.com":
             body.setdefault("stream_options", {"include_usage": True})
     return body
-
-
-def _host_rejects_stream_options(base_url: str) -> bool:
-    """True for hosts that reject OpenAI ``stream_options`` (currently the Cloudflare Workers host)."""
-    host = urllib.parse.urlsplit(base_url or "").netloc.lower()
-    return "cloudflare" in host or host.endswith(".workers.ai") or ".workers.ai" in host
 
 
 def _restore_reasoning_history(messages: list[dict[str, Any]], model_ref: str, endpoint_url: str) -> list[dict[str, Any]]:
@@ -1358,7 +1556,9 @@ def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], 
                 turn["tool_plan"] = text
             body_messages.append(turn)
             continue
-        if role not in {"system", "user", "assistant"}:
+        if role == "developer":
+            role = "system"
+        elif role not in {"system", "user", "assistant"}:
             role = "user"
         if role == "assistant" and not text.strip():
             continue
@@ -1379,6 +1579,8 @@ def _cohere_payload(messages: list[dict[str, Any]], generation: dict[str, Any], 
         body["temperature"] = generation["temperature"]
     if generation.get("top_p") is not None:
         body["p"] = generation["top_p"]
+    if generation.get("top_k") is not None:
+        body["k"] = generation["top_k"]
     if generation.get("stop") is not None:
         body["stop_sequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
     if stream:
@@ -1419,7 +1621,7 @@ def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any])
             continue
         role = str(item.get("role") or "user")
         text = _message_text(item.get("content"))
-        if role == "system":
+        if role in {"system", "developer"}:
             system_parts.append(text)
             continue
         if role == "tool":
@@ -1484,7 +1686,27 @@ def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     generation = _generation(payload)
     model_ref = str(payload.get("model_ref") or "")
-    if profile == BYTE_MESSAGES:
+    compatible_profiles = {
+        BYTE_AUTO,
+        BYTE_AZURE,
+        BYTE_COMPATIBLE,
+        BYTE_PRIVATE,
+        BYTE_REASONING,
+    }
+    if (
+        str(payload.get("native_api_surface") or "") == "completions"
+        and profile in compatible_profiles
+    ):
+        generation.pop("native_api_surface", None)
+        generation.pop("prompt", None)
+        body = {
+            "model": model_ref,
+            "prompt": payload.get("prompt", ""),
+            **generation,
+        }
+        if stream:
+            body["stream"] = True
+    elif profile == BYTE_MESSAGES:
         body = _messages_payload(messages, generation, model_ref, stream=stream)
     elif profile == BYTE_GENERATIVE:
         body = _generate_payload(messages, generation)
@@ -1549,9 +1771,7 @@ def _compatible_usage(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _provider_cache_write_tokens(usage: dict[str, Any] | None) -> int:
-    """The provider cache-WRITE token count (Anthropic ``cache_creation_input_tokens``), defensively
-    across field-name shapes. This is the 1.25x-priced creation cost the savings math must subtract so a
-    write that is never read shows as a net loss, not a phantom saving (plan B / L3). 0 when absent."""
+    """Return provider-reported cache-write tokens across native usage shapes."""
     usage = usage or {}
     for key in ("cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens"):
         value = usage.get(key)
@@ -1568,11 +1788,7 @@ def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
     input_tokens = usage.get("input_tokens")
     output_tokens = usage.get("output_tokens")
     cached_tokens = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
-    # Provider cache-WRITE tokens (Anthropic cache_creation_input_tokens, 1.25x priced). Surfaced so
-    # the savings math can subtract the write premium instead of only crediting reads (plan B / L3).
     cache_creation_tokens = _provider_cache_write_tokens(usage)
-    # Extended/adaptive-thinking tokens, when the provider surfaces them. Defensive across field
-    # shapes; absent => None (harmless). Lets Byte MEASURE reasoning spend instead of proxying it.
     output_details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
     reasoning_tokens = output_details.get("thinking_tokens") or usage.get("thinking_tokens")
     return _merge_usage(
@@ -1585,6 +1801,7 @@ def _messages_usage(payload: dict[str, Any]) -> dict[str, Any]:
             "tokens_out": output_tokens,
             "cached_tokens": cached_tokens,
             "cache_creation_input_tokens": cache_creation_tokens or None,
+            "input_excludes_cache_tokens": bool(cached_tokens or cache_creation_tokens),
             "reasoning_tokens": reasoning_tokens,
         },
     )
@@ -1835,7 +2052,13 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
             raw=response,
             tool_calls=_extract_tool_calls(response, profile),
         )
-    url = _chat_url(base_url, profile, model_ref, secret_key)
+    url = _chat_url(
+        base_url,
+        profile,
+        model_ref,
+        secret_key,
+        api_surface=str(payload.get("native_api_surface") or "chat"),
+    )
     response = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=_request_body(payload), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     if not isinstance(response, dict):
         raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
@@ -1855,12 +2078,7 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
         if lp_mean is not None:
             usage = {**usage, "logprob_mean": lp_mean}
     tool_calls = _extract_tool_calls(response, profile)
-    result = ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response, tool_calls=tool_calls)
-    if not result.content and not result.tool_calls and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE} and not payload.get("_byte_no_empty_stream_fallback"):
-        streamed = await _empty_compatible_stream_fallback(payload, timeout_seconds)
-        if streamed.content:
-            return streamed
-    return result
+    return ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response, tool_calls=tool_calls)
 
 
 async def _stream_error_body(response: httpx.Response) -> str:
@@ -1890,38 +2108,41 @@ def _compatible_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
     if not choices or not isinstance(choices[0], dict):
         return ByteNativeDelta(usage=usage)
+    normalized_choices: list[dict[str, Any]] = []
+    for position, choice in enumerate(choices):
+        if not isinstance(choice, dict):
+            continue
+        choice_delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message") if isinstance(choice.get("message"), dict) else {}
+        if not choice_delta and isinstance(choice.get("text"), str):
+            choice_delta = {"content": choice["text"]}
+        normalized: dict[str, Any] = {
+            "index": int(choice.get("index") if isinstance(choice.get("index"), int) else position),
+            "delta": dict(choice_delta),
+            "finish_reason": choice.get("finish_reason"),
+        }
+        if "logprobs" in choice:
+            normalized["logprobs"] = choice.get("logprobs")
+        normalized_choices.append(normalized)
     first = choices[0]
     delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
     message = first.get("message") if isinstance(first.get("message"), dict) else {}
-    text = delta.get("content") if isinstance(delta.get("content"), str) else message.get("content") if isinstance(message.get("content"), str) else ""
+    text = (
+        delta.get("content")
+        if isinstance(delta.get("content"), str)
+        else message.get("content")
+        if isinstance(message.get("content"), str)
+        else first.get("text")
+        if isinstance(first.get("text"), str)
+        else ""
+    )
     raw_tool_calls = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else message.get("tool_calls") if isinstance(message.get("tool_calls"), list) else []
     tool_calls = [call for call in raw_tool_calls if isinstance(call, dict)]
-    return ByteNativeDelta(delta=str(text or ""), usage=usage, finish_reason=str(first.get("finish_reason") or ""), tool_calls=tool_calls)
-
-
-async def _empty_compatible_stream_fallback(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
-    model_ref = str(payload.get("model_ref") or "")
-    parts: list[str] = []
-    usage: dict[str, Any] = {}
-    finish_reason = ""
-    tool_calls: list[dict[str, Any]] = []
-    fallback_payload = {**payload, "stream": True, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}
-    async for event in stream(fallback_payload, timeout_seconds):
-        if event.delta:
-            parts.append(event.delta)
-        if event.usage:
-            usage = _merge_usage(usage, event.usage)
-        if event.finish_reason:
-            finish_reason = event.finish_reason
-        if event.tool_calls:
-            tool_calls.extend(event.tool_calls)
-    return ByteNativeResult(
-        content="".join(parts),
+    return ByteNativeDelta(
+        delta=str(text or ""),
         usage=usage,
-        model=model_ref,
-        finish_reason=finish_reason,
-        raw={"fallback": "stream"},
+        finish_reason=str(first.get("finish_reason") or ""),
         tool_calls=tool_calls,
+        choices=normalized_choices,
     )
 
 
@@ -2076,6 +2297,8 @@ class _CohereStreamState:
 
 
 def _gateway_execute_url(payload: dict[str, Any]) -> str:
+    if str(payload.get("native_api_surface") or "") == "completions":
+        return ""
     root = str(payload.get("byte_gateway_url") or "").strip().rstrip("/")
     return f"{root}/byte/execute" if root else ""
 
@@ -2101,7 +2324,7 @@ def _delta_from_payload(profile: str, payload: dict[str, Any]) -> ByteNativeDelt
             return event
     if profile == BYTE_MESSAGES:
         event = _messages_delta(payload)
-        if event.delta or event.usage or event.finish_reason:
+        if event.delta or event.finish_reason or (payload.get("type") and event.usage):
             return event
         text, finish_reason = _messages_content(payload)
         return ByteNativeDelta(delta=text, usage=_messages_usage(payload), finish_reason=finish_reason)
@@ -2201,22 +2424,6 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
     return result
 
 
-async def _single_completion_delta(payload: dict[str, Any], timeout_seconds: float) -> AsyncIterator[ByteNativeDelta]:
-    result = await complete({**payload, "stream": False, "byte_gateway_url": ""}, timeout_seconds)
-    tool_calls = [
-        {**call, "index": call.get("index", index)}
-        for index, call in enumerate(result.tool_calls)
-        if isinstance(call, dict)
-    ]
-    yield ByteNativeDelta(
-        delta=result.content,
-        usage=result.usage,
-        finish_reason=result.finish_reason,
-        tool_calls=tool_calls,
-    )
-    yield ByteNativeDelta(done=True)
-
-
 async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> AsyncIterator[ByteNativeDelta]:
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     base_url = str(payload.get("endpoint_url") or default_base_url(profile)).strip().rstrip("/")
@@ -2224,8 +2431,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     breaker_scope = _payload_breaker_scope(payload)
     model_ref = str(payload.get("model_ref") or "")
     gateway_url = _gateway_execute_url(payload)
-    allow_empty_fallback = not bool(payload.get("_byte_no_empty_stream_fallback"))
-    emitted_content = False
+    saw_output = False
     # Anthropic and Cohere split tool calls across multiple stream events. Keep one state object per
     # request so parallel streams cannot mix call ids or argument fragments.
     _messages_state = _MessagesStreamState() if profile == BYTE_MESSAGES else None
@@ -2259,7 +2465,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                             except json.JSONDecodeError:
                                 continue
                             event = _translate(data)
-                            emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
+                            saw_output = saw_output or bool(event.delta) or bool(event.tool_calls)
                             yield event
                     if buffer.strip():
                         try:
@@ -2268,27 +2474,30 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                             data = {}
                         if isinstance(data, dict):
                             event = _translate(data)
-                            emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
+                            saw_output = saw_output or bool(event.delta) or bool(event.tool_calls)
                             yield event
-                    if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
-                        async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
-                            yield event
-                        return
+                    if not saw_output:
+                        raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
                     yield ByteNativeDelta(done=True)
                     return
         except UnicodeEncodeError as exc:
             raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
             breaker_record_failure(gateway_url, breaker_scope)
+            if saw_output:
+                raise ByteNativeError("BYTE_NATIVE_UNAVAILABLE", "stream_interrupted") from exc
     if profile == BYTE_BEDROCK:
-        # AWS streams Converse over the binary vnd.amazon.eventstream framing, which is materially
-        # more complex than SSE. Rather than ship a fragile partial parser, we run one full
-        # non-streamed Converse turn and emit it as a single delta. The text is identical to a
-        # streamed run; only the incremental cadence differs (documented fallback, never-worse).
-        async for event in _single_completion_delta(payload, timeout_seconds):
+        async for event in _bedrock_native_stream(payload, timeout_seconds):
             yield event
         return
-    url = _chat_url(base_url, profile, model_ref, secret_key, stream=True)
+    url = _chat_url(
+        base_url,
+        profile,
+        model_ref,
+        secret_key,
+        stream=True,
+        api_surface=str(payload.get("native_api_surface") or "chat"),
+    )
     body = _request_body(payload, stream=True)
     buffer = ""
     if breaker_is_open(url, breaker_scope):
@@ -2299,9 +2508,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
             if response.status_code in {401, 403}:
                 raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", await _stream_error_body(response), status=response.status_code)
             if response.status_code in {400, 404, 405, 406, 415, 422, 501}:
-                async for event in _single_completion_delta(payload, timeout_seconds):
-                    yield event
-                return
+                raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", await _stream_error_body(response), status=response.status_code)
             if response.status_code == 429:
                 logger.warning("provider stream 429: host=%s url=%s", _breaker_host(url), url)
                 breaker_record_failure(url, breaker_scope)
@@ -2327,7 +2534,7 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
                     except json.JSONDecodeError:
                         continue
                     event = _translate(data)
-                    emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
+                    saw_output = saw_output or bool(event.delta) or bool(event.tool_calls)
                     yield event
     except UnicodeEncodeError as exc:
         raise ByteNativeError("BYTE_MODEL_KEY_INVALID") from exc
@@ -2341,12 +2548,10 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
             data = {}
         if isinstance(data, dict):
             event = _translate(data)
-            emitted_content = emitted_content or bool(event.delta) or bool(event.tool_calls)
+            saw_output = saw_output or bool(event.delta) or bool(event.tool_calls)
             yield event
-    if not emitted_content and allow_empty_fallback and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
-        async for event in _single_completion_delta({**payload, "byte_gateway_url": "", "_byte_no_empty_stream_fallback": True}, timeout_seconds):
-            yield event
-        return
+    if not saw_output:
+        raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
     yield ByteNativeDelta(done=True)
 
 
@@ -2431,7 +2636,36 @@ def _parse_embedding_vectors(payload: Any, count: int) -> list[list[float]]:
     return vectors
 
 
-async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeout_seconds: float = 60.0, *, dimensions: int | None = None) -> list[list[float]]:
+def _embedding_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    metadata = payload.get("usageMetadata") if isinstance(payload.get("usageMetadata"), dict) else {}
+    input_tokens = (
+        usage.get("prompt_tokens")
+        or usage.get("input_tokens")
+        or usage.get("total_tokens")
+        or metadata.get("promptTokenCount")
+        or metadata.get("totalTokenCount")
+    )
+    return {
+        **usage,
+        **metadata,
+        "prompt_tokens": input_tokens,
+        "input_tokens": input_tokens,
+        "tokens_in": input_tokens,
+        "completion_tokens": 0,
+        "output_tokens": 0,
+        "tokens_out": 0,
+    }
+
+
+async def embed_result(
+    connection: dict[str, Any],
+    model: str,
+    inputs: list[str],
+    timeout_seconds: float = 60.0,
+    *,
+    dimensions: int | None = None,
+) -> ByteNativeEmbeddingResult:
     """Embed ``inputs`` against a configured embeddings-capable connection and return one vector per
     input (index-aligned). ``connection`` carries ``base_url`` / ``secret_key`` / ``adapter_profile``.
 
@@ -2441,7 +2675,7 @@ async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeo
     masking it. An empty input list returns [] without a network call."""
     texts = [str(item) for item in (inputs or [])]
     if not texts:
-        return []
+        return ByteNativeEmbeddingResult(vectors=[])
     profile = normalize_adapter_profile(str(connection.get("adapter_profile") or BYTE_COMPATIBLE))
     secret_key = str(connection.get("secret_key") or "")
     url = _embeddings_url(connection)
@@ -2450,4 +2684,28 @@ async def embed(connection: dict[str, Any], model: str, inputs: list[str], timeo
         # Honored by text-embedding-3 and the voyage/jina families; ignored upstream otherwise.
         body["dimensions"] = dimensions
     payload = await _request_json("POST", url, headers=_headers(profile, secret_key), payload=body, timeout_seconds=timeout_seconds, breaker_scope=secret_key)
-    return _parse_embedding_vectors(payload, len(texts))
+    if not isinstance(payload, dict):
+        raise ByteNativeError("BYTE_EMBEDDINGS_RESPONSE_INVALID")
+    return ByteNativeEmbeddingResult(
+        vectors=_parse_embedding_vectors(payload, len(texts)),
+        usage=_embedding_usage(payload),
+        raw=payload,
+    )
+
+
+async def embed(
+    connection: dict[str, Any],
+    model: str,
+    inputs: list[str],
+    timeout_seconds: float = 60.0,
+    *,
+    dimensions: int | None = None,
+) -> list[list[float]]:
+    result = await embed_result(
+        connection,
+        model,
+        inputs,
+        timeout_seconds=timeout_seconds,
+        dimensions=dimensions,
+    )
+    return result.vectors

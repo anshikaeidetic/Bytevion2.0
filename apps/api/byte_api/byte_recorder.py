@@ -5,8 +5,8 @@ economic + decision ledger of every request, but NOT the prompt / response /
 streaming-delta / tool I/O of an agentic session. This module is that one
 genuinely-missing primitive: it tees the agent<->LLM I/O of an agentic session
 into a durable, encrypted run bundle (``ByteRunBundle`` + ``ByteRunTurn``) so a
-later ``run-diff`` can replay the session counterfactually against a different
-model/preset with the recorded TOOL RESULTS PINNED.
+later ``run-diff`` can replay the session against the same endpoint and model
+with the recorded tool results pinned.
 
 THE TEE IS NON-PERTURBING (the load-bearing invariant). Streaming deltas are
 buffered into the active turn AFTER they are yielded to the client, each stamped
@@ -25,9 +25,8 @@ correlated by the request_id the gateway minted for that turn. A nested call nev
 opens a second bundle, so the recursion is recorded as N turns in ONE bundle, never
 N nested bundles.
 
-ON BY DEFAULT + OPT-OUT + RETENTION. The recorder runs automatically for agentic
-sessions when the env ``BYTE_RUN_RECORDER`` is on (default TRUE) AND the org keeps
-``byte_optimization_settings.run_recorder_enabled`` (per-org opt-out). A retention
+ON BY DEFAULT + RETENTION. The recorder runs automatically for agentic sessions
+when ``BYTE_RUN_RECORDER`` is on (default true). A retention
 cap (``BYTE_RUN_RECORDER_RETENTION_BUNDLES``) keeps only the most recent N bundles
 per org so storage is bounded.
 
@@ -50,7 +49,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
-from .models import ByteOptimizationSettings, ByteRunBundle, ByteRunTurn
+from .models import ByteRunBundle, ByteRunTurn
 
 # The contextvar that holds the ACTIVE recorder for the current agentic session. Only
 # the OUTERMOST scope sets it (and resets it on exit); nested ``execute_chat`` model
@@ -225,7 +224,7 @@ class RunRecorder:
 
 # --------------------------------------------------------------------------------------
 # Pure shaping helpers (NO DB / NO provider). These build the on-the-wire contract the
-# CLI renders, so they are unit-tested directly with hand-built turns.
+# admin portal renders, so they are unit-tested directly with hand-built turns.
 # --------------------------------------------------------------------------------------
 
 def turn_total_cost(turns: list[_PendingTurn]) -> float:
@@ -255,9 +254,9 @@ def bundle_contract(
     turns: list[_PendingTurn],
     has_tool_results_by_index: dict[int, bool] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the run-bundle contract the CLI renders. PURE.
+    """Assemble the run-bundle contract the admin portal renders. PURE.
 
-    Shape (BACKEND emits, CLI renders, MUST match)::
+    Shape (backend emits, admin renders, must match)::
 
         {bundle_id, session_id, label, created_at, turn_count, total_cost_usd,
          turns:[{turn_index, depends_on, selected_alias, finish_reason, cost_usd,
@@ -284,19 +283,8 @@ def bundle_contract(
 # --------------------------------------------------------------------------------------
 
 async def recorder_enabled_for_org(session: AsyncSession, org_id: int) -> bool:
-    """True when the recorder should run for this org: the env ceiling is on AND the
-    org has not opted out. A missing settings row reads as the default (ON), so a fresh
-    org records by default; an explicit ``run_recorder_enabled=False`` opts out."""
-    if not get_settings().run_recorder_enabled:
-        return False
-    row = (
-        await session.execute(
-            select(ByteOptimizationSettings.run_recorder_enabled).where(ByteOptimizationSettings.org_id == int(org_id))
-        )
-    ).first()
-    if row is None:
-        return True
-    return bool(row[0])
+    _ = session, org_id
+    return bool(get_settings().run_recorder_enabled)
 
 
 async def open_session_recorder(
@@ -396,7 +384,7 @@ async def _prune_retention(session: AsyncSession, org_id: int) -> None:
 
 
 # --------------------------------------------------------------------------------------
-# Read API (async) for the CLI: list bundles + fetch one bundle in the rendered contract.
+# Read API for admin: list bundles and fetch one bundle in the rendered contract.
 # These DECRYPT only the per-turn fields needed for the summary contract (no raw prompt /
 # response text leaves here), so a list/detail view never returns the encrypted I/O.
 # --------------------------------------------------------------------------------------
@@ -407,7 +395,7 @@ async def list_bundles(session: AsyncSession, org_id: int, *, limit: int = 50) -
     Each entry mirrors the ``bundle_contract`` summary (bundle_id, session_id, label,
     created_at, turn_count, total_cost_usd) plus a light per-turn list with finish_reason /
     cost / latency / tool-call names -- the same shape ``GET /api/v1/runs/{id}`` returns, so
-    the CLI renders a list and a detail view from one contract."""
+    admin renders a list and a detail view from one contract."""
     bundles = (
         await session.execute(
             select(ByteRunBundle)

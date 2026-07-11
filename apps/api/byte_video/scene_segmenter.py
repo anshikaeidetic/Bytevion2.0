@@ -71,7 +71,7 @@ def _iter_frames(container: av.container.input.InputContainer, video_stream: av.
     source_fps = float(getattr(video_stream, "average_rate", None) or getattr(video_stream, "rate", None) or 0) or 0.0
     if source_fps <= 0:
         source_fps = float(target_fps)
-    step = max(1, int(round(source_fps / target_fps)))
+    step = max(1, round(source_fps / target_fps))
     for counter, frame in enumerate(container.decode(video_stream)):
         if counter % step == 0:
             yield frame

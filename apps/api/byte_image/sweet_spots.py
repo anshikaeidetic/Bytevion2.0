@@ -60,7 +60,7 @@ def scaled_dimensions(width: int, height: int, sweet: SweetSpot) -> tuple[int, i
         return width, height
     # Scale so short side matches the sweet spot target.
     scale_short = sweet.short_side_px / float(short_side)
-    new_long = int(round(long_side * scale_short))
+    new_long = round(long_side * scale_short)
     if new_long > sweet.long_side_max_px:
         # Constrained by the long-side cap; rescale from there instead.
         scale_long = sweet.long_side_max_px / float(long_side)
@@ -69,4 +69,4 @@ def scaled_dimensions(width: int, height: int, sweet: SweetSpot) -> tuple[int, i
 
 
 def _apply_scale(width: int, height: int, scale: float) -> tuple[int, int]:
-    return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+    return max(1, round(width * scale)), max(1, round(height * scale))

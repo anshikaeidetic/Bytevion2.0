@@ -67,11 +67,11 @@ def decode_scenes_and_keyframes(
         source_fps = float(getattr(video_stream, "average_rate", None) or getattr(video_stream, "rate", None) or 0) or 0.0
         if source_fps <= 0:
             source_fps = float(target_fps)
-        seg_step = max(1, int(round(source_fps / target_fps)))
+        seg_step = max(1, round(source_fps / target_fps))
         # Keyframe cadence is by TIMESTAMP, not frame index: gating on counter
         # only sampled frames that cleared BOTH seg_step and kf_step, coupling the
         # keyframe rate to the segmentation stride. A ms interval is independent.
-        kf_interval_ms = max(1, int(round(1000 / max(1, keyframe_fps))))
+        kf_interval_ms = max(1, round(1000 / max(1, keyframe_fps)))
         next_kf_ms = 0
 
         counter = 0

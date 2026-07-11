@@ -48,7 +48,7 @@ Report a vulnerability privately to **security@bytevion.com**. Please do not ope
 
 ## 5. Operational security
 
-- Rate limiting on unauthenticated device-code endpoints, with throttled device polling.
+- Rate limiting on unauthenticated identity endpoints.
 - Brand and secret scanning, dependency audit, schema-drift and migration-graph gates run in CI.
 - Tenant isolation enforced at the query layer by `org_id`.
 
@@ -62,7 +62,7 @@ Report a vulnerability privately to **security@bytevion.com**. Please do not ope
 - CC6.7 (transmission): TLS plus HSTS.
 - CC7.2 and CC7.3 (monitoring): immutable audit trail with actor and request context; auth-failure logging.
 - CC8.1 (change management): migration-graph, schema-drift, and quality and coverage gates in CI.
-- A1 and C1 (availability, confidentiality): provider fallback, tenant isolation, encryption of confidential data.
+- A1 and C1 (availability, confidentiality): same-endpoint retry, tenant isolation, encryption of confidential data.
 
 ### GDPR
 
@@ -80,4 +80,4 @@ Report a vulnerability privately to **security@bytevion.com**. Please do not ope
 
 HIPAA covered-entity or business-associate status additionally requires a signed BAA and the administrative and physical safeguards of 164.308 and 164.310, which are organizational.
 
-_Last reviewed: 2026-06-03._
+_Last reviewed: 2026-07-11._

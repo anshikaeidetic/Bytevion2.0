@@ -98,7 +98,7 @@ def count_tokens(
 
 
 def count_text_tokens(text: str, *, model_ref: str = "", adapter_profile: str = "") -> int:
-    """Token count for a raw string (no per-message chat framing) — for compression budgeting.
+    """Token count for a raw string without per-message chat framing.
     Uses tiktoken for OpenAI-family models when available, else the approx heuristic; mirrors
     count_tokens' backend selection so the two agree on a given model."""
     if not text:

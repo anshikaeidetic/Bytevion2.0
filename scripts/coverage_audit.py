@@ -1,4 +1,4 @@
-"""Bytevion deterministic Python coverage regression gate.
+"""Byte deterministic Python coverage regression gate.
 
 Reads coverage.json produced by pytest-cov / coverage.py and gates the build:
   - overall coverage may drop at most overall_tolerance_pp;
@@ -6,7 +6,7 @@ Reads coverage.json produced by pytest-cov / coverage.py and gates the build:
   - any new tracked file must hit new_file_floor_pct;
   - a tracked file present in the baseline must still be measured.
 
-Mirrors scripts/code_quality_audit.py -- same CLI surface, same JSON shape
+Mirrors scripts/code_quality_audit.py with the same arguments and JSON shape
 conventions, same exit codes (0 pass, 1 gate failure, 2 missing input).
 """
 
@@ -158,7 +158,7 @@ def check_gate(audit: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Bytevion deterministic coverage regression gate.")
+    parser = argparse.ArgumentParser(description="Byte deterministic coverage regression gate.")
     parser.add_argument("--baseline", default=str(DEFAULT_BASELINE_PATH))
     parser.add_argument("--coverage", default=str(DEFAULT_COVERAGE_PATH))
     parser.add_argument("--gate", action="store_true")

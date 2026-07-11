@@ -11,14 +11,8 @@ import { displayState, readNumber, readString } from "../runtime-records";
 import { StatTile } from "./dashboard-parts";
 import { TraceNav, pageTitle } from "./shared";
 
-// Signed savings for one row: prefer the explicit same/routed split; fall back to the negated
-// actual cost delta (a cost reduction is a positive saving). Used only to total the rows in
-// view (proof, never billed), so an absent figure contributes nothing.
 function rowSavings(row: RequestSummary): number {
-  const split = (row.same_model_savings_usd ?? row.single_model_savings_usd ?? 0) + (row.multi_model_savings_usd ?? 0);
-  if (split !== 0) return split;
-  if (typeof row.actual_cost_delta_usd === "number") return -row.actual_cost_delta_usd;
-  return 0;
+  return row.savings_usd ?? 0;
 }
 
 // Cost is unbilled until the row settles: render the placeholder rather than a misleading $0.0000.
@@ -84,22 +78,14 @@ export function RequestsView() {
   };
 
   const rows = data?.requests ?? [];
-  // KPI strip from the rows in view: latency averages over rows that recorded one; the win rate
-  // is wins over the rows that actually had a savings opportunity (passthrough / no-opportunity
-  // rows are not eligible, so they neither help nor hurt the rate).
   const latencyRows = rows.filter((row) => typeof row.latency_ms === "number");
   const avgLatency = latencyRows.length ? latencyRows.reduce((sum, row) => sum + (row.latency_ms ?? 0), 0) / latencyRows.length : null;
   const totalSaved = rows.reduce((sum, row) => sum + rowSavings(row), 0);
-  const opportunities = rows.filter((row) => {
-    const state = (row.opportunity_state || row.triad_state || "").toLowerCase();
-    return Boolean(row.triad_win) || (state !== "" && state !== "no_opportunity" && state !== "passthrough" && state !== "baseline");
-  });
-  const wins = rows.filter((row) => Boolean(row.triad_win)).length;
+  const opportunities = rows.filter((row) => row.opportunity_state === "optimized");
+  const wins = opportunities.filter((row) => (row.savings_usd ?? 0) > 0 && row.quality_result === "passed" && row.endpoint_identity_match !== false).length;
   const winRate = opportunities.length ? wins / opportunities.length : null;
   const hasRows = rows.length > 0;
 
-  // Selected request opens a near-full-screen modal: the route evidence is dense (work, runtime,
-  // controls, and the raw trace), so it needs the width the old side rail could not give it.
   const detailModal = selected ? (
     <div className="fixed inset-0 z-50 bg-foreground/40 backdrop-blur-sm" onClick={() => setSelected(null)}>
       <div
@@ -111,7 +97,7 @@ export function RequestsView() {
         <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
           <div className="min-w-0">
             <p className="truncate eyebrow">Request {readString(selected, "id").slice(0, 16)}</p>
-            <h2 className="mt-0.5 text-sm font-semibold tracking-tight text-foreground">Route evidence and raw trace</h2>
+            <h2 className="mt-0.5 text-sm font-semibold tracking-tight text-foreground">Exact endpoint evidence</h2>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <StatusPill status={proofStatusLabel(selected)} />
@@ -138,20 +124,20 @@ export function RequestsView() {
                   <Metric label="Savings" value={savingsMeasured ? `${savingsPct.toFixed(1)}%` : EMPTY} detail={costDetail} tone={savingsPct > 0 ? "good" : "neutral"} />
                   <Metric label="Tokens" value={compactNumber(readNumber(tokens, "total"))} detail={`${readNumber(tokens, "in")} in / ${readNumber(tokens, "out")} out`} />
                   <Metric label="Latency" value={ms(readNumber(latency, "total_ms"))} detail={readNumber(latency, "saved_ms") ? `saved ${ms(readNumber(latency, "saved_ms"))}` : `ttft ${ms(readNumber(latency, "ttft_ms"))}`} />
-                  <Metric label="Verdict" value={readString(selected, "dominance_status") || EMPTY} detail={readString(selected, "quality_gate_state") || readString(selected, "routed_model")} />
+                  <Metric label="Quality" value={displayState(readString(selected, "quality_result") || readString(selected, "quality_gate_state") || "not measured")} detail={displayState(readString(selected, "opportunity_state") || "not measured")} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
                   <span className="rounded-md border border-line bg-background/60 px-2 py-1">Client: {displayState(readString(selected, "client_integration") || readString(selected, "surface") || "unknown")}</span>
                   <span className="rounded-md border border-line bg-background/60 px-2 py-1">Key: {readString(selected, "client_key_name") || EMPTY}</span>
-                  <span className="rounded-md border border-line bg-background/60 px-2 py-1">Preset: {displayState(readString(selected, "optimization_preset") || readString(selected, "client_key_preset") || "workspace default")}</span>
+                  <span className="rounded-md border border-line bg-background/60 px-2 py-1">Basis: {displayState(readString(cost, "measurement_basis") || readString(selected, "measurement_basis") || "none")}</span>
                 </div>
                 {layers.length ? (
                   <div className="flex flex-wrap gap-2">
                     {layers.map((layer, index) => {
-                      const layerSaving = readNumber(layer, "savings_usd");
+                      const layerSaving = readNumber(layer, "measured_savings_usd");
                       return (
-                        <span key={`${readString(layer, "layer")}-${index}`} className="rounded-md border border-line bg-background/60 px-2 py-1 text-xs text-muted">
-                          {displayState(readString(layer, "layer"))}
+                        <span key={`${readString(layer, "method_id")}-${index}`} className="rounded-md border border-line bg-background/60 px-2 py-1 text-xs text-muted">
+                          {displayState(readString(layer, "method_id"))}
                           {layerSaving > 0 ? <span className="font-mono tabular text-foreground"> {currency(layerSaving)}</span> : null}
                         </span>
                       );
@@ -170,12 +156,12 @@ export function RequestsView() {
 
   return (
     <div>
-      {pageTitle("Request log", "Traffic, payloads, and the route evidence behind every request.")}
+      {pageTitle("Request log", "Exact endpoint traffic, accounting, quality, and latency evidence.")}
 
       <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(data?.total ?? 0)} sub="Total logged traffic" />
         <StatTile icon={Gauge} label="Avg latency" value={avgLatency === null ? EMPTY : ms(avgLatency)} sub={hasRows ? `over ${compactNumber(latencyRows.length)} shown` : "no traffic yet"} />
-        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : EMPTY} sub="Signed, proof only" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
+        <StatTile icon={Coins} label="Saved (shown)" value={hasRows && totalSaved !== 0 ? currency(totalSaved, Math.abs(totalSaved) < 1 ? 4 : 2) : EMPTY} sub="Trusted measurements" tone={totalSaved > 0 ? "good" : totalSaved < 0 ? "bad" : "neutral"} />
         <StatTile icon={ShieldCheck} label="Win rate" value={winRate === null ? EMPTY : percent(winRate)} sub={winRate === null ? "no opportunities yet" : `${compactNumber(wins)} of ${compactNumber(opportunities.length)} eligible`} tone={winRate !== null && winRate >= 0.5 ? "good" : "neutral"} />
       </div>
 
@@ -206,7 +192,7 @@ export function RequestsView() {
             { key: "status", header: "Status", render: (row) => <StatusPill status={row.status} /> },
             { key: "model", header: "Model", render: (row) => <span className="text-foreground">{row.model ?? "not recorded"}</span> },
             { key: "client", header: "Client", render: (row) => displayState(row.client_integration || row.client_key_name || row.surface || "unknown") },
-            { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || (row.triad_win ? "Won" : row.triad_state || "not measured")} /> },
+            { key: "proof", header: "Evidence", render: (row) => <StatusPill status={row.opportunity_state || "not measured"} /> },
             { key: "method", header: "Method", render: (row) => row.method_family ? displayState(row.method_family) : "not measured" },
             { key: "latency", header: "Latency", align: "right", render: (row) => typeof row.latency_ms === "number" ? ms(row.latency_ms) : EMPTY },
             { key: "cost", header: "Cost", align: "right", render: (row) => rowCost(row) },

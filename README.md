@@ -1,142 +1,115 @@
-# >Byte_
+# Byte
 
-`>Byte_` is a self-hosted control plane that sits in front of the model providers you already pay for and lowers their cost, latency, and quality loss at runtime. It does not host or replace a provider. It routes traffic to your provider keys, applies a set of optimization actions on the request path, and reports the signed cost, latency, and quality difference against a direct baseline for every request.
+Byte is a self-hosted control plane and exact-endpoint optimization gateway for native model APIs. A Byte key is bound to one harness and one model. Every request keeps the configured provider, endpoint, credential, model, generation parameters, tools, modality, and requested capabilities.
 
-One rule shapes the whole system: Byte does not report a win it has not measured. When the evidence is missing, a request resolves to `needs_setup`, `needs_calibration`, `no_opportunity`, or `unavailable` rather than a synthetic number. The dashboard, the request log, and the API all carry that signal through.
+Byte activates an optimization only after paired direct and Byte measurements prove that the exact provider/model/workload/harness cell clears the cost, latency, and quality contract. Requests with no safe opportunity pass through unchanged and are reported as `no_safe_opportunity`.
 
-## What you get
+## Repository
 
-- A drop-in gateway that speaks the common chat, messages, and completion shapes, so existing application code and coding tools point at Byte without rewrites.
-- A control plane for connecting providers, minting client keys, mapping Byte aliases, tuning optimization actions, and reading per-request evidence.
-- A measurement spine: every request carries a decision trace and a savings entry, and an offline benchmark compares a direct lane against the optimized lane on a fixed corpus.
-
-## Repository layout
-
-| Path | What it is |
+| Path | Responsibility |
 |---|---|
-| `apps/api` | Control plane and provider-compatible gateway. Python, FastAPI, async SQLAlchemy. See `apps/api/README.md`. |
-| `apps/web` | Operator console. Next.js App Router, React, TypeScript. See `apps/web/README.md`. |
-| `engines/byte-gateway` | Local streaming proxy sidecar. Go. See `engines/byte-gateway/README.md`. |
-| `packages/cli` | `@bytevion/cli`, the terminal client. Node, oclif. See `packages/cli/README.md`. |
-| `deploy/aws` | Container build and infrastructure for a managed deployment. |
-| `scripts` | Build, deploy, and the continuous-integration gate suite. |
+| `apps/api` | FastAPI control plane, compatible gateway, exact policy, proof system, and telemetry. |
+| `apps/web` | Next.js admin portal. |
+| `engines/byte-gateway` | Go streaming sidecar for the same configured endpoint. |
+| `deploy/aws` | Container and infrastructure definitions. |
+| `scripts` | Local build, audit, migration, and exact-matrix checks. |
 
-## Two interfaces
+## API surfaces
 
-Byte exposes two surfaces on the same service.
+The control plane is under `/api/v1`. It manages identity, provider connections, models, scoped keys, billing, receipts, run bundles, MCP, batch work, diagnostics, request inspection, integrations, and optimization proof.
 
-**Control plane (`/api/v1`).** Account, provider setup, client keys, alias mapping, optimization settings, telemetry, and benchmarks. The console and the CLI talk to this surface. Requests authenticate with a session token or a CLI token. In development (`BYTE_REQUIRE_AUTH=0`) the control plane runs as a single default workspace without a login; production requires authentication.
+The key-authenticated gateway exposes:
 
-**Gateway (`/v1`).** A compatible surface for application traffic: `/v1/chat/completions`, `/v1/messages`, `/v1/completions`, `/v1/models`, and attachments. Requests authenticate with a Byte API key (`Authorization: Bearer ...` or `x-api-key`). Application code sets the model id to a Byte alias, and Byte resolves the alias to the underlying provider reference server-side.
+- `/v1/chat/completions`
+- `/v1/completions`
+- `/v1/responses`
+- `/v1/messages`
+- `/v1/embeddings`
+- `/v1/models`
 
-### Byte aliases
+`model: auto` resolves to the model bound to the Byte key. A different model is rejected before any provider call. Legacy unscoped keys resolve only when their workspace has exactly one enabled model.
 
-A Byte alias is a stable id you assign that maps to a provider model reference. Provider endpoint URLs, endpoint secrets, and the underlying model reference stay server-side; callers only ever see the alias. The `byte-router/auto` selector hands the per-request lane choice to Byte's router instead of pinning a single target.
+Provider failures are returned in the matching gateway error envelope after same-endpoint retries. Byte never switches the endpoint or model.
 
-## Canonical runtime actions
+## Automatic policy
 
-These are the optimization actions Byte applies on the request path. Each one is gated per workspace and per request, and each one is allowed to decide it has no opportunity on a given request.
+The runtime contains six optimization methods:
 
-| Action | What it does |
+| Method | Eligible work |
 |---|---|
-| Verified Work Reuse | Reuses a prior or cached answer when a calibrated reuse-validity check clears it, instead of a fixed similarity cutoff. |
-| Context Distill | Compresses prompt and context, dropping filler while a faithfulness guard preserves meaning. |
-| RAG Budget Controller | Reranks and orders retrieved evidence, then spends the retrieval budget on what survives. |
-| Tool Contract Gate | Caches deterministic tool results and checks tool calls against their declared contract. |
-| Output Bound + Structure | Derives an output contract and stop conditions, and closes the stream once the structure is complete. |
-| Repair Not Retry | Repairs a structurally invalid answer deterministically instead of paying for a full re-generation. |
-| Savings Ledger | Records the signed cost delta for each request and rolls it up, including negative and no-opportunity outcomes. |
-| Gateway SLO Scheduler | Coalesces and schedules in-flight requests against a latency target. |
-| Batch/Offline Mode | Submits eligible traffic as offline batch jobs for cost-optimized completion. |
-| Runtime Evidence | Attaches a decision trace and method attribution to every request so the outcome is auditable. |
-| Salvage Not Regenerate | Transmutes near-miss drafts (gray-zone cache entries, cascade probe answers, failing outputs, speculative pre-generations) into verified answers via one bounded verdict+edit call instead of regenerating. |
-| Gateway-Virtual Toolspace | Pages absorbed tool results out of agent transcripts behind recall stubs and defers oversized tool/MCP catalogs behind a virtual search tool, both served gateway-side with zero harness changes. |
-| Prefix Forge | Compiles prompts for provider caches: canonical tool serialization, a single cache-aware cost model that governs every prompt mutation, and prefix-affinity grouping. |
-| Loop Sentinel | Reconstructs agentic trajectories from stateless calls, detects tool cycles/error streaks/budget burn, and intervenes with a non-destructive advisory ladder. |
-| Loop Short-Circuit + Futures | Satisfies deterministic tool calls gateway-side so opted-in harness loops skip round trips, and pre-generates measurably dominant next turns under a daily budget (served only through salvage verification). |
-| Byte Exchange | Composes the optimization stack per work class from measured expected-value bids, with memoized plans and regression-driven repricing. |
+| Deterministic exact reuse | Identical, tool-free requests with the same endpoint identity. |
+| Duplicate-request coalescing | Concurrent requests with identical endpoint and request identity. |
+| Provider-prefix caching | Content-preserving cache controls on endpoints that support them. |
+| Reversible context compaction | Exact duplicate context, RAG, and tool-output segments with recall handles. |
+| Exact payload deduplication | Duplicate schemas, embedding inputs, and media while restoring result order. |
+| Deterministic agent-loop recall | Repeated tool results with exact tool name, arguments, result, and turn pairing. |
 
-Several actions are backed by learned layers (routing, compression, reranking, reasoning budget, verifier confidence, and others). These ship in a shadow phase by default: the model runs and logs what it would have decided while a heuristic still drives the request. Promotion to the active phase is per workspace and is gated on measured quality. Cold start always falls back to the heuristic, so an untrained workspace behaves the same as a trained one until there is evidence to do better.
+Verifiers, capability observations, receipts, and the savings ledger are proof infrastructure. They do not create savings or optimization method IDs.
 
-## Getting started
+Each gate cell includes the adapter, endpoint capability fingerprint, model, API surface, workload family, stream mode, tool mode, modality, harness, and method version. Promotion requires two consecutive passing windows with at least 30 paired eligible samples each. The latest 100 samples within 30 days are evaluated.
 
-Prerequisites: Node 20 or newer, Python 3.12, and (only to build the gateway sidecar) Go 1.26.
+A passing window requires:
 
-Install dependencies:
+- at least 25% weighted cost reduction at the 95% lower confidence bound;
+- no direct-pass-to-Byte-fail case;
+- TTFT, p50 latency, and p95 latency deltas no greater than zero at their 95% upper confidence bounds;
+- trusted usage, matching endpoint identity, and a passing task validator.
 
-```
+Any verified quality regression, latency failure, accounting inconsistency, or endpoint mismatch demotes the cell immediately. Only provider-reported, cache-skipped, or paired-measured savings enter headline telemetry.
+
+## Development
+
+Prerequisites: Node.js 20 or newer, Python 3.12 or newer, and Go for the sidecar.
+
+```powershell
 npm --prefix apps/web install
 python -m venv .venv
-# Linux or macOS:  source .venv/bin/activate
-# Windows:         .\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 pip install -r apps/api/requirements.txt
-```
-
-Build the gateway sidecar. The `build:gateway` script targets Windows PowerShell; on Linux or macOS build the binary directly:
-
-```
 npm run build:gateway
-# Linux or macOS:  (cd engines/byte-gateway && go build -o byte-gateway .)
 ```
 
-Run the services in two terminals:
+Run the API and portal in separate terminals:
 
+```powershell
+npm run dev:api
+npm run dev:web
 ```
-npm run dev:api    # control plane and /v1 gateway
-npm run dev:web    # operator console
-```
 
-### Development services
-
-| Service | Address |
+| Service | URL |
 |---|---|
-| API (control plane and `/v1` gateway) | http://127.0.0.1:8010 |
-| Operator console | http://127.0.0.1:3000 |
-| Gateway sidecar | http://127.0.0.1:8090 |
+| API and gateway | `http://127.0.0.1:8010` |
+| Admin portal | `http://127.0.0.1:3000` |
+| Streaming sidecar | `http://127.0.0.1:8090` |
 
-The API supervises the gateway sidecar by default and reports its state through `/api/v1/health`.
-
-## Setup flow
-
-1. Connect a provider in the console, or create a Byte alias that maps to a provider model reference.
-2. Let Byte import the provider's models behind aliases, or map an alias yourself.
-3. Open Optimizations and enable the actions that are ready for the workspace.
-4. Run a Compare to capture a direct baseline before claiming savings.
-5. Send runtime traffic through Chat, Batch, a wired coding tool, or `POST /api/v1/chat/complete`.
-6. Read Requests and Operations for the signed cost delta, latency delta, quality state, queue wait, and repair status.
-7. Trust the evidence state: an unconfigured or uncalibrated workspace reports `needs_setup`, `needs_calibration`, `no_opportunity`, or `unavailable` rather than a fabricated win.
+In the admin portal, connect a provider, enable one or more models, then create a key bound to one harness and one model. The Integrations page contains searchable setup and downloadable configuration for all supported harnesses.
 
 ## Configuration
 
-Configuration is read from `BYTE_*` environment variables. `.env.example` lists the full set with defaults. The values you almost always set for a shared deployment:
+`.env.example` contains the active environment contract. Shared deployments should set at least:
 
-```
+```dotenv
+BYTE_ENV=production
 BYTE_SECRET=replace-with-a-long-random-secret
 BYTE_DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/byte
-BYTE_API_URL=http://127.0.0.1:8010
-BYTE_WEB_ORIGIN=http://127.0.0.1:3000
-NEXT_PUBLIC_BYTE_API_URL=http://127.0.0.1:8010
+BYTE_API_URL=https://admin.example.com
+BYTE_WEB_ORIGIN=https://admin.example.com
+NEXT_PUBLIC_BYTE_API_URL=https://admin.example.com
 ```
 
-`BYTE_SECRET` is the root key. It signs session tokens and derives the per-workspace keys that encrypt provider secrets and tenant content. Inject it from a secret store and never commit it. The default database is local SQLite; point `BYTE_DATABASE_URL` at managed PostgreSQL for shared deployments.
+Inject `BYTE_SECRET` and provider credentials from a secret store. Do not commit them. Local development defaults to SQLite; shared deployments use PostgreSQL and run `alembic upgrade head`.
 
-Optimization actions and their learned layers have their own env controls (most accept `off`, `shadow`, or `active`). The defaults are safe to run as shipped. See `apps/api/README.md` for the grouped reference.
+## Verification
 
-## Checks
-
-The commands the continuous-integration suite runs, all available locally:
-
-```
-npm run check                  # migrations, API syntax, lint, web typecheck, quality gate, secret audit
-npm run test:api               # API test suite with coverage
-npm run coverage:gate          # coverage regression gate
-npm run validate:native-outcomes
-npm run brand:scan             # provider-neutrality and secret-surface scan
-npm run build:web              # production web build
+```powershell
+npm run check
+npm run test:api
+npm run coverage:gate
+npm run build:web
+npm run brand:scan
+go test ./...
 ```
 
-`CONTRIBUTING.md` explains each gate, the branch and commit conventions, and the migration discipline.
+`npm run exact:matrix` checks the six-method registry, gate statistics, task validators, API surfaces, and all 53 integration configurations without live credentials. A live matrix is run through the authenticated admin endpoint and reads its token and model only from process environment.
 
-## Security and compliance
-
-`SECURITY.md` maps the technical controls in this repository to the SOC 2, GDPR, and HIPAA Security Rule frameworks, and explains how to report a vulnerability privately. Report security issues to security@bytevion.com rather than opening a public issue.
+Security reporting and control details are in `SECURITY.md`. Report vulnerabilities privately to security@bytevion.com.

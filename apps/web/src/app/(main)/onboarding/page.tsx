@@ -1,7 +1,7 @@
 import { OnboardingView } from "@/features/onboarding-view";
 
 export const metadata = {
-  title: "CLI",
+  title: "Integrations",
 };
 
 export default function OnboardingPage() {

@@ -16,9 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BYTE_GATEWAY_PORT=8090 \
     BYTE_GATEWAY_URL=http://127.0.0.1:8090 \
     BYTE_SUPERVISE_GATEWAY=1 \
-    BYTE_WHISPER_DIR=/app/.byte_models \
-    BYTE_COMPRESSOR_PRUNER_PATH=/app/.byte_models/byte_optimizers/byte_compressor_pruner.int8.onnx \
-    BYTE_RAG_CROSS_ENCODER_PATH=/app/.byte_models/byte_optimizers/byte_rag_cross_encoder.int8.onnx
+    BYTE_WHISPER_DIR=/app/.byte_models
 
 WORKDIR /app
 
@@ -31,14 +29,6 @@ RUN pip install --no-cache-dir -r /app/apps/api/requirements.txt
 
 # Bake the transcription model into the image so no download happens at runtime.
 RUN python -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8', download_root='/app/.byte_models')"
-
-# Bake the optional CPU int8 ONNX optimizers (C4 token pruner + R4 cross-encoder) into
-# the image so no download happens at runtime. The build pipeline stages these large,
-# git-excluded assets from the deploy bucket into deploy/aws/byte_optimizers/ before the
-# image build (see deploy/aws/buildspec.yml); the directory always exists in the repo
-# with a README placeholder, so the COPY succeeds even on a local build that skips the
-# staging step (the loaders then simply find no .onnx and degrade to off — by design).
-COPY deploy/aws/byte_optimizers/ /app/.byte_models/byte_optimizers/
 
 COPY apps/api /app/apps/api
 COPY engines/byte-gateway /app/engines/byte-gateway

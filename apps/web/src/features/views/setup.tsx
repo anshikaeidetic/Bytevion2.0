@@ -13,10 +13,10 @@ import { GatewayModeField, PagedTable, SectionGrid, nativeModelName, pageTitle, 
 
 const GATEWAY_MODES = [
   ["byte_auto", "Auto-detect provider"],
-  ["byte_compatible", "OpenAI-compatible"],
-  ["byte_reasoning", "DeepSeek"],
-  ["byte_messages", "Anthropic"],
-  ["byte_generative", "Google Gemini"],
+  ["byte_compatible", "Byte Compatible"],
+  ["byte_reasoning", "Byte Reasoning"],
+  ["byte_messages", "Byte Messages"],
+  ["byte_generative", "Byte Generative"],
   ["byte_private", "Private endpoint"],
 ] as const;
 
@@ -236,7 +236,7 @@ export function SetupView() {
   return (
     <div>
       {confirmDialog}
-      {pageTitle("Gateway setup", "Guided model access, inventory, and client route setup.")}
+      {pageTitle("Gateway setup", "Provider access, model inventory, and exact client bindings.")}
       <CommandBar label="Setup path">
         <a href="#model-intake" className="text-xs font-medium text-foreground hover:text-accent">Model intake</a>
         <a href="#connection-inventory" className="text-xs font-medium text-foreground hover:text-accent">Inventory</a>
@@ -248,7 +248,7 @@ export function SetupView() {
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
         <StatTile icon={PlugsConnected} label="Connections" value={compactNumber(connections.length)} sub="Saved provider sources" loading={loading} />
         <StatTile icon={Cpu} label="Models" value={compactNumber(models.length)} sub="Discovered native inventory" loading={loading} />
-        <StatTile icon={CheckCircle} label="Enabled" value={compactNumber(enabledFetchedModels)} sub="Routable on the client" loading={loading} />
+        <StatTile icon={CheckCircle} label="Enabled" value={compactNumber(enabledFetchedModels)} sub="Available for client keys" loading={loading} />
         <StatTile icon={GitBranch} label="Aliases" value={compactNumber(aliases.length)} sub="Mapped client model names" loading={loading} />
       </div>
 
@@ -344,7 +344,7 @@ export function SetupView() {
             <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3">
               <span className="grid gap-0.5">
                 <span className="text-sm font-medium text-foreground">Compatible endpoint and alias mapping</span>
-                <span className="text-xs leading-5 text-muted">Only needed when routing through a self-hosted Byte gateway. Most workspaces connect a provider above and stop there.</span>
+                <span className="text-xs leading-5 text-muted">Only needed for a self-hosted Byte endpoint. Most workspaces connect a provider above and stop there.</span>
               </span>
               <span className="flex items-center gap-2 text-xs font-medium text-muted">
                 <span className="hidden sm:inline">{endpoints.length} endpoint{endpoints.length === 1 ? "" : "s"}</span>

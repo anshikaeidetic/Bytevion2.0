@@ -2,15 +2,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 
 class EndpointCreate(BaseModel):
     label: str = Field(min_length=2, max_length=160)
     endpoint_url: str = Field(min_length=8)
     secret_key: str = Field(min_length=1)
-    adapter_profile: str = "byte_adapter"
-
+    adapter_profile: str = 'byte_adapter'
 
 class EndpointOut(BaseModel):
     id: int
@@ -20,14 +19,12 @@ class EndpointOut(BaseModel):
     secret_last4: str
     created_at: str
 
-
 class AliasCreate(BaseModel):
     endpoint_id: int
     alias: str = Field(min_length=1, max_length=120)
     model_ref: str = Field(min_length=1)
     input_price_per_million: float = 0.0
     output_price_per_million: float = 0.0
-
 
 class AliasOut(BaseModel):
     id: int
@@ -38,110 +35,28 @@ class AliasOut(BaseModel):
     output_price_per_million: float
     created_at: str
 
-
-class EngineProfileCreate(BaseModel):
-    slug: str = Field(default="byte-provider-fallback", pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")
-    label: str = Field(default="Byte Provider Fallback", min_length=1, max_length=160)
-    backend: str = Field(default="byte_provider", pattern=r"^(byte_provider|byte_structured|custom)$")
-    enabled: bool = True
-    alias: str = Field(default="byte-provider-fallback", max_length=120)
-    adapter_profile: str = Field(default="byte_compatible", max_length=80)
-    provider_base_url: str = Field(default="", max_length=160)
-    model_ref: str = Field(default="", max_length=4096)
-    secret_key: str = Field(default="", max_length=4096)
-    rank: int = Field(default=100, ge=1, le=10000)
-    reason_policy: str = Field(default="retryable_native_error", max_length=80)
-    preview_token_cap: int = Field(default=8192, ge=1, le=262144)
-    concurrency_cap: int = Field(default=64, ge=1, le=4096)
-    streaming_enabled: bool = True
-    claim_gate: bool = True
-
-
-class EngineProfileOut(BaseModel):
-    id: int
-    slug: str
-    label: str
-    backend: str
-    enabled: bool
-    alias: str
-    adapter_profile: str
-    endpoint_id: int | None
-    configured: bool
-    ready: bool
-    base_url_state: str
-    model_state: str
-    plan_kind: str
-    rank: int
-    reason_policy: str
-    preview_token_cap: int
-    concurrency_cap: int
-    streaming_enabled: bool
-    claim_gate: bool
-    params: dict[str, Any]
-    fingerprint: str
-    status: str
-    created_at: str
-
-
-class EngineLaunchPlanOut(BaseModel):
-    status: str
-    configured: bool
-    ready: bool
-    slug: str
-    label: str
-    backend: str
-    alias: str
-    adapter_profile: str
-    base_url_state: str
-    model_state: str
-    plan_kind: str
-    rank: int
-    reason_policy: str
-    preview_token_cap: int
-    concurrency_cap: int
-    streaming_enabled: bool
-    claim_gate: bool
-    params: dict[str, Any]
-    fingerprint: str
-
-
-class EngineRunOut(EngineLaunchPlanOut):
-    managed: bool
-    pid: int | None
-    uptime_seconds: int
-    last_error: str
-
-
 class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
-    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
-    optimization_overrides: dict[str, Any] | None = None
-    # Per-key scope from `--scoped-key` mint: {session, tool, workspace, model}.
-    # Threaded into request.metadata so per-tool/per-session savings attribute.
-    scope: dict[str, Any] | None = None
-
+    harness: str = Field(min_length=1, max_length=80)
+    model_alias: str = Field(min_length=1, max_length=120)
 
 class KeyRotate(BaseModel):
-    # Optional preset carried onto the rotated key (the CLI sends --preset). When omitted the
-    # rotated key keeps whatever preset it already had, so an empty/absent body is unchanged.
-    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
-
+    pass
 
 class KeyOut(BaseModel):
     id: int
     name: str
     key_prefix: str
-    preset: str | None = None
+    harness: str
+    model_alias: str
     active: bool
     last_used_at: str | None = None
     expires_at: str | None = None
     created_at: str
 
-
 class KeyCreateOut(BaseModel):
     key: str
     record: KeyOut
-
 
 def _parse_inline_image_ref(url: str) -> dict[str, Any] | None:
     """Parse an OpenAI-style image reference into a provider-agnostic descriptor.
@@ -149,45 +64,34 @@ def _parse_inline_image_ref(url: str) -> dict[str, Any] | None:
     Accepts data URLs (`data:image/png;base64,...`) and remote URLs. Returns a
     `{"b64", "media_type"}` or `{"url"}` dict, or None when the reference is unusable.
     """
-    url = (url or "").strip()
+    url = (url or '').strip()
     if not url:
         return None
-    if url.startswith("data:"):
-        header, _, data = url.partition(",")
-        if not data or ";base64" not in header:
+    if url.startswith('data:'):
+        header, _, data = url.partition(',')
+        if not data or ';base64' not in header:
             return None
-        media_type = header[5:].split(";", 1)[0] or "image/jpeg"
-        return {"b64": data, "media_type": media_type}
-    if url.startswith(("http://", "https://")):
-        return {"url": url}
+        media_type = header[5:].split(';', 1)[0] or 'image/jpeg'
+        return {'b64': data, 'media_type': media_type}
+    if url.startswith(('http://', 'https://')):
+        return {'url': url}
     return None
 
-
 class ByteMessage(BaseModel):
-    role: Literal["system", "developer", "user", "assistant", "tool"]
-    # Accept both plain text and the OpenAI/Anthropic multimodal content array.
-    # The validator flattens the array to text (so the whole optimization pipeline
-    # keeps seeing a string) and stashes the images on a private attr that
-    # prepare_chat_payload reads — never serialized back to the provider.
+    role: Literal['system', 'developer', 'user', 'assistant', 'tool', 'function']
     content: str | list[dict[str, Any]] | None = None
-    # Tool-call round-trips: an assistant turn may carry tool_calls (with empty
-    # content), and a tool-result turn carries tool_call_id (+ optional name).
-    # All optional so ordinary chat turns serialize unchanged via
-    # model_dump(exclude_none=True), which drops these keys when unset.
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
     name: str | None = None
     _byte_images: list[dict[str, Any]] = PrivateAttr(default_factory=list)
-    # Non-text/non-image blocks (tool_result-shaped, document arrays) kept for
-    # tool-result-cache structure instead of being silently dropped on flatten.
+    _byte_original_content: list[dict[str, Any]] | None = PrivateAttr(default=None)
     _byte_extra_blocks: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
-    @model_validator(mode="after")
+    @model_validator(mode='after')
     def _flatten_multimodal_content(self) -> ByteMessage:
-        if self.role == "developer":
-            self.role = "system"
         if not isinstance(self.content, list):
             return self
+        self._byte_original_content = [dict(item) if isinstance(item, dict) else item for item in self.content]
         texts: list[str] = []
         images: list[dict[str, Any]] = []
         extra: list[dict[str, Any]] = []
@@ -197,140 +101,38 @@ class ByteMessage(BaseModel):
                 continue
             if not isinstance(part, dict):
                 continue
-            kind = str(part.get("type") or "")
-            if kind in {"text", "input_text"}:
-                texts.append(str(part.get("text") or ""))
-            elif kind in {"image_url", "input_image"}:
-                ref = part.get("image_url")
-                ref_url = ref.get("url") if isinstance(ref, dict) else ref
-                parsed = _parse_inline_image_ref(str(ref_url or ""))
+            kind = str(part.get('type') or '')
+            if kind in {'text', 'input_text'}:
+                texts.append(str(part.get('text') or ''))
+            elif kind in {'image_url', 'input_image'}:
+                ref = part.get('image_url')
+                ref_url = ref.get('url') if isinstance(ref, dict) else ref
+                parsed = _parse_inline_image_ref(str(ref_url or ''))
                 if parsed:
                     images.append(parsed)
-            elif kind == "image":
-                source = part.get("source")
+            elif kind == 'image':
+                source = part.get('source')
                 if isinstance(source, dict):
-                    source_type = str(source.get("type") or "")
-                    if source_type == "base64" and source.get("data"):
-                        images.append({"b64": str(source["data"]), "media_type": str(source.get("media_type") or "image/jpeg")})
-                    elif source_type == "url":
-                        parsed = _parse_inline_image_ref(str(source.get("url") or ""))
+                    source_type = str(source.get('type') or '')
+                    if source_type == 'base64' and source.get('data'):
+                        images.append({'b64': str(source['data']), 'media_type': str(source.get('media_type') or 'image/jpeg')})
+                    elif source_type == 'url':
+                        parsed = _parse_inline_image_ref(str(source.get('url') or ''))
                         if parsed:
                             images.append(parsed)
             else:
-                # tool_result/document arrays: keep for tool-result-cache structure;
-                # surface their text into the flattened content so nothing is lost.
                 extra.append(part)
-                inner = part.get("content") if kind == "tool_result" else None
+                inner = part.get('content') if kind == 'tool_result' else None
                 if isinstance(inner, str):
                     texts.append(inner)
                 elif isinstance(inner, list):
                     for sub in inner:
-                        if isinstance(sub, dict) and sub.get("type") == "text":
-                            texts.append(str(sub.get("text") or ""))
-        self.content = "\n".join(text for text in texts if text).strip()
+                        if isinstance(sub, dict) and sub.get('type') == 'text':
+                            texts.append(str(sub.get('text') or ''))
+        self.content = '\n'.join(text for text in texts if text).strip()
         self._byte_images = images
         self._byte_extra_blocks = extra
         return self
-
-
-class OptimizationOverrides(BaseModel):
-    preset: Literal["balanced", "max_savings", "lowest_latency", "reliability_first", "maximum", "manual"] | None = None
-    cache_mode: Literal["normal", "semantic", "hybrid"] | None = None
-    routing: bool | None = None
-    compression: bool | None = None
-    context_reuse: bool | None = None
-    provider_cache_signals: bool | None = None
-    native_outcomes: bool | None = None
-    provider_fallback: bool | None = None
-    code_context_optimizer: bool | None = None
-    quality_guard: bool | None = None
-    prefix_cache: bool | None = None
-    response_cache: bool | None = None
-    semantic_reuse: bool | None = None
-    verified_reuse: bool | None = None
-    step_reuse: bool | None = None
-    dictionary_compression: bool | None = None
-    code_delta: bool | None = None
-    tool_contract: bool | None = None
-    output_contract: bool | None = None
-    deep_context: bool | None = None
-    work_graph: bool | None = None
-    answer_change_detector: bool | None = None
-    claim_level_cascade: bool | None = None
-    deterministic_verifier: bool | None = None
-    reasoning_governor: bool | None = None
-    typed_context: bool | None = None
-    section_reuse: bool | None = None
-    context_distill: bool | None = None
-    rag_budget_controller: bool | None = None
-    rag_reranker: bool | None = None
-    tool_contract_gate: bool | None = None
-    output_bound: bool | None = None
-    repair_not_retry: bool | None = None
-    savings_ledger: bool | None = None
-    gateway_slo_scheduler: bool | None = None
-    batch_offline: bool | None = None
-    runtime_evidence: bool | None = None
-    multi_model_routing: bool | None = None
-    reasoning_budget_gate: bool | None = None
-    prediction_prepared_tokens: bool | None = None
-    provider_payload_compiler: bool | None = None
-    session_memory: bool | None = None
-    verifier_receipts_v2: bool | None = None
-    streaming_coalescing: bool | None = None
-    tool_result_cache: bool | None = None
-    adaptive_calibration: bool | None = None
-    capability_route_planner: bool | None = None
-    output_contract_compiler: bool | None = None
-    stream_interceptor: bool | None = None
-    prompt_module: bool | None = None
-    grounding_contract: bool | None = None
-    deterministic_coprocessor: bool | None = None
-    immune_memory: bool | None = None
-    lexicon_macros: bool | None = None
-    router_learned: bool | None = None
-    router_cascade: bool | None = None
-    router_bandit: bool | None = None
-    router_nway: bool | None = None
-    router_knn: bool | None = None
-    compressor_learned: bool | None = None
-    rag_reranker_learned: bool | None = None
-    compressor_pruner: bool | None = None
-    rag_cross_encoder: bool | None = None
-    reasoning_learned: bool | None = None
-    verifier_confidence_learned: bool | None = None
-    answer_change_learned: bool | None = None
-    triad_learned: bool | None = None
-    adaptive_temperature: bool | None = None
-    self_consistency: bool | None = None
-    provider_arbitrage_viability: bool | None = None
-    answer_salvage: bool | None = None
-    virtual_toolspace: bool | None = None
-    prefix_forge: bool | None = None
-    context_engine: bool | None = None
-    thinking_governor: bool | None = None
-    reliability_engine: bool | None = None
-    loop_sentinel: bool | None = None
-    loop_short_circuit: bool | None = None
-    conversation_futures: bool | None = None
-    exchange_composer: bool | None = None
-    execution_scheduler: bool | None = None
-    computation_ledger: bool | None = None
-    voice_silence_gate: bool | None = None
-    voice_segment_reuse: bool | None = None
-    voice_embed_rag: bool | None = None
-    voice_rescore: bool | None = None
-    voice_confidence_gate: bool | None = None
-    video_scene_segmenter: bool | None = None
-    video_chapter_index: bool | None = None
-    video_keyframe_gate: bool | None = None
-    video_transcript_router: bool | None = None
-    video_token_compactor: bool | None = None
-    av_provider_arbitrage: bool | None = None
-    av_dominance_probe: bool | None = None
-    # Per-request scope override pin; mirrors KeyCreate.scope.
-    scope: dict[str, Any] | None = None
-
 
 class AttachmentOut(BaseModel):
     id: str
@@ -342,468 +144,111 @@ class AttachmentOut(BaseModel):
     error_code: str
     token_estimate: int
     section_count: int
-    dense_status: str = "pending"
-    dense_token_estimate: int = 0
     created_at: str | None = None
 
-
 class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra='allow')
     model: str
-    # At least one message is required (OpenAI rejects an empty list 400). A
-    # system-only or assistant-only list is also rejected below, because there
-    # is no turn for the model to answer -- without this the gateway would
-    # invent an unsolicited reply (and bill for it).
     messages: list[ByteMessage] = Field(min_length=1)
     temperature: float | None = None
     max_tokens: int | None = None
-    # OpenAI's newer chat/completions field. Accept it as a strict alias for
-    # max_tokens so clients (and the reasoning models that only send
-    # max_completion_tokens) are honoured; the model_validator below folds it
-    # into max_tokens so the whole pipeline keeps reading one field.
     max_completion_tokens: int | None = None
     stream: bool | None = None
     top_p: float | None = None
+    top_k: int | None = None
     stop: str | list[str] | None = None
     response_format: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
+    seed: int | None = None
+    n: int | None = None
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
+    reasoning_effort: str | None = None
+    verbosity: str | None = None
+    thinking: dict[str, Any] | None = None
+    modalities: list[str] | None = None
+    audio: dict[str, Any] | None = None
+    prediction: dict[str, Any] | str | None = None
+    service_tier: str | None = None
+    stream_options: dict[str, Any] | None = None
+    user: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
-    # OpenAI requires `store=true` for `metadata` to be accepted on Chat
-    # Completions. Plumbed end-to-end through `_append_generation_fields` ->
-    # `_generation` so callers can opt in to retention + metadata together.
     store: bool | None = None
-    optimization_overrides: OptimizationOverrides | None = None
     attachment_ids: list[str] = Field(default_factory=list)
 
-    @model_validator(mode="after")
+    @model_validator(mode='after')
     def _validate_messages_and_token_alias(self) -> ChatRequest:
-        # max_completion_tokens is an alias for max_tokens. When only the alias
-        # is sent, fold it into max_tokens so the optimization/budget pipeline
-        # (which reads max_tokens everywhere) sees the cap; an explicit
-        # max_tokens always wins if both are present.
         if self.max_tokens is None and self.max_completion_tokens is not None:
             self.max_tokens = self.max_completion_tokens
-        # Require a real turn for the model to answer. system/assistant turns
-        # alone are not a request -- only a user (or a tool-result) turn is.
-        # This mirrors the OpenAI contract and stops the model hallucinating an
-        # unsolicited (billed) reply on a degenerate message list.
-        if not any(message.role in {"user", "tool"} for message in self.messages):
-            raise ValueError("BYTE_MESSAGES_NO_USER_TURN")
+        if self.n is not None and self.n < 1:
+            raise ValueError('BYTE_INVALID_COMPLETION_COUNT')
+        if not any(message.role in {'user', 'tool'} for message in self.messages):
+            raise ValueError('BYTE_MESSAGES_NO_USER_TURN')
         return self
-
 
 class ChatCompleteOut(BaseModel):
     content: str
     byte: dict[str, Any]
 
-
 class RequestOut(BaseModel):
     id: int
     surface: str
     alias: str
+    selected_alias: str = ''
     status: str
+    error_code: str = ''
     latency_ms: int
+    ttft_ms: int = 0
+    provider_latency_ms: int = 0
+    byte_overhead_ms: int = 0
     tokens_in: int
     tokens_out: int
     cost_usd: float
     raw_cost_usd: float = 0.0
     byte_cost_usd: float = 0.0
     savings_usd: float = 0.0
-    routing_savings_usd: float = 0.0
-    compression_savings_usd: float = 0.0
-    cache_savings_usd: float = 0.0
-    runtime_savings_usd: float = 0.0
-    unattributed_savings_usd: float = 0.0
-    single_model_savings_usd: float = 0.0
-    same_model_savings_usd: float = 0.0
-    multi_model_savings_usd: float = 0.0
-    method_ids: list[str] = Field(default_factory=list)
-    method_family: str = ""
-    opportunity_state: str = ""
-    attribution: dict[str, Any] = Field(default_factory=dict)
     cost_reduction_pct: float = 0.0
-    latency_reduction_pct: float = 0.0
-    quality_gate_state: str = "not_measured"
-    discard_reason: str = ""
-    baseline_alias: str = ""
-    byte_alias: str = ""
-    ttft_ms: int = 0
-    latency_saved_ms: int = 0
-    native_outcome_status: str = ""
-    context_reuse_state: str = ""
-    provider_cache_state: str = ""
-    cached_input_tokens: int = 0
-    price_snapshot_id: str = ""
-    pricing_status: str = "pending"
-    usage_source: str = "estimated"
+    measurement_basis: str = 'none'
+    usage_source: str = 'usage_untrusted'
+    quality_gate_state: str = 'not_measured'
+    quality_result: str = 'not_measured'
+    method_ids: list[str] = Field(default_factory=list)
+    method_family: str = 'exact_endpoint'
+    opportunity_state: str = 'no_safe_opportunity'
+    no_opportunity_reason: str = ''
+    attribution: dict[str, Any] = Field(default_factory=dict)
+    baseline_alias: str = ''
+    byte_alias: str = ''
+    endpoint_identity: str = ''
+    endpoint_identity_match: bool = True
+    harness: str = ''
+    provider_call_skipped: bool = False
+    physical_input_tokens_removed: int = 0
+    cache_skipped_input_tokens: int = 0
+    cache_skipped_output_tokens: int = 0
+    provider_cached_input_tokens: int = 0
+    provider_cache_write_input_tokens: int = 0
+    provider_cached_discount_usd: float = 0.0
+    cache_layer: str = 'miss'
+    coalesced_requests: int = 0
+    price_snapshot_id: str = ''
+    pricing_status: str = 'pending'
     input_price_per_million: float = 0.0
     output_price_per_million: float = 0.0
-    billing_currency: str = "USD"
-    route_layer: str
-    cache_layer: str
-    cache_mode: str = "hybrid"
-    kv_policy: str
-    kv_hit_tokens: int
-    exact_hit_tokens: int = 0
-    semantic_hit_tokens: int = 0
-    semantic_similarity: float = 0.0
-    provider_cached_tokens: int = 0
-    provider_cached_discount_usd: float = 0.0
-    context_trimmed_tokens: int = 0
-    context_trim_source: str = ""
-    prompt_tokens_saved: int = 0
-    dictionary_tokens_saved: int = 0
-    context_tokens_saved: int = 0
-    deep_context_status: str = ""
-    deep_context_chunks_scanned: int = 0
-    deep_context_chunks_selected: int = 0
-    deep_context_tokens_saved: int = 0
-    deep_context_manifest_tokens: int = 0
-    deep_context_reason: str = ""
-    step_tokens_saved: int = 0
-    output_tokens_avoided: int = 0
-    output_contract_status: str = ""
-    semantic_risk_state: str = ""
-    quality_guard_state: str = "not_measured"
-    quality_guard_score: float = 0.0
-    quality_reasons: list[str] = Field(default_factory=list)
-    dominance_status: str = "neutral"
-    stage_timings_ms: dict[str, int] = Field(default_factory=dict)
-    provider_latency_ms: int = 0
-    byte_overhead_ms: int = 0
-    cost_delta_usd: float = 0.0
-    latency_delta_ms: int = 0
-    token_delta: int = 0
-    dominant_savings_usd: float = 0.0
-    kv_miss_tokens: int
-    kv_hit_rate: float
-    kv_saved_ttft_ms: int
-    kv_transfer_ms: int
-    kv_compression_ratio: float = 1.0
-    kv_compression_method: str = ""
-    kv_quality_floor: str = ""
-    router_profile: str
-    router_kind: str
-    selected_alias: str
-    decision_score: float
-    threshold: float
-    compressor_profile: str
-    compression_status: str
-    original_tokens: int
-    compressed_tokens: int
-    compression_ratio: float
-    compressor_latency_ms: int
-    fallback_attempts: int = 0
-    fallback_alias: str = ""
-    fallback_reason: str = ""
-    fallback_status: str = ""
-    context_optimizer_status: str = ""
-    context_optimizer_reason: str = ""
-    context_optimizer_original_tokens: int = 0
-    context_optimizer_optimized_tokens: int = 0
-    context_optimizer_tokens_saved: int = 0
-    context_optimizer_latency_ms: int = 0
-    typed_context_status: str = ""
-    typed_context_tokens_saved: int = 0
-    typed_context_manifest_tokens: int = 0
-    work_graph_status: str = ""
-    claims_reused: int = 0
-    claims_invalidated: int = 0
-    claims_generated: int = 0
-    delta_only_tokens: int = 0
-    verification_status: str = ""
-    cascade_savings_usd: float = 0.0
-    reasoning_budget_tokens: int = 0
-    action_router_state: str = ""
-    activated_actions: list[str] = Field(default_factory=list)
-    skipped_actions: list[dict[str, Any]] = Field(default_factory=list)
-    action_router_decision: dict[str, Any] = Field(default_factory=dict)
-    shared_preflight_ms: int = 0
-    routed_action_overhead_ms: int = 0
-    fast_thought_state: str = ""
-    long_context_policy: str = ""
-    activated_cost_delta: dict[str, Any] = Field(default_factory=dict)
-    provider_call_skipped: bool = False
-    input_tokens_removed: int = 0
-    schema_tokens_avoided: int = 0
-    tool_contract_status: str = ""
-    tools_before: int = 0
-    tools_after: int = 0
-    rag_budget_status: str = ""
-    retrieval_chunks_before: int = 0
-    retrieval_chunks_after: int = 0
-    retrieval_tokens_before: int = 0
-    retrieval_tokens_after: int = 0
-    retrieval_tokens_saved: int = 0
-    repair_cost_usd: float = 0.0
-    slo_class: str = ""
-    queue_wait_ms: int = 0
-    coalesced_requests: int = 0
-    batch_job_id: str = ""
-    savings_ledger_state: str = ""
-    no_opportunity_reason: str = ""
-    response_cache_status: str = ""
-    code_delta_status: str = ""
-    prediction_prepared_tokens: int = 0
-    triad_state: str = ""
-    triad_mode: str = ""
-    triad_win: bool = False
-    triad_reason: str = ""
-    accuracy_state: str = ""
-    cost_state: str = ""
-    latency_state: str = ""
-    projected_cost_delta_usd: float = 0.0
-    projected_latency_delta_ms: int = 0
-    projected_tokens_saved: int = 0
-    actual_cost_delta_usd: float = 0.0
-    actual_latency_delta_ms: int = 0
-    actual_tokens_saved: int = 0
-    byte_added_tokens: int = 0
-    reused_output_tokens: int = 0
-    generated_output_tokens: int = 0
-    repair_attempts: int = 0
-    repair_status: str = ""
-    work_class_hash: str = ""
-    triad_evidence: dict[str, Any] = Field(default_factory=dict)
-    single_model_governor_status: str = ""
-    model_capability_profile: dict[str, Any] = Field(default_factory=dict)
-    cacheable_prefix_tokens: int = 0
-    reasoning_budget_state: str = ""
-    evidence_sketch_status: str = ""
-    evidence_sketch_coverage: float = 0.0
-    deterministic_prework_status: str = ""
-    output_governor_status: str = ""
-    early_close_status: str = ""
-    cancelled_output_tokens: int = 0
-    provider_payload_compiler_status: str = ""
-    payload_bytes_before: int = 0
-    payload_bytes_after: int = 0
-    payload_bytes_avoided: int = 0
-    payload_tokens_avoided: int = 0
-    session_memory_status: str = ""
-    session_memory_tokens_saved: int = 0
-    memory_facts_used: int = 0
-    tool_result_cache_status: str = ""
-    tool_result_cache_hit: bool = False
-    tool_result_tokens_saved: int = 0
-    stream_coalesced_subscribers: int = 0
-    capability_route_reason: str = ""
-    capability_score: float = 0.0
-    calibration_policy_version: int = 1
-    output_contract_tokens_saved: int = 0
-    verifier_receipt_status: str = ""
-    verifier_receipt_count: int = 0
-    quality_fallback_state: str = ""
-    quality_fallback_reason: str = ""
-    decision_trace: dict[str, Any] = Field(default_factory=dict)
-    error_code: str
+    billing_currency: str = 'USD'
+    batch_job_id: str = ''
+    stage_timings_ms: dict[str, float] = Field(default_factory=dict)
+    optimization_layers: list[dict[str, Any]] = Field(default_factory=list)
+    forensics: dict[str, Any] = Field(default_factory=dict)
     created_at: str
-
-
-class RouterProfileCreate(BaseModel):
-    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")
-    label: str = Field(min_length=1, max_length=160)
-    router_kind: str = "byte_matrix"
-    efficient_alias: str = Field(min_length=1, max_length=120)
-    strong_alias: str = Field(min_length=1, max_length=120)
-    threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    artifact_ref: str = ""
-    artifact_config: dict[str, Any] = Field(default_factory=dict)
-
-
-class RouterProfileOut(BaseModel):
-    id: int
-    slug: str
-    label: str
-    router_kind: str
-    router_label: str
-    efficient_alias: str
-    strong_alias: str
-    threshold: float
-    artifact_ref: str
-    status: str
-    created_at: str
-
-
-class RouterDecisionRequest(BaseModel):
-    profile_slug: str = Field(min_length=1, max_length=80)
-    messages: list[ByteMessage] = Field(min_length=1)
-
-
-class RouterDecisionOut(BaseModel):
-    profile_slug: str
-    router_kind: str
-    router_label: str
-    selected_alias: str
-    selected_lane: str
-    decision_score: float
-    threshold: float
-    prompt_tokens: int
-    prompt_hash: str
-
-
-class CalibrationCreate(BaseModel):
-    profile_slug: str = Field(min_length=1, max_length=80)
-    target_strong_route_pct: float = Field(default=0.5, ge=0.0, le=1.0)
-    samples: list[str] = Field(min_length=1)
-
-
-class CalibrationOut(BaseModel):
-    id: int
-    profile_slug: str
-    target_strong_route_pct: float
-    threshold: float
-    sample_count: int
-    metrics: dict[str, Any]
-    status: str
-    created_at: str
-
-
-class EvaluationCreate(BaseModel):
-    profile_slug: str = Field(min_length=1, max_length=80)
-    benchmark_label: str = "Byte Bench"
-    samples: list[str] = Field(min_length=1)
-
-
-class EvaluationOut(BaseModel):
-    id: int
-    profile_slug: str
-    benchmark_label: str
-    sample_count: int
-    metrics: dict[str, Any]
-    chart: list[dict[str, Any]]
-    status: str
-    created_at: str
-
 
 class WorkflowRunOut(BaseModel):
     id: int
     workflow_key: str
     status: str
     summary: dict[str, Any]
-    created_at: str
-
-
-class CompressorProfileCreate(BaseModel):
-    slug: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")
-    label: str = Field(default="Byte Default", min_length=1, max_length=160)
-    enabled: bool = True
-    target_rate: float = Field(default=0.5, ge=0.05, le=1.0)
-    force_tokens: list[str] = Field(default_factory=lambda: ["\n", "?"])
-
-
-class CompressorProfileOut(BaseModel):
-    id: int
-    slug: str
-    label: str
-    enabled: bool
-    target_rate: float
-    force_tokens: list[str]
-    status: str
-    created_at: str
-
-
-class CompressorPreviewCreate(BaseModel):
-    profile_slug: str = Field(default="default", min_length=1, max_length=80)
-    messages: list[ByteMessage] = Field(min_length=1)
-
-
-class CompressorPreviewOut(BaseModel):
-    profile_slug: str
-    status: str
-    original_tokens: int
-    compressed_tokens: int
-    compression_ratio: float
-    saved_tokens: int
-    latency_ms: int
-    messages: list[ByteMessage]
-
-
-class KVCachePolicyCreate(BaseModel):
-    slug: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")
-    label: str = Field(default="Byte KV Default", min_length=1, max_length=160)
-    enabled: bool = True
-    chunk_tokens: int = Field(default=256, ge=32, le=4096)
-    hot_context_tokens: int = Field(default=4096, ge=0)
-    warm_context_tokens: int = Field(default=32768, ge=0)
-    archive_context_tokens: int = Field(default=262144, ge=0)
-    provider_cache_tokens: int = Field(default=0, ge=0)
-    admission_min_tokens: int = Field(default=16, ge=1, le=4096)
-    ttl_seconds: int = Field(default=3600, ge=60, le=2_592_000)
-
-
-class KVCachePolicyOut(BaseModel):
-    id: int
-    slug: str
-    label: str
-    enabled: bool
-    chunk_tokens: int
-    hot_context_tokens: int
-    warm_context_tokens: int
-    archive_context_tokens: int
-    provider_cache_tokens: int
-    admission_min_tokens: int
-    ttl_seconds: int
-    status: str
-    created_at: str
-
-
-class KVCachePlanCreate(BaseModel):
-    policy_slug: str = Field(default="default", min_length=1, max_length=80)
-    alias: str = Field(min_length=1, max_length=120)
-    messages: list[ByteMessage] = Field(min_length=1)
-
-
-class KVCachePlanOut(BaseModel):
-    policy_slug: str
-    alias: str
-    prompt_hash: str
-    chunk_count: int
-    hit_chunks: int
-    miss_chunks: int
-    total_tokens: int
-    hit_tokens: int
-    miss_tokens: int
-    hit_rate: float
-    ttft_saved_ms: int
-    transfer_ms: int
-    kv_footprint_mb: float
-    compressed_kv_footprint_mb: float = 0.0
-    kv_compression_ratio: float = 1.0
-    kv_compression_method: str = ""
-    kv_quality_floor: str = ""
-    provider_cache_tokens: int = 0
-    context_reuse_state: str = ""
-    provider_cache_state: str = ""
-    cached_input_tokens: int = 0
-    cache_savings_source: str = ""
-    placement: list[dict[str, Any]]
-
-
-class KVCacheEventOut(BaseModel):
-    id: int
-    policy_slug: str
-    alias: str
-    surface: str
-    prompt_hash: str
-    chunk_count: int
-    hit_chunks: int
-    miss_chunks: int
-    total_tokens: int
-    hit_tokens: int
-    miss_tokens: int
-    hit_rate: float
-    ttft_saved_ms: int
-    transfer_ms: int
-    kv_footprint_mb: float
-    compressed_kv_footprint_mb: float = 0.0
-    kv_compression_ratio: float = 1.0
-    kv_compression_method: str = ""
-    kv_quality_floor: str = ""
-    provider_cache_tokens: int = 0
-    context_reuse_state: str = ""
-    provider_cache_state: str = ""
-    cached_input_tokens: int = 0
-    cache_savings_source: str = ""
-    placement: list[dict[str, Any]]
     created_at: str

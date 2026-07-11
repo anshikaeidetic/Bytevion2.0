@@ -1,4 +1,4 @@
-// Placeholder for an absent or unmeasured value. Not an em dash (banned as an AI tell).
+// Placeholder for an absent or unmeasured value.
 export const EMPTY = "-";
 
 export function compactNumber(value: number | null | undefined, digits = 1): string {
@@ -92,11 +92,12 @@ const FRIENDLY_BYTE_CODES: Record<string, string> = {
   BYTE_SIGNUP_FAILED: "Could not create account. Please try a different email.",
   BYTE_PASSWORD_WEAK: "Password must include uppercase, lowercase, and a digit.",
   BYTE_KEY_REQUIRED: "Use a valid Byte client key for this API route.",
-  BYTE_NATIVE_UNAVAILABLE: "The selected provider path did not return content. Check model access or choose another enabled model.",
-  BYTE_ALIAS_NOT_CONFIGURED: "No enabled model route is ready for this workspace. Enable a priced model in Models.",
-  BYTE_AUTO_PAIR_INCOMPLETE: "Compare needs one enabled priced model for same-model evidence or two for routed evidence.",
+  BYTE_NATIVE_UNAVAILABLE: "The selected provider endpoint did not return content. Check its model access and availability.",
+  BYTE_ALIAS_NOT_CONFIGURED: "No enabled model is ready for this workspace. Enable a priced model in Models.",
+  BYTE_MODEL_SCOPE_MISMATCH: "The requested model is outside this key's scope.",
+  BYTE_KEY_MODEL_SCOPE_REQUIRED: "Bind this key to one enabled model.",
+  BYTE_TOOL_TURN_PAIRING_INVALID: "Tool results must exactly follow and answer the preceding tool calls.",
   BYTE_MODEL_PRICE_PENDING: "Pricing is not verified for the selected model. Refresh pricing or choose another enabled model.",
-  BYTE_SANDBOX_UNCONFIGURED: "Execution needs a runtime profile in Operations before code can run.",
 };
 
 export function friendlyByteCode(code: string): string {

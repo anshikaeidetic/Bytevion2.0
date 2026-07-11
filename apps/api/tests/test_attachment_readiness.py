@@ -4,7 +4,7 @@ Each test encodes a failure of the pre-C1a code:
  * an extracting attachment was silently SKIPPED (the model answered without the
    document) instead of being awaited / failing loudly;
  * a failed attachment produced a normal 200 answer instead of a 409;
- * request metadata carried the document's raw dense text (doc_digest);
+ * request metadata carried raw document text;
  * re-uploading bytes onto a READY async row zeroed its canonical up front, so
    concurrent chats lost the document mid-refresh;
  * a media-pipeline stub canonical parsed into an EMPTY document and was dropped.
@@ -25,7 +25,6 @@ from byte_api.app import create_app
 from byte_api.attachments import (
     AttachmentNotReady,
     await_attachments_ready,
-    expand_request_attachments,
     expand_request_attachments_full,
     resolve_media_canonical,
 )
@@ -55,15 +54,6 @@ def _chat_request(attachment_ids: list[str], question: str = "Tell me about this
         messages=[ByteMessage(role="user", content=question)],
         attachment_ids=attachment_ids,
     )
-
-
-def _wait_dense(client: TestClient, headers: dict[str, str], attachment_id: str) -> str:
-    for _ in range(100):
-        status = client.get(f"/api/v1/attachments/{attachment_id}", headers=headers).json()["dense_status"]
-        if status in {"ready", "failed"}:
-            return status
-        time.sleep(0.05)
-    return "timeout"
 
 
 async def _seed_row(org_id: int, **overrides) -> str:
@@ -137,7 +127,7 @@ def test_extracting_attachment_blocks_then_succeeds(monkeypatch) -> None:
                 flip = asyncio.create_task(_flip_ready())
                 try:
                     async with SessionLocal() as session:
-                        return await expand_request_attachments(
+                        return await expand_request_attachments_full(
                             session, _chat_request([attachment_id], "What is the valuation?"), org_id
                         )
                 finally:
@@ -264,7 +254,7 @@ def test_chat_stream_with_failed_attachment_emits_sse_error() -> None:
 # --------------------------------------------------------------------------- #
 # Metadata hygiene: digest-only bundle + identity/used stamps
 # --------------------------------------------------------------------------- #
-def test_expanded_metadata_carries_stamps_and_no_raw_text() -> None:
+def test_expanded_metadata_carries_identity_stamps_without_raw_text() -> None:
     get_settings.cache_clear()
     try:
         with TestClient(create_app()) as client:
@@ -277,38 +267,23 @@ def test_expanded_metadata_carries_stamps_and_no_raw_text() -> None:
                 files={"file": ("term-sheet.md", body, "text/markdown")},
             ).json()
             assert created["status"] == "ready"
-            assert _wait_dense(client, headers, created["id"]) == "ready"
-
-            async def _run() -> tuple[ChatRequest, ChatRequest]:
+            async def _run() -> ChatRequest:
                 async with SessionLocal() as session:
-                    byte_side = await expand_request_attachments(
+                    return await expand_request_attachments_full(
                         session, _chat_request([created["id"]], "What is the valuation?"), org_id
                     )
-                async with SessionLocal() as session:
-                    full_side = await expand_request_attachments_full(
-                        session, _chat_request([created["id"]], "What is the valuation?"), org_id
-                    )
-                return byte_side, full_side
 
-            byte_side, full_side = asyncio.run(_run())
-            for expanded, level in ((byte_side, None), (full_side, "full")):
-                used = expanded.metadata["byte_attachments_used"]
-                assert len(used) == 1
-                assert used[0]["id"] == created["id"]
-                assert len(used[0]["sha256"]) == 64
-                assert used[0]["filename"] == "term-sheet.md"
-                assert used[0]["full_tokens"] > 0
-                assert used[0]["delivered_tokens"] > 0
-                if level:
-                    assert used[0]["level"] == level
-                assert len(expanded.metadata["byte_attachment_identity"]) == 64
-            # Same document set -> same identity on BOTH lanes.
-            assert byte_side.metadata["byte_attachment_identity"] == full_side.metadata["byte_attachment_identity"]
-            # The metadata bundle is digest-only: never the raw document text.
-            bundle = byte_side.metadata["byte_attachment_bundle"]
-            assert "doc_digest" not in bundle
-            assert len(bundle["doc_sha256"]) == 64
-            metadata_json = json.dumps(byte_side.metadata, default=str)
+            expanded = asyncio.run(_run())
+            used = expanded.metadata["byte_attachments_used"]
+            assert len(used) == 1
+            assert used[0]["id"] == created["id"]
+            assert len(used[0]["sha256"]) == 64
+            assert used[0]["filename"] == "term-sheet.md"
+            assert used[0]["full_tokens"] > 0
+            assert used[0]["delivered_tokens"] > 0
+            assert used[0]["level"] == "full"
+            assert len(expanded.metadata["byte_attachment_identity"]) == 64
+            metadata_json = json.dumps(expanded.metadata, default=str)
             assert "The investment is $2.5M" not in metadata_json
     finally:
         get_settings.cache_clear()
@@ -389,7 +364,7 @@ def test_ready_async_row_keeps_serving_old_content_mid_refresh() -> None:
 
             async def _expand_now() -> ChatRequest:
                 async with SessionLocal() as session:
-                    return await expand_request_attachments(
+                    return await expand_request_attachments_full(
                         session, _chat_request([attachment_id], "What does the memo say?"), org_id
                     )
 
@@ -444,7 +419,7 @@ def test_voice_stub_canonical_resolves_to_transcript() -> None:
                     )
                     await session.commit()
                 async with SessionLocal() as session:
-                    return await expand_request_attachments(
+                    return await expand_request_attachments_full(
                         session, _chat_request([attachment_id], "When does the rollout ship?"), org_id
                     )
 
@@ -470,7 +445,7 @@ def test_voice_stub_without_transcript_raises_loudly() -> None:
                     canonical_cipher=encrypt_text(json.dumps({"source": "byte_voice_pipeline", "attachment_id": "x"})),
                 )
                 async with SessionLocal() as session:
-                    return await expand_request_attachments(session, _chat_request([attachment_id]), org_id)
+                    return await expand_request_attachments_full(session, _chat_request([attachment_id]), org_id)
 
             with pytest.raises(AttachmentNotReady) as excinfo:
                 asyncio.run(_run())

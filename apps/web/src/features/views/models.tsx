@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Coins, Cpu, Lightning, PlugsConnected } from "@/components/ui/icon";
+import { Coins, Cpu, LinkSimple, PlugsConnected } from "@/components/ui/icon";
 import { ByteAPI } from "@/lib/api";
 import type { ModelConnection, ProviderModel } from "@/lib/types";
 import { Button, InlineError, Metric, Panel, StatusPill, Switch } from "@/components/ui/primitives";
@@ -58,7 +58,7 @@ export function ModelsView() {
   };
 
   const enabledModels = models.filter((model) => model.enabled).length;
-  const compareReady = models.filter((model) => model.compare_enabled).length;
+  const scopedModels = models.filter((model) => model.enabled && model.byte_alias).length;
   const pricedModels = models.filter((model) => model.pricing_status === "verified").length;
 
   // Capability + pricing rollup for the summary panel: blended-rate range across priced
@@ -84,7 +84,7 @@ export function ModelsView() {
     <div>
       {pageTitle(
         "Model inventory",
-        "Native models, pricing, compare eligibility.",
+        "Native models, key-scoped aliases, and provider pricing.",
         <Button variant="outline" onClick={() => void ByteAPI.models.refreshPricing().then(load).catch((err) => setError(asText(err)))}>
           Refresh pricing
         </Button>,
@@ -92,31 +92,26 @@ export function ModelsView() {
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <StatTile icon={PlugsConnected} label="Models" value={compactNumber(models.length)} sub={`${connections.length} connected source${connections.length === 1 ? "" : "s"}`} />
-        <StatTile icon={Cpu} label="Enabled" value={compactNumber(enabledModels)} sub="Routable on the client surface" />
-        <StatTile icon={Lightning} label="Compare ready" value={compactNumber(compareReady)} sub="Eligible for direct-vs-Byte runs" />
+        <StatTile icon={Cpu} label="Enabled" value={compactNumber(enabledModels)} sub="Available for key scope" />
+        <StatTile icon={LinkSimple} label="Scoped aliases" value={compactNumber(scopedModels)} sub="Exact model bindings" />
         <StatTile icon={Coins} label="Priced" value={compactNumber(pricedModels)} sub="Verified per-million rates" />
       </div>
 
       <SectionGrid className="mt-4">
-        <Panel className="xl:col-span-12" title="Models" eyebrow="routing candidates">
+        <Panel className="xl:col-span-12" title="Models" eyebrow="exact endpoint inventory">
           <PagedTable
             rows={models}
             searchText={(row) => `${nativeModelName(row)} ${row.model_id} ${row.byte_alias ?? ""}`}
-            placeholder="Search models by name, provider ID, or route"
-            empty="Fetch models from setup before enabling the client route."
+            placeholder="Search models by name, provider ID, or alias"
+            empty="Fetch models from setup before enabling a client key."
             columns={[
               { key: "label", header: "Model", render: (row) => <span className="font-medium text-foreground">{nativeModelName(row)}</span> },
               { key: "model", header: "Provider ID", render: (row) => <span className="font-mono text-xs">{row.model_id}</span> },
-              { key: "alias", header: "Route ID", render: (row) => <span className="font-mono text-xs text-muted">{row.byte_alias ?? "not assigned"}</span> },
+              { key: "alias", header: "Byte alias", render: (row) => <span className="font-mono text-xs text-muted">{row.byte_alias ?? "not assigned"}</span> },
               {
                 key: "enabled",
                 header: "Enabled",
                 render: (row) => <Switch checked={row.enabled} label={row.enabled ? "on" : "off"} onChange={(checked) => void patch(row, { enabled: checked })} />,
-              },
-              {
-                key: "compare",
-                header: "Compare",
-                render: (row) => <Switch checked={row.compare_enabled} label={row.compare_enabled ? "on" : "off"} onChange={(checked) => void patch(row, { compare_enabled: checked })} />,
               },
               { key: "price", header: "Pricing", render: (row) => <StatusPill status={row.pricing_status ?? "pricing pending"} /> },
               { key: "busy", header: "State", render: (row) => (busy === row.id ? <StatusPill status="saving" /> : <StatusPill status="ready" />) },
@@ -140,18 +135,14 @@ export function ModelsView() {
               <Metric
                 label="Cheapest model"
                 value={summary.cheapest ? usd(summary.cheapest.blended) : EMPTY}
-                detail={summary.cheapest ? `${nativeModelName(summary.cheapest.model)} · blended /1M` : "Per 1M blended"}
+                detail={summary.cheapest ? `${nativeModelName(summary.cheapest.model)} - blended /1M` : "Per 1M blended"}
               />
               <Metric
                 label="Widest context"
                 value={summary.maxWindow ? `${compactNumber(summary.maxWindow)} tok` : EMPTY}
                 detail={`${summary.withWindow} of ${models.length} report a window`}
               />
-              <Metric
-                label="Compare coverage"
-                value={`${compareReady}/${models.length}`}
-                detail={compareReady > 1 ? "Routed evidence ready" : compareReady === 1 ? "Same-model evidence ready" : "Enable compare to baseline"}
-              />
+              <Metric label="Key-scope coverage" value={`${scopedModels}/${models.length}`} detail="Enabled models with Byte aliases" />
             </div>
           )}
         </Panel>

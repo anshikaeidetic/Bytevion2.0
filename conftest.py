@@ -1,5 +1,6 @@
 import asyncio
 import sys
+import warnings
 
 # Windows test shim: the default Proactor event loop deadlocks the TestClient plus
 # in-process socketserver integration tests on Windows. Forcing the Selector loop
@@ -7,6 +8,8 @@ import sys
 # is guarded to Windows only, so Linux and CI keep their default loop unchanged.
 if sys.platform.startswith("win"):
     try:
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     except Exception:
         pass

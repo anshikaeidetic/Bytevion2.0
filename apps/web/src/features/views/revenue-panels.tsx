@@ -1,12 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import clsx from "clsx";
 import { Coins, Receipt } from "@/components/ui/icon";
-import { ByteAPI } from "@/lib/api";
-import type { DashboardSummary, JsonRecord, MediaDominanceSummary, MediaProbeSummaryRow, RevenueBlock } from "@/lib/types";
-import { EmptyState, InlineError, Metric, Panel, SignalRow, StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
-import { EMPTY, asText, compactNumber, currency, pricePerMtok, usd, usdOr } from "@/lib/format";
+import type { DashboardSummary, JsonRecord, RevenueBlock } from "@/lib/types";
+import { EmptyState, Metric, Panel, StatusPill } from "@/components/ui/primitives";
+import { compactNumber, pricePerMtok, usd, usdOr } from "@/lib/format";
 import { readNumber } from "../runtime-records";
 export function readRevenue(block: RevenueBlock | undefined, ...keys: string[]): number {
   if (!block) return 0;
@@ -16,7 +14,6 @@ export function readRevenue(block: RevenueBlock | undefined, ...keys: string[]):
   }
   return 0;
 }
-
 export type ConfidenceSplit = { verified: number; sampled: number; estimated: number };
 
 export function ConfidenceSplitBar({ split }: { split: ConfidenceSplit }) {
@@ -130,74 +127,6 @@ export function RevenuePanel({ summary }: { summary: DashboardSummary | null }) 
 
         <ConfidenceSplitBar split={split} />
       </div>
-    </Panel>
-  );
-}
-
-export function _formatSignedUsd(value: number | null | undefined): string {
-  if (value === null || value === undefined) return EMPTY;
-  const formatted = currency(Math.abs(value));
-  if (value > 0) return `+${formatted}`;
-  if (value < 0) return `-${formatted}`;
-  return formatted;
-}
-
-export function _winRatePill(rate: number | null): string {
-  if (rate === null) return "no data";
-  return `${(rate * 100).toFixed(0)}%`;
-}
-
-export function MediaDominancePanel() {
-  const [summary, setSummary] = useState<MediaDominanceSummary | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const result = await ByteAPI.media.dominanceSummary();
-        if (!cancelled) {
-          setSummary(result as unknown as MediaDominanceSummary);
-          setError(null);
-        }
-      } catch (err) {
-        if (!cancelled) setError(asText(err));
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const columns: TraceColumn<MediaProbeSummaryRow>[] = [
-    { key: "modality", header: "Modality", render: (row) => <span className="text-foreground">{row.modality || EMPTY}</span> },
-    { key: "qclass", header: "Question", render: (row) => <span className="text-xs text-muted">{row.qclass || EMPTY}</span> },
-    { key: "provider", header: "Provider", render: (row) => <span className="font-mono text-xs">{row.provider_chosen || EMPTY}</span> },
-    { key: "single", header: "Single-model Δ$", render: (row) => <span className="font-mono text-xs">{_formatSignedUsd(row.single_model_signed_cost_delta)}</span>, align: "right" },
-    { key: "multi", header: "Multi-model Δ$", render: (row) => <span className="font-mono text-xs">{_formatSignedUsd(row.multi_model_signed_cost_delta)}</span>, align: "right" },
-    { key: "status", header: "Outcome", render: (row) => <StatusPill status={row.dominance_status} /> },
-  ];
-
-  return (
-    <Panel className="xl:col-span-12" title="Media dominance" eyebrow="Byte vs direct provider, both sides">
-      <InlineError message={error} />
-      {summary && summary.total_probes === 0 ? (
-        <EmptyState title="No media probes yet" body="Once the media pipeline runs sampled shadow comparisons, paired single-model and multi-model deltas will appear here." />
-      ) : (
-        <div className="grid gap-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <SignalRow label="Single-model win rate" value={_winRatePill(summary?.single_model_win_rate ?? null)} detail="Same model on both sides, so Byte's pre/post-processing is the only difference." />
-            <SignalRow label="Multi-model win rate" value={_winRatePill(summary?.multi_model_win_rate ?? null)} detail="Byte's cascade vs the user's one-model default." />
-            <SignalRow label="Both-sides win rate" value={_winRatePill(summary?.both_sides_win_rate ?? null)} detail="Headline. Requires both baselines to lose." />
-          </div>
-          <TraceTable
-            rows={summary?.recent ?? []}
-            columns={columns}
-            empty="No probes captured yet. Run an audio or video request with media optimizations enabled."
-          />
-        </div>
-      )}
     </Panel>
   );
 }

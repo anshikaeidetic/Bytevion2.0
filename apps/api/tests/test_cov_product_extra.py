@@ -13,7 +13,7 @@ from byte_api.app import create_app
 from byte_api.auth import CurrentUser
 from byte_api.config import get_settings
 from byte_api.db import SessionLocal
-from byte_api.models import ByteBatchJob, ByteChatSession, ByteRequest
+from byte_api.models import ByteBatchJob, ByteChatSession
 from byte_api.product import (
     ChatSend,
     CompareRequest,
@@ -163,8 +163,20 @@ def _enable_pair(client: TestClient, headers: dict[str, str], base_url: str) -> 
     verified = [item for item in models if item["pricing_status"] == "verified"]
     assert len(verified) >= 2
     for model in verified[:2]:
-        patched = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True, "compare_enabled": True})
+        patched = client.patch(f"/api/v1/models/{model['id']}", headers=headers, json={"enabled": True})
         assert patched.status_code == 200, patched.text
+
+
+def test_provider_model_patch_rejects_retired_optimization_fields() -> None:
+    with TestClient(create_app()) as client:
+        response = client.patch(
+            "/api/v1/models/1",
+            headers=_signup(client),
+            json={"compare_enabled": True},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["type"] == "extra_forbidden"
 
 
 def _route(app: Any, path: str, method: str) -> Any:
@@ -198,76 +210,6 @@ async def _drain(response: Any) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Streaming route generator bodies driven directly on the main thread.
 # ---------------------------------------------------------------------------
-
-
-def test_compare_chat_route_generator_routed_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        app = client.app
-        headers = _signup(client)
-        _enable_pair(client, headers, base_url)
-        current = _current(client, headers)
-        endpoint = _route(app, "/api/v1/compare/chat", "POST")
-        payload = CompareRequest(messages=[{"role": "user", "content": "Compare directly please"}], model="auto", context_kind="chat")
-
-        async def _run() -> list[dict[str, Any]]:
-            async with SessionLocal() as session:
-                response = await endpoint(payload, current, session)
-                return await _drain(response)
-
-        events = asyncio.run(_run())
-        done = [e for e in events if e.get("done") is True and isinstance(e.get("metrics"), dict)]
-        panels = {e.get("panel") for e in done}
-        assert {"direct", "byte"} <= panels
-        byte = next(e for e in done if e["panel"] == "byte")
-        assert "compare_summary" in byte["metrics"]
-        assert byte["metrics"]["compare_summary"]["compare_mode"] in {"routed_auto", "same_model_auto"}
-
-
-def test_compare_chat_route_generator_explicit_model_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        app = client.app
-        headers = _signup(client)
-        _enable_pair(client, headers, base_url)
-        current = _current(client, headers)
-        models = client.get("/api/v1/models", headers=headers).json()["models"]
-        alias = next(m["byte_alias"] for m in models if m["enabled"])
-        endpoint = _route(app, "/api/v1/compare/chat", "POST")
-        # Explicit (non-auto) model -> same_model_auto path: both lanes run up front.
-        payload = CompareRequest(messages=[{"role": "user", "content": "Explicit compare"}], model=alias, context_kind="chat", session_id=str(uuid4()))
-
-        async def _run() -> list[dict[str, Any]]:
-            async with SessionLocal() as session:
-                response = await endpoint(payload, current, session)
-                return await _drain(response)
-
-        events = asyncio.run(_run())
-        done = {e.get("panel"): e for e in events if e.get("done") is True}
-        assert "byte" in done and "direct" in done
-        summary = done["byte"]["metrics"]["compare_summary"]
-        # direct == byte alias -> single-model savings path.
-        assert summary["direct_model_alias"] == summary["byte_model_alias"]
-
-
-def test_stream_chat_message_route_generator_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        app = client.app
-        headers = _signup(client)
-        _enable_pair(client, headers, base_url)
-        current = _current(client, headers)
-        created = client.post("/api/v1/chat/sessions", headers=headers, json={"title": "Stream extra", "mode": "chat"})
-        session_id = created.json()["id"]
-        endpoint = _route(app, "/api/v1/chat/sessions/{session_id}/stream", "POST")
-        payload = ChatSend(content="Stream this answer", model="auto", context_kind="chat")
-
-        async def _run() -> list[dict[str, Any]]:
-            async with SessionLocal() as session:
-                response = await endpoint(session_id, payload, current, session)
-                return await _drain(response)
-
-        events = asyncio.run(_run())
-        assert any(e.get("delta") for e in events)
-        final = next(e for e in events if e.get("done") is True)
-        assert "message" in final and "metrics" in final
 
 
 
@@ -477,181 +419,11 @@ def test_gateway_route_endpoints_direct(monkeypatch: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_optimization_profile_extra_branches_direct() -> None:
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        org_id = int(client.get("/api/v1/auth/me", headers=headers).json()["org"]["id"])
-
-        async def _seed() -> None:
-            async with SessionLocal() as session:
-                session.add(ByteRequest(
-                    org_id=org_id, surface="byte_chat", alias="byte-x", selected_alias="byte-x",
-                    status="ok", pricing_status="verified", usage_source="provider",
-                    cost_usd=0.01, raw_cost_usd=0.02, byte_cost_usd=0.01, savings_usd=0.01,
-                    tokens_in=10, tokens_out=5,
-                    # "warmup" is non-numeric -> the int(float(...)) raises and is skipped.
-                    stage_timings_json=json.dumps({"routing": 3, "warmup": "n/a", "inference": 20}),
-                    activated_actions_json=json.dumps(["routing", "compression", "routing"]),
-                    long_context_policy="full", fast_thought_state="engaged",
-                ))
-                await session.commit()
-
-        asyncio.run(_seed())
-
-        async def _run() -> dict[str, Any]:
-            async with SessionLocal() as session:
-                return await product._optimization_profile(session, org_id, limit=200)
-
-        profile = asyncio.run(_run())
-        assert profile["sample_count"] >= 1
-        # "warmup" was skipped (non-numeric) but routing/inference were aggregated.
-        assert "routing" in profile["stage_summary"]
-        assert "warmup" not in profile["stage_summary"]
-        # "routing" appears twice in activated_actions_json -> counted per occurrence.
-        assert profile["activated_action_counts"].get("routing") == 2
-        assert profile["activated_action_counts"].get("compression") == 1
-
-
 # ---------------------------------------------------------------------------
 # _apply_code_file_action collision / rename / duplicate / delete sub-branches.
 # ---------------------------------------------------------------------------
 
 
-
-
-# ---------------------------------------------------------------------------
-# Batch submit + poll with a real private endpoint/alias driven via the route
-# coroutines (submit transitions queued->running, poll completes them).
-# ---------------------------------------------------------------------------
-
-
-def test_batch_submit_and_poll_route_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        app = client.app
-        headers = _signup(client)
-        current = _current(client, headers)
-        endpoint = client.post(
-            "/api/v1/endpoints",
-            headers=headers,
-            json={"label": f"ep-{uuid4().hex[:8]}", "endpoint_url": base_url, "secret_key": "secret", "adapter_profile": "byte_compatible"},
-        )
-        assert endpoint.status_code == 200, endpoint.text
-        alias_name = f"byte-batch-{uuid4().hex[:8]}"
-        alias = client.post(
-            "/api/v1/aliases",
-            headers=headers,
-            json={"endpoint_id": endpoint.json()["id"], "alias": alias_name, "model_ref": "byte-extra-baseline", "input_price_per_million": 0.1, "output_price_per_million": 0.2},
-        )
-        assert alias.status_code == 200, alias.text
-
-        # Stub the provider batch submit/poll so no real provider batch API is needed.
-        from types import SimpleNamespace
-
-        async def _fake_submit(url: str, secret: str, profile: str, payloads: list[dict[str, Any]]) -> Any:
-            return SimpleNamespace(status="submitted", provider_batch_id="byte-batch-123", provider="byte_compatible", error=None)
-
-        async def _fake_poll(url: str, secret: str, profile: str, batch_id: str) -> Any:
-            results = [
-                SimpleNamespace(custom_id=cid, content="done", error="", usage={"prompt_tokens": 1, "completion_tokens": 1}, finish_reason="stop")
-                for cid in _fake_poll.ids
-            ]
-            return "completed", results
-
-        _fake_poll.ids = []
-
-        # Create a queued job through the route.
-        created_job = client.post("/api/v1/batch/jobs", headers=headers, json={"model": alias_name, "messages": [{"role": "user", "content": "batch extra"}]})
-        assert created_job.status_code == 200, created_job.text
-        job_id = created_job.json()["job"]["id"]
-        _fake_poll.ids = [job_id]
-
-        import byte_api.product as prod
-        original_submit = prod.submit_provider_batch
-        original_poll = prod.poll_provider_batch
-        prod.submit_provider_batch = _fake_submit
-        prod.poll_provider_batch = _fake_poll
-        try:
-            submit_endpoint = _route(app, "/api/v1/batch/submit", "POST")
-            poll_endpoint = _route(app, "/api/v1/batch/poll/{batch_id}", "POST")
-
-            async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
-                async with SessionLocal() as session:
-                    submitted = await submit_endpoint(current, session)
-                async with SessionLocal() as session:
-                    polled = await poll_endpoint(submitted["batch_id"], current, session)
-                return submitted, polled
-
-            submitted, polled = asyncio.run(_run())
-            assert submitted["submitted"] == 1
-            assert submitted["batch_id"] == "byte-batch-123"
-            assert polled["status"] == "completed"
-            assert polled["completed"] == 1
-        finally:
-            prod.submit_provider_batch = original_submit
-            prod.poll_provider_batch = original_poll
-
-
-def test_batch_submit_failure_raises_direct() -> None:
-    with _PairServer() as base_url, TestClient(create_app()) as client:
-        from fastapi import HTTPException
-
-        app = client.app
-        headers = _signup(client)
-        current = _current(client, headers)
-        endpoint = client.post(
-            "/api/v1/endpoints",
-            headers=headers,
-            json={"label": f"ep-{uuid4().hex[:8]}", "endpoint_url": base_url, "secret_key": "secret", "adapter_profile": "byte_compatible"},
-        )
-        assert endpoint.status_code == 200, endpoint.text
-        alias_name = f"byte-fail-{uuid4().hex[:8]}"
-        alias = client.post(
-            "/api/v1/aliases",
-            headers=headers,
-            json={"endpoint_id": endpoint.json()["id"], "alias": alias_name, "model_ref": "byte-extra-baseline", "input_price_per_million": 0.1, "output_price_per_million": 0.2},
-        )
-        assert alias.status_code == 200, alias.text
-        created_job = client.post("/api/v1/batch/jobs", headers=headers, json={"model": alias_name, "messages": [{"role": "user", "content": "batch fail"}]})
-        assert created_job.status_code == 200, created_job.text
-
-        from types import SimpleNamespace
-
-        async def _fail_submit(url: str, secret: str, profile: str, payloads: list[dict[str, Any]]) -> Any:
-            return SimpleNamespace(status="failed", provider_batch_id="", provider="byte_compatible", error="BYTE_BATCH_SUBMIT_FAILED")
-
-        import byte_api.product as prod
-        original_submit = prod.submit_provider_batch
-        prod.submit_provider_batch = _fail_submit
-        try:
-            submit_endpoint = _route(app, "/api/v1/batch/submit", "POST")
-
-            async def _run() -> None:
-                async with SessionLocal() as session:
-                    with pytest.raises(HTTPException) as excinfo:
-                        await submit_endpoint(current, session)
-                    assert excinfo.value.status_code == 502
-
-            asyncio.run(_run())
-        finally:
-            prod.submit_provider_batch = original_submit
-
-
-def test_batch_poll_not_found_direct() -> None:
-    with TestClient(create_app()) as client:
-        from fastapi import HTTPException
-
-        app = client.app
-        headers = _signup(client)
-        current = _current(client, headers)
-        poll_endpoint = _route(app, "/api/v1/batch/poll/{batch_id}", "POST")
-
-        async def _run() -> None:
-            async with SessionLocal() as session:
-                with pytest.raises(HTTPException) as excinfo:
-                    await poll_endpoint("missing-batch", current, session)
-                assert excinfo.value.status_code == 404
-
-        asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
@@ -782,24 +554,6 @@ def test_stream_chat_message_unknown_session_direct() -> None:
 # ---------------------------------------------------------------------------
 # _benchmark_out tolerates a corrupt metrics_json (decode-error branch).
 # ---------------------------------------------------------------------------
-
-
-def test_benchmark_out_handles_bad_metrics_json() -> None:
-    from datetime import UTC, datetime
-    from types import SimpleNamespace
-
-    now = datetime.now(UTC)
-    item = SimpleNamespace(
-        id="b1", suite="client_smoke", status="completed", mode="balanced", sample_count=3,
-        metrics_json="{not valid json",
-        model_alias="byte-x", baseline_alias="byte-base", byte_alias="byte-byte",
-        cost_delta_usd=-0.01, latency_delta_ms=-10, ttft_delta_ms=-5, tokens_saved=12,
-        cached_input_tokens=4, fallback_attempts=0, quality_guard_state="verified_pass",
-        dominance_status="dominant", judge_mode="strict", judge_pass_rate=1.0, created_at=now,
-    )
-    out = product._benchmark_out(item)
-    assert out["id"] == "b1"
-    assert out["status"] == "completed"
 
 
 # ---------------------------------------------------------------------------

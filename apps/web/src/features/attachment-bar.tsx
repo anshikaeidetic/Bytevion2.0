@@ -246,7 +246,7 @@ export function AttachmentBar({
           Attach files
         </button>
         {!hasItems ? (
-          <span className="text-xs text-subtle">Drop any file and Byte distills it to what your question needs.</span>
+          <span className="text-xs text-subtle">Drop any file and Byte includes its complete extracted content.</span>
         ) : null}
         {attachments.map((item) => {
           const Icon = kindIcon(item.file_kind);
@@ -400,7 +400,7 @@ function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; o
     );
   }
   const { preflight, ocr } = record;
-  const compressionPct = preflight.size_bytes_original > 0
+  const sizeReductionPct = preflight.size_bytes_original > 0
     ? Math.round(100 - (preflight.size_bytes_normalized / preflight.size_bytes_original) * 100)
     : 0;
   return (
@@ -422,7 +422,7 @@ function ImageDetailsDrawer({ record }: { record: { preflight: ImagePreflight; o
         </span>
         <span>
           <span className="text-subtle">size</span> {readableSize(preflight.size_bytes_normalized)}
-          {compressionPct > 0 ? <span className="text-subtle"> · -{compressionPct}%</span> : null}
+          {sizeReductionPct > 0 ? <span className="text-subtle"> · -{sizeReductionPct}%</span> : null}
         </span>
         <span>
           <span className="text-subtle">edges</span> {preflight.edge_density.toFixed(3)}

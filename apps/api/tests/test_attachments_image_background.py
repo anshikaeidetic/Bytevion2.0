@@ -1,9 +1,7 @@
 """Coverage tests for the `_image_background` async helper in attachments.py.
 
-The helper is fire-and-forget under the same `BYTE_MEDIA_PIPELINE_ENABLED`
-kill switch the voice/video bootstrappers use. We exercise both gate
-branches (disabled / override='off' / happy path with intake mocked) so
-pytest-cov sees them without standing up the full attachment HTTP flow.
+The helper is fire-and-forget under `BYTE_MEDIA_PIPELINE_ENABLED`. Tests cover
+the disabled path and active intake behavior without the attachment HTTP flow.
 """
 
 from __future__ import annotations
@@ -17,7 +15,7 @@ from byte_api.db import SessionLocal, engine, init_db
 from byte_api.models import Base, ByteAttachment, Organization
 
 
-def _bootstrap_org_and_attachment(*, override: str = "unset") -> tuple[int, str]:
+def _bootstrap_org_and_attachment() -> tuple[int, str]:
     attachment_id = uuid4().hex
 
     async def setup() -> tuple[int, str]:
@@ -26,7 +24,6 @@ def _bootstrap_org_and_attachment(*, override: str = "unset") -> tuple[int, str]
             await conn.run_sync(Base.metadata.create_all)
         async with SessionLocal() as session:
             org = Organization(name=f"bg-{uuid4().hex[:8]}", slug=f"bg-{uuid4().hex[:8]}")
-            org.media_pipeline_override = override
             session.add(org)
             await session.commit()
             await session.refresh(org)
@@ -62,22 +59,11 @@ def test_image_background_skips_when_pipeline_disabled() -> None:
         settings.media_pipeline_enabled = prior
 
 
-def test_image_background_skips_when_override_off() -> None:
-    settings = get_settings()
-    prior = settings.media_pipeline_enabled
-    settings.media_pipeline_enabled = True
-    try:
-        _, attachment_id = _bootstrap_org_and_attachment(override="off")
-        asyncio.run(attachments_mod._image_background(attachment_id, b"any bytes"))
-    finally:
-        settings.media_pipeline_enabled = prior
-
-
 def test_image_background_runs_intake_and_swallows_errors(monkeypatch) -> None:
     settings = get_settings()
     prior = settings.media_pipeline_enabled
     settings.media_pipeline_enabled = True
-    org_id, attachment_id = _bootstrap_org_and_attachment(override="on")
+    org_id, attachment_id = _bootstrap_org_and_attachment()
 
     calls: dict[str, object] = {}
 
@@ -104,7 +90,7 @@ def test_image_background_handles_intake_exception(monkeypatch) -> None:
     settings = get_settings()
     prior = settings.media_pipeline_enabled
     settings.media_pipeline_enabled = True
-    _, attachment_id = _bootstrap_org_and_attachment(override="on")
+    _, attachment_id = _bootstrap_org_and_attachment()
 
     async def fake_ingest(session, *, attachment, image_bytes):
         raise RuntimeError("BYTE_TEST_INTAKE_FAILURE")
@@ -135,7 +121,7 @@ def test_image_background_logs_when_intake_returns_not_ok(monkeypatch, caplog) -
     settings = get_settings()
     prior = settings.media_pipeline_enabled
     settings.media_pipeline_enabled = True
-    _, attachment_id = _bootstrap_org_and_attachment(override="on")
+    _, attachment_id = _bootstrap_org_and_attachment()
 
     async def fake_ingest(session, *, attachment, image_bytes):
         return type("Result", (), {"ok": False, "skipped_reason": "preflight_failed"})
@@ -183,7 +169,7 @@ def test_store_attachment_reuse_branch_spawns_image_background_when_artifact_mis
 
     settings = get_settings()
     settings.media_pipeline_enabled = True
-    _, attachment_id = _bootstrap_org_and_attachment(override="on")
+    _, attachment_id = _bootstrap_org_and_attachment()
 
     # Mark the seeded attachment as ready + extractor-current so the reuse
     # branch fires on a duplicate upload.

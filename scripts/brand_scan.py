@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
-from byte_router import scan_brand
+from byte_api.brand import scan_brand
 
 SKIP_DIRS = {
     ".git",

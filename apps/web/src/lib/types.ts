@@ -37,8 +37,6 @@ export interface AttachmentRecord {
   created_at?: string | null;
 }
 
-// The four-ledger revenue block (Wave 3+). Every field is optional so an older server that
-// does not yet emit `revenue` never breaks the dashboard; readers default each to 0.
 export interface RevenueBlock {
   pass_through_usd?: number;
   platform_usd?: number;
@@ -65,7 +63,6 @@ export interface DashboardSummary {
   total_tokens_out: number;
   pricing_counts?: Record<string, number>;
   error_rate: number;
-  // Pricing & unit-economics additions (read with a 0/empty default for backward compat).
   revenue?: RevenueBlock;
   effective_price_per_mtok?: number;
   verified_savings_requests?: number;
@@ -145,13 +142,10 @@ export interface ProviderModel {
   byte_alias?: string | null;
   display_label: string;
   enabled: boolean;
-  compare_enabled: boolean;
   pricing_status?: string;
   input_price_per_million?: number | null;
   output_price_per_million?: number | null;
   context_window?: number | null;
-  auto_pair_role?: string | null;
-  auto_pair_ready?: boolean;
   updated_at?: string;
 }
 
@@ -160,7 +154,8 @@ export interface ApiKeyRecord {
   name: string;
   key_prefix?: string;
   active: boolean;
-  preset?: string | null;
+  harness: string;
+  model_alias: string;
   last_used_at?: string | null;
   expires_at?: string | null;
   created_at?: string;
@@ -212,7 +207,6 @@ export interface CompareStreamRequest {
   direct_messages?: CompareTurnMessage[];
   byte_messages?: CompareTurnMessage[];
   attachment_ids?: string[];
-  optimization_overrides?: { preset?: string };
 }
 
 export interface RequestSummary {
@@ -223,100 +217,45 @@ export interface RequestSummary {
   client_integration?: string;
   client_key_name?: string;
   client_key_prefix?: string;
-  client_key_preset?: string;
-  optimization_preset?: string;
+  client_harness?: string;
+  client_model_alias?: string;
   client_scope?: JsonRecord;
-  cache_hit?: boolean;
   latency_ms?: number;
+  ttft_ms?: number;
+  provider_latency_ms?: number;
+  byte_overhead_ms?: number;
   tokens_in?: number;
   tokens_out?: number;
   cost_usd?: number;
-  triad_state?: string;
-  triad_mode?: string;
-  triad_win?: boolean;
-  triad_reason?: string;
-  accuracy_state?: string;
-  cost_state?: string;
-  latency_state?: string;
-  actual_cost_delta_usd?: number;
-  actual_latency_delta_ms?: number;
-  actual_tokens_saved?: number;
-  signed_cost_delta_usd?: number;
-  signed_latency_delta_ms?: number;
+  raw_cost_usd?: number;
+  byte_cost_usd?: number;
+  savings_usd?: number;
+  savings_pct?: number;
+  cost_reduction_pct?: number;
+  measurement_basis?: string;
+  usage_source?: string;
+  pricing_status?: string;
+  quality_gate_state?: string;
+  quality_result?: string;
   method_ids?: string[];
   method_family?: string;
   opportunity_state?: string;
+  no_opportunity_reason?: string;
   attribution?: JsonRecord;
-  cost_reduction_pct?: number;
-  latency_reduction_pct?: number;
-  quality_gate_state?: string;
-  single_model_savings_usd?: number;
-  same_model_savings_usd?: number;
-  multi_model_savings_usd?: number;
-  discard_reason?: string;
-  tool_contract_status?: string;
-  tools_before?: number;
-  tools_after?: number;
-  schema_tokens_avoided?: number;
-  rag_budget_status?: string;
-  retrieval_chunks_before?: number;
-  retrieval_chunks_after?: number;
-  retrieval_tokens_before?: number;
-  retrieval_tokens_after?: number;
-  retrieval_tokens_saved?: number;
-  repair_status?: string;
-  repair_attempts?: number;
-  repair_cost_usd?: number;
-  slo_class?: string;
-  queue_wait_ms?: number;
+  endpoint_identity?: string;
+  endpoint_identity_match?: boolean;
+  provider_call_skipped?: boolean;
+  cache_layer?: string;
+  physical_input_tokens_removed?: number;
+  cache_skipped_input_tokens?: number;
+  cache_skipped_output_tokens?: number;
+  provider_cached_input_tokens?: number;
+  provider_cache_write_input_tokens?: number;
+  provider_cached_discount_usd?: number;
   coalesced_requests?: number;
   batch_job_id?: string;
-  savings_ledger_state?: string;
-  no_opportunity_reason?: string;
-  action_router_state?: string;
-  activated_actions?: string[];
-  skipped_actions?: JsonRecord[];
-  shared_preflight_ms?: number;
-  routed_action_overhead_ms?: number;
-  fast_thought_state?: string;
-  long_context_policy?: string;
-  activated_cost_delta?: JsonRecord;
-  single_model_governor_status?: string;
-  model_capability_profile?: JsonRecord;
-  cacheable_prefix_tokens?: number;
-  reasoning_budget_state?: string;
-  evidence_sketch_status?: string;
-  evidence_sketch_coverage?: number;
-  deterministic_prework_status?: string;
-  output_governor_status?: string;
-  early_close_status?: string;
-  cancelled_output_tokens?: number;
-  provider_payload_compiler_status?: string;
-  payload_bytes_before?: number;
-  payload_bytes_after?: number;
-  payload_bytes_avoided?: number;
-  payload_tokens_avoided?: number;
-  session_memory_status?: string;
-  session_memory_tokens_saved?: number;
-  memory_facts_used?: number;
-  tool_result_cache_status?: string;
-  tool_result_cache_hit?: boolean;
-  tool_result_tokens_saved?: number;
-  stream_coalesced_subscribers?: number;
-  capability_route_reason?: string;
-  capability_score?: number;
-  calibration_policy_version?: number;
-  output_contract_tokens_saved?: number;
-  verifier_receipt_status?: string;
-  verifier_receipt_count?: number;
-  quality_fallback_state?: string;
-  quality_fallback_reason?: string;
-  decision_trace?: JsonRecord;
-  ttft_ms?: number;
-  total_latency_ms?: number;
   created_at?: string;
 }
-
 export interface RequestListResponse {
   total: number;
   page: number;
@@ -324,33 +263,87 @@ export interface RequestListResponse {
   requests: RequestSummary[];
 }
 
-export interface OptimizationLayer {
+export interface IntegrationDefinition {
   key: string;
   title: string;
-  plain_label?: string;
-  help?: string;
-  enabled: boolean;
-  status: string;
-  reason?: string | null;
-  activation_condition?: string | null;
-  last_evidence?: JsonRecord | null;
-  last_used_at?: string | null;
-  measured?: JsonRecord;
-  setup?: JsonRecord;
-  // "platform" marks an env-managed instrument: the gateway controls it, PATCH rejects its
-  // key, so the UI shows a badge instead of an org toggle.
-  managed_by?: string;
+  protocol: "chat" | "messages";
+  file_name: string;
+  content_type: string;
+  instructions: string[];
+  template: string;
+}
+
+export interface OptimizationMethod {
+  method_id: string;
+  label: string;
+  eligible_requests: number;
+  applied_requests: number;
+  measured_savings_usd: number;
+  physical_input_tokens_removed: number;
+  cache_skipped_input_tokens: number;
+  provider_cached_input_tokens: number;
+  provider_cache_write_input_tokens: number;
+  overhead_ms: number;
+}
+
+export interface OptimizationGate {
+  id: number;
+  cell_fingerprint: string;
+  adapter_profile: string;
+  endpoint_fingerprint: string;
+  model_alias: string;
+  api_surface: string;
+  workload_family: string;
+  stream_mode: string;
+  tool_mode: string;
+  modality: string;
+  harness: string;
+  method_id: string;
+  method_version: string;
+  activation_state: "observing" | "active" | "demoted";
+  consecutive_passing_windows: number;
+  latest_window_samples: number;
+  eligible_samples: number;
+  cost_reduction_pct: number;
+  cost_reduction_lcb_pct: number;
+  ttft_delta_ucb_ms: number;
+  p50_delta_ucb_ms: number;
+  p95_delta_ucb_ms: number;
+  observed_direct_p50_ms: number;
+  predicted_overhead_ms: number;
+  direct_pass_byte_fail_count: number;
+  last_failure_reason: string;
+  last_evaluated_at?: string | null;
+  activated_at?: string | null;
+  demoted_at?: string | null;
 }
 
 export interface OptimizationsResponse {
-  settings: JsonRecord;
-  auto_pair?: JsonRecord;
-  summary?: JsonRecord;
-  cache_policy?: JsonRecord;
-  layers: OptimizationLayer[];
-  groups?: { key: string; title: string; layers: OptimizationLayer[] }[];
-  preset_mode_gates?: JsonRecord[];
-  byte_methods?: JsonRecord;
+  policy: {
+    name: string;
+    version: string;
+    target_cost_reduction_pct: number;
+    latency_contract: string;
+  };
+  summary: {
+    paired_samples: number;
+    eligible_samples: number;
+    eligibility_rate_pct: number;
+    weighted_cost_reduction_pct: number;
+    direct_cost_usd: number;
+    byte_cost_usd: number;
+    gate_cells: number;
+    active_gate_cells: number;
+    observing_gate_cells: number;
+    demoted_gate_cells: number;
+    quality_regressions: number;
+    endpoint_identity_violations: number;
+    usage_untrusted_samples: number;
+  };
+  latency: Record<string, number>;
+  methods: OptimizationMethod[];
+  gates: OptimizationGate[];
+  no_opportunity_reasons: { reason: string; count: number }[];
 }
 
 export interface BatchJob {
@@ -375,76 +368,6 @@ export interface LiveStats {
   avg_latency_ms: number;
   tokens_per_sec: number;
   active_requests: number;
-}
-
-export interface MediaBaselineDelta {
-  provider: string;
-  alias: string;
-  cost_usd: number | null;
-  latency_ms: number | null;
-  signed_cost_delta: number | null;
-  signed_latency_delta: number | null;
-  accuracy_score: number | null;
-}
-
-export interface MediaProbeRecord {
-  id: string;
-  request_id: number | null;
-  modality: string;
-  qclass: string;
-  provider_chosen: string;
-  byte_cost_usd: number;
-  byte_latency_ms: number;
-  single_model: MediaBaselineDelta;
-  multi_model: MediaBaselineDelta;
-  dominance_status: "win" | "partial_win" | "tie" | "loss" | "neutral";
-  accuracy_method: string;
-  judge_model: string;
-  created_at?: string | null;
-}
-
-export interface MediaProbeSummaryRow {
-  id: string;
-  modality: string;
-  qclass: string;
-  provider_chosen: string;
-  dominance_status: "win" | "partial_win" | "tie" | "loss" | "neutral";
-  single_model_signed_cost_delta: number | null;
-  single_model_signed_latency_delta: number | null;
-  multi_model_signed_cost_delta: number | null;
-  multi_model_signed_latency_delta: number | null;
-  created_at?: string | null;
-}
-
-export interface MediaDominanceSummary {
-  total_probes: number;
-  single_model_win_rate: number | null;
-  multi_model_win_rate: number | null;
-  both_sides_win_rate: number | null;
-  recent: MediaProbeSummaryRow[];
-}
-
-export interface MediaPresetDescriptor {
-  slug: string;
-  label: string;
-  blurb: string;
-}
-
-export interface MediaOptimizationsResponse {
-  voice_silence_gate_enabled: boolean;
-  voice_segment_reuse_enabled: boolean;
-  voice_embed_rag_enabled: boolean;
-  voice_rescore_enabled: boolean;
-  voice_confidence_gate_enabled: boolean;
-  video_scene_segmenter_enabled: boolean;
-  video_chapter_index_enabled: boolean;
-  video_keyframe_gate_enabled: boolean;
-  video_transcript_router_enabled: boolean;
-  video_token_compactor_enabled: boolean;
-  av_provider_arbitrage_enabled: boolean;
-  av_dominance_probe_enabled: boolean;
-  media_pipeline_override: "unset" | "on" | "off";
-  presets: MediaPresetDescriptor[];
 }
 
 export interface VoiceTranscriptSummary {
@@ -473,7 +396,6 @@ export interface VoiceSegment {
   speaker_label: string;
   text: string;
   confidence: number;
-  needs_rescore: boolean;
 }
 
 export interface VoiceSearchMatch {
@@ -482,25 +404,6 @@ export interface VoiceSearchMatch {
   end_ms: number;
   text: string;
   score: number;
-}
-
-export interface VoiceRouteDecision {
-  id: number;
-  request_id: number | null;
-  attachment_id: string;
-  tier_chosen: number;
-  tier_escalated_from: number;
-  escalation_reason: string;
-  provider_chosen: string;
-  provider_latency_ms: number;
-  byte_overhead_ms: number;
-  direct_cost_estimate_usd: number;
-  byte_cost_usd: number;
-  cost_delta_usd: number;
-  latency_delta_ms: number;
-  wer_delta: number;
-  dominance_status: string;
-  created_at?: string | null;
 }
 
 export interface VideoChapter {
@@ -535,21 +438,6 @@ export interface VideoKeyframe {
   height: number;
 }
 
-export interface VideoRouteDecision {
-  id: number;
-  request_id: number | null;
-  chosen_tier: number;
-  chosen_provider: string;
-  question_class: string;
-  transcript_confidence: number;
-  ocr_density: number;
-  motion_density: number;
-  frames_uploaded: number;
-  tokens_avoided: number;
-  decision_reason: string;
-  created_at?: string | null;
-}
-
 export interface ImagePreflight {
   id: number;
   attachment_id: string;
@@ -579,25 +467,6 @@ export interface ImageOcr {
   density: number;
   lines: number;
   character_count: number;
-}
-
-export interface ImageRouteDecision {
-  id: number;
-  request_id: number | null;
-  chosen_tier: number;
-  chosen_provider: string;
-  chosen_alias: string;
-  question_class: string;
-  image_class: string;
-  ocr_density: number;
-  used_ocr_only_path: boolean;
-  bytes_uploaded: number;
-  bytes_avoided: number;
-  cost_delta_usd: number;
-  latency_delta_ms: number;
-  dominance_status: string;
-  decision_reason: string;
-  created_at?: string | null;
 }
 
 export interface ImageQuestionResponse {

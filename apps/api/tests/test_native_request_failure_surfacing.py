@@ -80,8 +80,11 @@ def _create_alias(client: TestClient, alias_name: str) -> None:
     assert alias.status_code == 200, alias.text
 
 
-def _client_key(client: TestClient) -> str:
-    created = client.post("/api/v1/keys", json={"name": "surfacing-key"})
+def _client_key(client: TestClient, alias: str) -> str:
+    created = client.post(
+        "/api/v1/keys",
+        json={"name": "surfacing-key", "harness": "cline", "model_alias": alias},
+    )
     assert created.status_code == 200, created.text
     return created.json()["key"]
 
@@ -100,7 +103,7 @@ def test_compatible_chat_failure_returns_envelope_with_provider_reason(monkeypat
     with TestClient(create_app()) as client:
         alias = f"byte-fail-{uuid4().hex[:8]}"
         _create_alias(client, alias)
-        key = _client_key(client)
+        key = _client_key(client, alias)
         resp = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
@@ -126,7 +129,7 @@ def test_compatible_messages_failure_returns_anthropic_envelope(monkeypatch: Any
     with TestClient(create_app()) as client:
         alias = f"byte-fail-{uuid4().hex[:8]}"
         _create_alias(client, alias)
-        key = _client_key(client)
+        key = _client_key(client, alias)
         resp = client.post(
             "/v1/messages",
             headers={"Authorization": f"Bearer {key}"},
@@ -154,7 +157,7 @@ def test_stream_error_frame_includes_provider_reason(monkeypatch: Any) -> None:
     with TestClient(create_app()) as client:
         alias = f"byte-fail-{uuid4().hex[:8]}"
         _create_alias(client, alias)
-        key = _client_key(client)
+        key = _client_key(client, alias)
         resp = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
@@ -203,8 +206,7 @@ def test_stream_error_event_carries_detail(monkeypatch: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_rate_limited_then_recovers_via_fallback(monkeypatch: Any) -> None:
-    # A 429 that survives the primary is retryable on a fallback provider.
+def test_rate_limited_then_recovers_on_same_endpoint(monkeypatch: Any) -> None:
     calls: list[str] = []
 
     async def _fake(payload: dict[str, Any], timeout_seconds: float) -> ByteNativeResult:
@@ -217,27 +219,7 @@ def test_rate_limited_then_recovers_via_fallback(monkeypatch: Any) -> None:
 
     with TestClient(create_app()) as client:
         primary = f"byte-primary-{uuid4().hex[:8]}"
-        fallback = f"byte-fallback-{uuid4().hex[:8]}"
         _create_alias(client, primary)
-        client.post(
-            "/api/v1/engine/profiles",
-            json={
-                "slug": fallback,
-                "label": "Fallback",
-                "backend": "byte_provider",
-                "alias": fallback,
-                "adapter_profile": "byte_compatible",
-                "provider_base_url": "https://fallback.provider.test/v1",
-                "model_ref": f"fallback-model-{uuid4().hex}",
-                "secret_key": f"fallback-secret-{uuid4().hex}",
-                "rank": 1,
-                "reason_policy": "retryable_native_error",
-                "preview_token_cap": 128,
-                "concurrency_cap": 4,
-                "streaming_enabled": True,
-                "claim_gate": True,
-            },
-        )
         resp = client.post(
             "/api/v1/chat/complete",
             json={"model": primary, "messages": [{"role": "user", "content": "hi"}]},
@@ -246,6 +228,6 @@ def test_rate_limited_then_recovers_via_fallback(monkeypatch: Any) -> None:
         body = resp.json()
         assert body["content"] == "recovered"
         metrics = body["byte"]["metrics"]
-        assert metrics["fallback_status"] == "used"
-        assert metrics["fallback_reason"] == "BYTE_NATIVE_RATE_LIMITED"
+        assert metrics["optimizations"]["same_endpoint_retries"] == 1
         assert len(calls) == 2
+        assert calls == ["primary-model", "primary-model"]

@@ -1,13 +1,12 @@
 "use client";
 
 import { type ChangeEventHandler, ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Cpu, FileText, Image as ImageIcon, Info, Lightning, MagnifyingGlass, Paperclip, Waveform } from "@/components/ui/icon";
+import { ArrowLeft, ArrowRight, Cpu, FileText, Image as ImageIcon, Info, Lightning, MagnifyingGlass, Paperclip, Waveform } from "@/components/ui/icon";
 import type { AttachmentRecord, JsonRecord, ProviderModel, RequestSummary } from "@/lib/types";
 import { StatusPill, TraceTable, type TraceColumn } from "@/components/ui/primitives";
 import { EMPTY, dateTime } from "@/lib/format";
 import { displayState, isRecord, readNumber, readString } from "../runtime-records";
 export * from "./compare-helpers";
-export * from "./layer-meta";
 export * from "./revenue-panels";
 
 export type Settled<T> = PromiseSettledResult<T>;
@@ -113,7 +112,7 @@ export function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; s
   const requestId = selectedId || readString(selected, "request_id") || EMPTY;
   const createdAt = readString(selected, "created_at");
   const stamp = createdAt ? dateTime(createdAt) : "";
-  const method = displayState(readString(selected, "method_family") || readString(selected, "triad_mode") || "");
+  const method = displayState(readString(selected, "method_family") || "");
   return (
     <div className="mb-4 grid gap-2 border-b border-line/70 pb-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -123,7 +122,8 @@ export function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; s
           onClick={() => prevId && onJump(prevId)}
           className="focus-ring inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-panel/70 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          ← Previous
+          <ArrowLeft size={14} />
+          Previous
         </button>
         <span className="text-sm text-muted">
           {position > 0 ? <>Request <span className="font-medium text-foreground">{position}</span> of {total}</> : "No row context"}
@@ -134,18 +134,18 @@ export function TraceNav({ rows, selected, onJump }: { rows: RequestSummary[]; s
           onClick={() => nextId && onJump(nextId)}
           className="focus-ring inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-panel/70 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Next →
+          Next
+          <ArrowRight size={14} />
         </button>
       </div>
       <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
         <span className="font-mono text-xs text-foreground">{requestId}</span>
-        {stamp ? <><span aria-hidden>·</span><span>{stamp}</span></> : null}
-        {method ? <><span aria-hidden>·</span><span>{method}</span></> : null}
+        {stamp ? <><span aria-hidden>|</span><span>{stamp}</span></> : null}
+        {method ? <><span aria-hidden>|</span><span>{method}</span></> : null}
       </div>
     </div>
   );
 }
-
 export function AttachmentChips({ items }: { items: AttachmentRecord[] }) {
   if (!items.length) return null;
   return (

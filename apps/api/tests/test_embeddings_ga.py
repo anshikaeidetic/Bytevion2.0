@@ -1,5 +1,4 @@
-"""Phase 3 embeddings GA: dimensions + encoding_format passthrough, batch cap, and the
-opt-in local embedder gate. The root conftest forces the Windows Selector loop."""
+"""Embedding transport and encoding contracts."""
 
 from __future__ import annotations
 
@@ -7,28 +6,9 @@ import asyncio
 import base64
 import struct
 from typing import Any
-from uuid import uuid4
 
-import byte_api.app as app_mod
 import byte_api.native_adapters as na
-from byte_api.app import _encode_embedding, _local_embed_texts, create_app
-from fastapi.testclient import TestClient
-
-
-def _signup(client: TestClient) -> dict[str, str]:
-    suffix = uuid4().hex[:10]
-    response = client.post(
-        "/api/v1/auth/signup",
-        json={"email": f"emb-{suffix}@byte.local", "password": "Byte-password-123", "org_name": f"Emb {suffix}"},
-    )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
-
-
-def _client_key(client: TestClient, headers: dict[str, str]) -> str:
-    created = client.post("/api/v1/keys", headers=headers, json={"name": "emb-key"})
-    assert created.status_code == 200, created.text
-    return created.json()["key"]
+from byte_api.app import _encode_embedding, _local_embed_texts
 
 
 # --------------------------------------------------------------------------- #
@@ -82,56 +62,3 @@ def test_embed_omits_dimensions_when_absent(monkeypatch: Any) -> None:
 # --------------------------------------------------------------------------- #
 def test_local_embed_off_without_path() -> None:
     assert _local_embed_texts(["hello"], "byte-embeddings") is None
-
-
-# --------------------------------------------------------------------------- #
-# end-to-end handler: dimensions reach the provider, base64 comes back, batch cap
-# --------------------------------------------------------------------------- #
-def test_embeddings_handler_dimensions_and_base64(monkeypatch: Any) -> None:
-    captured: dict[str, Any] = {}
-
-    async def fake_resolve(session: Any, org_id: int) -> dict[str, Any]:
-        return {"base_url": "https://api.openai.com/v1", "secret_key": "sk-x", "adapter_profile": "byte_compatible"}
-
-    async def fake_embed(connection: Any, model: str, inputs: list[str], timeout_seconds: float = 60.0, *, dimensions: int | None = None) -> list[list[float]]:
-        captured["dimensions"] = dimensions
-        return [[0.5, -1.25, 3.0] for _ in inputs]
-
-    monkeypatch.setattr(app_mod, "_resolve_embeddings_connection", fake_resolve)
-    monkeypatch.setattr(na, "embed", fake_embed)
-
-    with TestClient(create_app()) as client:
-        headers = _signup(client)
-        key = _client_key(client, headers)
-        unique = uuid4().hex
-        resp = client.post(
-            "/v1/embeddings",
-            headers={"Authorization": f"Bearer {key}"},
-            json={"model": "text-embedding-3-small", "input": [f"alpha-{unique}", f"beta-{unique}"], "dimensions": 3, "encoding_format": "base64"},
-        )
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert captured["dimensions"] == 3
-        first = body["data"][0]["embedding"]
-        assert isinstance(first, str)  # base64-encoded, not a float list
-        assert list(struct.unpack("<3f", base64.b64decode(first))) == [0.5, -1.25, 3.0]
-
-
-def test_embeddings_handler_batch_cap(monkeypatch: Any) -> None:
-    monkeypatch.setenv("BYTE_EMBEDDINGS_MAX_BATCH", "2")
-    import byte_api.config as config_mod
-
-    config_mod.get_settings.cache_clear()
-    try:
-        with TestClient(create_app()) as client:
-            headers = _signup(client)
-            key = _client_key(client, headers)
-            resp = client.post(
-                "/v1/embeddings",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"model": "byte-embeddings", "input": ["a", "b", "c"]},
-            )
-            assert resp.status_code == 400
-            assert resp.json()["detail"] == "BYTE_EMBEDDINGS_BATCH_TOO_LARGE"
-    finally:
-        config_mod.get_settings.cache_clear()

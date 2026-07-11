@@ -169,7 +169,7 @@ def test_secret_profile_hint() -> None:
     assert na.secret_profile_hint("sk-ant-1234") == BYTE_MESSAGES
     assert na.secret_profile_hint("sk-proj-abc") == BYTE_COMPATIBLE
     assert na.secret_profile_hint("sk-svcacct-abc") == BYTE_COMPATIBLE
-    assert na.secret_profile_hint("sk-ambiguous-provider-key") == ""
+    assert na.secret_profile_hint("ambiguous-provider-key") == ""
     assert na.secret_profile_hint("nope") == ""
 
 
@@ -405,7 +405,16 @@ def test_chat_payload_keeps_metadata_with_store() -> None:
 def test_chat_payload_stream_options() -> None:
     body = na._chat_payload({"model_ref": "m", "messages": []}, stream=True)
     assert body["stream"] is True
-    assert body["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in body
+    official = na._chat_payload(
+        {
+            "endpoint_url": "https://api.openai.com/v1",
+            "model_ref": "m",
+            "messages": [],
+        },
+        stream=True,
+    )
+    assert official["stream_options"] == {"include_usage": True}
 
 
 # ---------------------------------------------------------------------------
@@ -988,7 +997,7 @@ def test_request_json_404_route(monkeypatch: Any) -> None:
     _install_client(monkeypatch, client)
     with pytest.raises(ByteNativeError) as exc:
         asyncio.run(na._request_json("GET", "https://reqjson-404.example/v1/models"))
-    assert exc.value.code == "BYTE_NATIVE_ROUTE_UNAVAILABLE"
+    assert exc.value.code == "BYTE_NATIVE_ENDPOINT_NOT_FOUND"
     na.reset_provider_concurrency()
 
 
@@ -1063,17 +1072,6 @@ def test_request_json_unicode_key_invalid(monkeypatch: Any) -> None:
     na.reset_provider_concurrency()
 
 
-def test_request_json_retries_then_succeeds(monkeypatch: Any) -> None:
-    _reset_state()
-    client = FakeClient()
-    client.request_results = [FakeResponse(503, text="busy"), FakeResponse(200, {"ok": 1})]
-    _install_client(monkeypatch, client)
-    monkeypatch.setattr(na.asyncio, "sleep", _no_sleep)
-    out = asyncio.run(na._request_json("GET", "https://reqjson-retry.example/v1/models"))
-    assert out == {"ok": 1}
-    na.reset_provider_concurrency()
-
-
 def test_request_json_request_error_retries_then_raises(monkeypatch: Any) -> None:
     _reset_state()
     url = "https://reqjson-neterr.example/v1/models"
@@ -1085,20 +1083,6 @@ def test_request_json_request_error_retries_then_raises(monkeypatch: Any) -> Non
         asyncio.run(na._request_json("GET", url))
     assert exc.value.code == "BYTE_NATIVE_UNAVAILABLE"
     na.breaker_reset()
-    na.reset_provider_concurrency()
-
-
-def test_request_json_429_decrements_then_succeeds(monkeypatch: Any) -> None:
-    _reset_state()
-    host = "api.openai.com"
-    asyncio.run(na._provider_semaphore(f"https://{host}/v1"))
-    client = FakeClient()
-    client.request_results = [FakeResponse(429, text="rate"), FakeResponse(200, {"ok": 1})]
-    _install_client(monkeypatch, client)
-    monkeypatch.setattr(na.asyncio, "sleep", _no_sleep)
-    out = asyncio.run(na._request_json("GET", f"https://{host}/v1/models"))
-    assert out == {"ok": 1}
-    assert na._PROVIDER_SEMAPHORE_LIMITS[host] == 16
     na.reset_provider_concurrency()
 
 
@@ -1229,7 +1213,6 @@ def test_complete_response_not_dict(monkeypatch: Any) -> None:
                     "secret_key": "sk",
                     "model_ref": "m",
                     "messages": [],
-                    "_byte_no_empty_stream_fallback": True,
                 }
             )
         )
@@ -1429,7 +1412,6 @@ def test_stream_compatible_sse(monkeypatch: Any) -> None:
                 "secret_key": "sk",
                 "model_ref": "gpt-4o",
                 "messages": [{"role": "user", "content": "hi"}],
-                "_byte_no_empty_stream_fallback": True,
             }
         )
     )
@@ -1460,34 +1442,24 @@ def test_stream_auth_rejected(monkeypatch: Any) -> None:
     na.reset_provider_concurrency()
 
 
-def test_stream_4xx_falls_back_to_completion(monkeypatch: Any) -> None:
+def test_stream_4xx_surfaces_native_error_without_mode_fallback(monkeypatch: Any) -> None:
     _reset_state()
     client = FakeClient()
-    # Stream returns 400 -> single completion fallback; that completion call uses request().
     client.stream_response = FakeStreamResponse(400, chunks=[])
-    client.request_result = FakeResponse(
-        200,
-        {
-            "model": "gpt-4o",
-            "choices": [{"message": {"content": "fallback body"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-        },
-    )
     _install_client(monkeypatch, client)
-    events = _collect(
-        lambda: na.stream(
-            {
-                "adapter_profile": BYTE_COMPATIBLE,
-                "endpoint_url": "https://stream400.example/v1",
-                "secret_key": "sk",
-                "model_ref": "gpt-4o",
-                "messages": [{"role": "user", "content": "hi"}],
-            }
+    with pytest.raises(ByteNativeError) as exc:
+        _collect(
+            lambda: na.stream(
+                {
+                    "adapter_profile": BYTE_COMPATIBLE,
+                    "endpoint_url": "https://stream400.example/v1",
+                    "secret_key": "sk",
+                    "model_ref": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            )
         )
-    )
-    joined = "".join(e.delta for e in events)
-    assert "fallback body" in joined
-    assert events[-1].done is True
+    assert exc.value.code == "BYTE_NATIVE_BAD_REQUEST"
     na.reset_provider_concurrency()
 
 
@@ -1554,7 +1526,6 @@ def test_stream_generative_json_chunks(monkeypatch: Any) -> None:
                 "secret_key": "AIza",
                 "model_ref": "gemini-2.0",
                 "messages": [{"role": "user", "content": "hi"}],
-                "_byte_no_empty_stream_fallback": True,
             }
         )
     )
@@ -1563,36 +1534,27 @@ def test_stream_generative_json_chunks(monkeypatch: Any) -> None:
     na.reset_provider_concurrency()
 
 
-def test_stream_empty_triggers_completion_fallback(monkeypatch: Any) -> None:
+def test_stream_empty_surfaces_error_without_mode_fallback(monkeypatch: Any) -> None:
     _reset_state()
     client = FakeClient()
-    # Stream yields only a terminal frame with no content -> empty fallback to completion.
     client.stream_response = FakeStreamResponse(
         200,
         chunks=['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"],
     )
-    client.request_result = FakeResponse(
-        200,
-        {
-            "model": "gpt-4o",
-            "choices": [{"message": {"content": "recovered"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-        },
-    )
     _install_client(monkeypatch, client)
-    events = _collect(
-        lambda: na.stream(
-            {
-                "adapter_profile": BYTE_COMPATIBLE,
-                "endpoint_url": "https://streamfallback.example/v1",
-                "secret_key": "sk",
-                "model_ref": "gpt-4o",
-                "messages": [{"role": "user", "content": "hi"}],
-            }
+    with pytest.raises(ByteNativeError) as exc:
+        _collect(
+            lambda: na.stream(
+                {
+                    "adapter_profile": BYTE_COMPATIBLE,
+                    "endpoint_url": "https://streamfallback.example/v1",
+                    "secret_key": "sk",
+                    "model_ref": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            )
         )
-    )
-    joined = "".join(e.delta for e in events)
-    assert "recovered" in joined
+    assert exc.value.code == "BYTE_NATIVE_EMPTY_RESPONSE"
     na.reset_provider_concurrency()
 
 
@@ -1611,7 +1573,6 @@ def test_stream_breaker_open_raises(monkeypatch: Any) -> None:
                     "secret_key": "sk",
                     "model_ref": "gpt-4o",
                     "messages": [],
-                    "_byte_no_empty_stream_fallback": True,
                 }
             )
         )
@@ -1641,44 +1602,10 @@ def test_stream_via_gateway(monkeypatch: Any) -> None:
                 "secret_key": "sk",
                 "model_ref": "gpt-4o",
                 "messages": [{"role": "user", "content": "hi"}],
-                "_byte_no_empty_stream_fallback": True,
             }
         )
     )
     joined = "".join(e.delta for e in events)
     assert joined == "gw stream"
-    assert events[-1].done is True
-    na.reset_provider_concurrency()
-
-
-# ---------------------------------------------------------------------------
-# _single_completion_delta direct
-# ---------------------------------------------------------------------------
-def test_single_completion_delta(monkeypatch: Any) -> None:
-    _reset_state()
-    client = FakeClient()
-    client.request_result = FakeResponse(
-        200,
-        {
-            "model": "gpt-4o",
-            "choices": [{"message": {"content": "single"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-        },
-    )
-    _install_client(monkeypatch, client)
-    events = _collect(
-        lambda: na._single_completion_delta(
-            {
-                "adapter_profile": BYTE_COMPATIBLE,
-                "endpoint_url": "https://single.example/v1",
-                "secret_key": "sk",
-                "model_ref": "gpt-4o",
-                "messages": [{"role": "user", "content": "hi"}],
-                "_byte_no_empty_stream_fallback": True,
-            },
-            30.0,
-        )
-    )
-    assert events[0].delta == "single"
     assert events[-1].done is True
     na.reset_provider_concurrency()

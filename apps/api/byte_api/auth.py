@@ -16,20 +16,13 @@ from .config import get_settings
 from .crypto import (
     create_access_token,
     decode_access_token,
-    decrypt_text,
-    encrypt_text,
     equalize_password_timing,
     hash_password,
     hash_secret,
-    new_cli_token,
-    new_device_code,
-    new_user_code,
     verify_password,
 )
 from .db import get_session
 from .models import (
-    ByteCliToken,
-    ByteDeviceAuthorization,
     ByteRefreshToken,
     ByteUser,
     Organization,
@@ -187,248 +180,6 @@ async def revoke_refresh_token(session: AsyncSession, token: str | None) -> None
         await session.commit()
 
 
-DEVICE_CODE_TTL_MINUTES = 10
-DEVICE_POLL_INTERVAL_SECONDS = 5
-CLI_TOKEN_TTL_DAYS = 90
-
-
-@dataclass(frozen=True)
-class DeviceStart:
-    device_code: str
-    user_code: str
-    verification_uri: str
-    verification_uri_complete: str
-    interval: int
-    expires_in: int
-
-
-def _normalize_user_code(value: str) -> str:
-    cleaned = "".join(ch for ch in (value or "").upper() if ch.isalnum())
-    if len(cleaned) == 8:
-        return f"{cleaned[:4]}-{cleaned[4:]}"
-    return cleaned
-
-
-async def issue_cli_token(
-    session: AsyncSession,
-    *,
-    user: ByteUser | CurrentUser,
-    scope: str = "cli",
-    name: str = "CLI",
-    client_name: str = "",
-    commit: bool = True,
-) -> tuple[str, ByteCliToken]:
-    raw = new_cli_token()
-    expires_at = None if scope == "ci" else datetime.now(UTC) + timedelta(days=CLI_TOKEN_TTL_DAYS)
-    record = ByteCliToken(
-        id=str(uuid4()),
-        org_id=user.org_id,
-        user_id=user.id,
-        token_hash=hash_secret(raw),
-        token_prefix=raw[:24],
-        name=(name or "CLI")[:160],
-        scope=scope,
-        client_name=client_name[:160],
-        expires_at=expires_at,
-    )
-    session.add(record)
-    if commit:
-        await session.commit()
-        await session.refresh(record)
-    return raw, record
-
-
-async def cli_token_user(session: AsyncSession, raw: str) -> CurrentUser | None:
-    digest = hash_secret(raw.strip())
-    result = await session.execute(
-        select(ByteCliToken).where(ByteCliToken.token_hash == digest, ByteCliToken.revoked.is_(False))
-    )
-    record = result.scalar_one_or_none()
-    if record is None:
-        return None
-    if record.expires_at is not None and utc_datetime(record.expires_at) < datetime.now(UTC):
-        return None
-    user = await session.get(ByteUser, record.user_id)
-    if user is None:
-        return None
-    record.last_used_at = datetime.now(UTC)
-    await session.commit()
-    return CurrentUser(id=user.id, org_id=user.org_id, email=user.email, role=user.role)
-
-
-async def start_device_authorization(session: AsyncSession, *, client_name: str = "") -> DeviceStart:
-    settings = get_settings()
-    last_error: Exception | None = None
-    for _ in range(6):
-        device_code = new_device_code()
-        user_code = new_user_code()
-        row = ByteDeviceAuthorization(
-            id=str(uuid4()),
-            device_code_hash=hash_secret(device_code),
-            user_code=user_code,
-            status="pending",
-            client_name=client_name[:160],
-            interval_seconds=DEVICE_POLL_INTERVAL_SECONDS,
-            expires_at=datetime.now(UTC) + timedelta(minutes=DEVICE_CODE_TTL_MINUTES),
-        )
-        session.add(row)
-        try:
-            await session.commit()
-        except IntegrityError as exc:
-            await session.rollback()
-            last_error = exc
-            continue
-        base = (settings.web_app_url or "").rstrip("/")
-        verification_uri = f"{base}/onboarding"
-        return DeviceStart(
-            device_code=device_code,
-            user_code=user_code,
-            verification_uri=verification_uri,
-            verification_uri_complete=f"{verification_uri}?user_code={user_code}",
-            interval=DEVICE_POLL_INTERVAL_SECONDS,
-            expires_in=DEVICE_CODE_TTL_MINUTES * 60,
-        )
-    raise RuntimeError("BYTE_DEVICE_CODE_ALLOC_FAILED") from last_error
-
-
-async def poll_device_authorization(
-    session: AsyncSession, device_code: str | None
-) -> tuple[str, dict[str, Any] | None]:
-    if not device_code:
-        return "expired_token", None
-    digest = hash_secret(device_code.strip())
-    result = await session.execute(
-        select(ByteDeviceAuthorization).where(ByteDeviceAuthorization.device_code_hash == digest)
-    )
-    row = result.scalar_one_or_none()
-    if row is None:
-        return "expired_token", None
-    now = datetime.now(UTC)
-    if utc_datetime(row.expires_at) < now:
-        if row.status not in {"consumed", "expired"}:
-            row.status = "expired"
-            await session.commit()
-        return "expired_token", None
-    if row.status == "pending":
-        if (
-            row.last_polled_at is not None
-            and (now - utc_datetime(row.last_polled_at)).total_seconds() < row.interval_seconds
-        ):
-            row.last_polled_at = now
-            row.interval_seconds = min(row.interval_seconds + 5, 60)
-            await session.commit()
-            return "slow_down", None
-        row.last_polled_at = now
-        await session.commit()
-        return "authorization_pending", None
-    if row.status == "denied":
-        return "access_denied", None
-    if row.status == "consumed":
-        # Idempotent replay: a re-poll after a successful approve->consume (e.g. the original
-        # approved response was dropped in transit) returns the SAME token again within the replay
-        # window, so the CLI keeps the login it already earned. After the window the stored cipher is
-        # purged and the status reverts to today's expired_token. A zero window (or no stored cipher)
-        # keeps the original behaviour exactly.
-        replayed = await _replay_consumed_token(session, row, now)
-        if replayed is not None:
-            return "approved", replayed
-        return "expired_token", None
-    if row.status == "approved":
-        user = await session.get(ByteUser, row.user_id) if row.user_id else None
-        org = await session.get(Organization, row.org_id) if row.org_id else None
-        if user is None or org is None:
-            row.status = "expired"
-            await session.commit()
-            return "expired_token", None
-        raw, _ = await issue_cli_token(session, user=user, scope="cli", client_name=row.client_name, commit=False)
-        # Persist the minted token (encrypted) + the consume timestamp BEFORE committing the consume,
-        # so a re-poll can replay it. encrypt_text reuses the same Fernet data key as the other
-        # at-rest secrets; if encryption ever fails we still consume (today's behaviour) and simply
-        # skip replay rather than block the login.
-        try:
-            row.issued_token_cipher = encrypt_text(raw)
-        except Exception:
-            row.issued_token_cipher = None
-        row.consumed_at = now
-        row.status = "consumed"
-        await session.commit()
-        return "approved", {
-            "access_token": raw,
-            "token_type": "bearer",
-            "user": public_user(user),
-            "org": public_org(org),
-        }
-    return "expired_token", None
-
-
-async def _replay_consumed_token(
-    session: AsyncSession, row: ByteDeviceAuthorization, now: datetime
-) -> dict[str, Any] | None:
-    """Return the previously minted token payload for a consumed row when a re-poll arrives inside the
-    replay window, else None (and purge the stored cipher once the window has passed).
-
-    Never-worse: a zero replay window, a missing/blank cipher, a decrypt failure, or a missing
-    user/org all yield None so the caller falls back to today's expired_token. The cipher is purged
-    after the window so the token is not retained indefinitely."""
-    window = get_settings().device_token_replay_seconds
-    cipher = row.issued_token_cipher
-    if window <= 0 or not cipher or row.consumed_at is None:
-        return None
-    if (now - utc_datetime(row.consumed_at)).total_seconds() > window:
-        # Window elapsed: purge the stored token so it is not kept around, then fall through to
-        # expired_token exactly as before.
-        if row.issued_token_cipher is not None:
-            row.issued_token_cipher = None
-            await session.commit()
-        return None
-    try:
-        raw = decrypt_text(cipher)
-    except ValueError:
-        return None
-    user = await session.get(ByteUser, row.user_id) if row.user_id else None
-    org = await session.get(Organization, row.org_id) if row.org_id else None
-    if user is None or org is None or not raw:
-        return None
-    return {
-        "access_token": raw,
-        "token_type": "bearer",
-        "user": public_user(user),
-        "org": public_org(org),
-    }
-
-
-async def approve_device_authorization(session: AsyncSession, *, user: CurrentUser, user_code: str) -> str:
-    code = _normalize_user_code(user_code)
-    result = await session.execute(
-        select(ByteDeviceAuthorization).where(ByteDeviceAuthorization.user_code == code)
-    )
-    row = result.scalar_one_or_none()
-    if row is None:
-        raise ValueError("BYTE_DEVICE_CODE_INVALID")
-    if utc_datetime(row.expires_at) < datetime.now(UTC):
-        raise ValueError("BYTE_DEVICE_CODE_EXPIRED")
-    if row.status != "pending":
-        raise ValueError("BYTE_DEVICE_CODE_USED")
-    row.org_id = user.org_id
-    row.user_id = user.id
-    row.status = "approved"
-    await session.commit()
-    return row.client_name
-
-
-async def device_authorization_info(session: AsyncSession, user_code: str) -> dict[str, Any] | None:
-    code = _normalize_user_code(user_code)
-    result = await session.execute(
-        select(ByteDeviceAuthorization).where(ByteDeviceAuthorization.user_code == code)
-    )
-    row = result.scalar_one_or_none()
-    if row is None:
-        return None
-    expired = utc_datetime(row.expires_at) < datetime.now(UTC)
-    status = "expired" if (expired and row.status == "pending") else row.status
-    return {"user_code": row.user_code, "client_name": row.client_name, "status": status}
-
-
 async def require_user(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
@@ -436,11 +187,6 @@ async def require_user(
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="BYTE_AUTH_REQUIRED")
     raw = authorization.removeprefix("Bearer ").strip()
-    if raw.startswith("byte_cli_"):
-        current = await cli_token_user(session, raw)
-        if current is None:
-            raise HTTPException(status_code=401, detail="BYTE_AUTH_INVALID")
-        return current
     claims = decode_access_token(raw)
     if not claims:
         raise HTTPException(status_code=401, detail="BYTE_AUTH_INVALID")
@@ -455,8 +201,6 @@ async def current_user_from_authorization(authorization: str | None, session: As
     if not authorization or not authorization.startswith("Bearer "):
         return None
     raw = authorization.removeprefix("Bearer ").strip()
-    if raw.startswith("byte_cli_"):
-        return await cli_token_user(session, raw)
     claims = decode_access_token(raw)
     if not claims:
         return None

@@ -5,14 +5,13 @@
   AuthResponse,
   BatchJob,
   ChatMessage,
-  ChatRole,
   ChatSession,
   DashboardSummary,
   HealthResponse,
+  IntegrationDefinition,
   JsonRecord,
   MetricsSummary,
   ModelConnection,
-  OptimizationLayer,
   OptimizationsResponse,
   Organization,
   ProviderModel,
@@ -41,7 +40,7 @@ export const API_BASE = CLIENT_BASE;
 export const API_PREFIX = `${API_BASE}/api/v1`;
 export const GATEWAY_BASE = `${API_BASE}/v1`;
 
-// Encode any id before it lands in a URL path so a hostile value can't reshape the route (BV-041).
+// Encode any id before it lands in a URL path so a hostile value can't reshape the route (BYTE-041).
 const seg = (id: string | number): string => encodeURIComponent(String(id));
 
 type Method = "GET" | "POST" | "PATCH" | "DELETE";
@@ -105,109 +104,55 @@ function normalizeRequestList(payload: unknown): RequestListResponse {
     return { total: 0, page: 1, limit: 20, requests: [] };
   }
   const record = payload as Record<string, unknown>;
-  const rawRequests = Array.isArray(record.requests) ? record.requests : Array.isArray(payload) ? payload : [];
+  const rawRequests = Array.isArray(record.requests) ? record.requests : [];
   const requests = rawRequests.map((item) => {
     const row = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
     return {
       id: String(row.id ?? ""),
       status: String(row.status ?? "unknown"),
-      model: String(row.model ?? row.routed_model ?? row.requested_model ?? "unknown"),
+      model: typeof row.model === "string" ? row.model : undefined,
       surface: typeof row.surface === "string" ? row.surface : undefined,
       client_integration: typeof row.client_integration === "string" ? row.client_integration : undefined,
       client_key_name: typeof row.client_key_name === "string" ? row.client_key_name : undefined,
       client_key_prefix: typeof row.client_key_prefix === "string" ? row.client_key_prefix : undefined,
-      client_key_preset: typeof row.client_key_preset === "string" ? row.client_key_preset : undefined,
-      optimization_preset: typeof row.optimization_preset === "string" ? row.optimization_preset : undefined,
+      client_harness: typeof row.client_harness === "string" ? row.client_harness : undefined,
+      client_model_alias: typeof row.client_model_alias === "string" ? row.client_model_alias : undefined,
       client_scope: row.client_scope && typeof row.client_scope === "object" && !Array.isArray(row.client_scope) ? row.client_scope as JsonRecord : undefined,
-      cache_hit: Boolean(row.cache_hit ?? false),
-      latency_ms: Number(row.latency_ms ?? row.total_latency_ms ?? 0),
-      tokens_in: Number(row.tokens_in ?? row.original_tokens ?? 0),
-      tokens_out: Number(row.tokens_out ?? row.output_tokens ?? 0),
-      cost_usd: Number(row.cost_usd ?? row.byte_cost_usd ?? row.raw_cost_usd ?? 0),
-      triad_state: typeof row.triad_state === "string" ? row.triad_state : undefined,
-      triad_mode: typeof row.triad_mode === "string" ? row.triad_mode : undefined,
-      triad_win: typeof row.triad_win === "boolean" ? row.triad_win : undefined,
-      triad_reason: typeof row.triad_reason === "string" ? row.triad_reason : undefined,
-      accuracy_state: typeof row.accuracy_state === "string" ? row.accuracy_state : undefined,
-      cost_state: typeof row.cost_state === "string" ? row.cost_state : undefined,
-      latency_state: typeof row.latency_state === "string" ? row.latency_state : undefined,
-      actual_cost_delta_usd: Number(row.actual_cost_delta_usd ?? row.cost_delta_usd ?? 0),
-      actual_latency_delta_ms: Number(row.actual_latency_delta_ms ?? row.latency_delta_ms ?? 0),
-      actual_tokens_saved: Number(row.actual_tokens_saved ?? row.token_delta ?? 0),
-      signed_cost_delta_usd: Number(row.signed_cost_delta_usd ?? row.actual_cost_delta_usd ?? row.cost_delta_usd ?? 0),
-      signed_latency_delta_ms: Number(row.signed_latency_delta_ms ?? row.actual_latency_delta_ms ?? row.latency_delta_ms ?? 0),
+      latency_ms: Number(row.latency_ms ?? 0),
+      ttft_ms: Number(row.ttft_ms ?? 0),
+      provider_latency_ms: Number(row.provider_latency_ms ?? 0),
+      byte_overhead_ms: Number(row.byte_overhead_ms ?? 0),
+      tokens_in: Number(row.tokens_in ?? 0),
+      tokens_out: Number(row.tokens_out ?? 0),
+      cost_usd: Number(row.cost_usd ?? 0),
+      raw_cost_usd: Number(row.raw_cost_usd ?? 0),
+      byte_cost_usd: Number(row.byte_cost_usd ?? 0),
+      savings_usd: Number(row.savings_usd ?? 0),
+      savings_pct: Number(row.savings_pct ?? 0),
+      cost_reduction_pct: Number(row.cost_reduction_pct ?? 0),
+      measurement_basis: typeof row.measurement_basis === "string" ? row.measurement_basis : undefined,
+      usage_source: typeof row.usage_source === "string" ? row.usage_source : undefined,
+      pricing_status: typeof row.pricing_status === "string" ? row.pricing_status : undefined,
+      quality_gate_state: typeof row.quality_gate_state === "string" ? row.quality_gate_state : undefined,
+      quality_result: typeof row.quality_result === "string" ? row.quality_result : undefined,
       method_ids: Array.isArray(row.method_ids) ? row.method_ids.filter((value): value is string => typeof value === "string") : [],
       method_family: typeof row.method_family === "string" ? row.method_family : undefined,
       opportunity_state: typeof row.opportunity_state === "string" ? row.opportunity_state : undefined,
+      no_opportunity_reason: typeof row.no_opportunity_reason === "string" ? row.no_opportunity_reason : undefined,
       attribution: row.attribution && typeof row.attribution === "object" && !Array.isArray(row.attribution) ? row.attribution as JsonRecord : undefined,
-      cost_reduction_pct: Number(row.cost_reduction_pct ?? 0),
-      latency_reduction_pct: Number(row.latency_reduction_pct ?? 0),
-      quality_gate_state: typeof row.quality_gate_state === "string" ? row.quality_gate_state : undefined,
-      single_model_savings_usd: Number(row.single_model_savings_usd ?? row.same_model_savings_usd ?? 0),
-      same_model_savings_usd: Number(row.same_model_savings_usd ?? row.single_model_savings_usd ?? 0),
-      multi_model_savings_usd: Number(row.multi_model_savings_usd ?? 0),
-      discard_reason: typeof row.discard_reason === "string" ? row.discard_reason : undefined,
-      tool_contract_status: typeof row.tool_contract_status === "string" ? row.tool_contract_status : undefined,
-      tools_before: Number(row.tools_before ?? 0),
-      tools_after: Number(row.tools_after ?? 0),
-      schema_tokens_avoided: Number(row.schema_tokens_avoided ?? 0),
-      rag_budget_status: typeof row.rag_budget_status === "string" ? row.rag_budget_status : undefined,
-      retrieval_chunks_before: Number(row.retrieval_chunks_before ?? 0),
-      retrieval_chunks_after: Number(row.retrieval_chunks_after ?? 0),
-      retrieval_tokens_before: Number(row.retrieval_tokens_before ?? 0),
-      retrieval_tokens_after: Number(row.retrieval_tokens_after ?? 0),
-      retrieval_tokens_saved: Number(row.retrieval_tokens_saved ?? 0),
-      repair_status: typeof row.repair_status === "string" ? row.repair_status : undefined,
-      repair_attempts: Number(row.repair_attempts ?? 0),
-      repair_cost_usd: Number(row.repair_cost_usd ?? 0),
-      slo_class: typeof row.slo_class === "string" ? row.slo_class : undefined,
-      queue_wait_ms: Number(row.queue_wait_ms ?? 0),
+      endpoint_identity: typeof row.endpoint_identity === "string" ? row.endpoint_identity : undefined,
+      endpoint_identity_match: typeof row.endpoint_identity_match === "boolean" ? row.endpoint_identity_match : undefined,
+      provider_call_skipped: Boolean(row.provider_call_skipped),
+      cache_layer: typeof row.cache_layer === "string" ? row.cache_layer : undefined,
+      physical_input_tokens_removed: Number(row.physical_input_tokens_removed ?? 0),
+      cache_skipped_input_tokens: Number(row.cache_skipped_input_tokens ?? 0),
+      cache_skipped_output_tokens: Number(row.cache_skipped_output_tokens ?? 0),
+      provider_cached_input_tokens: Number(row.provider_cached_input_tokens ?? 0),
+      provider_cache_write_input_tokens: Number(row.provider_cache_write_input_tokens ?? 0),
+      provider_cached_discount_usd: Number(row.provider_cached_discount_usd ?? 0),
       coalesced_requests: Number(row.coalesced_requests ?? 0),
       batch_job_id: typeof row.batch_job_id === "string" ? row.batch_job_id : undefined,
-      savings_ledger_state: typeof row.savings_ledger_state === "string" ? row.savings_ledger_state : undefined,
-      no_opportunity_reason: typeof row.no_opportunity_reason === "string" ? row.no_opportunity_reason : undefined,
-      action_router_state: typeof row.action_router_state === "string" ? row.action_router_state : undefined,
-      activated_actions: Array.isArray(row.activated_actions) ? row.activated_actions.filter((value): value is string => typeof value === "string") : [],
-      skipped_actions: Array.isArray(row.skipped_actions) ? row.skipped_actions.filter((value): value is JsonRecord => Boolean(value && typeof value === "object" && !Array.isArray(value))) : [],
-      shared_preflight_ms: Number(row.shared_preflight_ms ?? 0),
-      routed_action_overhead_ms: Number(row.routed_action_overhead_ms ?? 0),
-      fast_thought_state: typeof row.fast_thought_state === "string" ? row.fast_thought_state : undefined,
-      long_context_policy: typeof row.long_context_policy === "string" ? row.long_context_policy : undefined,
-      activated_cost_delta: row.activated_cost_delta && typeof row.activated_cost_delta === "object" && !Array.isArray(row.activated_cost_delta) ? row.activated_cost_delta as JsonRecord : undefined,
-      single_model_governor_status: typeof row.single_model_governor_status === "string" ? row.single_model_governor_status : undefined,
-      model_capability_profile: row.model_capability_profile && typeof row.model_capability_profile === "object" && !Array.isArray(row.model_capability_profile) ? row.model_capability_profile as JsonRecord : undefined,
-      cacheable_prefix_tokens: Number(row.cacheable_prefix_tokens ?? 0),
-      reasoning_budget_state: typeof row.reasoning_budget_state === "string" ? row.reasoning_budget_state : undefined,
-      evidence_sketch_status: typeof row.evidence_sketch_status === "string" ? row.evidence_sketch_status : undefined,
-      evidence_sketch_coverage: Number(row.evidence_sketch_coverage ?? 0),
-      deterministic_prework_status: typeof row.deterministic_prework_status === "string" ? row.deterministic_prework_status : undefined,
-      output_governor_status: typeof row.output_governor_status === "string" ? row.output_governor_status : undefined,
-      early_close_status: typeof row.early_close_status === "string" ? row.early_close_status : undefined,
-      cancelled_output_tokens: Number(row.cancelled_output_tokens ?? 0),
-      provider_payload_compiler_status: typeof row.provider_payload_compiler_status === "string" ? row.provider_payload_compiler_status : undefined,
-      payload_bytes_before: Number(row.payload_bytes_before ?? 0),
-      payload_bytes_after: Number(row.payload_bytes_after ?? 0),
-      payload_bytes_avoided: Number(row.payload_bytes_avoided ?? 0),
-      payload_tokens_avoided: Number(row.payload_tokens_avoided ?? 0),
-      session_memory_status: typeof row.session_memory_status === "string" ? row.session_memory_status : undefined,
-      session_memory_tokens_saved: Number(row.session_memory_tokens_saved ?? 0),
-      memory_facts_used: Number(row.memory_facts_used ?? 0),
-      tool_result_cache_status: typeof row.tool_result_cache_status === "string" ? row.tool_result_cache_status : undefined,
-      tool_result_cache_hit: Boolean(row.tool_result_cache_hit ?? false),
-      tool_result_tokens_saved: Number(row.tool_result_tokens_saved ?? 0),
-      stream_coalesced_subscribers: Number(row.stream_coalesced_subscribers ?? 0),
-      capability_route_reason: typeof row.capability_route_reason === "string" ? row.capability_route_reason : undefined,
-      capability_score: Number(row.capability_score ?? 0),
-      calibration_policy_version: Number(row.calibration_policy_version ?? 1),
-      output_contract_tokens_saved: Number(row.output_contract_tokens_saved ?? 0),
-      verifier_receipt_status: typeof row.verifier_receipt_status === "string" ? row.verifier_receipt_status : undefined,
-      verifier_receipt_count: Number(row.verifier_receipt_count ?? 0),
-      quality_fallback_state: typeof row.quality_fallback_state === "string" ? row.quality_fallback_state : undefined,
-      quality_fallback_reason: typeof row.quality_fallback_reason === "string" ? row.quality_fallback_reason : undefined,
-      decision_trace: row.decision_trace && typeof row.decision_trace === "object" && !Array.isArray(row.decision_trace) ? row.decision_trace as JsonRecord : undefined,
-      ttft_ms: Number(row.ttft_ms ?? 0),
-      total_latency_ms: Number(row.total_latency_ms ?? row.latency_ms ?? 0),
-      created_at: typeof row.created_at === "string" ? row.created_at : typeof row.received_at === "string" ? row.received_at : undefined,
+      created_at: typeof row.received_at === "string" ? row.received_at : undefined,
     } satisfies RequestSummary;
   });
   return {
@@ -217,24 +162,6 @@ function normalizeRequestList(payload: unknown): RequestListResponse {
     requests,
   };
 }
-
-function normalizeOptimizations(payload: unknown): OptimizationsResponse {
-  const record = payload && typeof payload === "object" ? { ...(payload as Record<string, unknown>) } : {};
-  if (!Array.isArray(record.layers) && Array.isArray(record.cards)) {
-    record.layers = record.cards;
-  }
-  if (!Array.isArray(record.groups)) {
-    record.groups = [];
-  }
-  if (!Array.isArray(record.layers)) {
-    record.layers = [];
-  }
-  if (!record.settings || typeof record.settings !== "object") {
-    record.settings = {};
-  }
-  return record as unknown as OptimizationsResponse;
-}
-
 let _accessToken: string | null = null;
 
 export function getToken(): string | null {
@@ -412,17 +339,8 @@ export const ByteAPI = {
     deleteAccount: () => request<{ status: string }>("/account", { method: "DELETE" }),
     setRetention: (retention_days: number) => request<{ retention_days: number }>("/org/retention", { method: "PATCH", body: { retention_days } }),
   },
-  device: {
-    approve: (user_code: string) =>
-      request<{ status: string; client_name: string }>("/auth/device/approve", { method: "POST", body: { user_code } }),
-    info: (user_code: string) =>
-      request<{ user_code: string; client_name: string; status: string }>(
-        `/auth/device/info?user_code=${encodeURIComponent(user_code)}`,
-      ),
-  },
   account: {
     reset: () => request<JsonRecord>("/account/reset", { method: "POST" }),
-    clearMemory: () => request<JsonRecord>("/session-memory/clear", { method: "POST" }),
   },
   health: {
     check: () => request<HealthResponse>("/health"),
@@ -431,7 +349,6 @@ export const ByteAPI = {
   },
   dashboard: {
     summary: () => request<DashboardSummary>("/dashboard/summary"),
-    routing: () => request<JsonRecord>("/routing/breakdown"),
     costs: () => request<JsonRecord>("/costs/breakdown"),
   },
   usage: {
@@ -463,8 +380,16 @@ export const ByteAPI = {
   },
   keys: {
     list: async () => unwrapArray<ApiKeyRecord>(await request<unknown>("/keys"), "keys"),
-    create: (body: { name: string; preset: string; scope?: JsonRecord }) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body }),
+    create: (body: { name: string; harness: string; model_alias: string }) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body }),
+    rotate: (id: string) => request<ApiKeyCreateResponse>(`/keys/${seg(id)}/rotate`, { method: "POST", body: {} }),
     remove: (id: string) => request<void>(`/keys/${seg(id)}`, { method: "DELETE" }),
+  },
+  integrations: {
+    list: async () => unwrapArray<IntegrationDefinition>(await request<unknown>("/integrations"), "items"),
+    configuration: (harness: string, model = "BYTE_MODEL") =>
+      request<{ harness: string; file_name: string; content_type: string; content: string }>(
+        `/integrations/${seg(harness)}/configuration?model=${encodeURIComponent(model)}`,
+      ),
   },
   gateway: {
     models: async (key: string) => {
@@ -493,14 +418,13 @@ export const ByteAPI = {
     test: (id: string) => request<JsonRecord>(`/mcp/servers/${seg(id)}/test`, { method: "POST" }),
   },
   optimizations: {
-    overview: async () => normalizeOptimizations(await request<unknown>("/optimizations")),
-    update: (body: JsonRecord) => request<JsonRecord>("/optimizations", { method: "PATCH", body }),
-    setup: (body: JsonRecord) => request<JsonRecord>("/optimizations/setup", { method: "POST", body }),
-    benchmark: (body: JsonRecord) => request<JsonRecord>("/optimizations/benchmark", { method: "POST", body }),
-    benchmarks: async () => unwrapArray<JsonRecord>(await request<JsonRecord>("/optimizations/benchmarks"), "benchmarks"),
-    profile: () => request<JsonRecord>("/optimizations/profile"),
-    policy: () => request<JsonRecord>("/optimization-policies/current"),
-    status: () => request<{ layers?: OptimizationLayer[]; [key: string]: unknown }>("/optimization/status"),
+    overview: () => request<OptimizationsResponse>("/optimizations"),
+    registry: () => request<JsonRecord>("/optimizations/registry"),
+    gates: async () => unwrapArray<JsonRecord>(await request<unknown>("/optimizations/gates"), "items"),
+    pairedSamples: async (limit = 100) =>
+      unwrapArray<JsonRecord>(await request<unknown>(`/optimizations/paired-samples?limit=${limit}`), "items"),
+    requestEffects: async (requestId: string | number) =>
+      unwrapArray<JsonRecord>(await request<unknown>(`/requests/${seg(requestId)}/optimization-effects`), "items"),
   },
   batch: {
     list: async () => unwrapArray<BatchJob>(await request<JsonRecord>("/batch/jobs"), "jobs"),
@@ -511,29 +435,22 @@ export const ByteAPI = {
   },
   cache: {
     stats: () => request<JsonRecord>("/cache/stats"),
-    policies: async () => unwrapArray<JsonRecord>(await request<unknown>("/cache/policies"), "policies"),
-    updateDefault: (body: JsonRecord) => request<JsonRecord>("/cache/policies/default", { method: "PATCH", body }),
   },
-  kv: {
-    health: () => request<JsonRecord>("/kv-cache/health"),
-    policies: async () => unwrapArray<JsonRecord>(await request<unknown>("/kv-cache/policies"), "policies"),
-    createPolicy: (body: JsonRecord) => request<JsonRecord>("/kv-cache/policies", { method: "POST", body }),
-    plan: (body: JsonRecord) => request<JsonRecord>("/kv-cache/plan", { method: "POST", body }),
-    events: async () => unwrapArray<JsonRecord>(await request<unknown>("/kv-cache/events"), "events"),
+  proofs: {
+    run: (body: { suite: string[]; samples_per_task?: number; model: string; harness?: string; method_ids?: string[]; stream?: boolean }) => request<JsonRecord>("/prove", { method: "POST", body }),
+    receipt: () => request<JsonRecord>("/receipts/export"),
+    runs: async () => unwrapArray<JsonRecord>(await request<unknown>("/runs"), "data"),
+    runDetail: (id: string) => request<JsonRecord>(`/runs/${seg(id)}`),
+    diff: (body: { bundle_id: string; samples?: number }) => request<JsonRecord>("/run-diff", { method: "POST", body }),
   },
-  router: {
-    health: () => request<JsonRecord>("/router/health"),
-    kinds: async () => unwrapArray<JsonRecord>(await request<unknown>("/router/kinds"), "kinds"),
-    profiles: async () => unwrapArray<JsonRecord>(await request<unknown>("/router/profiles"), "profiles"),
-    createProfile: (body: JsonRecord) => request<JsonRecord>("/router/profiles", { method: "POST", body }),
-    decide: (body: { messages: { role: ChatRole; content: string }[]; [key: string]: unknown }) =>
-      request<JsonRecord>("/router/decide", { method: "POST", body }),
-    calibrate: (body: JsonRecord) => request<JsonRecord>("/router/calibrations", { method: "POST", body }),
-    calibrations: async () => unwrapArray<JsonRecord>(await request<unknown>("/router/calibrations"), "calibrations"),
-    evaluate: (body: JsonRecord) => request<JsonRecord>("/router/evaluations", { method: "POST", body }),
-    evaluations: async () => unwrapArray<JsonRecord>(await request<unknown>("/router/evaluations"), "evaluations"),
-    workflows: async () => unwrapArray<JsonRecord>(await request<unknown>("/router/workflow-runs"), "workflows"),
-    brandScan: () => request<JsonRecord>("/router/brand-scan"),
+  plans: {
+    create: (body: { task: string; model?: string }) => request<JsonRecord>("/plan", { method: "POST", body }),
+    verify: (body: { task: string; model?: string }) => request<JsonRecord>("/plan/verify", { method: "POST", body }),
+    execute: (reference: string) => request<JsonRecord>(`/plan/${seg(reference)}/execute`, { method: "POST" }),
+  },
+  diagnostics: {
+    brandScan: () => request<JsonRecord>("/brand-scan"),
+    workflows: async () => unwrapArray<JsonRecord>(await request<unknown>("/workflow-runs"), "workflows"),
   },
   chat: {
     sessions: async () => unwrapArray<ChatSession>(await request<JsonRecord>("/chat/sessions"), "sessions"),
@@ -558,27 +475,12 @@ export const ByteAPI = {
     create: (body: JsonRecord) => request<{ url: string; token: string }>("/compare/chat", { method: "POST", body }),
     streamUrl: () => `${API_PREFIX}/compare/chat`,
   },
-  engine: {
-    status: () => request<JsonRecord>("/engine/status"),
-    start: () => request<JsonRecord>("/engine/start", { method: "POST" }),
-    stop: () => request<JsonRecord>("/engine/stop", { method: "POST" }),
-    profiles: async () => unwrapArray<JsonRecord>(await request<unknown>("/engine/profiles"), "profiles"),
-    createProfile: (body: JsonRecord) => request<JsonRecord>("/engine/profiles", { method: "POST", body }),
-    launchPlan: (slug: string) => request<JsonRecord>(`/engine/profiles/${seg(slug)}/launch-plan`, { method: "POST" }),
-    startProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${seg(slug)}/start`, { method: "POST" }),
-    stopProfile: (slug: string) => request<JsonRecord>(`/engine/profiles/${seg(slug)}/stop`, { method: "POST" }),
-  },
   requests: {
     list: (params?: Record<string, string>) => {
       const query = params ? `?${new URLSearchParams(params).toString()}` : "";
       return request<JsonRecord>(`/requests${query}`).then(normalizeRequestList);
     },
     detail: (id: string) => request<JsonRecord>(`/requests/${seg(id)}`),
-  },
-  media: {
-    optimizations: () => request<JsonRecord>("/media/optimizations"),
-    updateOptimizations: (body: JsonRecord) => request<JsonRecord>("/media/optimizations", { method: "PATCH", body }),
-    dominanceSummary: () => request<JsonRecord>("/media/dominance/summary"),
   },
   voice: {
     transcript: (attachmentId: string) => request<JsonRecord>(`/voice/${seg(attachmentId)}/transcript`),

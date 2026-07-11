@@ -24,6 +24,7 @@ from typing import Any
 from uuid import uuid4
 
 import byte_api.native_adapters as na
+import pytest
 from byte_api.app import create_app
 from byte_api.db import SessionLocal
 from fastapi.testclient import TestClient
@@ -126,21 +127,16 @@ def test_messages_payload_parallel_results_land_in_one_user_turn() -> None:
     assert [r["tool_use_id"] for r in results] == ["a", "b"]
 
 
-def test_messages_payload_drops_orphan_tool_and_empty_assistant() -> None:
-    body = na._messages_payload(
-        [
-            {"role": "tool", "tool_call_id": "ghost", "content": "leaked"},
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": ""},
-            {"role": "user", "content": "again"},
-        ],
-        {},
-        "msgs-model-1",
-    )
-    # The orphan tool turn and the empty assistant turn are gone; the two user turns merge.
-    assert [m["role"] for m in body["messages"]] == ["user"]
-    texts = [b["text"] for b in body["messages"][0]["content"] if b.get("type") == "text"]
-    assert texts == ["hi", "again"]
+def test_messages_payload_rejects_orphan_tool_turn() -> None:
+    with pytest.raises(ValueError, match="BYTE_TOOL_TURN_PAIRING_INVALID"):
+        na._messages_payload(
+            [
+                {"role": "tool", "tool_call_id": "ghost", "content": "leaked"},
+                {"role": "user", "content": "hi"},
+            ],
+            {},
+            "msgs-model-1",
+        )
 
 
 def test_messages_payload_plain_transcript_unchanged() -> None:
@@ -192,18 +188,15 @@ def test_generate_payload_json_tool_answer_passes_through_as_object() -> None:
     assert response == {"value": 7}
 
 
-def test_generate_payload_drops_orphan_tool_and_empty_model_turn() -> None:
-    body = na._generate_payload(
-        [
-            {"role": "tool", "tool_call_id": "ghost", "content": "leaked"},
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": ""},
-            {"role": "user", "content": "again"},
-        ],
-        {},
-    )
-    assert [c["role"] for c in body["contents"]] == ["user"]
-    assert body["contents"][0]["parts"] == [{"text": "hi"}, {"text": "again"}]
+def test_generate_payload_rejects_orphan_tool_turn() -> None:
+    with pytest.raises(ValueError, match="BYTE_TOOL_TURN_PAIRING_INVALID"):
+        na._generate_payload(
+            [
+                {"role": "tool", "tool_call_id": "ghost", "content": "leaked"},
+                {"role": "user", "content": "hi"},
+            ],
+            {},
+        )
 
 
 def test_generate_payload_plain_transcript_unchanged() -> None:
@@ -238,16 +231,16 @@ def test_cohere_payload_preserves_tool_call_binding() -> None:
     assert body["messages"][4]["content"] == "now answer"
 
 
-def test_cohere_payload_drops_orphan_tool_turn() -> None:
-    body = na._cohere_payload(
-        [
-            {"role": "tool", "tool_call_id": "ghost", "content": "leaked"},
-            {"role": "user", "content": "hi"},
-        ],
-        {},
-        "model-x",
-    )
-    assert body["messages"] == [{"role": "user", "content": "hi"}]
+def test_cohere_payload_rejects_orphan_tool_turn() -> None:
+    with pytest.raises(ValueError, match="BYTE_TOOL_TURN_PAIRING_INVALID"):
+        na._cohere_payload(
+            [
+                {"role": "tool", "tool_call_id": "ghost", "content": "leaked"},
+                {"role": "user", "content": "hi"},
+            ],
+            {},
+            "model-x",
+        )
 
 
 def test_bedrock_payload_preserves_tool_call_binding_and_alternation() -> None:
@@ -320,7 +313,11 @@ def test_execute_path_messages_dialect_carries_native_tool_turns(monkeypatch) ->
                 return alias
 
         alias = asyncio.run(_seed())
-        key = client.post("/api/v1/keys", headers=headers, json={"name": "dialect"}).json()["key"]
+        key = client.post(
+            "/api/v1/keys",
+            headers=headers,
+            json={"name": "dialect", "harness": "cline", "model_alias": alias},
+        ).json()["key"]
 
         resp = client.post(
             "/v1/chat/completions",

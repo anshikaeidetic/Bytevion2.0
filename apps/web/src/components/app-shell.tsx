@@ -8,13 +8,13 @@ import {
   ChatCircleText,
   Circuitry,
   Database,
+  FileText,
   GearSix,
   GitBranch,
   Key,
   ListMagnifyingGlass,
   PlugsConnected,
   SquaresFour,
-  Terminal,
 } from "@/components/ui/icon";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -27,7 +27,7 @@ const navGroups = [
   [{ href: "/dashboard", label: "Dashboard", icon: SquaresFour }],
   [
     { href: "/setup", label: "Setup", icon: PlugsConnected },
-    { href: "/onboarding", label: "CLI", icon: Terminal },
+    { href: "/onboarding", label: "Integrations", icon: FileText },
     { href: "/models", label: "Models", icon: Circuitry },
     { href: "/keys", label: "Keys", icon: Key },
   ],
@@ -146,12 +146,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </h1>
           <p className="mt-2 text-sm leading-6 text-muted">
             {authState === "checking"
-              ? "Verifying your Bytevion workspace session."
-              : "Sign in to your Bytevion workspace to load runtime controls."}
+              ? "Verifying your Byte workspace session."
+              : "Sign in to your Byte workspace to load runtime controls."}
           </p>
           {authState === "unauthenticated" ? (
             <Button className="mt-5 w-full" onClick={() => router.push(`/login?next=${encodeURIComponent(pathname || "/dashboard")}`)}>
-              Sign in to Bytevion
+              Sign in to Byte
             </Button>
           ) : null}
         </section>

@@ -1,108 +1,63 @@
 "use client";
 
 import { useState } from "react";
-import { ArrowRight, Faders, Gauge, Lightning, PaperPlaneTilt, Scissors } from "@/components/ui/icon";
+
+import { ArrowRight, Circuitry, Gauge, PaperPlaneTilt, ShieldCheck, TrendDown, WarningCircle } from "@/components/ui/icon";
+import { BUTTON_ICON, Button, DataTable, InlineError, Panel, ReadinessStepper, SignalRow, StatusPill } from "@/components/ui/primitives";
 import { ByteAPI } from "@/lib/api";
-import type { ApiKeyRecord, DashboardSummary, HealthResponse, JsonRecord, MetricsSummary, ModelConnection, OptimizationsResponse, ProviderModel, UsageBucket } from "@/lib/types";
-import { BUTTON_ICON, Button, CommandPanel, InlineError, Panel, ReadinessStepper, SignalRow } from "@/components/ui/primitives";
-import { ChartBlock, TrendChart } from "@/components/ui/charts";
 import { asText, compactNumber, currency, ms, percent } from "@/lib/format";
-import { Diagnostics } from "../runtime-evidence-panel";
-import { displayState, readNumber, readRecord, readString } from "../runtime-records";
-import { HeroValue, LiveBadge, RefreshButton, SavingsChannels, StatTile } from "./dashboard-parts";
-import { MediaDominancePanel, RevenuePanel, SectionGrid, pageTitle, usePolledLoad, valueOf } from "./shared";
+import type { ApiKeyRecord, DashboardSummary, HealthResponse, ModelConnection, OptimizationsResponse, ProviderModel } from "@/lib/types";
+
+import { LiveBadge, RefreshButton, StatTile } from "./dashboard-parts";
+import { SectionGrid, pageTitle, usePolledLoad, valueOf } from "./shared";
 
 export function DashboardView() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [metrics, setMetrics] = useState<MetricsSummary | null>(null);
-  const [costs, setCosts] = useState<JsonRecord | null>(null);
-  const [routing, setRouting] = useState<JsonRecord | null>(null);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [optimizations, setOptimizations] = useState<OptimizationsResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [trend, setTrend] = useState<UsageBucket[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  // Live view: refetch on an interval and on tab focus so newly-run traffic shows
-  // without a manual reload (the old mount-only load was the "not updating" report).
   const { lastUpdated, loading, refresh } = usePolledLoad(async (alive) => {
-    const [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult, trendResult] =
-      await Promise.allSettled([
-        ByteAPI.dashboard.summary(),
-        ByteAPI.health.metrics(),
-        ByteAPI.dashboard.costs(),
-        ByteAPI.dashboard.routing(),
-        ByteAPI.models.list(),
-        ByteAPI.modelConnections.list(),
-        ByteAPI.keys.list(),
-        ByteAPI.optimizations.overview(),
-        ByteAPI.health.check(),
-        ByteAPI.usage.timeseries({ granularity: "day", limit: 30 }),
-      ]);
+    const results = await Promise.allSettled([
+      ByteAPI.dashboard.summary(),
+      ByteAPI.models.list(),
+      ByteAPI.modelConnections.list(),
+      ByteAPI.keys.list(),
+      ByteAPI.optimizations.overview(),
+      ByteAPI.health.check(),
+    ]);
     if (!alive()) return;
-    setSummary(valueOf(summaryResult, null));
-    setMetrics(valueOf(metricsResult, null));
-    setCosts(valueOf(costsResult, null));
-    setRouting(valueOf(routingResult, null));
-    setModels(valueOf(modelsResult, []));
-    setConnections(valueOf(connectionsResult, []));
-    setKeys(valueOf(keysResult, []));
-    setOptimizations(valueOf(optimizationsResult, null));
-    setHealth(valueOf(healthResult, null));
-    setTrend(valueOf(trendResult, { granularity: "day", series: [] }).series);
-    const rejected = [summaryResult, metricsResult, costsResult, routingResult, modelsResult, connectionsResult, keysResult, optimizationsResult, healthResult, trendResult].find(
-      (result) => result.status === "rejected",
-    ) as PromiseRejectedResult | undefined;
+    setSummary(valueOf(results[0], null));
+    setModels(valueOf(results[1], []));
+    setConnections(valueOf(results[2], []));
+    setKeys(valueOf(results[3], []));
+    setOptimizations(valueOf(results[4], null));
+    setHealth(valueOf(results[5], null));
+    const rejected = results.find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
     setError(rejected ? asText(rejected.reason) : null);
   });
 
-  const trendData = trend.map((bucket) => ({ ...bucket, day: bucket.timestamp.slice(5, 10) }));
+  const measured = optimizations?.summary;
+  const latency = optimizations?.latency;
   const enabledModels = models.filter((model) => model.enabled).length;
   const activeKeys = keys.filter((key) => key.active).length;
-  const optSummary = optimizations?.summary as JsonRecord | undefined;
-  const summaryRec = summary as unknown as JsonRecord | undefined;
-  // Enabled controls = every layer the gate is not reporting as disabled. Live statuses are
-  // measured/ready/needs-calibration; none literally "active", which always counted 0.
-  const activeLayers = optimizations?.layers.filter((layer) => layer.status !== "disabled").length ?? 0;
-  // Skeletons only on the very first load (no data yet) so re-polls never flash a misleading
-  // $0.00 over real figures. This was the "zero savings shown while loading" report.
-  const initialLoading = loading && lastUpdated === null;
-
-  const raw = readNumber(costs, "total_raw_usd", readNumber(costs, "raw_cost_usd"));
-  const byteCost = readNumber(costs, "total_byte_usd", readNumber(costs, "byte_cost_usd"));
-  const savings = readNumber(costs, "total_savings_usd", summary?.total_savings_usd ?? 0);
-  const savingsPct = readNumber(costs, "savings_pct");
-  const breakdown = readRecord(costs, "breakdown");
-  const verified = readNumber(summaryRec, "verified_savings_requests") > 0;
-  const hasCostBasis = raw > 0 || byteCost > 0 || (summary?.total_requests ?? 0) > 0;
-  const harnessRequests = summary?.harness_requests ?? 0;
-  const harnessOptimized = summary?.harness_optimized_requests ?? 0;
-  const harnessWins = summary?.harness_wins ?? 0;
-  const harnessErrors = summary?.harness_errors ?? 0;
-
-  const channels = [
-    { label: "Compression", value: readNumber(breakdown, "compression_savings_usd"), hint: "Context compression, distillation, and trimming." },
-    { label: "Cache reuse", value: readNumber(breakdown, "cache_savings_usd"), hint: "Verified response and prefix reuse" },
-    { label: "Routing", value: readNumber(breakdown, "routing_savings_usd"), hint: "Same-model surface arbitrage" },
-    { label: "Runtime", value: readNumber(breakdown, "runtime_savings_usd"), hint: "Output and reasoning governor" },
-  ];
-
-  const nextAction =
-    connections.length === 0
-      ? { label: "Connect model access", href: "/setup", detail: "Add a native provider source before running traffic." }
-      : enabledModels === 0
-        ? { label: "Enable models", href: "/models", detail: "Choose the models Byte can route and compare." }
-        : activeKeys === 0
-          ? { label: "Create Byte key", href: "/keys", detail: "Generate the client key for compatible API calls." }
-          : { label: "Run compare", href: "/compare", detail: "Measure direct-vs-Byte cost, latency, and quality." };
+  const firstLoad = loading && lastUpdated === null;
+  const nextAction = connections.length === 0
+    ? { label: "Connect provider", href: "/setup" }
+    : enabledModels === 0
+      ? { label: "Enable model", href: "/models" }
+      : activeKeys === 0
+        ? { label: "Create key", href: "/keys" }
+        : { label: "Open integrations", href: "/onboarding" };
 
   return (
     <div>
       {pageTitle(
-        "Overview",
-        "Real cost, latency, and signed savings on your own traffic, refreshed live.",
+        "Exact-endpoint SLO",
+        optimizations?.policy.name ?? "Byte automatic exact-endpoint policy",
         <div className="flex flex-wrap items-center gap-2">
           <LiveBadge lastUpdated={lastUpdated} loading={loading} />
           <RefreshButton onClick={refresh} loading={loading} />
@@ -114,106 +69,121 @@ export function DashboardView() {
       )}
       <InlineError message={error} />
 
-      <HeroValue
-        raw={raw}
-        byte={byteCost}
-        savings={savings}
-        savingsPct={savingsPct}
-        requests={summary?.total_requests ?? 0}
-        verified={verified}
-        loading={initialLoading}
-      />
-
-      <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(summary?.total_requests)} sub="Total routed traffic" loading={initialLoading} />
-        <StatTile icon={Gauge} label="Avg latency" value={ms(summary?.avg_latency_ms)} sub={`p95 ${ms(metrics?.p95_latency_ms)}`} loading={initialLoading} />
-        <StatTile icon={Lightning} label="Cache hit" value={percent((summary?.cache_hit_rate ?? 0) / 100)} sub="Served from Byte cache" loading={initialLoading} />
-        <StatTile icon={Scissors} label="Tokens avoided" value={compactNumber(readNumber(optSummary, "triad_tokens_saved"))} sub="Measured work removed" loading={initialLoading} />
-        <StatTile icon={Faders} label="Optimizations" value={compactNumber(activeLayers)} sub="Active canonical controls" loading={initialLoading} className="col-span-2 lg:col-span-1" />
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatTile
+          icon={TrendDown}
+          label="Weighted reduction"
+          value={measured ? percent(measured.weighted_cost_reduction_pct / 100) : "-"}
+          sub="95% lower bound gate: 25%"
+          tone={measured && measured.weighted_cost_reduction_pct >= 25 ? "good" : "neutral"}
+          loading={firstLoad}
+        />
+        <StatTile
+          icon={PaperPlaneTilt}
+          label="Eligibility"
+          value={measured ? percent(measured.eligibility_rate_pct / 100) : "-"}
+          sub={`${compactNumber(measured?.eligible_samples)} of ${compactNumber(measured?.paired_samples)} pairs`}
+          loading={firstLoad}
+        />
+        <StatTile
+          icon={Circuitry}
+          label="Active gates"
+          value={compactNumber(measured?.active_gate_cells)}
+          sub={`${compactNumber(measured?.gate_cells)} measured cells`}
+          loading={firstLoad}
+        />
+        <StatTile
+          icon={ShieldCheck}
+          label="Quality regressions"
+          value={compactNumber(measured?.quality_regressions)}
+          sub="Direct pass to Byte fail"
+          tone={measured?.quality_regressions ? "bad" : "good"}
+          loading={firstLoad}
+        />
       </div>
 
-      {trend.length >= 2 ? (
-        <Panel className="mt-4" title="Thirty-day movement" eyebrow="Measured per day">
-          <div className="grid gap-3 lg:grid-cols-2">
-            <ChartBlock title="Spend and signed savings">
-              {/* Byte cost + signed savings stack to exactly the would-have-paid line:
-                  the per-bucket reconciliation invariant, drawn. */}
-              <TrendChart
-                data={trendData}
-                xKey="day"
-                valueFormatter={(value) => currency(value)}
-                series={[
-                  { key: "cost_byte_usd", name: "Byte cost", color: 1, kind: "area", stackId: "money" },
-                  { key: "savings_usd", name: "Signed savings", color: 2, kind: "area", stackId: "money" },
-                  { key: "would_have_paid_usd", name: "Would have paid", color: 6, kind: "line" },
-                ]}
-              />
-            </ChartBlock>
-            <ChartBlock title="Requests and cache serves">
-              <TrendChart
-                data={trendData}
-                xKey="day"
-                valueFormatter={(value) => compactNumber(value)}
-                series={[
-                  { key: "requests", name: "Requests", color: 6, kind: "bar" },
-                  { key: "served_from_cache", name: "Served from cache", color: 2, kind: "bar" },
-                ]}
-              />
-            </ChartBlock>
-          </div>
-        </Panel>
-      ) : null}
-
       <SectionGrid className="mt-4">
-        <Panel className="xl:col-span-8" title="Where the savings come from" eyebrow="Same-model channels">
-          <SavingsChannels channels={channels} loading={initialLoading} hasData={hasCostBasis} />
+        <Panel className="xl:col-span-4" title="Measured spend" eyebrow="paired trusted usage">
+          <SignalRow label="Direct" value={currency(measured?.direct_cost_usd)} />
+          <SignalRow label="Byte" value={currency(measured?.byte_cost_usd)} />
+          <SignalRow label="Paired samples" value={compactNumber(measured?.paired_samples)} />
+          <SignalRow label="Untrusted usage" value={compactNumber(measured?.usage_untrusted_samples)} status={measured?.usage_untrusted_samples ? "review" : "clear"} />
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Proof" eyebrow="Confidence-labeled">
-          <div className="grid gap-1">
-            <SignalRow label="Quality state" status={displayState(readString(optSummary, "quality_guard_state", "not measured"))} detail="Verifier status from recent traffic." />
-            <SignalRow label="Dominance gate" status={displayState(readString(optSummary, "dominance_gate_status", "not measured"))} detail="Same-model and multi-model proof gate." />
-            <SignalRow label="No opportunity" value={compactNumber(readNumber(optSummary, "triad_no_opportunity"))} detail="Passthrough cases with no savings claim." />
-            <SignalRow label="Activated actions" value={compactNumber(readNumber(optSummary, "activated_actions_recorded"))} detail={`${compactNumber(readNumber(optSummary, "action_router_requests"))} routed requests`} />
-            <SignalRow label="Harness traffic" value={compactNumber(harnessRequests)} detail={`${compactNumber(harnessOptimized)} recorded with optimization methods`} />
-            <SignalRow label="Harness wins" value={compactNumber(harnessWins)} detail={harnessErrors ? `${compactNumber(harnessErrors)} errors` : "No gateway errors recorded"} />
-          </div>
+        <Panel className="xl:col-span-4" title="Latency distribution" eyebrow="caller-visible duration">
+          <SignalRow label="TTFT p50" value={`${ms(latency?.direct_ttft_p50_ms)} direct · ${ms(latency?.byte_ttft_p50_ms)} Byte`} />
+          <SignalRow label="Latency p50" value={`${ms(latency?.direct_p50_ms)} direct · ${ms(latency?.byte_p50_ms)} Byte`} />
+          <SignalRow label="Latency p95" value={`${ms(latency?.direct_p95_ms)} direct · ${ms(latency?.byte_p95_ms)} Byte`} />
+          <SignalRow label="Contract" status={optimizations?.policy.latency_contract ?? "checking"} />
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Build" eyebrow="Workspace path">
-          <ReadinessStepper
-            steps={[
-              { label: "Model access", detail: `${connections.length} source${connections.length === 1 ? "" : "s"} configured`, complete: connections.length > 0, href: "/setup" },
-              { label: "Enabled models", detail: `${enabledModels} enabled for workbench traffic`, complete: enabledModels > 0, href: "/models" },
-              { label: "Client key", detail: `${activeKeys} active key${activeKeys === 1 ? "" : "s"}`, complete: activeKeys > 0, href: "/keys" },
+        <Panel className="xl:col-span-4" title="Integrity" eyebrow="activation blockers">
+          <SignalRow label="Endpoint identity" value={compactNumber(measured?.endpoint_identity_violations)} status={measured?.endpoint_identity_violations ? "failed" : "verified"} />
+          <SignalRow label="Demoted cells" value={compactNumber(measured?.demoted_gate_cells)} status={measured?.demoted_gate_cells ? "review" : "clear"} />
+          <SignalRow label="Observing cells" value={compactNumber(measured?.observing_gate_cells)} />
+          <SignalRow label="API" status={health?.status ?? "checking"} />
+        </Panel>
+
+        <Panel className="xl:col-span-7" title="Measured methods" eyebrow="six Byte methods">
+          <DataTable
+            rows={optimizations?.methods ?? []}
+            empty="No method effects measured yet."
+            columns={[
+              { key: "method", header: "Method", render: (row) => <span className="font-medium text-foreground">{row.label}</span> },
+              { key: "eligible", header: "Eligible", render: (row) => compactNumber(row.eligible_requests) },
+              { key: "applied", header: "Applied", render: (row) => compactNumber(row.applied_requests) },
+              { key: "tokens", header: "Physical tokens", render: (row) => compactNumber(row.physical_input_tokens_removed) },
+              { key: "saved", header: "Measured savings", render: (row) => currency(row.measured_savings_usd) },
             ]}
           />
         </Panel>
 
-        <Panel className="xl:col-span-4" title="Operate" eyebrow="Runtime state">
-          <div className="grid gap-1">
-            <SignalRow label="API health" status={health?.status ?? "checking"} detail="Gateway and persistence readiness." />
-            <SignalRow label="Database" status={health?.database ?? "checking"} detail="Primary store reachability." />
-            <SignalRow label="Gateway" status={health?.gateway ?? "checking"} detail="Native adapter path." />
-            <SignalRow label="Effective $/Mtok" value={currency(readNumber(summaryRec, "effective_price_per_mtok"), 2)} detail="Blended customer price." />
+        <Panel className="xl:col-span-5" title="No safe opportunity" eyebrow="excluded from target">
+          {(optimizations?.no_opportunity_reasons ?? []).length ? (
+            <div className="grid gap-1">
+              {optimizations?.no_opportunity_reasons.map((item) => (
+                <SignalRow key={item.reason} label={item.reason.replaceAll("_", " ")} value={compactNumber(item.count)} />
+              ))}
+            </div>
+          ) : (
+            <SignalRow label="No exclusions recorded" status="not measured" />
+          )}
+        </Panel>
+
+        <Panel className="xl:col-span-12" title="Gate cells" eyebrow="latest 100 samples · 30 days">
+          <DataTable
+            rows={optimizations?.gates ?? []}
+            empty="Gate cells appear after paired exact-endpoint measurements."
+            columns={[
+              { key: "scope", header: "Cell", render: (row) => <span className="text-xs text-foreground">{row.harness} · {row.model_alias} · {row.api_surface}</span> },
+              { key: "method", header: "Method", render: (row) => <span className="font-mono text-xs">{row.method_id}</span> },
+              { key: "samples", header: "Samples", render: (row) => compactNumber(row.eligible_samples) },
+              { key: "cost", header: "Cost LCB", render: (row) => percent(row.cost_reduction_lcb_pct / 100) },
+              { key: "overhead", header: "Predicted overhead", render: (row) => ms(row.predicted_overhead_ms) },
+              { key: "p95", header: "p95 UCB", render: (row) => ms(row.p95_delta_ucb_ms) },
+              { key: "state", header: "State", render: (row) => <StatusPill status={row.activation_state} /> },
+            ]}
+          />
+        </Panel>
+
+        <Panel className="xl:col-span-5" title="Workspace path" eyebrow="key-scoped access">
+          <ReadinessStepper
+            steps={[
+              { label: "Provider", detail: `${connections.length} configured`, complete: connections.length > 0, href: "/setup" },
+              { label: "Model", detail: `${enabledModels} enabled`, complete: enabledModels > 0, href: "/models" },
+              { label: "Scoped key", detail: `${activeKeys} active`, complete: activeKeys > 0, href: "/keys" },
+            ]}
+          />
+        </Panel>
+
+        <Panel className="xl:col-span-7" title="Traffic" eyebrow="all gateway requests">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <StatTile icon={PaperPlaneTilt} label="Requests" value={compactNumber(summary?.total_requests)} sub="Recorded" loading={firstLoad} />
+            <StatTile icon={Gauge} label="Latency" value={ms(summary?.avg_latency_ms)} sub="Average" loading={firstLoad} />
+            <StatTile icon={ShieldCheck} label="Harness wins" value={compactNumber(summary?.harness_wins)} sub="Measured" loading={firstLoad} />
+            <StatTile icon={WarningCircle} label="Harness errors" value={compactNumber(summary?.harness_errors)} sub="Native errors" loading={firstLoad} />
           </div>
         </Panel>
-
-        <Panel className="xl:col-span-4" title="Client workflow" eyebrow="First run">
-          <div className="grid gap-3">
-            <CommandPanel title="Connect model access" body="Fetch inventory and choose aliases." href="/setup" />
-            <CommandPanel title="Create Byte key" body="Client key for compatible routes." href="/keys" />
-            <CommandPanel title="Run compare" body="Baseline and Byte deltas." href="/compare" />
-          </div>
-        </Panel>
-
-        <RevenuePanel summary={summary} />
-
-        <Panel className="xl:col-span-4" title="Routing distribution" eyebrow="Surface mix">
-          <Diagnostics value={routing ?? { models: [], total_routes: 0 }} />
-        </Panel>
-
-        <MediaDominancePanel />
       </SectionGrid>
     </div>
   );

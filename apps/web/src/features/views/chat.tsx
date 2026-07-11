@@ -9,7 +9,7 @@ import { BUTTON_ICON, Button, InlineError, Metric, Panel, RichText, SelectField,
 import { useConfirm } from "@/components/ui/confirm";
 import { EMPTY, asText, compactNumber, currency } from "@/lib/format";
 import { ByteProofPanel, proofStatusLabel } from "../runtime-evidence-panel";
-import { isRecord, readNumber, readRecord, readString } from "../runtime-records";
+import { isRecord, readNumber, readString } from "../runtime-records";
 import { AnswerSource, AttachmentChips, getModelChoice, modelRouteValue, nativeModelName, pageTitle, parseDelta, valueOf } from "./shared";
 
 const EXAMPLE_PROMPTS = [
@@ -149,7 +149,7 @@ export function ChatView() {
   const send = async (event: FormEvent) => {
     event.preventDefault();
     if (!prompt.trim()) return;
-    // Don't silently drop attachments still being distilled -- wait for them.
+    // Don't silently drop attachments still being indexed -- wait for them.
     if (attachments.some((item) => item.status === "extracting")) {
       setError("An attachment is still being processed. Send once it's ready.");
       return;
@@ -330,7 +330,7 @@ export function ChatView() {
                   <Metric label="Savings" value={currency(sessionEvidence.signedSavings)} detail={`${sessionEvidence.savingsPct.toFixed(1)}% saved`} tone={sessionEvidence.signedSavings > 0 ? "good" : sessionEvidence.signedSavings < 0 ? "bad" : "neutral"} />
                   <Metric label="Tokens avoided" value={compactNumber(sessionEvidence.totalTokensSaved)} detail={`${sessionEvidence.requests} request${sessionEvidence.requests === 1 ? "" : "s"}`} />
                 </div>
-                <ByteProofPanel proof={latestProof} diagnostics={readRecord(latestProof, "triad_evidence") ?? latestProof} />
+                <ByteProofPanel proof={latestProof} diagnostics={latestProof} />
               </div>
             ) : null}
           </Panel>

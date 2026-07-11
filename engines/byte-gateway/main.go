@@ -210,7 +210,7 @@ func execute(w http.ResponseWriter, r *http.Request, normalizeStream bool) {
 }
 
 // streamPassThrough forwards upstream chunks to the client with per-chunk
-// flushes. Bytevion's Python layer already knows how to parse the upstream's
+// flushes. Byte's Python layer already knows how to parse the upstream's
 // SSE / chunked format -- the gateway's job here is to not buffer.
 func streamPassThrough(w http.ResponseWriter, body io.Reader, upstreamContentType string, cancel context.CancelFunc) {
 	contentType := upstreamContentType

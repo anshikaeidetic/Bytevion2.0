@@ -194,7 +194,7 @@ export function AuthView() {
                 label="Workspace name"
                 value={orgName}
                 onChange={(event) => setOrgName(event.target.value)}
-                placeholder="Bytevion workspace"
+                placeholder="Byte workspace"
                 helper="Shown across your workspace."
               />
             ) : null}

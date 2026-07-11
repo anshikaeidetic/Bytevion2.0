@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import urlsplit
 
 from .byte_tokenizer import known_model_window
 from .byte_utils import approx_tokens
@@ -23,7 +24,7 @@ class ProviderCapability:
 _PERMISSIVE = ProviderCapability(
     vision=True,
     reasoning=True,
-    prompt_caching=True,
+    prompt_caching=False,
     max_context_tokens=2_000_000,
 )
 
@@ -123,7 +124,7 @@ _KNOWN: list[tuple[str, str | None, ProviderCapability]] = [
 # What the provider charges for a CACHED input token, as a fraction of its regular
 # input price. Fragment-matched against the model ref, longest fragment wins; models
 # not listed fall back to BYTE_PROVIDER_CACHED_INPUT_PRICE_RATIO. Rates verified
-# 2026-06 against the live litellm/openrouter catalogs (cache_read / input cost):
+# 2026-06 against public provider pricing (cached input / regular input):
 # OpenAI gpt-5.x 10% / 4.1+o3/o4 25% / 4o+o1 50%; Anthropic 10%; Gemini 2.5+/3.x 10%
 # (2.0 25%); DeepSeek v3.2-era 10%; xAI grok-3/4 25%, 4.2x 10%, 4.3 16%; Kimi k2 25%,
 # k2.5/k2.6 ~16.7%; GLM 4.x 18.3% / 5 20%; MiniMax M2.x 10% / M3 20%; Nova 25%;
@@ -174,6 +175,21 @@ def cached_input_price_ratio(model_ref: str, adapter_profile: str | None = None,
     if best is None:
         return max(0.0, min(1.0, float(fallback)))
     return best[1]
+
+
+def prompt_cache_control(
+    adapter_profile: str | None,
+    model_ref: str,
+    endpoint_url: str,
+) -> str:
+    profile = str(adapter_profile or "")
+    if profile == "byte_messages":
+        return "messages"
+    host = str(urlsplit(endpoint_url).hostname or "").lower()
+    model = str(model_ref or "").lower()
+    if host == "api.openai.com":
+        return "key" if model else "none"
+    return "none"
 
 
 def capabilities_for(adapter_profile: str | None, model_ref: str) -> ProviderCapability:
@@ -245,8 +261,8 @@ def estimated_prompt_tokens(request: ChatRequest) -> int:
 # ---------------------------------------------------------------------------
 
 # Model-id markers for upstreams that only serve a non-chat endpoint (audio, embeddings, image,
-# moderation, realtime). The auto router must never hand a chat request to one of these or the
-# upstream returns a 404. Conservative: an id that matches no marker is treated as chat-capable.
+# moderation, realtime). Chat surfaces reject these before provider transport. Conservative: an id
+# that matches no marker is treated as chat-capable.
 _NON_CHAT_MODEL_MARKERS = (
     "whisper", "tts", "text-to-speech", "transcrib", "realtime", "speech-",
     "embed", "moderation", "dall-e", "dalle", "gpt-image", "image-generation",
@@ -255,8 +271,10 @@ _NON_CHAT_MODEL_MARKERS = (
 
 
 def is_non_chat_model(model_ref: str) -> bool:
-    """True when the model id clearly belongs to a non-chat endpoint, so it is dropped from chat
-    routing. Errs toward chat: an id that matches no marker is kept."""
+    """True when the model id clearly belongs to a non-chat endpoint.
+
+    An id that matches no marker is kept as chat-capable.
+    """
     ref = (model_ref or "").lower()
     return any(marker in ref for marker in _NON_CHAT_MODEL_MARKERS)
 

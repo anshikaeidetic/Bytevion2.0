@@ -37,6 +37,11 @@ def _actual_columns(conn: sqlite3.Connection, table: str) -> dict[str, str]:
     return {str(row[1]): str(row[2]).upper() for row in rows}
 
 
+def _actual_tables(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {str(row[0]) for row in rows}
+
+
 def _sqlite_length(raw_type: str) -> int | None:
     match = re.search(r"\((\d+)\)", raw_type)
     return int(match.group(1)) if match else None
@@ -51,6 +56,12 @@ def main() -> int:
     failures: list[str] = []
     try:
         with sqlite3.connect(DATABASE_PATH) as conn:
+            expected_tables = set(Base.metadata.tables)
+            extra_tables = sorted(
+                _actual_tables(conn) - expected_tables - {"alembic_version", "sqlite_sequence"}
+            )
+            if extra_tables:
+                failures.append(f"unexpected tables at Alembic head: {', '.join(extra_tables)}")
             for table_name, table in sorted(Base.metadata.tables.items()):
                 actual = _actual_columns(conn, table_name)
                 expected = {column.name for column in table.columns}
@@ -60,6 +71,9 @@ def main() -> int:
                 missing = sorted(expected - set(actual))
                 if missing:
                     failures.append(f"{table_name}: missing columns: {', '.join(missing)}")
+                extra = sorted(set(actual) - expected)
+                if extra:
+                    failures.append(f"{table_name}: unexpected columns: {', '.join(extra)}")
                 for column in table.columns:
                     if column.name not in actual or not isinstance(column.type, String) or not column.type.length:
                         continue
