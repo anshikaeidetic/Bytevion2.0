@@ -300,7 +300,7 @@ def upgrade() -> None:
             """
             INSERT INTO byte_principals
                 (id, org_id, user_id, principal_key, principal_type, display_name, email, active, metadata_json)
-            SELECT id, org_id, id, lower(email), 'person', email, email, 1, '{}'
+            SELECT id, org_id, id, lower(email), 'person', email, email, true, '{}'
             FROM byte_users
             WHERE NOT EXISTS (
                 SELECT 1 FROM byte_principals p WHERE p.id = byte_users.id
@@ -320,17 +320,21 @@ def upgrade() -> None:
         )
     )
     connection = op.get_bind()
-    result = connection.execution_options(stream_results=True).execute(
+    # Buffered read (NO stream_results): a server-side cursor puts this shared migration
+    # connection into stream mode, and asyncpg then reports rowcount -1 for every later
+    # statement on it - including alembic's own alembic_version bump, which fails the whole
+    # migration with "-1 found". The filtered id+forensics_json subset is safe to buffer.
+    result = connection.execute(
         sa.text(
             "SELECT id, forensics_json FROM byte_requests "
             "WHERE client_key_id IS NULL AND forensics_json <> ''"
         )
     )
+    updates: list[dict[str, int]] = []
     while True:
         rows = result.fetchmany(1000)
         if not rows:
             break
-        updates: list[dict[str, int]] = []
         for request_id, raw_forensics in rows:
             try:
                 evidence = json.loads(raw_forensics or "{}")
@@ -343,14 +347,17 @@ def upgrade() -> None:
                 key_id = 0
             if key_id > 0:
                 updates.append({"request_id": int(request_id), "key_id": key_id})
-        if updates:
-            connection.execute(
-                sa.text(
-                    "UPDATE byte_requests SET client_key_id = :key_id, "
-                    "attribution_confidence = 'derived' WHERE id = :request_id"
-                ),
-                updates,
-            )
+    # Drain the server-side cursor FULLY before issuing writes: on postgres/asyncpg an
+    # interleaved UPDATE on the same connection while a stream_results cursor is still open
+    # leaves the transaction unable to report a rowcount, which fails alembic's version bump.
+    if updates:
+        connection.execute(
+            sa.text(
+                "UPDATE byte_requests SET client_key_id = :key_id, "
+                "attribution_confidence = 'derived' WHERE id = :request_id"
+            ),
+            updates,
+        )
     op.execute(
         sa.text(
             """
