@@ -14,11 +14,9 @@ from byte_api.exact_optimization import (
     PairedMeasurement,
     capture_direct_payload,
     compact_agent_loop_duplicates,
-    compact_exact_duplicates,
     context_size_bucket,
     deduplicate_embedding_inputs,
     deduplicate_exact_media,
-    deduplicate_exact_tools,
     embedding_gate_dimensions,
     endpoint_capability_fingerprint,
     endpoint_identity,
@@ -31,17 +29,21 @@ from byte_api.exact_optimization import (
     validate_provider_usage,
     validate_task_output,
 )
+from byte_api.provider_cache import (
+    _optimize_breakpoints,
+    _PrefixNode,
+    _reset_prefix_survival_state,
+)
 from byte_api.schemas import ChatRequest
 from byte_api.services import _response_reuse_allowed
 
 EXPECTED_METHODS = {
-    "byte_exact_reuse",
-    "byte_request_coalescing",
-    "byte_provider_prefix_cache",
-    "byte_reversible_compaction",
-    "byte_exact_payload_dedup",
-    "byte_agent_loop_recall",
-    "byte_coding_context_graph",
+    "byte_cache_lattice",
+    "byte_causal_context",
+    "byte_tool_graph",
+    "byte_asset_ledger",
+    "byte_exact_work",
+    "byte_verbatim_rail",
 }
 
 
@@ -88,19 +90,19 @@ def test_registry_contains_only_gated_exact_endpoint_methods() -> None:
 def test_method_eligibility_respects_surface_and_capabilities() -> None:
     request = SimpleNamespace(tools=[{"type": "function"}])
     assert method_supports_request(
-        "byte_agent_loop_recall",
+        "byte_tool_graph",
         api_surface="chat",
         request=request,
         capabilities={"tools": True},
     )
     assert not method_supports_request(
-        "byte_agent_loop_recall",
+        "byte_tool_graph",
         api_surface="embeddings",
         request=request,
         capabilities={"tools": True},
     )
     assert method_supports_request(
-        "byte_coding_context_graph",
+        "byte_causal_context",
         api_surface="chat",
         request=SimpleNamespace(
             tools=None,
@@ -109,13 +111,13 @@ def test_method_eligibility_respects_surface_and_capabilities() -> None:
         capabilities={},
     )
     assert method_supports_request(
-        "byte_provider_prefix_cache",
+        "byte_cache_lattice",
         api_surface="chat",
         request=request,
         capabilities={"prompt_cache_control": "key"},
     )
     assert not method_supports_request(
-        "byte_provider_prefix_cache",
+        "byte_cache_lattice",
         api_surface="chat",
         request=request,
         capabilities={"prompt_cache_control": "none"},
@@ -141,10 +143,19 @@ def test_endpoint_identity_preserves_endpoint_model_and_generation_scope() -> No
     assert endpoint_identity(_payload(), api_surface="responses") != original
 
 
-def test_capability_fingerprint_changes_on_key_and_capability_rotation() -> None:
+def test_capability_fingerprint_survives_key_rotation_but_tracks_capabilities() -> None:
     first = endpoint_capability_fingerprint(_payload(), {"tools": True})
-    assert endpoint_capability_fingerprint(_payload(secret_key="rotated"), {"tools": True}) != first
+    assert endpoint_capability_fingerprint(_payload(secret_key="rotated"), {"tools": True}) == first
     assert endpoint_capability_fingerprint(_payload(), {"tools": False}) != first
+
+    query_payload = _payload(endpoint_url="https://provider.test/v1?api_key=first&region=us")
+    rotated_query = _payload(endpoint_url="https://provider.test/v1?api_key=second&region=us")
+    assert endpoint_capability_fingerprint(query_payload, {"tools": True}) == endpoint_capability_fingerprint(
+        rotated_query, {"tools": True}
+    )
+    assert endpoint_identity(query_payload, api_surface="chat") != endpoint_identity(
+        rotated_query, api_surface="chat"
+    )
 
 
 def test_embedding_gate_fingerprint_covers_dimensions_and_encoding() -> None:
@@ -199,7 +210,7 @@ def test_direct_snapshot_never_contains_plaintext_secret() -> None:
     assert snapshot["endpoint_identity"]
 
 
-def test_exact_response_reuse_defaults_to_gate_inactive() -> None:
+def test_exact_response_reuse_requires_explicit_idempotency() -> None:
     request = ChatRequest(
         model="model-a",
         messages=[
@@ -219,7 +230,12 @@ def test_exact_response_reuse_defaults_to_gate_inactive() -> None:
         request,
         {"exact_reuse": True},
         "byte_chat",
-    ) == (True, "eligible")
+    ) == (False, "explicit idempotency key required")
+    request.metadata = {"byte_idempotency_key": "retry-1"}
+    assert _response_reuse_allowed(request, {"exact_reuse": True}, "byte_chat") == (
+        True,
+        "eligible",
+    )
 
 
 def test_preflight_budget_is_bounded_by_direct_p50() -> None:
@@ -235,21 +251,6 @@ def test_context_size_buckets_prevent_cross_scale_gate_activation() -> None:
     assert context_size_bucket(8_192) == "context_8k_32k"
     assert context_size_bucket(32_768) == "context_32k_128k"
     assert context_size_bucket(131_072) == "context_gte128k"
-
-
-def test_exact_context_compaction_only_replaces_long_byte_identical_content() -> None:
-    repeated = "same exact context " * 80
-    messages = [
-        {"role": "system", "content": repeated},
-        {"role": "user", "content": "question"},
-        {"role": "system", "content": repeated},
-        {"role": "system", "content": repeated + "changed"},
-    ]
-    compacted, metrics = compact_exact_duplicates(messages)
-    assert compacted[0]["content"] == repeated
-    assert "Byte exact duplicate" in compacted[2]["content"]
-    assert compacted[3]["content"] == repeated + "changed"
-    assert metrics["physical_input_tokens_removed"] > 0
 
 
 def test_agent_loop_recall_preserves_call_ids_names_arguments_and_failed_results() -> None:
@@ -290,15 +291,7 @@ def test_agent_loop_recall_preserves_call_ids_names_arguments_and_failed_results
     assert metrics["duplicate_tool_results_suppressed"] == 1
 
 
-def test_exact_schema_media_and_embedding_dedup_restore_order() -> None:
-    tool = {
-        "type": "function",
-        "function": {"name": "read", "parameters": {"type": "object"}},
-    }
-    tools, tool_metrics = deduplicate_exact_tools([tool, tool, {**tool, "function": {"name": "write"}}])
-    assert [item["function"]["name"] for item in tools or []] == ["read", "write"]
-    assert tool_metrics["duplicate_items_removed"] == 1
-
+def test_media_occurrences_are_preserved_and_embedding_dedup_restores_order() -> None:
     part = {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
     messages, media, media_metrics = deduplicate_exact_media(
         [
@@ -308,9 +301,10 @@ def test_exact_schema_media_and_embedding_dedup_restore_order() -> None:
         [part],
     )
     assert messages[0]["content"][0] == part
-    assert messages[1]["content"] == [{"type": "text", "text": "second"}]
-    assert media == []
-    assert media_metrics["duplicate_media_removed"] == 2
+    assert messages[1]["content"][0] == part
+    assert media == [part]
+    assert media_metrics["duplicate_media_observed"] == 2
+    assert media_metrics["duplicate_media_removed"] == 0
 
     unique, expansion, embedding_metrics = deduplicate_embedding_inputs(["a", "b", "a", "c", "b"])
     assert unique == ["a", "b", "c"]
@@ -380,6 +374,70 @@ def test_prefix_affinity_key_is_stable_as_a_harness_appends_turns() -> None:
     assert provider_prefix_hint(second, cache_control="key")["status"] == "applied"
     assert first["prompt_cache_key"] == second["prompt_cache_key"]
     assert len(first["prompt_cache_key"]) == 64
+
+
+def test_cache_lattice_uses_exact_prefix_digests_and_learns_survival() -> None:
+    _reset_prefix_survival_state()
+    try:
+        base = {
+            "byte_org_id": 101,
+            "byte_provider_account_id": 202,
+            "model_ref": "model-a",
+            "native_api_surface": "chat",
+            "endpoint_url": "https://provider.test/v1",
+            "input_price_per_million": 2.0,
+        }
+        stable_probabilities: list[float] = []
+        stable_digest = ""
+        for _index in range(5):
+            payload = {
+                **base,
+                "messages": [
+                    {"role": "system", "content": "stable-system " * 500},
+                    {"role": "user", "content": "new task"},
+                ],
+            }
+            result = provider_prefix_hint(payload, cache_control="key")
+            system = next(
+                node for node in result["prefix_nodes"] if node["segment"] == "system"
+            )
+            stable_digest = str(system["digest"])
+            stable_probabilities.append(float(system["survival_probability"]))
+        assert stable_probabilities[-1] >= stable_probabilities[0]
+
+        changed = {
+            **base,
+            "messages": [
+                {"role": "system", "content": "changed-system " * 500},
+                {"role": "user", "content": "new task"},
+            ],
+        }
+        changed_result = provider_prefix_hint(changed, cache_control="key")
+        changed_system = next(
+            node
+            for node in changed_result["prefix_nodes"]
+            if node["segment"] == "system"
+        )
+        assert changed_system["digest"] != stable_digest
+        assert float(changed_system["survival_probability"]) < stable_probabilities[-1]
+    finally:
+        _reset_prefix_survival_state()
+
+
+def test_cache_lattice_dynamic_program_skips_negative_middle_breakpoint() -> None:
+    nodes = [
+        _PrefixNode("system", "a", 100, 0.99),
+        _PrefixNode("tools", "b", 200, 0.01),
+        _PrefixNode("stable_history", "c", 400, 0.5),
+    ]
+    selected, value = _optimize_breakpoints(
+        nodes,
+        expected_reuses=2.0,
+        cache_read_ratio=0.1,
+        cache_write_ratio=1.25,
+    )
+    assert [node.segment for node in selected] == ["system", "stable_history"]
+    assert value > 0
 
 
 def test_context_state_graph_reconstructs_changed_code_byte_for_byte() -> None:

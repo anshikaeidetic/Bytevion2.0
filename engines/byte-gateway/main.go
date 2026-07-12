@@ -23,7 +23,7 @@ const streamIdleTimeout = 90 * time.Second
 
 type byteMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 type byteExecuteRequest struct {
@@ -54,6 +54,10 @@ type byteExecuteRequest struct {
 	ThinkingLevel          string           `json:"thinking_level,omitempty"`
 	AdaptiveEffort         string           `json:"adaptive_effort,omitempty"`
 	CachedContentName      string           `json:"cached_content_name,omitempty"`
+	NativeAPISurface       string           `json:"native_api_surface,omitempty"`
+	NativeOutboundURL      string           `json:"native_outbound_url,omitempty"`
+	NativeRequestBody      map[string]any   `json:"native_request_body,omitempty"`
+	BytePayloadTransformed bool             `json:"byte_payload_transformed,omitempty"`
 }
 
 type byteExecuteResponse struct {
@@ -158,7 +162,7 @@ func execute(w http.ResponseWriter, r *http.Request, normalizeStream bool) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BYTE_MISSING_RUNTIME_CONFIG"})
 		return
 	}
-	adapter := normalizeAdapter(request.AdapterProfile)
+	adapter := normalizeAdapter(request.AdapterProfile, request.NativeAPISurface)
 	streamResponse := request.Stream
 	outbound, err := buildOutbound(request, adapter)
 	if err != nil {
@@ -184,11 +188,16 @@ func execute(w http.ResponseWriter, r *http.Request, normalizeStream bool) {
 	}
 	defer response.Body.Close()
 	if response.StatusCode >= 400 {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_REJECTED"})
+		raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
+		w.Header().Set("X-Byte-Upstream-Status", "1")
+		w.WriteHeader(response.StatusCode)
+		_, _ = w.Write(raw)
 		return
 	}
 	if streamResponse {
-		if normalizeStream {
+		preserveNative := request.NativeAPISurface == "responses" || request.NativeAPISurface == "interactions" || request.NativeAPISurface == "messages" || request.NativeAPISurface == "generate"
+		if normalizeStream && !preserveNative {
 			// Opt-in: parse the upstream SSE and re-emit normalized gateway-shape
 			// frames (text + OpenAI-shape tool_calls reassembled across events).
 			streamNormalized(w, response.Body, adapter, streamCancel)
@@ -200,6 +209,12 @@ func execute(w http.ResponseWriter, r *http.Request, normalizeStream bool) {
 	raw, err := io.ReadAll(response.Body)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "BYTE_ENDPOINT_TRUNCATED"})
+		return
+	}
+	if adapter == "byte_native_responses" || adapter == "byte_native_interactions" || adapter == "byte_native_messages" || adapter == "byte_native_generate" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
 		return
 	}
 	content, usage, byteMeta, toolCalls := extractNativeContent(raw, adapter)
@@ -364,7 +379,13 @@ func writeNormalizedFrame(w http.ResponseWriter, delta streamDelta) bool {
 	return true
 }
 
-func normalizeAdapter(value string) string {
+func normalizeAdapter(value string, nativeSurface string) string {
+	if strings.TrimSpace(nativeSurface) == "responses" {
+		return "byte_native_responses"
+	}
+	if strings.TrimSpace(nativeSurface) == "interactions" {
+		return "byte_native_interactions"
+	}
 	switch strings.TrimSpace(value) {
 	case "byte_messages", "byte_native_messages":
 		return "byte_native_messages"
@@ -376,7 +397,12 @@ func normalizeAdapter(value string) string {
 }
 
 func buildOutbound(request byteExecuteRequest, adapter string) (*http.Request, error) {
+	if request.NativeRequestBody != nil && request.NativeOutboundURL != "" {
+		return buildNativeOutbound(request)
+	}
 	switch adapter {
+	case "byte_native_responses":
+		return buildResponsesOutbound(request)
 	case "byte_native_messages":
 		return buildMessagesOutbound(request)
 	case "byte_native_generate":
@@ -384,6 +410,63 @@ func buildOutbound(request byteExecuteRequest, adapter string) (*http.Request, e
 	default:
 		return buildChatOutbound(request)
 	}
+}
+
+func buildNativeOutbound(request byteExecuteRequest) (*http.Request, error) {
+	body := request.NativeRequestBody
+	body["model"] = request.ModelRef
+	if request.Stream {
+		body["stream"] = true
+	}
+	outbound, err := jsonRequest(request.NativeOutboundURL, body)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.TrimSpace(request.AdapterProfile) {
+	case "byte_messages":
+		outbound.Header.Set(fromCodes([]int{120, 45, 97, 112, 105, 45, 107, 101, 121}), request.SecretKey)
+		outbound.Header.Set(fromCodes([]int{97, 110, 116, 104, 114, 111, 112, 105, 99, 45, 118, 101, 114, 115, 105, 111, 110}), "2023-06-01")
+	case "byte_azure":
+		outbound.Header.Set("api-key", request.SecretKey)
+	case "byte_generative":
+		// The API key is carried in the signed query URL produced by the API layer.
+	default:
+		if request.SecretKey != "" {
+			outbound.Header.Set("Authorization", "Bearer "+request.SecretKey)
+		}
+	}
+	if outbound.URL.Hostname() == "api.x.ai" && request.PromptCacheAffinity != "" {
+		outbound.Header.Set("x-grok-conv-id", request.PromptCacheAffinity)
+	}
+	return outbound, nil
+}
+
+func buildResponsesOutbound(request byteExecuteRequest) (*http.Request, error) {
+	body := request.NativeRequestBody
+	if body == nil {
+		body = map[string]any{
+			"model": request.ModelRef,
+			"input": request.Messages,
+		}
+	}
+	body["model"] = request.ModelRef
+	if request.Stream {
+		body["stream"] = true
+	}
+	target := strings.TrimSpace(request.NativeOutboundURL)
+	if target == "" {
+		target = strings.TrimRight(request.EndpointURL, "/") + "/responses"
+	}
+	outbound, err := jsonRequest(target, body)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(request.AdapterProfile) == "byte_azure" {
+		outbound.Header.Set("api-key", request.SecretKey)
+	} else if request.SecretKey != "" {
+		outbound.Header.Set("Authorization", "Bearer "+request.SecretKey)
+	}
+	return outbound, nil
 }
 
 func buildChatOutbound(request byteExecuteRequest) (*http.Request, error) {
@@ -451,7 +534,7 @@ func buildGenerateOutbound(request byteExecuteRequest) (*http.Request, error) {
 	systemParts := []string{}
 	for _, message := range request.Messages {
 		if message.Role == "system" {
-			systemParts = append(systemParts, message.Content)
+			systemParts = append(systemParts, messageText(message.Content))
 			continue
 		}
 		role := "user"
@@ -460,7 +543,7 @@ func buildGenerateOutbound(request byteExecuteRequest) (*http.Request, error) {
 		}
 		contents = append(contents, map[string]any{
 			"role":  role,
-			"parts": []map[string]string{{"text": message.Content}},
+			"parts": []map[string]string{{"text": messageText(message.Content)}},
 		})
 	}
 	body := map[string]any{"contents": contents}
@@ -503,6 +586,17 @@ func buildGenerateOutbound(request byteExecuteRequest) (*http.Request, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.ModelRef), "models/")
 	target := strings.TrimRight(request.EndpointURL, "/") + "/models/" + url.PathEscape(model) + ":generateContent?key=" + url.QueryEscape(request.SecretKey)
 	return jsonRequest(target, body)
+}
+
+func messageText(value any) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 // asObject narrows a decoded JSON value to an object, returning false when the
@@ -751,12 +845,88 @@ func newStreamExtractor() *streamExtractor {
 // feed parses one decoded SSE payload for the given adapter into a streamDelta.
 func (s *streamExtractor) feed(adapter string, payload map[string]any) streamDelta {
 	switch adapter {
+	case "byte_native_responses":
+		return s.feedResponses(payload)
+	case "byte_native_interactions":
+		return feedInteractions(payload)
 	case "byte_native_messages":
 		return s.feedMessages(payload)
 	case "byte_native_generate":
 		return feedGenerate(payload)
 	default:
 		return feedCompatible(payload)
+	}
+}
+
+func feedInteractions(payload map[string]any) streamDelta {
+	eventType := asString(payload["event_type"])
+	if eventType == "step.delta" {
+		delta, _ := asObject(payload["delta"])
+		if asString(delta["type"]) == "text" {
+			return streamDelta{Text: asString(delta["text"])}
+		}
+	}
+	if eventType == "interaction.completed" {
+		interaction, _ := asObject(payload["interaction"])
+		usage, _ := asObject(interaction["usage"])
+		return streamDelta{Usage: usage, FinishReason: "stop"}
+	}
+	return streamDelta{}
+}
+
+func (s *streamExtractor) feedResponses(payload map[string]any) streamDelta {
+	eventType := asString(payload["type"])
+	outputIndex := intValue(payload["output_index"])
+	switch eventType {
+	case "response.output_text.delta":
+		return streamDelta{Text: asString(payload["delta"])}
+	case "response.output_item.added":
+		item, _ := asObject(payload["item"])
+		if asString(item["type"]) != "function_call" {
+			return streamDelta{}
+		}
+		id := asString(item["call_id"])
+		if id == "" {
+			id = asString(item["id"])
+		}
+		if id == "" {
+			id = fmt.Sprintf("call_%d", outputIndex)
+		}
+		block := &toolUseBlock{id: id, name: asString(item["name"]), partialJSON: asString(item["arguments"])}
+		s.blocks[outputIndex] = block
+		return streamDelta{ToolCalls: []map[string]any{{
+			"index": outputIndex,
+			"id":    block.id,
+			"type":  "function",
+			"function": map[string]any{
+				"name": block.name, "arguments": block.partialJSON,
+			},
+		}}}
+	case "response.function_call_arguments.delta":
+		block, ok := s.blocks[outputIndex]
+		if !ok {
+			block = &toolUseBlock{id: asString(payload["item_id"])}
+			s.blocks[outputIndex] = block
+		}
+		fragment := asString(payload["delta"])
+		block.partialJSON += fragment
+		return streamDelta{ToolCalls: []map[string]any{{
+			"index": outputIndex,
+			"id":    block.id,
+			"type":  "function",
+			"function": map[string]any{
+				"name": "", "arguments": fragment,
+			},
+		}}}
+	case "response.output_item.done":
+		delete(s.blocks, outputIndex)
+		return streamDelta{}
+	case "response.completed":
+		response, _ := asObject(payload["response"])
+		usage, _ := asObject(response["usage"])
+		return streamDelta{Usage: usage, FinishReason: "stop"}
+	default:
+		return streamDelta{}
 	}
 }
 

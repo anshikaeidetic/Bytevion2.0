@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import CurrentUser, require_admin, require_user
@@ -16,11 +16,19 @@ from .exact_optimization import (
     GATE_WINDOW_DAYS,
     METHOD_REGISTRY,
     METHOD_VERSION,
+    PairedMeasurement,
+    evaluate_portfolio_window,
     percentile,
     registry_payload,
 )
 from .harness_catalog import HARNESS_BY_KEY, catalog_payload, is_supported_harness, render_configuration
-from .models import ByteOptimizationGateCell, ByteOptimizationPairedSample, ByteRequest, ByteRequestMethodEffect
+from .models import (
+    ByteMethodCertification,
+    ByteOptimizationPairedSample,
+    BytePrefixSurvivalStat,
+    ByteRequest,
+    ByteRequestMethodEffect,
+)
 from .optimization_reporting import rollup_method_effects
 from .schemas import ChatRequest
 
@@ -33,49 +41,15 @@ class ExactMatrixIn(BaseModel):
         min_length=1,
         max_length=len(METHOD_REGISTRY),
     )
-    samples_per_cell: int = Field(default=1, ge=1, le=30)
+    samples_per_cell: int = Field(default=30, ge=30, le=30)
     requests: list[dict[str, Any]] = Field(min_length=1, max_length=30)
-
-def _gate_payload(row: ByteOptimizationGateCell) -> dict[str, Any]:
-    return {
-        "id": row.id,
-        "cell_fingerprint": row.cell_fingerprint,
-        "adapter_profile": row.adapter_profile,
-        "endpoint_fingerprint": row.endpoint_fingerprint,
-        "model_alias": row.model_alias,
-        "api_surface": row.api_surface,
-        "workload_family": row.workload_family,
-        "stream_mode": row.stream_mode,
-        "tool_mode": row.tool_mode,
-        "modality": row.modality,
-        "harness": row.harness,
-        "method_id": row.method_id,
-        "method_version": row.method_version,
-        "activation_state": row.activation_state,
-        "consecutive_passing_windows": row.consecutive_passing_windows,
-        "latest_window_samples": row.latest_window_samples,
-        "eligible_samples": row.eligible_samples,
-        "cost_reduction_pct": row.cost_reduction_pct,
-        "cost_reduction_lcb_pct": row.cost_reduction_lcb_pct,
-        "ttft_delta_ucb_ms": row.ttft_delta_ucb_ms,
-        "p50_delta_ucb_ms": row.p50_delta_ucb_ms,
-        "p95_delta_ucb_ms": row.p95_delta_ucb_ms,
-        "observed_direct_p50_ms": row.observed_direct_p50_ms,
-        "predicted_overhead_ms": row.predicted_overhead_ms,
-        "direct_pass_byte_fail_count": row.direct_pass_byte_fail_count,
-        "last_failure_reason": row.last_failure_reason,
-        "last_evaluated_at": row.last_evaluated_at.isoformat() if row.last_evaluated_at else None,
-        "activated_at": row.activated_at.isoformat() if row.activated_at else None,
-        "demoted_at": row.demoted_at.isoformat() if row.demoted_at else None,
-    }
-
 
 def _sample_payload(row: ByteOptimizationPairedSample) -> dict[str, Any]:
     return {
         "id": row.id,
         "pair_id": row.pair_id,
-        "gate_cell_id": row.gate_cell_id,
         "request_id": row.request_id,
+        "certification_id": row.certification_id,
         "randomized_order": row.randomized_order,
         "endpoint_identity_match": row.endpoint_identity_match,
         "eligible": row.eligible,
@@ -112,17 +86,17 @@ def _sample_payload(row: ByteOptimizationPairedSample) -> dict[str, Any]:
 
 
 async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
-    gates = list(
+    certifications = list(
         (
             await session.execute(
-                select(ByteOptimizationGateCell).where(
-                    ByteOptimizationGateCell.org_id == org_id,
-                    ByteOptimizationGateCell.method_version == METHOD_VERSION,
+                select(ByteMethodCertification).where(
+                    (ByteMethodCertification.org_id == org_id)
+                    | (ByteMethodCertification.org_id.is_(None)),
+                    ByteMethodCertification.method_version == METHOD_VERSION,
                 )
             )
         ).scalars()
     )
-    current_gate_ids = {gate.id for gate in gates}
     samples = list(
         (
             await session.execute(
@@ -130,24 +104,44 @@ async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
                 .where(ByteOptimizationPairedSample.org_id == org_id)
                 .where(ByteOptimizationPairedSample.created_at >= datetime.now(UTC) - timedelta(days=GATE_WINDOW_DAYS))
                 .order_by(ByteOptimizationPairedSample.created_at.desc())
-                .limit(1000)
+                .limit(100)
             )
         ).scalars()
     )
-    samples = [sample for sample in samples if sample.gate_cell_id in current_gate_ids]
     eligible = [sample for sample in samples if sample.eligible]
-    measured = [
+    trusted = [
         sample
-        for sample in eligible
+        for sample in samples
         if sample.direct_usage_state == "trusted"
         and sample.byte_usage_state == "trusted"
-        and sample.endpoint_identity_match
-        and sample.direct_quality_passed
-        and sample.byte_quality_passed
-        and sample.measurement_basis in {"provider_reported", "cache_skipped", "paired_measured"}
     ]
-    direct_cost = sum(float(sample.direct_cost_usd or 0.0) for sample in measured)
-    byte_cost = sum(float(sample.byte_cost_usd or 0.0) for sample in measured)
+    # The product SLO is deliberately fail-closed over every paired request. Invalid
+    # identity, untrusted usage, a quality miss, and a measured no-op all remain in
+    # the denominator and can block promotion instead of disappearing from the view.
+    portfolio = evaluate_portfolio_window(
+        [
+            PairedMeasurement(
+                direct_cost_usd=row.direct_cost_usd,
+                byte_cost_usd=row.byte_cost_usd,
+                direct_ttft_ms=row.direct_ttft_ms,
+                byte_ttft_ms=row.byte_ttft_ms,
+                direct_latency_ms=row.direct_latency_ms,
+                byte_latency_ms=row.byte_latency_ms,
+                direct_quality_passed=row.direct_quality_passed,
+                byte_quality_passed=row.byte_quality_passed,
+                endpoint_identity_match=row.endpoint_identity_match,
+                usage_trusted=row.direct_usage_state == "trusted"
+                and row.byte_usage_state == "trusted",
+                eligible=row.eligible,
+                created_at=row.created_at
+                if row.created_at.tzinfo
+                else row.created_at.replace(tzinfo=UTC),
+            )
+            for row in samples
+        ]
+    )
+    direct_cost = sum(float(sample.direct_cost_usd or 0.0) for sample in trusted)
+    byte_cost = sum(float(sample.byte_cost_usd or 0.0) for sample in trusted)
     no_opportunity: dict[str, int] = {}
     for sample in samples:
         if not sample.eligible:
@@ -155,23 +149,35 @@ async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
             no_opportunity[reason] = no_opportunity.get(reason, 0) + 1
     effects = list((await session.execute(select(ByteRequestMethodEffect).where(ByteRequestMethodEffect.org_id == org_id, ByteRequestMethodEffect.method_version == METHOD_VERSION).order_by(ByteRequestMethodEffect.id.desc()).limit(2000))).scalars())
     method_rollup = rollup_method_effects(effects)
-    direct_latencies = [float(sample.direct_latency_ms or 0.0) for sample in measured]
-    byte_latencies = [float(sample.byte_latency_ms or 0.0) for sample in measured]
-    direct_ttft = [float(sample.direct_ttft_ms or 0.0) for sample in measured]
-    byte_ttft = [float(sample.byte_ttft_ms or 0.0) for sample in measured]
+    direct_latencies = [float(sample.direct_latency_ms or 0.0) for sample in samples]
+    byte_latencies = [float(sample.byte_latency_ms or 0.0) for sample in samples]
+    direct_ttft = [float(sample.direct_ttft_ms or 0.0) for sample in samples]
+    byte_ttft = [float(sample.byte_ttft_ms or 0.0) for sample in samples]
+    prefix_counts = (
+        await session.execute(
+            select(
+                func.count(BytePrefixSurvivalStat.id),
+                func.coalesce(func.sum(BytePrefixSurvivalStat.observations), 0),
+                func.coalesce(func.sum(BytePrefixSurvivalStat.survivals), 0),
+            ).where(BytePrefixSurvivalStat.org_id == org_id)
+        )
+    ).one()
+    prefix_observations = int(prefix_counts[1] or 0)
     return {
-        "policy": {"name": "Byte automatic exact-endpoint", "version": METHOD_VERSION, "target_cost_reduction_pct": 25.0, "latency_contract": "never_slower"},
+        "policy": {"name": "Byte Savings Fabric", "version": METHOD_VERSION, "target_cost_reduction_lcb_pct": 25.0, "latency_contract": "never_slower", "traffic_basis": "all_traffic_including_no_opportunity"},
         "summary": {
             "paired_samples": len(samples),
             "eligible_samples": len(eligible),
             "eligibility_rate_pct": (len(eligible) / len(samples) * 100.0) if samples else 0.0,
-            "weighted_cost_reduction_pct": ((direct_cost - byte_cost) / direct_cost * 100.0) if direct_cost > 0 else 0.0,
+            "weighted_cost_reduction_pct": portfolio.cost_reduction_pct,
+            "cost_reduction_lcb_pct": portfolio.cost_reduction_lcb_pct,
+            "slo_passing": portfolio.passed,
             "direct_cost_usd": direct_cost,
             "byte_cost_usd": byte_cost,
-            "gate_cells": len(gates),
-            "active_gate_cells": sum(1 for gate in gates if gate.activation_state == "active"),
-            "observing_gate_cells": sum(1 for gate in gates if gate.activation_state == "observing"),
-            "demoted_gate_cells": sum(1 for gate in gates if gate.activation_state == "demoted"),
+            "certification_cells": len(certifications),
+            "active_certification_cells": sum(1 for cell in certifications if cell.activation_state == "active"),
+            "observing_certification_cells": sum(1 for cell in certifications if cell.activation_state == "observing"),
+            "demoted_certification_cells": sum(1 for cell in certifications if cell.activation_state == "demoted"),
             "quality_regressions": sum(1 for sample in eligible if sample.direct_quality_passed and not sample.byte_quality_passed),
             "endpoint_identity_violations": sum(1 for sample in samples if not sample.endpoint_identity_match),
             "usage_untrusted_samples": sum(1 for sample in samples if sample.direct_usage_state != "trusted" or sample.byte_usage_state != "trusted"),
@@ -184,8 +190,37 @@ async def _overview(session: AsyncSession, org_id: int) -> dict[str, Any]:
             "direct_p95_ms": percentile(direct_latencies, 0.95),
             "byte_p95_ms": percentile(byte_latencies, 0.95),
         },
+        "cache_lattice": {
+            "prefix_cells": int(prefix_counts[0] or 0),
+            "observations": prefix_observations,
+            "survival_rate_pct": (
+                float(prefix_counts[2] or 0) / prefix_observations * 100.0
+                if prefix_observations
+                else 0.0
+            ),
+            "content_retained": False,
+        },
         "methods": method_rollup,
-        "gates": [_gate_payload(gate) for gate in gates],
+        "certifications": [
+            {
+                "id": cell.id,
+                "provider_family": cell.provider_family,
+                "model_revision": cell.model_revision,
+                "native_surface": cell.native_surface,
+                "modality": cell.modality,
+                "context_regime": cell.context_regime,
+                "method_id": cell.method_id,
+                "activation_state": cell.activation_state,
+                "samples": cell.latest_window_samples,
+                "cost_reduction_lcb_pct": cell.cost_reduction_lcb_pct,
+                "ttft_delta_ucb_ms": cell.ttft_delta_ucb_ms,
+                "p50_delta_ucb_ms": cell.p50_delta_ucb_ms,
+                "p95_delta_ucb_ms": cell.p95_delta_ucb_ms,
+                "quality_regressions": cell.direct_pass_byte_fail_count,
+                "failure_reason": cell.last_failure_reason,
+            }
+            for cell in certifications
+        ],
         "no_opportunity_reasons": [{"reason": reason, "count": count} for reason, count in sorted(no_opportunity.items(), key=lambda item: (-item[1], item[0]))],
     }
 
@@ -231,11 +266,6 @@ def register_exact_routes(app: FastAPI) -> None:
         _ = current
         return {"version": METHOD_VERSION, "methods": registry_payload()}
 
-    @app.get("/api/v1/optimizations/gates")
-    async def optimization_gates(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-        rows = list((await session.execute(select(ByteOptimizationGateCell).where(ByteOptimizationGateCell.org_id == current.org_id, ByteOptimizationGateCell.method_version == METHOD_VERSION).order_by(ByteOptimizationGateCell.id.desc()))).scalars())
-        return {"items": [_gate_payload(row) for row in rows]}
-
     @app.get("/api/v1/optimizations/paired-samples")
     async def paired_samples(
         limit: int = Query(default=100, ge=1, le=1000),
@@ -261,7 +291,7 @@ def register_exact_routes(app: FastAPI) -> None:
         if unknown:
             raise HTTPException(status_code=400, detail=f"BYTE_OPTIMIZATION_METHOD_NOT_FOUND: {unknown[0]}")
         pair_count = len(payload.requests) * len(payload.method_ids) * payload.samples_per_cell
-        if pair_count > 60:
+        if pair_count > 180:
             raise HTTPException(status_code=400, detail="BYTE_OPTIMIZATION_MATRIX_TOO_LARGE")
         results: list[dict[str, Any]] = []
         for raw_request in payload.requests:
@@ -366,12 +396,18 @@ def register_exact_routes(app: FastAPI) -> None:
             "measurement_basis": request_row.measurement_basis,
             "eligibility": request_row.opportunity_state,
             "physical_input_tokens_removed": request_row.physical_input_tokens_removed,
+            "direct_input_tokens": request_row.direct_input_tokens,
+            "actual_input_tokens": request_row.actual_input_tokens,
+            "theoretical_saving_ceiling_pct": request_row.theoretical_saving_ceiling_pct,
+            "certification_ids": json.loads(request_row.certification_ids_json or "[]"),
+            "transform_regions": json.loads(request_row.transform_regions_json or "[]"),
             "overhead_ms": request_row.byte_overhead_ms,
             "quality_result": request_row.quality_gate_state,
             "items": [
                 {
                     "method_id": effect.method_id,
                     "method_version": effect.method_version,
+                    "certification_id": effect.certification_id,
                     "eligibility_state": effect.eligibility_state,
                     "activation_state": effect.activation_state,
                     "applied": effect.applied,

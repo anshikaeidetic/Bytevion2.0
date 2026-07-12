@@ -9,13 +9,14 @@ from .context_state_graph import (
     optimize_exact_block_anchors,
 )
 from .exact_optimization import (
+    MethodActivation,
     MethodEffect,
     compact_agent_loop_duplicates,
-    compact_exact_duplicates,
     deduplicate_exact_media,
-    deduplicate_exact_tools,
     provider_prefix_hint,
 )
+from .tool_graph import apply_tool_graph
+from .verbatim_rail import apply_verbatim_rail
 
 
 @dataclass(slots=True)
@@ -29,22 +30,18 @@ class _CodecResults:
 
 
 def automatic_policy_flags(
-    active_methods: dict[str, tuple[int, str, float]],
+    active_methods: dict[str, MethodActivation],
 ) -> dict[str, Any]:
-    exact_reuse = "byte_exact_reuse" in active_methods
-    coalescing = "byte_request_coalescing" in active_methods
-    prefix_cache = bool(
-        {"byte_provider_prefix_cache", "byte_coding_context_graph"}
-        & active_methods.keys()
-    )
+    exact_work = "byte_exact_work" in active_methods
+    prefix_cache = "byte_cache_lattice" in active_methods
     return {
         "automatic_policy": True,
         "cache_mode": "exact",
-        "exact_reuse": exact_reuse,
+        "exact_reuse": exact_work,
         "prefix_cache": prefix_cache,
         "provider_cache_signals": prefix_cache,
-        "request_coalescing": coalescing,
-        "streaming_coalescing": coalescing,
+        "request_coalescing": exact_work,
+        "streaming_coalescing": exact_work,
     }
 
 
@@ -68,19 +65,6 @@ def _apply_state_codecs(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[s
     return graph, anchors, recall
 
 
-def _apply_payload_codecs(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    tools, tool_metrics = deduplicate_exact_tools(payload.get("tools"))
-    if tools is not None:
-        payload["tools"] = tools
-    messages, media_items, media_metrics = deduplicate_exact_media(
-        payload["messages"], payload.get("byte_vision_images")
-    )
-    payload["messages"] = messages
-    if payload.get("byte_vision_images") is not None:
-        payload["byte_vision_images"] = media_items
-    return tool_metrics, media_metrics
-
-
 def _component_applied(metrics: Any) -> bool:
     if not isinstance(metrics, dict):
         return False
@@ -95,19 +79,23 @@ def _component_applied(metrics: Any) -> bool:
 def _run_codecs(
     payload: dict[str, Any], provider_capabilities: dict[str, Any]
 ) -> _CodecResults:
+    _ = provider_capabilities
     graph, anchors, recall = _apply_state_codecs(payload)
-    tools, media = _apply_payload_codecs(payload)
-    cache = provider_prefix_hint(
-        payload,
-        cache_control=str(provider_capabilities["prompt_cache_control"]),
-    )
+    tools = {
+        "status": "no_safe_opportunity",
+        "reason": "owned_by_byte_tool_graph",
+        "physical_input_tokens_removed": 0,
+    }
+    media = {
+        "status": "no_safe_opportunity",
+        "reason": "owned_by_byte_asset_ledger",
+        "physical_input_tokens_removed": 0,
+    }
     return _CodecResults(
         components={
             "context_state_graph": graph,
             "exact_block_anchors": anchors,
             "exact_tool_recall": recall,
-            "exact_payload_dedup": {"tools": tools, "media": media},
-            "cache_geometry": cache,
         },
         graph=graph,
         anchors=anchors,
@@ -135,7 +123,7 @@ def apply_coding_context_policy(
         if effect.applied
         else "no_verified_state_transition"
     )
-    effect.measurement_basis = "paired_measured" if effect.applied else "none"
+    effect.measurement_basis = "paired_certified" if effect.applied else "none"
     effect.physical_input_tokens_removed = sum(
         int(metrics.get("physical_input_tokens_removed") or 0)
         for metrics in (
@@ -164,63 +152,7 @@ def apply_coding_context_policy(
     return effect.applied
 
 
-def _apply_legacy_compaction(
-    payload: dict[str, Any], effect: MethodEffect, *, use_tools: bool
-) -> bool:
-    compacted, metrics = (
-        compact_agent_loop_duplicates(payload["messages"])
-        if use_tools
-        else compact_exact_duplicates(payload["messages"])
-    )
-    effect.applied = metrics["status"] == "applied"
-    effect.reason = (
-        "exact_duplicates_compacted"
-        if effect.applied
-        else "no_exact_duplicate_content"
-    )
-    if effect.applied:
-        payload["messages"] = compacted
-        effect.measurement_basis = "paired_measured"
-        effect.physical_input_tokens_removed = int(
-            metrics["physical_input_tokens_removed"]
-        )
-    effect.overhead_ms = float(metrics["overhead_ms"])
-    effect.telemetry = metrics
-    return effect.applied
-
-
-def _apply_legacy_dedup(payload: dict[str, Any], effect: MethodEffect) -> bool:
-    tools, tool_metrics = deduplicate_exact_tools(payload.get("tools"))
-    if tools is not None:
-        payload["tools"] = tools
-    messages, media_items, media_metrics = deduplicate_exact_media(
-        payload["messages"], payload.get("byte_vision_images")
-    )
-    payload["messages"] = messages
-    if payload.get("byte_vision_images") is not None:
-        payload["byte_vision_images"] = media_items
-    effect.applied = any(
-        metrics["status"] == "applied"
-        for metrics in (tool_metrics, media_metrics)
-    )
-    effect.reason = (
-        "exact_duplicate_payload_removed"
-        if effect.applied
-        else "no_exact_duplicate_payload"
-    )
-    if effect.applied:
-        effect.measurement_basis = "paired_measured"
-        effect.physical_input_tokens_removed = int(
-            tool_metrics["physical_input_tokens_removed"]
-        )
-    effect.overhead_ms = float(tool_metrics["overhead_ms"]) + float(
-        media_metrics["overhead_ms"]
-    )
-    effect.telemetry = {"tools": tool_metrics, "media": media_metrics}
-    return effect.applied
-
-
-def _apply_legacy_prefix(
+def _apply_cache_lattice(
     payload: dict[str, Any], effect: MethodEffect, *, cache_control: str
 ) -> None:
     metrics = provider_prefix_hint(payload, cache_control=cache_control)
@@ -230,7 +162,7 @@ def _apply_legacy_prefix(
         if effect.applied
         else str(metrics.get("reason") or "no_cacheable_prefix")
     )
-    effect.measurement_basis = "provider_reported" if effect.applied else "none"
+    effect.measurement_basis = "provider_usage_delta" if effect.applied else "none"
     effect.overhead_ms = float(metrics["overhead_ms"])
     effect.telemetry = metrics
 
@@ -240,38 +172,125 @@ def apply_payload_methods(
     effects: dict[str, MethodEffect],
     request: Any,
     provider_capabilities: dict[str, Any],
-) -> None:
-    transformed = False
-    coding = effects["byte_coding_context_graph"]
-    if coding.eligible:
-        transformed = apply_coding_context_policy(
-            payload, coding, provider_capabilities
+) -> list[dict[str, Any]]:
+    proofs: list[dict[str, Any]] = []
+    claimed_regions: set[str] = set()
+
+    assets = effects["byte_asset_ledger"]
+    if assets.eligible:
+        messages, media_items, metrics = deduplicate_exact_media(
+            payload["messages"], payload.get("byte_vision_images")
+        )
+        payload["messages"] = messages
+        if payload.get("byte_vision_images") is not None:
+            payload["byte_vision_images"] = media_items
+        assets.applied = metrics["status"] == "applied"
+        assets.reason = (
+            "exact_asset_deduplication"
+            if assets.applied
+            else str(metrics.get("reason") or "no_exact_duplicate_asset")
+        )
+        assets.measurement_basis = "none"
+        assets.overhead_ms = float(metrics.get("overhead_ms") or 0.0)
+        assets.telemetry = metrics
+        if assets.applied:
+            claimed_regions.add("media")
+            proofs.append({"method_id": assets.method_id, "region": "media", **metrics})
+
+    causal = effects["byte_causal_context"]
+    if causal.eligible and apply_coding_context_policy(
+        payload, causal, provider_capabilities
+    ):
+        claimed_regions.update({"messages", "rag_context", "tool_results"})
+        proofs.append(
+            {
+                "method_id": causal.method_id,
+                "region": "messages",
+                "verified_reconstructions": int(
+                    causal.telemetry.get("verified_reconstructions") or 0
+                ),
+            }
         )
 
-    compaction = (
-        effects["byte_agent_loop_recall"]
-        if request.tools
-        else effects["byte_reversible_compaction"]
-    )
-    if compaction.eligible and not transformed:
-        transformed = _apply_legacy_compaction(
-            payload, compaction, use_tools=bool(request.tools)
+    tool_graph = effects["byte_tool_graph"]
+    tool_capabilities = {
+        **provider_capabilities,
+        "schema_ref_support": bool(tool_graph.certification_id)
+        or tool_graph.activation_state == "candidate",
+    }
+    if tool_graph.eligible and apply_tool_graph(
+        payload,
+        tool_graph,
+        api_surface=str(payload.get("native_api_surface") or "chat"),
+        capabilities=tool_capabilities,
+    ):
+        claimed_regions.add("tools")
+        proofs.append(
+            {
+                "method_id": tool_graph.method_id,
+                "region": "tools",
+                "direct_schema_digest": tool_graph.telemetry.get(
+                    "direct_schema_digest"
+                ),
+            }
         )
-    elif compaction.eligible:
-        compaction.reason = "covered_by_coding_context_graph"
 
-    dedup = effects["byte_exact_payload_dedup"]
-    if dedup.eligible and not transformed:
-        transformed = _apply_legacy_dedup(payload, dedup)
-    elif dedup.eligible:
-        dedup.reason = "mutually_exclusive_method_applied"
-
-    prefix = effects["byte_provider_prefix_cache"]
-    if prefix.eligible and not transformed:
-        _apply_legacy_prefix(
+    cache_lattice = effects["byte_cache_lattice"]
+    if cache_lattice.eligible:
+        _apply_cache_lattice(
             payload,
-            prefix,
+            cache_lattice,
             cache_control=str(provider_capabilities["prompt_cache_control"]),
         )
-    elif prefix.eligible:
-        prefix.reason = "mutually_exclusive_method_applied"
+        if cache_lattice.applied:
+            claimed_regions.add("cache_metadata")
+            proofs.append(
+                {
+                    "method_id": cache_lattice.method_id,
+                    "region": "cache_metadata",
+                    "content_unchanged": True,
+                }
+            )
+
+    rail = effects["byte_verbatim_rail"]
+    rail_regions = {"messages", "media"}
+    if rail.eligible and not bool(provider_capabilities.get("vision")):
+        rail.reason = "vision_capability_required"
+    elif rail.eligible and claimed_regions & rail_regions:
+        rail.reason = "transform_region_conflict"
+        rail.telemetry = {
+            "conflicting_regions": sorted(claimed_regions & rail_regions)
+        }
+    elif rail.eligible:
+        messages, metrics = apply_verbatim_rail(payload["messages"])
+        rail.applied = metrics.get("status") == "applied"
+        rail.reason = (
+            "verbatim_rail_applied"
+            if rail.applied
+            else str(metrics.get("reason") or "no_certified_low_risk_bulk_region")
+        )
+        rail.measurement_basis = "paired_certified" if rail.applied else "none"
+        rail.physical_input_tokens_removed = max(
+            0, int(metrics.get("diagnostic_text_bytes_removed") or 0) // 4
+        )
+        rail.overhead_ms = float(metrics.get("overhead_ms") or 0.0)
+        rail.telemetry = metrics
+        if rail.applied:
+            payload["messages"] = messages
+            claimed_regions.update(rail_regions)
+            proofs.extend(
+                [
+                    {
+                        "method_id": rail.method_id,
+                        "region": "messages",
+                        "source_sha256": metrics.get("source_sha256"),
+                    },
+                    {
+                        "method_id": rail.method_id,
+                        "region": "media",
+                        "dense_pages": metrics.get("dense_pages"),
+                    },
+                ]
+            )
+
+    return proofs

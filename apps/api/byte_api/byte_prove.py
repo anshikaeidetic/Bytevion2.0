@@ -115,11 +115,11 @@ def _task_proof_row(prompt: str, sample: dict[str, Any]) -> dict[str, Any]:
     return {
         "prompt_hash": prompt_hash(prompt),
         "pair_id": str(sample.get("pair_id") or ""),
-        "gate_cell_id": sample.get("gate_cell_id"),
-        "method_id": str(sample.get("method_id") or "byte_exact_reuse"),
+        "certification_id": str(sample.get("certification_id") or ""),
+        "method_id": str(sample.get("method_id") or "byte_exact_work"),
         "eligible": bool(sample.get("eligible", True)),
         "no_opportunity_reason": str(sample.get("no_opportunity_reason") or ""),
-        "measurement_basis": str(sample.get("measurement_basis") or "paired_measured"),
+        "measurement_basis": str(sample.get("measurement_basis") or "paired_certified"),
         "endpoint_identity_match": bool(sample.get("endpoint_identity_match", True)),
         "usage_trusted": bool(sample.get("usage_trusted", True)),
         "direct": {
@@ -306,7 +306,7 @@ async def run_proof(
     history = await recent_user_prompts(session, org_id, limit=int(from_history_n)) if from_history_n is not None and not suite else []
     prompts, suite_source = _resolve_suite(suite=suite, history_prompts=history)
     repetitions = max(1, min(int(samples_per_task or 1), MAX_SAMPLES_PER_TASK))
-    selected_methods = list(method_ids or ["byte_exact_reuse"])
+    selected_methods = list(method_ids or ["byte_exact_work"])
     unknown = [method_id for method_id in selected_methods if method_id not in METHOD_REGISTRY]
     if unknown:
         raise ValueError(f"BYTE_OPTIMIZATION_METHOD_NOT_FOUND: {unknown[0]}")

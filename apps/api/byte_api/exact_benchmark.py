@@ -32,7 +32,6 @@ from .exact_optimization import (
     evaluate_gate_window,
     exact_measurement_scope,
     invalidate_gate_cache,
-    next_activation_state,
     payload_hash,
     percentile,
     preflight_budget_ms,
@@ -41,7 +40,7 @@ from .exact_optimization import (
     validate_task_output,
 )
 from .models import (
-    ByteOptimizationGateCell,
+    ByteMethodCertification,
     ByteOptimizationPairedSample,
     ByteRequest,
     ByteRequestMethodEffect,
@@ -100,39 +99,50 @@ def _surface_name(api_surface: str, stream: bool) -> str:
     return f"byte_exact_matrix_{api_surface}_{suffix}"
 
 
-async def ensure_gate_cell(
+async def ensure_certification_cell(
     session: AsyncSession,
     org_id: int,
     dimensions: GateDimensions,
     method_id: str,
-) -> ByteOptimizationGateCell:
+    *,
+    model_revision: str = "",
+    capability_signature: str = "",
+) -> ByteMethodCertification:
     spec = METHOD_REGISTRY.get(method_id)
     if spec is None:
         raise ValueError("BYTE_OPTIMIZATION_METHOD_NOT_FOUND")
+    scope_key = f"org:{int(org_id)}"
+    provider_family = dimensions.provider_family or dimensions.adapter_profile
+    revision = str(model_revision or dimensions.model_revision or dimensions.model_alias)
+    signature = str(capability_signature or dimensions.capability_signature or dimensions.endpoint_fingerprint)
     filters = (
-        ByteOptimizationGateCell.org_id == int(org_id),
-        ByteOptimizationGateCell.cell_fingerprint == dimensions.fingerprint,
-        ByteOptimizationGateCell.method_id == method_id,
-        ByteOptimizationGateCell.method_version == spec.version,
+        ByteMethodCertification.scope_key == scope_key,
+        ByteMethodCertification.provider_family == provider_family,
+        ByteMethodCertification.model_revision == revision,
+        ByteMethodCertification.native_surface == dimensions.api_surface,
+        ByteMethodCertification.capability_signature == signature,
+        ByteMethodCertification.modality == dimensions.modality,
+        ByteMethodCertification.context_regime == dimensions.workload_family,
+        ByteMethodCertification.method_id == method_id,
+        ByteMethodCertification.method_version == spec.version,
     )
-    existing = (await session.execute(select(ByteOptimizationGateCell).where(*filters).limit(1))).scalar_one_or_none()
+    existing = (await session.execute(select(ByteMethodCertification).where(*filters).limit(1))).scalar_one_or_none()
     if existing is not None:
-        await session.commit()
         return existing
-    row = ByteOptimizationGateCell(
+    row = ByteMethodCertification(
+        id=str(uuid4()),
         org_id=int(org_id),
-        cell_fingerprint=dimensions.fingerprint,
-        adapter_profile=dimensions.adapter_profile,
-        endpoint_fingerprint=dimensions.endpoint_fingerprint,
-        model_alias=dimensions.model_alias,
-        api_surface=dimensions.api_surface,
-        workload_family=dimensions.workload_family,
-        stream_mode=dimensions.stream_mode,
-        tool_mode=dimensions.tool_mode,
+        scope_key=scope_key,
+        provider_family=provider_family,
+        model_revision=revision,
+        native_surface=dimensions.api_surface,
+        capability_signature=signature,
         modality=dimensions.modality,
-        harness=dimensions.harness,
+        context_regime=dimensions.workload_family,
         method_id=method_id,
         method_version=spec.version,
+        proof_class=spec.proof_class,
+        activation_state="active" if spec.proof_class == "algebraic_exact" else "observing",
     )
     try:
         session.add(row)
@@ -141,7 +151,7 @@ async def ensure_gate_cell(
         return row
     except IntegrityError:
         await session.rollback()
-        winner = (await session.execute(select(ByteOptimizationGateCell).where(*filters).limit(1))).scalar_one()
+        winner = (await session.execute(select(ByteMethodCertification).where(*filters).limit(1))).scalar_one()
         return winner
 
 
@@ -162,25 +172,82 @@ def paired_measurement(row: ByteOptimizationPairedSample) -> PairedMeasurement:
     )
 
 
-async def evaluate_gate_cell(
+async def evaluate_certification_cell(
     session: AsyncSession,
-    gate: ByteOptimizationGateCell,
+    certification: ByteMethodCertification,
 ) -> dict[str, Any]:
     cutoff = datetime.now(UTC) - timedelta(days=GATE_WINDOW_DAYS)
+    try:
+        evidence = json.loads(certification.evidence_json or "{}")
+    except (TypeError, ValueError):
+        evidence = {}
+    last_sample_id = int(evidence.get("last_window_end_sample_id") or 0)
     rows = list(
         (
             await session.execute(
                 select(ByteOptimizationPairedSample)
                 .where(
-                    ByteOptimizationPairedSample.gate_cell_id == gate.id,
+                    ByteOptimizationPairedSample.certification_id == certification.id,
                     ByteOptimizationPairedSample.created_at >= cutoff,
-                    ByteOptimizationPairedSample.id > int(gate.last_window_end_sample_id or 0),
+                    ByteOptimizationPairedSample.id > last_sample_id,
                 )
                 .order_by(ByteOptimizationPairedSample.id.asc())
             )
         ).scalars()
     )
+    if not rows:
+        return {"evaluated": False, "reason": "no_new_samples", "new_samples": 0}
+    if certification.method_id == "byte_verbatim_rail" and int(
+        certification.verbatim_failure_count or 0
+    ) > 0:
+        certification.activation_state = "demoted"
+        certification.last_failure_reason = "verbatim_miss_permanent_block"
+        await session.commit()
+        return {
+            "evaluated": True,
+            "activation_state": "demoted",
+            "reason": "verbatim_miss_permanent_block",
+        }
+    immediate_reason = ""
+    if any(not row.endpoint_identity_match for row in rows):
+        immediate_reason = "endpoint_identity_violation"
+    elif any(row.direct_usage_state != "trusted" or row.byte_usage_state != "trusted" for row in rows):
+        immediate_reason = "accounting_inconsistency"
+    elif any(row.direct_quality_passed and not row.byte_quality_passed for row in rows):
+        immediate_reason = "quality_regression"
+    if immediate_reason:
+        certification.activation_state = "demoted"
+        certification.consecutive_passing_windows = 0
+        certification.last_failure_reason = immediate_reason
+        certification.demoted_at = datetime.now(UTC)
+        if (
+            certification.method_id == "byte_verbatim_rail"
+            and immediate_reason == "quality_regression"
+        ):
+            certification.verbatim_failure_count = max(
+                1, int(certification.verbatim_failure_count or 0) + 1
+            )
+        certification.last_evaluated_at = datetime.now(UTC)
+        evidence["last_window_end_sample_id"] = max(row.id for row in rows)
+        certification.evidence_json = json.dumps(evidence, sort_keys=True)
+        await session.commit()
+        invalidate_gate_cache(int(certification.org_id or 0))
+        return {"evaluated": True, "activation_state": "demoted", "reason": immediate_reason}
+
     eligible_rows = [row for row in rows if row.eligible]
+    spec = METHOD_REGISTRY[certification.method_id]
+    if spec.proof_class == "algebraic_exact":
+        certification.activation_state = "active"
+        certification.latest_window_samples = len(rows)
+        certification.eligible_samples = len(eligible_rows)
+        certification.last_failure_reason = ""
+        certification.last_evaluated_at = datetime.now(UTC)
+        certification.activated_at = certification.activated_at or datetime.now(UTC)
+        evidence["last_window_end_sample_id"] = max(row.id for row in rows)
+        certification.evidence_json = json.dumps(evidence, sort_keys=True)
+        await session.commit()
+        invalidate_gate_cache(int(certification.org_id or 0))
+        return {"evaluated": True, "activation_state": "active", "proof_class": spec.proof_class}
     if len(eligible_rows) < MIN_GATE_SAMPLES:
         return {
             "evaluated": False,
@@ -191,19 +258,21 @@ async def evaluate_gate_cell(
         }
 
     window_rows = eligible_rows[-MAX_GATE_SAMPLES:]
-    evaluation = evaluate_gate_window([paired_measurement(row) for row in window_rows])
-    gate.last_window_end_sample_id = max(row.id for row in rows)
-    gate.latest_window_samples = evaluation.sample_count
-    gate.eligible_samples = evaluation.eligible_count
-    gate.cost_reduction_pct = evaluation.cost_reduction_pct
-    gate.cost_reduction_lcb_pct = evaluation.cost_reduction_lcb_pct
-    gate.ttft_delta_ucb_ms = evaluation.ttft_delta_ucb_ms
-    gate.p50_delta_ucb_ms = evaluation.p50_delta_ucb_ms
-    gate.p95_delta_ucb_ms = evaluation.p95_delta_ucb_ms
-    gate.observed_direct_p50_ms = statistics.median(
+    evaluation = evaluate_gate_window(
+        [paired_measurement(row) for row in window_rows],
+        required_cost_reduction_pct=0.0,
+    )
+    certification.latest_window_samples = evaluation.sample_count
+    certification.eligible_samples = evaluation.eligible_count
+    certification.cost_reduction_pct = evaluation.cost_reduction_pct
+    certification.cost_reduction_lcb_pct = evaluation.cost_reduction_lcb_pct
+    certification.ttft_delta_ucb_ms = evaluation.ttft_delta_ucb_ms
+    certification.p50_delta_ucb_ms = evaluation.p50_delta_ucb_ms
+    certification.p95_delta_ucb_ms = evaluation.p95_delta_ucb_ms
+    certification.observed_direct_p50_ms = statistics.median(
         float(row.direct_latency_ms or 0.0) for row in window_rows
     )
-    gate.predicted_overhead_ms = percentile(
+    certification.predicted_overhead_ms = percentile(
         [
             float(row.byte_planning_ms or 0.0)
             + float(row.byte_cache_lookup_ms or 0.0)
@@ -212,22 +281,28 @@ async def evaluate_gate_cell(
         ],
         0.95,
     )
-    gate.direct_pass_byte_fail_count = evaluation.direct_pass_byte_fail_count
-    gate.last_evaluated_at = datetime.now(UTC)
-    state, passing_windows = next_activation_state(
-        gate.activation_state,
-        int(gate.consecutive_passing_windows or 0),
-        evaluation,
-    )
-    gate.activation_state = state
-    gate.consecutive_passing_windows = passing_windows
-    gate.last_failure_reason = "" if evaluation.passed else evaluation.reason
-    if state == "active" and gate.activated_at is None:
-        gate.activated_at = datetime.now(UTC)
-    if state == "demoted":
-        gate.demoted_at = datetime.now(UTC)
+    certification.direct_pass_byte_fail_count = evaluation.direct_pass_byte_fail_count
+    certification.last_evaluated_at = datetime.now(UTC)
+    required_windows = 1 if spec.proof_class == "provider_contract" else 2
+    if evaluation.passed:
+        certification.consecutive_passing_windows += 1
+        state = "active" if certification.consecutive_passing_windows >= required_windows else "observing"
+        certification.activation_state = state
+        certification.last_failure_reason = ""
+        if state == "active" and certification.activated_at is None:
+            certification.activated_at = datetime.now(UTC)
+    else:
+        state = "demoted" if certification.activation_state == "active" else "observing"
+        certification.activation_state = state
+        certification.consecutive_passing_windows = 0
+        certification.last_failure_reason = evaluation.reason
+        if state == "demoted":
+            certification.demoted_at = datetime.now(UTC)
+    evidence["last_window_end_sample_id"] = max(row.id for row in rows)
+    evidence["latest_evaluation"] = asdict(evaluation)
+    certification.evidence_json = json.dumps(evidence, sort_keys=True, default=str)
     await session.commit()
-    invalidate_gate_cache(gate.org_id)
+    invalidate_gate_cache(int(certification.org_id or 0))
     return {"evaluated": True, "evaluation": asdict(evaluation), "activation_state": state}
 
 
@@ -413,7 +488,7 @@ async def _run_lane(
     *,
     lane: str,
     method_id: str,
-    gate_id: int,
+    certification_id: str,
     harness: str,
     api_surface: str,
 ) -> LaneResult:
@@ -429,7 +504,7 @@ async def _run_lane(
         )
 
     forced = (method_id,)
-    gates = {method_id: gate_id} if forced else {}
+    certifications = {method_id: certification_id} if forced else {}
     started = time.perf_counter()
     content = ""
     metrics: dict[str, Any] = {}
@@ -438,7 +513,7 @@ async def _run_lane(
     with exact_measurement_scope(
         "byte",
         forced_method_ids=forced,
-        gate_cell_ids=gates,
+        certification_ids=certifications,
         harness=harness,
     ):
         if request.stream:
@@ -534,7 +609,7 @@ async def _run_duplicate_group(
     *,
     lane: str,
     method_id: str,
-    gate_id: int,
+    certification_id: str,
     harness: str,
     api_surface: str,
 ) -> LaneResult:
@@ -551,7 +626,7 @@ async def _run_duplicate_group(
                 request,
                 lane=lane,
                 method_id=method_id,
-                gate_id=gate_id,
+                certification_id=certification_id,
                 harness=harness,
                 api_surface=api_surface,
             )
@@ -573,7 +648,7 @@ async def _run_prefix_group(
     *,
     lane: str,
     method_id: str,
-    gate_id: int,
+    certification_id: str,
     harness: str,
     api_surface: str,
 ) -> LaneResult:
@@ -584,7 +659,7 @@ async def _run_prefix_group(
             request,
             lane=lane,
             method_id=method_id,
-            gate_id=gate_id,
+            certification_id=certification_id,
             harness=harness,
             api_surface=api_surface,
         )
@@ -641,7 +716,7 @@ def _validator_for_request(
         return configured
     if request.tools:
         return "tool_names_arguments_results"
-    if method_id in {"byte_exact_reuse", "byte_request_coalescing"}:
+    if method_id == "byte_exact_work":
         return "exact_response"
     if request.response_format:
         return "json_schema"
@@ -851,7 +926,7 @@ async def _persist_pair(
     session: AsyncSession,
     *,
     org_id: int,
-    gate: ByteOptimizationGateCell,
+    certification: ByteMethodCertification,
     method_id: str,
     randomized_order: str,
     direct: LaneResult,
@@ -869,7 +944,8 @@ async def _persist_pair(
     row = ByteOptimizationPairedSample(
         pair_id=str(uuid4()),
         org_id=int(org_id),
-        gate_cell_id=gate.id,
+        gate_cell_id=None,
+        certification_id=certification.id,
         request_id=int(byte.metrics.get("request_id") or 0) or None,
         randomized_order=randomized_order,
         direct_endpoint_identity=direct.endpoint_identity,
@@ -953,6 +1029,7 @@ async def _persist_pair(
             request_row.quality_gate_state = "passed" if byte_quality_passed else "failed"
             request_row.quality_result = "passed" if byte_quality_passed else "failed"
             request_row.endpoint_identity_match = endpoint_match
+            request_row.certification_ids_json = json.dumps([certification.id])
             request_row.attribution_json = json.dumps(attribution, sort_keys=True, default=str)
         effect_row = (
             await session.execute(
@@ -965,7 +1042,8 @@ async def _persist_pair(
         ).scalar_one_or_none()
         if effect_row is not None:
             effect_row.paired_sample_id = row.id
-            effect_row.gate_cell_id = gate.id
+            effect_row.gate_cell_id = None
+            effect_row.certification_id = certification.id
             effect_row.eligibility_state = "eligible" if eligible else "ineligible"
             effect_row.measurement_basis = measurement_basis if claimable else "none"
             effect_row.measured_savings_usd = savings
@@ -980,13 +1058,13 @@ async def _persist_pair(
     elif direct_quality_passed and not byte_quality_passed:
         immediate_reason = "quality_regression"
     if immediate_reason:
-        gate.activation_state = "demoted" if gate.activation_state == "active" else "observing"
-        gate.consecutive_passing_windows = 0
-        gate.last_failure_reason = immediate_reason
-        gate.demoted_at = datetime.now(UTC)
+        certification.activation_state = "demoted"
+        certification.consecutive_passing_windows = 0
+        certification.last_failure_reason = immediate_reason
+        certification.demoted_at = datetime.now(UTC)
     await session.commit()
     invalidate_gate_cache(org_id)
-    await evaluate_gate_cell(session, gate)
+    await evaluate_certification_cell(session, certification)
     return row
 
 
@@ -1031,11 +1109,13 @@ async def run_exact_embedding_pair(
         vector_dimensions=vector_dimensions,
         encoding_format=encoding_format,
     )
-    gate = await ensure_gate_cell(
+    certification = await ensure_certification_cell(
         session,
         org_id,
         dimensions,
-        "byte_exact_payload_dedup",
+        "byte_asset_ledger",
+        model_revision=model_ref,
+        capability_signature=dimensions.endpoint_fingerprint,
     )
 
     async def run_lane(lane: str) -> LaneResult:
@@ -1085,11 +1165,11 @@ async def run_exact_embedding_pair(
         )
         applied = lane == "byte" and int(dedup_metrics.get("duplicate_items_removed") or 0) > 0
         effect = {
-            "method_id": "byte_exact_payload_dedup",
+            "method_id": "byte_asset_ledger",
             "eligible": True,
             "applied": applied,
             "reason": "exact_duplicate_embeddings_removed" if applied else str(dedup_metrics.get("reason") or "no_exact_duplicate_embedding"),
-            "measurement_basis": "paired_measured" if applied else "none",
+            "measurement_basis": "paired_certified" if applied else "none",
             "physical_input_tokens_removed": max(
                 0,
                 int(dedup_metrics.get("physical_input_tokens_removed") or 0),
@@ -1098,7 +1178,7 @@ async def run_exact_embedding_pair(
             "provider_cached_input_tokens": 0,
             "measured_savings_usd": 0.0,
             "overhead_ms": 0.0,
-            "gate_cell_id": gate.id,
+            "certification_id": certification.id,
             "activation_state": "observing",
             "telemetry": dedup_metrics,
         }
@@ -1110,7 +1190,7 @@ async def run_exact_embedding_pair(
                 "payload_hash": snapshot["payload_hash"],
             },
             "endpoint_identity_match": endpoint_identity(direct_payload, api_surface="embeddings") == snapshot["endpoint_identity"],
-            "method_effects": {"byte_exact_payload_dedup": effect},
+            "method_effects": {"byte_asset_ledger": effect},
             "usage_state": trust.state,
             "stage_timings_ms": {"planning_ms": 0, "cache_lookup_ms": 0, "persistence_ms": 0},
         }
@@ -1138,7 +1218,7 @@ async def run_exact_embedding_pair(
         lane_results[lane] = await run_lane(lane)
     direct, byte = lane_results["direct"], lane_results["byte"]
     quality = validate_task_output("embeddings", direct.content, byte.content)
-    effect = _effect(byte, "byte_exact_payload_dedup")
+    effect = _effect(byte, "byte_asset_ledger")
     endpoint_match = direct.endpoint_identity == byte.endpoint_identity and bool(direct.endpoint_identity)
     eligible = bool(effect.get("applied"))
     reason = ""
@@ -1153,15 +1233,15 @@ async def run_exact_embedding_pair(
     row = await _persist_pair(
         session,
         org_id=org_id,
-        gate=gate,
-        method_id="byte_exact_payload_dedup",
+        certification=certification,
+        method_id="byte_asset_ledger",
         randomized_order=randomized_order,
         direct=direct,
         byte=byte,
         eligible=eligible,
         no_opportunity_reason=reason,
         measurement_basis=(
-            "paired_measured"
+            "paired_certified"
             if eligible
             and direct.usage_state == "trusted"
             and byte.usage_state == "trusted"
@@ -1175,8 +1255,8 @@ async def run_exact_embedding_pair(
     )
     return {
         "pair_id": row.pair_id,
-        "gate_cell_id": gate.id,
-        "method_id": "byte_exact_payload_dedup",
+        "certification_id": certification.id,
+        "method_id": "byte_asset_ledger",
         "randomized_order": randomized_order,
         "eligible": eligible,
         "no_opportunity_reason": reason,
@@ -1222,43 +1302,38 @@ async def run_exact_pair(
             org_id=org_id,
         )
     dimensions = GateDimensions(**dict(probe.get("gate_dimensions") or {}))
-    gate = await ensure_gate_cell(session, org_id, dimensions, method_id)
-    spec = METHOD_REGISTRY[method_id]
-    surface_supported = dimensions.api_surface in spec.supported_surfaces
-
-    if method_id == "byte_exact_reuse" and surface_supported:
-        await _run_lane(
-            session,
-            org_id,
-            request,
-            lane="byte",
-            method_id=method_id,
-            gate_id=gate.id,
-            harness=harness,
-            api_surface=api_surface,
-        )
-
+    certification = await ensure_certification_cell(
+        session,
+        org_id,
+        dimensions,
+        method_id,
+        model_revision=str(provider_payload.get("model_ref") or dimensions.model_alias),
+        capability_signature=dimensions.endpoint_fingerprint,
+    )
+    surface_supported = (
+        dimensions.api_surface in METHOD_REGISTRY[method_id].supported_surfaces
+    )
     randomized_order = "direct_first" if random.SystemRandom().randrange(2) == 0 else "byte_first"
     results: dict[str, LaneResult] = {}
     for lane in (["direct", "byte"] if randomized_order == "direct_first" else ["byte", "direct"]):
-        if method_id == "byte_request_coalescing":
+        if method_id == "byte_exact_work":
             results[lane] = await _run_duplicate_group(
                 org_id,
                 request,
                 lane=lane,
                 method_id=method_id,
-                gate_id=gate.id,
+                certification_id=certification.id,
                 harness=harness,
                 api_surface=api_surface,
             )
-        elif method_id == "byte_provider_prefix_cache":
+        elif method_id == "byte_cache_lattice":
             results[lane] = await _run_prefix_group(
                 session,
                 org_id,
                 request,
                 lane=lane,
                 method_id=method_id,
-                gate_id=gate.id,
+                certification_id=certification.id,
                 harness=harness,
                 api_surface=api_surface,
             )
@@ -1269,7 +1344,7 @@ async def run_exact_pair(
                 request,
                 lane=lane,
                 method_id=method_id,
-                gate_id=gate.id,
+                certification_id=certification.id,
                 harness=harness,
                 api_surface=api_surface,
             )
@@ -1313,16 +1388,16 @@ async def run_exact_pair(
     provider_cached = max(0, int(effect.get("provider_cached_input_tokens") or 0))
     cache_skipped = max(0, int(effect.get("cache_skipped_input_tokens") or 0))
     measurement_basis = (
-        "provider_reported"
+        "provider_usage_delta"
         if provider_cached
         else "cache_skipped"
         if cache_skipped or bool(byte.metrics.get("provider_call_skipped"))
-        else "paired_measured"
+        else "paired_certified"
     )
     row = await _persist_pair(
         session,
         org_id=org_id,
-        gate=gate,
+        certification=certification,
         method_id=method_id,
         randomized_order=randomized_order,
         direct=direct,
@@ -1345,7 +1420,7 @@ async def run_exact_pair(
     )
     return {
         "pair_id": row.pair_id,
-        "gate_cell_id": gate.id,
+        "certification_id": certification.id,
         "method_id": method_id,
         "randomized_order": randomized_order,
         "eligible": eligible,

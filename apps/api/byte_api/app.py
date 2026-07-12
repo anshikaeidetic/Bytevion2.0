@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import secrets
 import time
@@ -27,13 +28,14 @@ from .byte_utils import billing_period_end
 from .config import get_settings
 from .crypto import decrypt_text
 from .db import get_session, init_db
+from .enterprise_routes import register_enterprise_routes
 from .exact_optimization import (
     METHOD_REGISTRY,
     MIN_GATE_SAMPLES,
     active_methods_for_cell,
     capture_direct_payload,
     deduplicate_embedding_inputs,
-    demote_gate_cell,
+    demote_method_activations,
     embedding_gate_dimensions,
     restore_embedding_order,
     validate_provider_usage,
@@ -45,14 +47,17 @@ from .models import (
     ByteAlias,
     ByteBillingInvoice,
     ByteClientKey,
+    ByteCostCenter,
     ByteEndpoint,
     ByteModelConnection,
-    ByteOptimizationGateCell,
     BytePlan,
+    BytePrincipal,
     ByteRequest,
     ByteRequestMethodEffect,
     ByteSubscription,
+    ByteTeam,
     ByteWorkflowRun,
+    Organization,
 )
 from .product import register_product_routes
 from .schemas import (
@@ -128,11 +133,36 @@ async def lifespan(app: FastAPI):
     # clean no-op and the embedding cache stays the pure in-process LRU.
     from byte_embedding_cache.store import install_store_and_warm
 
+    from .gemini_cache import shutdown_cached_content_tasks, warm_cached_content_handles
+    from .provider_cache import (
+        shutdown_prefix_survival_tasks,
+        warm_prefix_survival_cache,
+    )
+
     app.state.embed_l2_task = _asyncio.create_task(install_store_and_warm())
+    app.state.gemini_cache_warm_task = _asyncio.create_task(
+        warm_cached_content_handles()
+    )
+    app.state.prefix_survival_warm_task = _asyncio.create_task(
+        warm_prefix_survival_cache()
+    )
     yield
     persist_tasks = list(getattr(app.state, "embedding_persist_tasks", set()))
     if persist_tasks:
         await _asyncio.gather(*persist_tasks, return_exceptions=True)
+    warm_tasks = [
+        task
+        for task in (
+            getattr(app.state, "embed_l2_task", None),
+            getattr(app.state, "gemini_cache_warm_task", None),
+            getattr(app.state, "prefix_survival_warm_task", None),
+        )
+        if task is not None
+    ]
+    if warm_tasks:
+        await _asyncio.gather(*warm_tasks, return_exceptions=True)
+    await shutdown_cached_content_tasks()
+    await shutdown_prefix_survival_tasks()
     await stop_sidecar()
     from .native_adapters import aclose_clients
 
@@ -169,6 +199,10 @@ def key_out(item: ByteClientKey) -> KeyOut:
         key_prefix=item.key_prefix,
         harness=str(getattr(item, "harness", "") or "legacy"),
         model_alias=str(getattr(item, "model_alias", "") or ""),
+        principal_id=str(getattr(item, "principal_id", "") or ""),
+        team_id=str(getattr(item, "team_id", "") or ""),
+        cost_center_id=str(getattr(item, "cost_center_id", "") or ""),
+        key_type=str(getattr(item, "key_type", "person") or "person"),
         active=item.active,
         last_used_at=serialize_dt(item.last_used_at) if item.last_used_at else None,
         expires_at=serialize_dt(item.expires_at) if item.expires_at else None,
@@ -261,7 +295,34 @@ def _anthropic_error(code: str, status_code: int, *, message: str = "", upstream
     return JSONResponse(status_code=status_code, content={"type": "error", "error": error_obj, "detail": code})
 
 
-def _chat_error_response(metrics: dict[str, Any], *, anthropic: bool = False) -> JSONResponse:
+def _google_error(code: str, status_code: int, *, message: str = "") -> JSONResponse:
+    status_name = {
+        400: "INVALID_ARGUMENT",
+        401: "UNAUTHENTICATED",
+        403: "PERMISSION_DENIED",
+        404: "NOT_FOUND",
+        409: "ABORTED",
+        429: "RESOURCE_EXHAUSTED",
+        503: "UNAVAILABLE",
+    }.get(status_code, "INTERNAL")
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "code": status_code,
+                "message": message or code,
+                "status": status_name,
+            }
+        },
+    )
+
+
+def _chat_error_response(
+    metrics: dict[str, Any],
+    *,
+    anthropic: bool = False,
+    google: bool = False,
+) -> Response:
     """Build the gateway error envelope for a non-streaming chat result whose
     ``metrics["status"] == "error"``. Maps the Byte/upstream code to an HTTP status and
     surfaces the provider's reason so the failure is both detectable and explainable."""
@@ -269,7 +330,17 @@ def _chat_error_response(metrics: dict[str, Any], *, anthropic: bool = False) ->
     detail = str(metrics.get("error_detail") or "").strip()
     upstream_status = int(metrics.get("error_status") or 0)
     status_code = _status_for_byte_error(code, upstream_status)
+    upstream_body = metrics.get("_upstream_error_body")
+    if upstream_status and isinstance(upstream_body, str) and upstream_body:
+        try:
+            json.loads(upstream_body)
+            media_type = "application/json"
+        except (TypeError, ValueError, json.JSONDecodeError):
+            media_type = "text/plain"
+        return Response(content=upstream_body, status_code=status_code, media_type=media_type)
     message = f"{code}: {detail}" if detail else code
+    if google:
+        return _google_error(code, status_code, message=message)
     if anthropic:
         return _anthropic_error(code, status_code, message=message, upstream_status=upstream_status)
     return _openai_error(code, status_code, message=message, upstream_status=upstream_status)
@@ -489,6 +560,11 @@ async def _completion_stream_events(
         org_id=org_id,
     ):
         if event.get("error"):
+            upstream_body = str(event.get("upstream_error_body") or "")
+            if upstream_body and int(event.get("error_status") or 0):
+                yield f"data: {upstream_body}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+                continue
             code = str(event.get("error") or "BYTE_GATEWAY_ERROR")
             detail = str(event.get("error_detail") or "").strip()
             body = {
@@ -621,9 +697,24 @@ async def _responses_stream_events(
             calls.extend(call for call in choice_delta.get("tool_calls") or [] if isinstance(call, dict))
         return deltas, calls
 
-    yield sse("response.created", {"response": response_object(status="in_progress")})
     failed = False
+    native_passthrough = False
+    synthetic_started = False
     async for event in execute_chat_stream_events(session, request, "byte_responses", org_id=org_id):
+        raw_event = event.get("raw_event")
+        if isinstance(raw_event, dict):
+            native_passthrough = True
+            event_type = str(raw_event.get("type") or "response.event")
+            yield f"event: {event_type}\ndata: {json.dumps(raw_event)}\n\n".encode()
+            continue
+        if native_passthrough and event.get("done"):
+            continue
+        if not synthetic_started:
+            synthetic_started = True
+            yield sse(
+                "response.created",
+                {"response": response_object(status="in_progress")},
+            )
         deltas, call_fragments = normalized_fragments(event)
         for delta in deltas:
             if not text_open:
@@ -702,6 +793,10 @@ async def _responses_stream_events(
                 )
         if event.get("error"):
             failed = True
+            upstream_body = str(event.get("upstream_error_body") or "")
+            if upstream_body and int(event.get("error_status") or 0):
+                yield f"event: error\ndata: {upstream_body}\n\n".encode()
+                continue
             code = str(event.get("error") or "BYTE_GATEWAY_ERROR")
             detail = str(event.get("error_detail") or "").strip()
             yield sse(
@@ -770,6 +865,313 @@ async def _responses_stream_events(
 async def _stream_responses_response(session: AsyncSession, request: ChatRequest, org_id: int) -> StreamingResponse:
     await enforce_usage_quota(session, org_id)
     return StreamingResponse(_responses_stream_events(session, request, org_id), media_type="text/event-stream")
+
+
+async def _interactions_stream_events(
+    session: AsyncSession, request: ChatRequest, org_id: int
+) -> AsyncIterator[bytes]:
+    interaction_id = f"v1_{secrets.token_urlsafe(18)}"
+    emitted_native_completion = False
+    output_index = 0
+    async for event in execute_chat_stream_events(
+        session, request, "byte_interactions", org_id=org_id
+    ):
+        raw_event = event.get("raw_event")
+        if isinstance(raw_event, dict):
+            event_type = str(raw_event.get("event_type") or "interaction.event")
+            emitted_native_completion = emitted_native_completion or event_type == "interaction.completed"
+            yield f"event: {event_type}\ndata: {json.dumps(raw_event)}\n\n".encode()
+            continue
+        if event.get("error"):
+            upstream_body = str(event.get("upstream_error_body") or "")
+            if upstream_body and int(event.get("error_status") or 0):
+                yield f"event: error\ndata: {upstream_body}\n\n".encode()
+                continue
+            body = {
+                "event_type": "error",
+                "error": {
+                    "code": str(event.get("error")),
+                    "message": str(event.get("error_detail") or event.get("error")),
+                },
+            }
+            yield f"event: error\ndata: {json.dumps(body)}\n\n".encode()
+            continue
+        delta = event.get("delta")
+        if isinstance(delta, str) and delta:
+            body = {
+                "index": output_index,
+                "delta": {"type": "text", "text": delta},
+                "event_type": "step.delta",
+            }
+            yield f"event: step.delta\ndata: {json.dumps(body)}\n\n".encode()
+        if event.get("done") and not emitted_native_completion:
+            metrics = dict(event.get("metrics") or {})
+            body = {
+                "interaction": {
+                    "id": interaction_id,
+                    "object": "interaction",
+                    "status": "completed",
+                    "model": request.model,
+                    "usage": {
+                        "total_input_tokens": int(metrics.get("tokens_in") or 0),
+                        "total_output_tokens": int(metrics.get("tokens_out") or 0),
+                        "total_tokens": int(metrics.get("tokens_in") or 0)
+                        + int(metrics.get("tokens_out") or 0),
+                    },
+                },
+                "event_type": "interaction.completed",
+            }
+            yield f"event: interaction.completed\ndata: {json.dumps(body)}\n\n".encode()
+
+
+async def _stream_interactions_response(
+    session: AsyncSession, request: ChatRequest, org_id: int
+) -> StreamingResponse:
+    await enforce_usage_quota(session, org_id)
+    return StreamingResponse(
+        _interactions_stream_events(session, request, org_id),
+        media_type="text/event-stream",
+    )
+
+
+def _gemini_parts_text(parts: Any) -> str:
+    if not isinstance(parts, list):
+        return ""
+    return "\n".join(
+        str(part.get("text") or "")
+        for part in parts
+        if isinstance(part, dict) and part.get("text") is not None
+    ).strip()
+
+
+def _generate_to_chat_request(
+    model: str,
+    payload: dict[str, Any],
+    *,
+    stream: bool,
+) -> ChatRequest:
+    messages: list[dict[str, Any]] = []
+    system = payload.get("systemInstruction")
+    if isinstance(system, dict):
+        system_text = _gemini_parts_text(system.get("parts"))
+        if system_text:
+            messages.append({"role": "system", "content": system_text})
+
+    pending_calls: dict[str, list[str]] = {}
+    contents = payload.get("contents") if isinstance(payload.get("contents"), list) else []
+    for content_index, content in enumerate(contents):
+        if not isinstance(content, dict):
+            continue
+        role = "assistant" if str(content.get("role") or "user") == "model" else "user"
+        text_parts: list[str] = []
+        media_parts: list[dict[str, Any]] = []
+        calls: list[dict[str, Any]] = []
+        tool_results: list[dict[str, Any]] = []
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        for part_index, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            if part.get("text") is not None:
+                text_parts.append(str(part.get("text") or ""))
+                continue
+            inline = part.get("inlineData") if isinstance(part.get("inlineData"), dict) else {}
+            if inline.get("data") and str(inline.get("mimeType") or "").startswith("image/"):
+                media_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": f"data:{inline['mimeType']};base64,{inline['data']}",
+                    }
+                )
+                continue
+            file_data = part.get("fileData") if isinstance(part.get("fileData"), dict) else {}
+            if file_data.get("fileUri") and str(file_data.get("mimeType") or "").startswith("image/"):
+                media_parts.append(
+                    {"type": "image_url", "image_url": str(file_data["fileUri"])}
+                )
+                continue
+            function_call = part.get("functionCall") if isinstance(part.get("functionCall"), dict) else {}
+            if function_call:
+                name = str(function_call.get("name") or "")
+                call_id = str(function_call.get("id") or f"call_{content_index}_{part_index}")
+                pending_calls.setdefault(name, []).append(call_id)
+                calls.append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(
+                                function_call.get("args") or {},
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ),
+                        },
+                    }
+                )
+                continue
+            function_response = part.get("functionResponse") if isinstance(part.get("functionResponse"), dict) else {}
+            if function_response:
+                name = str(function_response.get("name") or "")
+                queued = pending_calls.get(name) or []
+                call_id = str(function_response.get("id") or (queued.pop(0) if queued else f"call_{content_index}_{part_index}"))
+                tool_results.append(
+                    {
+                        "role": "tool",
+                        "name": name,
+                        "tool_call_id": call_id,
+                        "content": json.dumps(
+                            function_response.get("response") or {},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    }
+                )
+        text = "\n".join(value for value in text_parts if value).strip()
+        if calls:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": calls,
+                }
+            )
+        elif text or media_parts:
+            content_value: str | list[dict[str, Any]] = text
+            if media_parts:
+                content_value = ([{"type": "text", "text": text}] if text else []) + media_parts
+            messages.append({"role": role, "content": content_value})
+        messages.extend(tool_results)
+
+    if not any(message.get("role") in {"user", "tool"} for message in messages):
+        raise ValueError("BYTE_GENERATE_CONTENT_REQUIRED")
+
+    tools: list[dict[str, Any]] = []
+    for slab in payload.get("tools") if isinstance(payload.get("tools"), list) else []:
+        if not isinstance(slab, dict):
+            continue
+        declarations = slab.get("functionDeclarations")
+        for declaration in declarations if isinstance(declarations, list) else []:
+            if not isinstance(declaration, dict) or not declaration.get("name"):
+                continue
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": str(declaration["name"]),
+                        "description": str(declaration.get("description") or ""),
+                        "parameters": declaration.get("parameters")
+                        if isinstance(declaration.get("parameters"), dict)
+                        else {"type": "object", "properties": {}},
+                    },
+                }
+            )
+    tool_config = payload.get("toolConfig") if isinstance(payload.get("toolConfig"), dict) else {}
+    calling = tool_config.get("functionCallingConfig") if isinstance(tool_config.get("functionCallingConfig"), dict) else {}
+    mode = str(calling.get("mode") or "AUTO").upper()
+    allowed = calling.get("allowedFunctionNames") if isinstance(calling.get("allowedFunctionNames"), list) else []
+    tool_choice: str | dict[str, Any] | None = None
+    if mode == "NONE":
+        tool_choice = "none"
+    elif mode == "ANY" and len(allowed) == 1:
+        tool_choice = {"type": "function", "function": {"name": str(allowed[0])}}
+    elif mode == "ANY":
+        tool_choice = "required"
+    elif tools:
+        tool_choice = "auto"
+
+    generation = payload.get("generationConfig") if isinstance(payload.get("generationConfig"), dict) else {}
+    return ChatRequest(
+        model=str(model or "auto"),
+        messages=messages,
+        temperature=generation.get("temperature"),
+        top_p=generation.get("topP"),
+        top_k=generation.get("topK"),
+        max_tokens=generation.get("maxOutputTokens"),
+        stop=generation.get("stopSequences"),
+        seed=generation.get("seed"),
+        n=generation.get("candidateCount"),
+        tools=tools or None,
+        tool_choice=tool_choice,
+        stream=stream,
+        byte_native_api_surface="generate",
+        byte_native_payload=copy.deepcopy(payload),
+    )
+
+
+async def _generate_stream_events(
+    session: AsyncSession,
+    request: ChatRequest,
+    org_id: int,
+) -> AsyncIterator[bytes]:
+    async for event in execute_chat_stream_events(
+        session,
+        request,
+        "byte_generate",
+        org_id=org_id,
+    ):
+        raw_event = event.get("raw_event")
+        if isinstance(raw_event, dict):
+            yield f"data: {json.dumps(raw_event)}\n\n".encode()
+            continue
+        if event.get("error"):
+            upstream_body = str(event.get("upstream_error_body") or "")
+            if upstream_body:
+                yield f"data: {upstream_body}\n\n".encode()
+            else:
+                body = {
+                    "error": {
+                        "code": int(event.get("error_status") or 500),
+                        "message": str(event.get("error_detail") or event.get("error")),
+                        "status": str(event.get("error")),
+                    }
+                }
+                yield f"data: {json.dumps(body)}\n\n".encode()
+            continue
+        delta = str(event.get("delta") or "")
+        if delta:
+            body = {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": delta}]},
+                        "index": 0,
+                    }
+                ]
+            }
+            yield f"data: {json.dumps(body)}\n\n".encode()
+
+
+async def _stream_generate_response(
+    session: AsyncSession,
+    request: ChatRequest,
+    org_id: int,
+) -> StreamingResponse:
+    await enforce_usage_quota(session, org_id)
+    return StreamingResponse(
+        _generate_stream_events(session, request, org_id),
+        media_type="text/event-stream",
+    )
+
+
+def _generate_object(
+    content: str,
+    metrics: dict[str, Any],
+) -> dict[str, Any]:
+    input_tokens = max(0, int(metrics.get("tokens_in") or 0))
+    output_tokens = max(0, int(metrics.get("tokens_out") or 0))
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": content}]},
+                "finishReason": str(metrics.get("finish_reason") or "STOP").upper(),
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": input_tokens,
+            "candidatesTokenCount": output_tokens,
+            "totalTokenCount": input_tokens + output_tokens,
+        },
+    }
 
 
 def _responses_content_parts(content: Any) -> str | list[dict[str, Any]]:
@@ -873,8 +1275,11 @@ def _responses_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
     if isinstance(raw_tools, list):
         tools = []
         for tool in raw_tools:
-            if not isinstance(tool, dict) or str(tool.get("type") or "function") != "function":
-                raise ValueError("BYTE_RESPONSES_TOOL_UNSUPPORTED")
+            if not isinstance(tool, dict):
+                raise ValueError("BYTE_RESPONSES_TOOL_INVALID")
+            if str(tool.get("type") or "function") != "function":
+                tools.append(copy.deepcopy(tool))
+                continue
             function = tool.get("function") if isinstance(tool.get("function"), dict) else None
             if function is None and tool.get("name"):
                 function = {
@@ -930,8 +1335,146 @@ def _responses_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
         verbosity=str(text_config.get("verbosity")) if text_config.get("verbosity") is not None else None,
         metadata=metadata if isinstance(metadata, dict) else {},
         stream=bool(payload.get("stream")),
+        byte_native_api_surface="responses",
+        byte_native_payload=copy.deepcopy(payload),
         **extras,
     )
+
+
+def _interactions_content(value: Any) -> str | list[dict[str, Any]]:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return ""
+    parts: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "")
+        if kind == "text":
+            parts.append({"type": "text", "text": str(item.get("text") or "")})
+        elif kind == "image":
+            if item.get("data"):
+                mime = str(item.get("mime_type") or "image/png")
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime};base64,{item['data']}"
+                        },
+                    }
+                )
+            elif item.get("uri"):
+                parts.append(
+                    {"type": "image_url", "image_url": {"url": str(item["uri"])}}
+                )
+    if not parts:
+        return ""
+    if all(part.get("type") == "text" for part in parts):
+        return "\n".join(str(part.get("text") or "") for part in parts)
+    return parts
+
+
+def _interactions_to_chat_request(payload: dict[str, Any]) -> ChatRequest:
+    messages: list[dict[str, Any]] = []
+    system = payload.get("system_instruction")
+    if isinstance(system, str) and system:
+        messages.append({"role": "system", "content": system})
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        step_items = any(
+            isinstance(item, dict)
+            and str(item.get("type") or "")
+            in {"user_input", "model_output", "function_call", "function_result"}
+            for item in raw_input
+        )
+        if not step_items:
+            content = _interactions_content(raw_input)
+            if content:
+                messages.append({"role": "user", "content": content})
+        for item in raw_input if step_items else []:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or "")
+            if kind in {"user_input", "model_output"}:
+                content = _interactions_content(item.get("content"))
+                if content:
+                    messages.append(
+                        {
+                            "role": "user" if kind == "user_input" else "assistant",
+                            "content": content,
+                        }
+                    )
+            elif kind == "function_call":
+                arguments = item.get("arguments")
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": str(item.get("id") or item.get("call_id") or ""),
+                                "type": "function",
+                                "function": {
+                                    "name": str(item.get("name") or ""),
+                                    "arguments": arguments
+                                    if isinstance(arguments, str)
+                                    else json.dumps(arguments or {}),
+                                },
+                            }
+                        ],
+                    }
+                )
+            elif kind == "function_result":
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(item.get("call_id") or item.get("id") or ""),
+                        "content": str(item.get("result") or item.get("output") or ""),
+                    }
+                )
+    if not any(message.get("role") in {"user", "tool"} for message in messages):
+        raise ValueError("BYTE_INTERACTIONS_INPUT_REQUIRED")
+    config = payload.get("generation_config") if isinstance(payload.get("generation_config"), dict) else {}
+    return ChatRequest(
+        model=str(payload.get("model") or "byte-default"),
+        messages=messages,
+        temperature=config.get("temperature"),
+        top_p=config.get("top_p"),
+        top_k=config.get("top_k"),
+        max_tokens=config.get("max_output_tokens"),
+        stop=config.get("stop_sequences"),
+        tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None,
+        metadata=payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {},
+        store=payload.get("store") if isinstance(payload.get("store"), bool) else None,
+        stream=bool(payload.get("stream")),
+        byte_native_api_surface="interactions",
+        byte_native_payload=copy.deepcopy(payload),
+    )
+
+
+def _interactions_object(content: str, metrics: dict[str, Any], model: str) -> dict[str, Any]:
+    input_tokens = int(metrics.get("tokens_in") or 0)
+    output_tokens = int(metrics.get("tokens_out") or 0)
+    return {
+        "id": f"v1_{_opaque_request_token(metrics.get('request_id'))}",
+        "status": "completed",
+        "object": "interaction",
+        "model": _resolved_model_echo(metrics, model),
+        "usage": {
+            "total_tokens": input_tokens + output_tokens,
+            "total_input_tokens": input_tokens,
+            "total_output_tokens": output_tokens,
+        },
+        "steps": [
+            {
+                "type": "model_output",
+                "content": [{"type": "text", "text": content}],
+            }
+        ],
+    }
 
 
 def _responses_object(content: str, metrics: dict[str, Any], model: str) -> dict[str, Any]:
@@ -968,6 +1511,9 @@ async def _gateway_http_error(request: Request, exc: StarletteHTTPException) -> 
     provider errors uniformly across every harness and native provider. Control-plane
     (/api/v1/*) routes keep FastAPI's default response, and the detail key is preserved by
     the helpers so first-party callers are unaffected."""
+    if request.url.path.startswith("/v1beta/"):
+        code = exc.detail if isinstance(exc.detail, str) else "BYTE_GATEWAY_ERROR"
+        return _google_error(code, exc.status_code)
     if request.url.path.startswith("/v1/"):
         code = exc.detail if isinstance(exc.detail, str) else "BYTE_GATEWAY_ERROR"
         if request.url.path.startswith("/v1/messages"):
@@ -999,7 +1545,7 @@ async def _gateway_validation_error(request: Request, exc: RequestValidationErro
     which uses the wrong status. Control-plane (/api/*) routes keep FastAPI's default 422 so
     first-party tooling and the existing API contract are unchanged."""
     path = request.url.path
-    if not path.startswith("/v1/"):
+    if not path.startswith(("/v1/", "/v1beta/")):
         from fastapi.exception_handlers import request_validation_exception_handler
 
         return await request_validation_exception_handler(request, exc)
@@ -1012,6 +1558,8 @@ async def _gateway_validation_error(request: Request, exc: RequestValidationErro
     if path.startswith("/v1/messages"):
         # Anthropic shape: top-level {type:error, error:{...}}.
         return JSONResponse(status_code=400, content={"type": "error", "error": error_obj, "detail": code})
+    if path.startswith("/v1beta/"):
+        return _google_error(code, 400, message=message)
     return JSONResponse(status_code=400, content={"error": error_obj, "detail": code})
 
 
@@ -1043,6 +1591,31 @@ async def _key_model_alias(session: AsyncSession, key: ByteClientKey) -> str:
 
 
 async def _apply_key_scope(payload: ChatRequest, key: ByteClientKey, session: AsyncSession, request: Request | None = None) -> None:
+    if request is not None and not isinstance(
+        (payload.model_extra or {}).get("byte_native_payload"), dict
+    ):
+        try:
+            raw_payload = await request.json()
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raw_payload = None
+        if isinstance(raw_payload, dict):
+            path = request.url.path.lower()
+            inbound_surface = (
+                "generate"
+                if path.endswith((":generatecontent", ":streamgeneratecontent"))
+                else "responses"
+                if path.endswith("/responses")
+                else "messages"
+                if path.endswith("/messages")
+                else "interactions"
+                if path.endswith("/interactions")
+                else "completions"
+                if path.endswith("/completions") and "/chat/" not in path
+                else "chat"
+            )
+            payload.byte_native_payload = copy.deepcopy(raw_payload)
+            if not (payload.model_extra or {}).get("byte_native_api_surface"):
+                payload.byte_native_api_surface = inbound_surface
     selected_model = await _key_model_alias(session, key)
     requested_model = str(payload.model or "auto").strip()
     if requested_model in {"", "auto"}:
@@ -1059,8 +1632,19 @@ async def _apply_key_scope(payload: ChatRequest, key: ByteClientKey, session: As
         "harness": harness,
         "model_alias": selected_model,
         "integration": integration,
+        "principal_id": str(getattr(key, "principal_id", "") or ""),
+        "team_id": str(getattr(key, "team_id", "") or ""),
+        "cost_center_id": str(getattr(key, "cost_center_id", "") or ""),
+        "key_type": str(getattr(key, "key_type", "person") or "person"),
         "scope": {"tool": integration, "model": selected_model},
     }
+    if request is not None:
+        session_id = str(request.headers.get("x-byte-session-id") or "").strip()
+        idempotency_key = str(request.headers.get("idempotency-key") or "").strip()
+        if session_id:
+            metadata["_byte_session_id"] = session_id[:128]
+        if idempotency_key:
+            metadata["_byte_idempotency_key"] = idempotency_key[:200]
     payload.metadata = metadata
 
 
@@ -1189,7 +1773,12 @@ def workflow_out(item: ByteWorkflowRun) -> WorkflowRunOut:
     )
 
 
-def _extract_bearer_token(authorization: str | None, x_api_key: str | None, api_key_header: str | None = None) -> tuple[str | None, bool]:
+def _extract_bearer_token(
+    authorization: str | None,
+    x_api_key: str | None,
+    api_key_header: str | None = None,
+    google_api_key: str | None = None,
+) -> tuple[str | None, bool]:
     """Resolve the raw API key the caller presented and whether any credential was present.
 
     Auth scheme contract (BYTE-073):
@@ -1206,6 +1795,8 @@ def _extract_bearer_token(authorization: str | None, x_api_key: str | None, api_
         return x_api_key.strip(), True
     if api_key_header and api_key_header.strip():
         return api_key_header.strip(), True
+    if google_api_key and google_api_key.strip():
+        return google_api_key.strip(), True
     if authorization and authorization.strip():
         parts = authorization.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
@@ -1219,9 +1810,15 @@ async def require_api_key(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
     api_key_header: str | None = Header(default=None, alias="api-key"),
+    google_api_key: str | None = Header(default=None, alias="x-goog-api-key"),
     session: AsyncSession = Depends(get_session),
 ) -> ByteClientKey:
-    token, credential_present = _extract_bearer_token(authorization, x_api_key, api_key_header)
+    token, credential_present = _extract_bearer_token(
+        authorization,
+        x_api_key,
+        api_key_header,
+        google_api_key,
+    )
     if token is None:
         # No usable key at all -> BYTE_KEY_REQUIRED; a present-but-malformed credential
         # (bare key, wrong scheme) is reported as an invalid key, not as "no key".
@@ -1373,9 +1970,10 @@ async def _record_embeddings_usage(
     latency_ms: int,
     endpoint_identity_value: str,
     payload_hash_value: str,
-    gate_cell_id: int | None,
+    certification_id: str,
     applied: bool,
     duplicate_items_removed: int,
+    asset_items_total: int,
     cache_items_served: int,
 ) -> dict[str, Any]:
     """Record provider-reported embedding usage without estimating savings."""
@@ -1405,36 +2003,6 @@ async def _record_embeddings_usage(
         direct_cost_usd = byte_cost_usd
         savings_usd = 0.0
         measurement_basis = "none"
-        paired_measurement: dict[str, Any] = {}
-        if applied and usage_state == "trusted" and gate_cell_id:
-            gate = await session.get(ByteOptimizationGateCell, int(gate_cell_id))
-            if (
-                gate is not None
-                and gate.org_id == org_id
-                and gate.method_id == "byte_exact_payload_dedup"
-                and gate.activation_state == "active"
-                and float(gate.cost_reduction_lcb_pct or 0.0) >= 25.0
-                and int(gate.direct_pass_byte_fail_count or 0) == 0
-                and byte_cost_usd > 0.0
-            ):
-                reduction_pct = min(
-                    95.0,
-                    max(0.0, float(gate.cost_reduction_pct or 0.0)),
-                )
-                if reduction_pct > 0.0:
-                    direct_cost_usd = byte_cost_usd / (1.0 - reduction_pct / 100.0)
-                    savings_usd = direct_cost_usd - byte_cost_usd
-                    measurement_basis = "paired_measured"
-                    paired_measurement = {
-                        "gate_cell_id": gate.id,
-                        "cost_reduction_pct": reduction_pct,
-                        "cost_reduction_lcb_pct": float(
-                            gate.cost_reduction_lcb_pct or 0.0
-                        ),
-                        "latest_window_samples": int(
-                            gate.latest_window_samples or 0
-                        ),
-                    }
         provider_skipped = cache_items_served > 0 and trusted_tokens == 0
         attribution = {
             "measurement_basis": measurement_basis,
@@ -1442,9 +2010,9 @@ async def _record_embeddings_usage(
             "endpoint_identity_match": True,
             "physical_input_tokens_removed": 0,
             "cache_skipped_input_tokens": 0,
-            "paired_measurement": paired_measurement,
+            "paired_measurement": {},
             "methods": {
-                "byte_exact_payload_dedup": {
+                "byte_asset_ledger": {
                     "applied": applied,
                     "duplicate_items_removed": duplicate_items_removed,
                     "cache_items_served": cache_items_served,
@@ -1473,13 +2041,27 @@ async def _record_embeddings_usage(
             method_family="exact_endpoint",
             opportunity_state="optimized" if applied else "no_safe_opportunity",
             no_opportunity_reason="" if applied else "no_exact_duplicate_embedding",
-            method_ids_json=json.dumps(["byte_exact_payload_dedup"] if applied else []),
+            method_ids_json=json.dumps(["byte_asset_ledger"] if applied else []),
             attribution_json=json.dumps(attribution, sort_keys=True),
             baseline_alias=alias.alias,
             byte_alias=alias.alias,
             endpoint_identity=endpoint_identity_value,
             endpoint_identity_match=True,
             harness=str(api_key.harness or ""),
+            client_key_id=api_key.id,
+            principal_id=str(api_key.principal_id or ""),
+            team_id=str(api_key.team_id or ""),
+            cost_center_id=str(api_key.cost_center_id or ""),
+            attribution_confidence="exact",
+            direct_input_tokens=trusted_tokens,
+            actual_input_tokens=trusted_tokens,
+            theoretical_saving_ceiling_pct=(
+                duplicate_items_removed / max(1, asset_items_total) * 100.0
+            ),
+            certification_ids_json=json.dumps(
+                [certification_id] if certification_id else []
+            ),
+            transform_regions_json=json.dumps(["embeddings"] if applied else []),
             quality_gate_state="passed",
             quality_result="passed",
             usage_source="provider_reported" if usage_state == "trusted" else "usage_untrusted",
@@ -1509,11 +2091,12 @@ async def _record_embeddings_usage(
             ByteRequestMethodEffect(
                 org_id=org_id,
                 request_id=record.id,
-                gate_cell_id=gate_cell_id,
-                method_id="byte_exact_payload_dedup",
-                method_version=METHOD_REGISTRY["byte_exact_payload_dedup"].version,
+                gate_cell_id=None,
+                certification_id=certification_id,
+                method_id="byte_asset_ledger",
+                method_version=METHOD_REGISTRY["byte_asset_ledger"].version,
                 eligibility_state="eligible" if applied else "ineligible",
-                activation_state="active" if gate_cell_id else "observing",
+                activation_state="active_exact",
                 applied=applied,
                 no_opportunity_reason="" if applied else "no_exact_duplicate_embedding",
                 measurement_basis=measurement_basis,
@@ -1563,7 +2146,7 @@ def create_app() -> FastAPI:
     # made redirect-following clients (requests/axios/Go) re-send the Bearer key over
     # cleartext http. With it off, a trailing-slash /v1/* simply 404s (handled into the
     # OpenAI/Anthropic error envelope) -- the key is never re-transmitted over http.
-    app = FastAPI(title="Byte API", version="2.0.0", lifespan=lifespan, redirect_slashes=False)
+    app = FastAPI(title="Byte API", version="3.0.0", lifespan=lifespan, redirect_slashes=False)
     configure_security(app, settings)
     app.add_exception_handler(StarletteHTTPException, _gateway_http_error)
     app.add_exception_handler(RequestValidationError, _gateway_validation_error)
@@ -1652,12 +2235,12 @@ def create_app() -> FastAPI:
             "engine": ["Byte Native Providers"] if provider_count else [],
             "modules": [
                 "Byte Native Providers",
-                "Byte Deterministic Exact Reuse",
-                "Byte Duplicate Request Coalescing",
-                "Byte Provider Prefix Caching",
-                "Byte Reversible Context Compaction",
-                "Byte Exact Payload Deduplication",
-                "Byte Deterministic Agent Loop Recall",
+                "Byte Cache Lattice",
+                "Byte Causal Context",
+                "Byte Tool Graph",
+                "Byte Asset Ledger",
+                "Byte Exact Work",
+                "Byte Verbatim Rail",
                 "Byte Exact Endpoint Proof",
             ],
         }
@@ -1721,6 +2304,41 @@ def create_app() -> FastAPI:
             await resolve_alias(session, payload.model_alias, org_id=org_id)
         except LookupError as exc:
             raise HTTPException(status_code=400, detail="BYTE_KEY_MODEL_NOT_ENABLED") from exc
+        principal_id = payload.principal_id.strip() or (current.id if current else "")
+        if current and principal_id != current.id and current.role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="BYTE_PRINCIPAL_ASSIGNMENT_FORBIDDEN")
+        principal = await session.get(BytePrincipal, principal_id) if principal_id else None
+        if principal is None and current and principal_id == current.id:
+            principal = BytePrincipal(
+                id=current.id,
+                org_id=current.org_id,
+                user_id=current.id,
+                principal_key=current.email.lower(),
+                principal_type="person",
+                display_name=current.email,
+                email=current.email,
+            )
+            session.add(principal)
+            await session.flush()
+        if principal is None or principal.org_id != org_id:
+            raise HTTPException(status_code=400, detail="BYTE_KEY_PRINCIPAL_REQUIRED")
+        if payload.key_type != principal.principal_type:
+            raise HTTPException(status_code=400, detail="BYTE_KEY_PRINCIPAL_TYPE_MISMATCH")
+        organization = await session.get(Organization, org_id)
+        if (
+            organization is not None
+            and str(organization.plan or "").lower() == "enterprise"
+            and not payload.team_id
+        ):
+            raise HTTPException(status_code=400, detail="BYTE_ENTERPRISE_KEY_TEAM_REQUIRED")
+        if payload.team_id:
+            team = await session.get(ByteTeam, payload.team_id)
+            if team is None or team.org_id != org_id or not team.active:
+                raise HTTPException(status_code=400, detail="BYTE_KEY_TEAM_INVALID")
+        if payload.cost_center_id:
+            cost_center = await session.get(ByteCostCenter, payload.cost_center_id)
+            if cost_center is None or cost_center.org_id != org_id or not cost_center.active:
+                raise HTTPException(status_code=400, detail="BYTE_KEY_COST_CENTER_INVALID")
         raw, record = await create_client_key(
             session,
             payload.name,
@@ -1728,6 +2346,10 @@ def create_app() -> FastAPI:
             org_id=getattr(current, "org_id", None),
             harness=payload.harness,
             model_alias=payload.model_alias,
+            principal_id=principal.id,
+            team_id=payload.team_id,
+            cost_center_id=payload.cost_center_id,
+            key_type=payload.key_type,
         )
         response = KeyCreateOut(key=raw, record=key_out(record)).model_dump()
         if idem_key:
@@ -1865,7 +2487,7 @@ def create_app() -> FastAPI:
                 int(org_id),
                 bundle_id=bundle_id,
                 samples=(int(payload["samples"]) if str(payload.get("samples") or "").strip().isdigit() else None),
-                method_id=str(payload.get("method_id") or "byte_exact_reuse"),
+                method_id=str(payload.get("method_id") or "byte_exact_work"),
                 generated_at=datetime.now(UTC).isoformat(),
             )
         except LookupError:
@@ -2100,6 +2722,9 @@ def create_app() -> FastAPI:
             return _value_error_response(exc, anthropic=True)
         if metrics.get("status") == "error":
             return _chat_error_response(metrics, anthropic=True)
+        native_response = metrics.get("native_response")
+        if isinstance(native_response, dict):
+            return native_response
         tool_calls = metrics.get("tool_calls") or []
         blocks: list[dict[str, Any]] = []
         if content:
@@ -2154,7 +2779,140 @@ def create_app() -> FastAPI:
             return _value_error_response(exc)
         if metrics.get("status") == "error":
             return _chat_error_response(metrics)
+        native_response = metrics.get("native_response")
+        if isinstance(native_response, dict):
+            return native_response
         return _responses_object(content, metrics, request.model)
+
+    @app.post("/v1/interactions", response_model=None)
+    async def native_interactions(
+        payload: dict[str, Any],
+        http_request: Request,
+        session: AsyncSession = Depends(get_session),
+        api_key: ByteClientKey = Depends(require_api_key),
+    ) -> dict[str, Any] | StreamingResponse | JSONResponse:
+        """Gemini Interactions surface with exact native request and response preservation."""
+        try:
+            request = _interactions_to_chat_request(payload)
+        except ValueError as exc:
+            return _openai_error(str(exc), 400)
+        await _apply_key_scope(request, api_key, session, http_request)
+        if request.stream:
+            try:
+                return await _stream_interactions_response(
+                    session, request, api_key.org_id
+                )
+            except LookupError as exc:
+                return _lookup_error_response(exc)
+            except ValueError as exc:
+                return _value_error_response(exc)
+        try:
+            content, metrics = await _run_chat_pipeline(
+                session, request, "byte_interactions", api_key.org_id
+            )
+        except LookupError as exc:
+            return _lookup_error_response(exc)
+        except ValueError as exc:
+            return _value_error_response(exc)
+        if metrics.get("status") == "error":
+            return _chat_error_response(metrics)
+        native_response = metrics.get("native_response")
+        if isinstance(native_response, dict):
+            return native_response
+        return _interactions_object(content, metrics, request.model)
+
+    async def run_native_generate(
+        *,
+        model: str,
+        payload: dict[str, Any],
+        http_request: Request,
+        session: AsyncSession,
+        api_key: ByteClientKey,
+        stream: bool,
+    ) -> dict[str, Any] | StreamingResponse | Response:
+        try:
+            request = _generate_to_chat_request(model, payload, stream=stream)
+        except ValueError as exc:
+            return _google_error(str(exc), 400)
+        await _apply_key_scope(request, api_key, session, http_request)
+        if stream:
+            try:
+                return await _stream_generate_response(session, request, api_key.org_id)
+            except LookupError as exc:
+                code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
+                return _google_error(
+                    code,
+                    404 if code in {"BYTE_MODEL_DISABLED", "BYTE_MODEL_NOT_FOUND"} else 503,
+                )
+            except ValueError as exc:
+                code = str(exc) or "BYTE_BAD_REQUEST"
+                status_code = _BYTE_ERROR_STATUS.get(code, 400)
+                return _google_error(
+                    code,
+                    status_code,
+                    message="internal error" if status_code >= 500 else code,
+                )
+        try:
+            content, metrics = await _run_chat_pipeline(
+                session,
+                request,
+                "byte_generate",
+                api_key.org_id,
+            )
+        except LookupError as exc:
+            code = str(exc) or "BYTE_ALIAS_NOT_CONFIGURED"
+            return _google_error(
+                code,
+                404 if code in {"BYTE_MODEL_DISABLED", "BYTE_MODEL_NOT_FOUND"} else 503,
+            )
+        except ValueError as exc:
+            code = str(exc) or "BYTE_BAD_REQUEST"
+            status_code = _BYTE_ERROR_STATUS.get(code, 400)
+            return _google_error(
+                code,
+                status_code,
+                message="internal error" if status_code >= 500 else code,
+            )
+        if metrics.get("status") == "error":
+            return _chat_error_response(metrics, google=True)
+        native_response = metrics.get("native_response")
+        if isinstance(native_response, dict):
+            return native_response
+        return _generate_object(content, metrics)
+
+    @app.post("/v1beta/models/{model}:generateContent", response_model=None)
+    async def native_generate_content(
+        model: str,
+        payload: dict[str, Any],
+        http_request: Request,
+        session: AsyncSession = Depends(get_session),
+        api_key: ByteClientKey = Depends(require_api_key),
+    ) -> dict[str, Any] | StreamingResponse | Response:
+        return await run_native_generate(
+            model=model,
+            payload=payload,
+            http_request=http_request,
+            session=session,
+            api_key=api_key,
+            stream=False,
+        )
+
+    @app.post("/v1beta/models/{model}:streamGenerateContent", response_model=None)
+    async def native_stream_generate_content(
+        model: str,
+        payload: dict[str, Any],
+        http_request: Request,
+        session: AsyncSession = Depends(get_session),
+        api_key: ByteClientKey = Depends(require_api_key),
+    ) -> dict[str, Any] | StreamingResponse | Response:
+        return await run_native_generate(
+            model=model,
+            payload=payload,
+            http_request=http_request,
+            session=session,
+            api_key=api_key,
+            stream=True,
+        )
 
     @app.post("/v1/embeddings", response_model=None)
     async def compatible_embeddings(
@@ -2211,7 +2969,7 @@ def create_app() -> FastAPI:
             )
             planning_started = time.perf_counter()
             active = await active_methods_for_cell(session, api_key.org_id, dimensions)
-            gate = active.get("byte_exact_payload_dedup")
+            gate = active.get("byte_asset_ledger")
             unique_texts, expansion, dedup_metrics = deduplicate_embedding_inputs(texts)
             method_enabled = gate is not None
             provider = _embeddings_provider_label(str(connection.get("base_url") or ""), str(connection.get("adapter_profile") or ""))
@@ -2231,12 +2989,13 @@ def create_app() -> FastAPI:
                     pending_idx.append(i)
                     pending_text.append(text_value)
             preflight_ms = (time.perf_counter() - planning_started) * 1000.0
-            preflight_budget = float(gate[2]) if gate is not None else 0.0
+            preflight_budget = float(gate.budget_ms) if gate is not None else 0.0
             if method_enabled and preflight_ms > preflight_budget:
-                await demote_gate_cell(
+                await demote_method_activations(
                     session,
                     org_id=api_key.org_id,
-                    gate_cell_id=int(gate[0]),
+                    dimensions=dimensions,
+                    activations={"byte_asset_ledger": gate},
                     reason="planning_latency_failure",
                 )
                 method_enabled = False
@@ -2311,9 +3070,10 @@ def create_app() -> FastAPI:
                 latency_ms=elapsed_ms,
                 endpoint_identity_value=str(direct_snapshot["endpoint_identity"]),
                 payload_hash_value=str(direct_snapshot["payload_hash"]),
-                gate_cell_id=gate[0] if gate else None,
+                certification_id=gate.certification_id if gate else "",
                 applied=applied,
                 duplicate_items_removed=int(dedup_metrics["duplicate_items_removed"]) if method_enabled else 0,
+                asset_items_total=len(texts),
                 cache_items_served=cache_items_served,
             )
             return {
@@ -2326,7 +3086,7 @@ def create_app() -> FastAPI:
                 },
                 "byte": {
                     "request_id": record["request_id"],
-                    "method_ids": ["byte_exact_payload_dedup"] if applied else [],
+                    "method_ids": ["byte_asset_ledger"] if applied else [],
                     "usage_state": trust.state,
                     "duplicate_items_removed": int(dedup_metrics["duplicate_items_removed"]) if method_enabled else 0,
                     "cache_items_served": cache_items_served,
@@ -2664,7 +3424,13 @@ def create_app() -> FastAPI:
             if not row.billable:
                 excluded["non_billable"] += 1
                 continue
-            if row.measurement_basis not in {"cache_skipped", "provider_reported", "paired_measured"}:
+            if row.measurement_basis not in {
+                "provider_counted_counterfactual",
+                "provider_usage_delta",
+                "cache_skipped",
+                "paired_certified",
+                "external_billing_reconciled",
+            }:
                 excluded["no_measurement"] += 1
                 continue
             if row.usage_source == "usage_untrusted":
@@ -2734,6 +3500,7 @@ def create_app() -> FastAPI:
         return result
 
     register_exact_routes(app)
+    register_enterprise_routes(app)
     register_product_routes(app)
 
     register_attachment_routes(app, require_api_key)

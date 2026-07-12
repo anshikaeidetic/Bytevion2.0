@@ -39,6 +39,10 @@ class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     harness: str = Field(min_length=1, max_length=80)
     model_alias: str = Field(min_length=1, max_length=120)
+    principal_id: str = Field(default="", max_length=36)
+    team_id: str = Field(default="", max_length=36)
+    cost_center_id: str = Field(default="", max_length=36)
+    key_type: Literal["person", "service"] = "person"
 
 class KeyRotate(BaseModel):
     pass
@@ -49,6 +53,10 @@ class KeyOut(BaseModel):
     key_prefix: str
     harness: str
     model_alias: str
+    principal_id: str = ""
+    team_id: str = ""
+    cost_center_id: str = ""
+    key_type: str = "person"
     active: bool
     last_used_at: str | None = None
     expires_at: str | None = None

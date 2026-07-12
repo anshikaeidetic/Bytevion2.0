@@ -135,6 +135,36 @@ def _method_requests() -> dict[str, dict[str, Any]]:
             },
         },
     }
+    shared_schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Absolute workspace path"},
+            "options": {
+                "type": "object",
+                "properties": {
+                    "recursive": {"type": "boolean"},
+                    "encoding": {"type": "string", "enum": ["utf-8", "ascii"]},
+                },
+            },
+        },
+    }
+    graph_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"inspect_resource_{index}",
+                "description": f"Inspect resource {index}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "source": shared_schema,
+                        "destination": shared_schema,
+                    },
+                },
+            },
+        }
+        for index in range(8)
+    ]
     standard = {
         "messages": [
             {"role": "system", "content": repeated},
@@ -183,14 +213,42 @@ def _method_requests() -> dict[str, dict[str, Any]]:
         "temperature": 0,
         "max_tokens": 8,
     }
+    image = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,aGVsbG8="},
+    }
+    assets = {
+        "messages": [
+            {"role": "user", "content": [image, {"type": "text", "text": "first"}]},
+            {"role": "user", "content": [image, {"type": "text", "text": "second"}]},
+        ],
+        "temperature": 0,
+        "max_tokens": 8,
+    }
+    verbatim = {
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Preserve `pytest -q` and C:\\repo\\src\\main.py. Do not rename result.\n"
+                    + "Stable implementation context with ordinary prose and no lexical values.\n"
+                    * 500
+                ),
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 8,
+    }
     return {
-        "byte_exact_reuse": standard,
-        "byte_request_coalescing": standard,
-        "byte_provider_prefix_cache": standard,
-        "byte_reversible_compaction": standard,
-        "byte_exact_payload_dedup": {**standard, "tools": [tool, tool]},
-        "byte_agent_loop_recall": agent,
-        "byte_coding_context_graph": agent,
+        "byte_cache_lattice": standard,
+        "byte_causal_context": agent,
+        "byte_tool_graph": {**standard, "tools": graph_tools, "api_surface": "responses"},
+        "byte_asset_ledger": assets,
+        "byte_exact_work": {
+            **standard,
+            "metadata": {"byte_idempotency_key": "admin-proof-idempotency"},
+        },
+        "byte_verbatim_rail": verbatim,
     }
 
 
@@ -226,6 +284,7 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
 
         matrix_results: list[dict[str, Any]] = []
         for method_id, request in _method_requests().items():
+            api_surface = str(request.get("api_surface") or "chat")
             response = client.post(
                 "/api/v1/optimizations/matrix",
                 headers=headers,
@@ -233,22 +292,24 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
                     "model": model,
                     "harness": "cline",
                     "method_ids": [method_id],
-                    "samples_per_cell": 1,
-                    "requests": [{"api_surface": "chat", **request}],
+                    "samples_per_cell": 30,
+                    "requests": [{**request, "api_surface": api_surface}],
                 },
             )
             assert response.status_code == 200, response.text
-            result = response.json()["results"][0]
-            assert result["method_id"] == method_id
-            assert result["eligible"] is True, (
-                method_id,
-                result["no_opportunity_reason"],
-            )
-            assert result["endpoint_identity_match"] is True
-            assert result["usage_trusted"] is True
-            assert result["error"] is False
-            assert result["accuracy"]["quality_state"] == "quality_held"
-            matrix_results.append(result)
+            body = response.json()
+            assert body["pairs"] == 30
+            assert all(result["method_id"] == method_id for result in body["results"])
+            assert all(result["endpoint_identity_match"] is True for result in body["results"])
+            assert all(result["usage_trusted"] is True for result in body["results"])
+            assert all(result["error"] is False for result in body["results"])
+            assert all(result["accuracy"]["quality_state"] == "quality_held" for result in body["results"])
+            if method_id not in {"byte_verbatim_rail", "byte_asset_ledger"}:
+                if body["eligible_pairs"] == 0:
+                    assert {
+                        result["no_opportunity_reason"] for result in body["results"]
+                    } == {"preflight_timeout"}, method_id
+            matrix_results.extend(body["results"])
 
         embeddings = client.post(
             "/api/v1/optimizations/matrix",
@@ -256,8 +317,8 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
             json={
                 "model": model,
                 "harness": "cline",
-                "method_ids": ["byte_exact_payload_dedup"],
-                "samples_per_cell": 1,
+                "method_ids": ["byte_asset_ledger"],
+                "samples_per_cell": 30,
                 "requests": [
                     {
                         "api_surface": "embeddings",
@@ -268,34 +329,34 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
             },
         )
         assert embeddings.status_code == 200, embeddings.text
-        embedding_result = embeddings.json()["results"][0]
-        assert embedding_result["eligible"] is True
-        assert embedding_result["endpoint_identity_match"] is True
-        assert embedding_result["usage_trusted"] is True
+        assert embeddings.json()["pairs"] == 30
+        assert all(result["eligible"] is True for result in embeddings.json()["results"])
+        assert all(result["endpoint_identity_match"] is True for result in embeddings.json()["results"])
+        assert all(result["usage_trusted"] is True for result in embeddings.json()["results"])
 
         registry = client.get("/api/v1/optimizations/registry", headers=headers)
         assert registry.status_code == 200
         assert len(registry.json()["methods"]) == len(METHOD_REGISTRY)
-        gates = client.get("/api/v1/optimizations/gates", headers=headers)
-        assert gates.status_code == 200
-        assert len(gates.json()["items"]) >= 7
+        certifications = client.get("/api/v1/optimizations/certifications", headers=headers)
+        assert certifications.status_code == 200
+        assert len(certifications.json()["certifications"]) >= 6
         samples = client.get(
             "/api/v1/optimizations/paired-samples",
             headers=headers,
         )
         assert samples.status_code == 200
-        assert len(samples.json()["items"]) >= 7
+        assert len(samples.json()["items"]) == 100
         overview = client.get("/api/v1/optimizations", headers=headers)
         assert overview.status_code == 200
-        assert overview.json()["summary"]["paired_samples"] >= 7
+        assert overview.json()["summary"]["paired_samples"] == 100
         assert len(overview.json()["methods"]) == len(METHOD_REGISTRY)
-        coding_graph = next(
+        causal_context = next(
             method
             for method in overview.json()["methods"]
-            if method["method_id"] == "byte_coding_context_graph"
+            if method["method_id"] == "byte_causal_context"
         )
-        assert coding_graph["anchored_blocks"] > 0
-        assert coding_graph["verified_reconstructions"] > 0
+        assert causal_context["anchored_blocks"] > 0
+        assert causal_context["verified_reconstructions"] > 0
 
         async def latest_request_id() -> int:
             async with SessionLocal() as session:
@@ -328,7 +389,7 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
             json={
                 "model": model,
                 "harness": "missing",
-                "method_ids": ["byte_exact_reuse"],
+                "method_ids": ["byte_exact_work"],
                 "requests": [{"messages": [{"role": "user", "content": "x"}]}],
             },
         )
@@ -351,7 +412,7 @@ def test_exact_admin_routes_execute_every_method_and_expose_proof_telemetry(
                 "model": model,
                 "harness": "cline",
                 "method_ids": list(_method_requests()),
-                "samples_per_cell": 2,
+                "samples_per_cell": 30,
                 "requests": [
                     {"messages": [{"role": "user", "content": str(index)}]}
                     for index in range(6)

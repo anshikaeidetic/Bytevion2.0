@@ -4,7 +4,7 @@ Description: Byte control plane on ECS Fargate with managed PostgreSQL.
 Parameters:
   ProjectName:
     Type: String
-    Default: bytevion2
+    Default: byte
   VpcId:
     Type: AWS::EC2::VPC::Id
   SubnetIds:
@@ -28,6 +28,13 @@ Parameters:
   DesiredCount:
     Type: Number
     Default: 1
+  WorkerDesiredCount:
+    Type: Number
+    Default: 1
+  CertificationSecretArn:
+    Type: String
+    Default: ""
+    Description: Optional Secrets Manager JSON credential bundle for the certification worker.
   CertificateArn:
     Type: String
     Default: ""
@@ -92,6 +99,7 @@ Conditions:
   UseCustomDomain: !Not [!Equals [!Ref CustomDomainName, ""]]
   UsePublicApiUrl: !Not [!Equals [!Ref PublicApiUrl, ""]]
   UsePublicWebOrigin: !Not [!Equals [!Ref PublicWebOrigin, ""]]
+  UseCertificationSecret: !Not [!Equals [!Ref CertificationSecretArn, ""]]
   UseSecurePublicUrls: !Or
     - !Condition UseHttps
     - !Condition UsePublicApiUrl
@@ -231,7 +239,12 @@ Resources:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
-                Resource: !Ref RuntimeSecret
+                Resource:
+                  - !Ref RuntimeSecret
+                  - !If
+                    - UseCertificationSecret
+                    - !Ref CertificationSecretArn
+                    - !Ref AWS::NoValue
 
   TaskRole:
     Type: AWS::IAM::Role
@@ -320,9 +333,9 @@ Resources:
               Value: !If [UseSecurePublicUrls, "1", "0"]
             - Name: BYTE_HSTS_ENABLED
               Value: !If [UseSecurePublicUrls, "1", "0"]
-            # Encrypted run bundles support same-model request inspection and run diffs.
+            # Raw run bundles remain disabled until an organization explicitly opts in.
             - Name: BYTE_RUN_RECORDER
-              Value: "1"
+              Value: "0"
             # Closed workspace: only provisioned accounts may sign in; every signup path
             # (form + OAuth) returns BYTE_SIGNUP_DISABLED. Flip to "0" to reopen.
             - Name: BYTE_SIGNUP_DISABLED
@@ -415,6 +428,50 @@ Resources:
               awslogs-group: !Ref LogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: web
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-worker
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: certification-worker
+          Image: !Ref ApiImageUri
+          Essential: true
+          Command:
+            - sh
+            - -c
+            - exec python apps/api/byte_worker.py --poll-seconds 2
+          Environment:
+            - Name: BYTE_ENV
+              Value: production
+            - Name: BYTE_SUPERVISE_GATEWAY
+              Value: "0"
+          Secrets:
+            - Name: BYTE_SECRET
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_SECRET::"
+            - Name: BYTE_DATABASE_URL
+              ValueFrom: !Sub "${RuntimeSecret}:BYTE_DATABASE_URL::"
+            - !If
+              - UseCertificationSecret
+              - Name: BYTE_CERT_CREDENTIALS
+                ValueFrom: !Ref CertificationSecretArn
+              - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: certification-worker
 
   LoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
@@ -527,6 +584,21 @@ Resources:
           ContainerPort: 8010
           TargetGroupArn: !Ref ApiTargetGroup
 
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${ProjectName}-certification-worker
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref WorkerDesiredCount
+      TaskDefinition: !Ref WorkerTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+          Subnets: !Ref SubnetIds
+
 Outputs:
   ServiceUrl:
     Value: !If
@@ -550,5 +622,7 @@ Outputs:
     Value: !Ref Cluster
   ServiceName:
     Value: !GetAtt Service.Name
+  WorkerServiceName:
+    Value: !GetAtt WorkerService.Name
   DatabaseEndpoint:
     Value: !GetAtt Database.Endpoint.Address

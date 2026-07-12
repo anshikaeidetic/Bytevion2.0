@@ -20,7 +20,7 @@ class ProviderCapability:
     max_context_tokens: int
 
 
-# Permissive default for unknown providers/models — never filter unknowns out.
+# Permissive default for unknown providers/models; never filter unknowns out.
 _PERMISSIVE = ProviderCapability(
     vision=True,
     reasoning=True,
@@ -36,7 +36,7 @@ _PERMISSIVE = ProviderCapability(
 
 # Entries: (lowered_fragment_in_model_ref, adapter_profile_or_None, capability)
 # Matched in order; first hit wins.  None adapter_profile means any profile.
-# NOTE on max_context_tokens: the values here are fallback documentation only —
+# NOTE on max_context_tokens: the values here are fallback documentation only;
 # byte_tokenizer._MODEL_WINDOWS is the authoritative window table, and
 # capabilities_for() overrides this field from it whenever the model family is
 # known there, so the two tables cannot drift apart (they previously disagreed
@@ -185,11 +185,17 @@ def prompt_cache_control(
     profile = str(adapter_profile or "").strip().lower()
     if profile == "byte_messages":
         return "messages"
+    if profile in {"byte_generative", "byte_vertex"}:
+        return "gemini"
+    if profile == "byte_bedrock":
+        return "bedrock"
     host = str(urlsplit(endpoint_url).hostname or "").lower()
     model = str(model_ref or "").lower()
     if host == "api.x.ai":
         return "header" if model else "none"
     key_control_hosts = {"api.openai.com", "api.mistral.ai"}
+    if profile == "byte_azure" and host:
+        return "key" if model else "none"
     if host in key_control_hosts:
         return "key" if model else "none"
     return "none"
@@ -210,7 +216,7 @@ def capabilities_for(adapter_profile: str | None, model_ref: str) -> ProviderCap
         if profile_match is not None and norm_profile != profile_match:
             continue
         return _with_authoritative_window(cap, model_ref)
-    # Unknown model — return permissive so it is never incorrectly filtered.
+    # Unknown models stay permissive so they are never incorrectly filtered.
     return _with_authoritative_window(_PERMISSIVE, model_ref)
 
 

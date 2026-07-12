@@ -30,6 +30,17 @@ class ScopedGateway:
         return {"Authorization": f"Bearer {self.key}"}
 
 
+@dataclass(slots=True)
+class NativeGenerateGateway:
+    client: TestClient
+    alias: str
+    key: str
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"x-goog-api-key": self.key}
+
+
 @pytest.fixture
 def scoped_gateway() -> Iterator[ScopedGateway]:
     alias = f"exact-{uuid4().hex[:10]}"
@@ -61,6 +72,43 @@ def scoped_gateway() -> Iterator[ScopedGateway]:
         )
         assert key.status_code == 200, key.text
         yield ScopedGateway(client=client, alias=alias, key=key.json()["key"])
+
+
+@pytest.fixture
+def native_generate_gateway() -> Iterator[NativeGenerateGateway]:
+    alias = f"generate-{uuid4().hex[:10]}"
+    with TestClient(create_app()) as client:
+        endpoint = client.post(
+            "/api/v1/endpoints",
+            json={
+                "label": f"endpoint-{alias}",
+                "endpoint_url": "https://generativelanguage.googleapis.com/v1beta",
+                "secret_key": f"secret-{uuid4().hex}",
+                "adapter_profile": "byte_generative",
+            },
+        )
+        assert endpoint.status_code == 200, endpoint.text
+        model = client.post(
+            "/api/v1/aliases",
+            json={
+                "endpoint_id": endpoint.json()["id"],
+                "alias": alias,
+                "model_ref": "gemini-provider-model",
+                "input_price_per_million": 2.0,
+                "output_price_per_million": 4.0,
+            },
+        )
+        assert model.status_code == 200, model.text
+        key = client.post(
+            "/api/v1/keys",
+            json={"name": f"key-{alias}", "harness": "gemini-cli", "model_alias": alias},
+        )
+        assert key.status_code == 200, key.text
+        yield NativeGenerateGateway(
+            client=client,
+            alias=alias,
+            key=key.json()["key"],
+        )
 
 
 def _success_result(
@@ -115,6 +163,7 @@ def test_key_scoped_models_and_auto_resolution(scoped_gateway: ScopedGateway, mo
             "top_p": 0.7,
             "seed": 9,
             "user": "owner-1",
+            "custom_extension": {"mode": "strict"},
         },
     )
     assert response.status_code == 200, response.text
@@ -124,6 +173,10 @@ def test_key_scoped_models_and_auto_resolution(scoped_gateway: ScopedGateway, mo
     assert calls[-1]["top_p"] == 0.7
     assert calls[-1]["seed"] == 9
     assert calls[-1]["user"] == "owner-1"
+    assert calls[-1]["native_request_body"]["model"] == "auto"
+    assert calls[-1]["native_request_body"]["custom_extension"] == {
+        "mode": "strict"
+    }
 
 
 def test_model_scope_mismatch_is_rejected_before_provider_call(scoped_gateway: ScopedGateway, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,6 +274,11 @@ def test_chat_tools_preserve_parallel_calls_and_malformed_arguments(scoped_gatew
             {"model": "auto", "input": "hello"},
             "response",
         ),
+        (
+            "/v1/interactions",
+            {"model": "auto", "input": "hello", "store": False},
+            "interaction",
+        ),
     ],
 )
 def test_openai_compatible_nonstream_surfaces(
@@ -263,6 +321,91 @@ def test_messages_nonstream_surface(scoped_gateway: ScopedGateway, monkeypatch: 
     assert body["type"] == "message"
     assert body["model"] == scoped_gateway.alias
     assert body["content"] == [{"type": "text", "text": "message-ok"}]
+
+
+def test_native_generate_content_preserves_body_response_and_google_auth(
+    native_generate_gateway: NativeGenerateGateway,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    native_response = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "native-ok"}]},
+                "finishReason": "STOP",
+                "index": 0,
+                "futureField": {"preserved": True},
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 7,
+        },
+    }
+
+    async def fake_complete(
+        payload: dict[str, Any], timeout_seconds: float
+    ) -> ByteNativeResult:
+        _ = timeout_seconds
+        calls.append(payload)
+        return ByteNativeResult(
+            content="native-ok",
+            usage={"prompt_tokens": 5, "completion_tokens": 2},
+            model="gemini-provider-model",
+            finish_reason="STOP",
+            raw=native_response,
+        )
+
+    monkeypatch.setattr(services, "native_complete", fake_complete)
+    raw_request = {
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "generationConfig": {"temperature": 0},
+        "futureRequestField": {"preserved": True},
+    }
+    response = native_generate_gateway.client.post(
+        f"/v1beta/models/{native_generate_gateway.alias}:generateContent",
+        headers=native_generate_gateway.headers,
+        json=raw_request,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == native_response
+    assert calls[-1]["native_api_surface"] == "generate"
+    assert calls[-1]["native_inbound_surface"] == "generate"
+    assert calls[-1]["native_request_body"] == raw_request
+
+
+def test_native_generate_stream_preserves_raw_fragments(
+    native_generate_gateway: NativeGenerateGateway,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_event = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "part"}]},
+                "index": 0,
+            }
+        ]
+    }
+
+    async def fake_stream(payload: dict[str, Any], timeout_seconds: float):
+        _ = (payload, timeout_seconds)
+        yield ByteNativeDelta(delta="part", raw_event=raw_event)
+        yield ByteNativeDelta(done=True)
+
+    monkeypatch.setattr(services, "native_stream", fake_stream)
+    response = native_generate_gateway.client.post(
+        f"/v1beta/models/{native_generate_gateway.alias}:streamGenerateContent",
+        headers=native_generate_gateway.headers,
+        json={"contents": [{"role": "user", "parts": [{"text": "hello"}]}]},
+    )
+    assert response.status_code == 200, response.text
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert frames == [raw_event]
 
 
 @pytest.mark.parametrize(
@@ -344,9 +487,10 @@ def test_embeddings_preserve_dimensions_order_and_exact_dedup_scope(
         },
     )
     assert response.status_code == 200, response.text
-    assert calls == [(["same", "other", "same"], 3)]
+    assert calls == [(["same", "other"], 3)]
     assert [item["index"] for item in response.json()["data"]] == [0, 1, 2]
-    assert response.json()["byte"]["method_ids"] == []
+    assert response.json()["data"][0]["embedding"] == response.json()["data"][2]["embedding"]
+    assert response.json()["byte"]["method_ids"] == ["byte_asset_ledger"]
     assert response.json()["byte"]["measurement_basis"] == "none"
 
 
@@ -424,8 +568,7 @@ def test_native_error_body_and_status_survive_same_endpoint_retry(
         json={"model": "auto", "messages": [{"role": "user", "content": "overflow"}]},
     )
     assert response.status_code == 400
-    assert response.json()["error"]["code"] == "BYTE_NATIVE_BAD_REQUEST"
-    assert "context_length_exceeded" in response.json()["error"]["message"]
+    assert response.json() == {"error": {"message": "context_length_exceeded"}}
     assert calls == 1
 
 

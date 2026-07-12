@@ -25,8 +25,8 @@ correlated by the request_id the gateway minted for that turn. A nested call nev
 opens a second bundle, so the recursion is recorded as N turns in ONE bundle, never
 N nested bundles.
 
-ON BY DEFAULT + RETENTION. The recorder runs automatically for agentic sessions
-when ``BYTE_RUN_RECORDER`` is on (default true). A retention
+OPT-IN + RETENTION. The recorder runs for agentic sessions only when both the
+organization retention flag and ``BYTE_RUN_RECORDER`` are on. A retention
 cap (``BYTE_RUN_RECORDER_RETENTION_BUNDLES``) keeps only the most recent N bundles
 per org so storage is bounded.
 
@@ -49,7 +49,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
-from .models import ByteRunBundle, ByteRunTurn
+from .models import ByteRunBundle, ByteRunTurn, Organization
 
 # The contextvar that holds the ACTIVE recorder for the current agentic session. Only
 # the OUTERMOST scope sets it (and resets it on exit); nested ``execute_chat`` model
@@ -283,8 +283,10 @@ def bundle_contract(
 # --------------------------------------------------------------------------------------
 
 async def recorder_enabled_for_org(session: AsyncSession, org_id: int) -> bool:
-    _ = session, org_id
-    return bool(get_settings().run_recorder_enabled)
+    if not get_settings().run_recorder_enabled or org_id <= 0:
+        return False
+    organization = await session.get(Organization, org_id)
+    return bool(organization is not None and organization.raw_content_retention)
 
 
 async def open_session_recorder(

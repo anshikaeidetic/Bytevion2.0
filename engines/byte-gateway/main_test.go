@@ -530,6 +530,46 @@ func TestStreamNormalizedGeminiBareJSONChunks(t *testing.T) {
 	}
 }
 
+func TestInteractionsNativeBodyAndStreamExtraction(t *testing.T) {
+	if got := normalizeAdapter("byte_generative", "interactions"); got != "byte_native_interactions" {
+		t.Fatalf("interaction adapter mismatch: %q", got)
+	}
+	outbound, err := buildNativeOutbound(byteExecuteRequest{
+		AdapterProfile:    "byte_generative",
+		SecretKey:         "secret",
+		ModelRef:          "gemini-3.5-flash",
+		NativeAPISurface:  "interactions",
+		NativeOutboundURL: "https://generativelanguage.googleapis.com/v1beta/interactions?key=secret",
+		NativeRequestBody: map[string]any{
+			"model":                   "caller-model",
+			"input":                   "hello",
+			"previous_interaction_id": "v1_previous",
+			"store":                   false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("build native interaction: %v", err)
+	}
+	body := outboundBody(t, outbound)
+	if body["model"] != "gemini-3.5-flash" || body["previous_interaction_id"] != "v1_previous" || body["store"] != false {
+		t.Fatalf("native interaction fields changed: %#v", body)
+	}
+	delta := feedInteractions(map[string]any{
+		"event_type": "step.delta",
+		"delta":      map[string]any{"type": "text", "text": "part"},
+	})
+	if delta.Text != "part" {
+		t.Fatalf("interaction delta mismatch: %#v", delta)
+	}
+	done := feedInteractions(map[string]any{
+		"event_type":  "interaction.completed",
+		"interaction": map[string]any{"usage": map[string]any{"total_tokens": float64(7)}},
+	})
+	if done.FinishReason != "stop" || done.Usage["total_tokens"] != float64(7) {
+		t.Fatalf("interaction completion mismatch: %#v", done)
+	}
+}
+
 func TestWriteNormalizedFrameShape(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	ok := writeNormalizedFrame(recorder, streamDelta{Text: "hello", FinishReason: "stop", Usage: map[string]any{"prompt_tokens": 3}})

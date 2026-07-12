@@ -15,11 +15,15 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import ByteOptimizationGateCell
+from .models import (
+    ByteEndpointCompatibility,
+    ByteMethodCertification,
+)
 from .provider_cache import provider_prefix_hint as provider_prefix_hint
 from .workload_classification import (
     canonical_api_surface as canonical_api_surface,
@@ -30,25 +34,32 @@ from .workload_classification import (
     has_tool_history,
 )
 
-METHOD_VERSION = "2"
+METHOD_VERSION = "3"
 MIN_GATE_SAMPLES = 30
 MAX_GATE_SAMPLES = 100
 GATE_WINDOW_DAYS = 30
 REQUIRED_PASSING_WINDOWS = 2
 REQUIRED_COST_REDUCTION_PCT = 25.0
 
-MeasurementBasis = Literal["provider_reported", "cache_skipped", "paired_measured", "none"]
+MeasurementBasis = Literal[
+    "provider_counted_counterfactual",
+    "provider_usage_delta",
+    "cache_skipped",
+    "paired_certified",
+    "external_billing_reconciled",
+    "none",
+]
 
 
 @dataclass(frozen=True, slots=True)
 class ExactProofLane:
     lane: Literal["direct", "byte"]
     forced_method_ids: tuple[str, ...] = ()
-    gate_cell_ids: tuple[tuple[str, int], ...] = ()
+    certification_ids: tuple[tuple[str, str], ...] = ()
     harness: str = ""
 
-    def gates(self) -> dict[str, int]:
-        return dict(self.gate_cell_ids)
+    def certifications(self) -> dict[str, str]:
+        return dict(self.certification_ids)
 
 
 _PROOF_LANE: ContextVar[ExactProofLane | None] = ContextVar(
@@ -62,7 +73,7 @@ def exact_measurement_scope(
     lane: Literal["direct", "byte"],
     *,
     forced_method_ids: Sequence[str] = (),
-    gate_cell_ids: dict[str, int] | None = None,
+    certification_ids: dict[str, str] | None = None,
     harness: str = "",
 ) -> Iterator[ExactProofLane]:
     """Bind a server-owned direct or Byte proof lane to the current async context."""
@@ -70,7 +81,13 @@ def exact_measurement_scope(
     proof_lane = ExactProofLane(
         lane=lane,
         forced_method_ids=methods,
-        gate_cell_ids=tuple(sorted((method_id, int(gate_id)) for method_id, gate_id in (gate_cell_ids or {}).items() if method_id in methods)),
+        certification_ids=tuple(
+            sorted(
+                (method_id, str(certification_id))
+                for method_id, certification_id in (certification_ids or {}).items()
+                if method_id in methods and str(certification_id)
+            )
+        ),
         harness=str(harness or "")[:80],
     )
     token = _PROOF_LANE.set(proof_lane)
@@ -89,83 +106,77 @@ class MethodSpec:
     method_id: str
     label: str
     version: str
+    proof_class: Literal[
+        "algebraic_exact",
+        "provider_contract",
+        "model_interpreted",
+        "research",
+    ]
+    default_enabled: bool
     supported_surfaces: tuple[str, ...]
     required_capabilities: tuple[str, ...]
+    touched_regions: tuple[str, ...]
     safety_invariants: tuple[str, ...]
     telemetry_fields: tuple[str, ...]
     quality_validator: str
 
 
 METHOD_REGISTRY: dict[str, MethodSpec] = {
-    "byte_exact_reuse": MethodSpec(
-        method_id="byte_exact_reuse",
-        label="Deterministic exact reuse",
+    "byte_cache_lattice": MethodSpec(
+        method_id="byte_cache_lattice",
+        label="Byte cache lattice",
         version=METHOD_VERSION,
-        supported_surfaces=("chat", "completions", "responses", "messages", "stream"),
-        required_capabilities=(),
-        safety_invariants=("exact_request_identity", "same_endpoint_identity", "tool_free_response"),
-        telemetry_fields=("cache_skipped_input_tokens", "cache_skipped_output_tokens", "lookup_ms"),
-        quality_validator="exact_response",
-    ),
-    "byte_request_coalescing": MethodSpec(
-        method_id="byte_request_coalescing",
-        label="Duplicate-request coalescing",
-        version=METHOD_VERSION,
-        supported_surfaces=("chat", "completions", "responses", "messages", "stream"),
-        required_capabilities=(),
-        safety_invariants=("exact_request_identity", "same_endpoint_identity", "leader_result_passthrough"),
-        telemetry_fields=("coalesced_requests", "queue_wait_ms", "cache_skipped_input_tokens"),
-        quality_validator="exact_response",
-    ),
-    "byte_provider_prefix_cache": MethodSpec(
-        method_id="byte_provider_prefix_cache",
-        label="Provider-prefix caching",
-        version=METHOD_VERSION,
-        supported_surfaces=("chat", "completions", "responses", "messages", "stream", "batch"),
+        proof_class="provider_contract",
+        default_enabled=False,
+        supported_surfaces=(
+            "chat",
+            "completions",
+            "responses",
+            "messages",
+            "interactions",
+            "generate",
+            "stream",
+            "batch",
+        ),
         required_capabilities=("provider_prefix_cache",),
-        safety_invariants=("same_endpoint_identity", "content_unchanged", "generation_parameters_unchanged"),
-        telemetry_fields=("provider_cached_input_tokens", "provider_cache_write_tokens", "hint_ms"),
+        touched_regions=("cache_metadata",),
+        safety_invariants=(
+            "same_endpoint_contract",
+            "content_unchanged",
+            "generation_parameters_unchanged",
+        ),
+        telemetry_fields=(
+            "prefix_nodes",
+            "selected_breakpoints",
+            "expected_net_savings_usd",
+            "provider_cached_input_tokens",
+            "provider_cache_write_tokens",
+            "hint_ms",
+        ),
         quality_validator="provider_output",
     ),
-    "byte_reversible_compaction": MethodSpec(
-        method_id="byte_reversible_compaction",
-        label="Reversible context compaction",
+    "byte_causal_context": MethodSpec(
+        method_id="byte_causal_context",
+        label="Byte causal context",
         version=METHOD_VERSION,
-        supported_surfaces=("chat", "completions", "responses", "messages", "stream", "batch"),
+        proof_class="model_interpreted",
+        default_enabled=False,
+        supported_surfaces=(
+            "chat",
+            "responses",
+            "messages",
+            "interactions",
+            "generate",
+            "stream",
+            "batch",
+        ),
         required_capabilities=(),
-        safety_invariants=("same_endpoint_identity", "exact_duplicate_only", "first_value_preserved", "recall_handle_present"),
-        telemetry_fields=("physical_input_tokens_removed", "recall_handles", "compaction_ms"),
-        quality_validator="task_oracle",
-    ),
-    "byte_exact_payload_dedup": MethodSpec(
-        method_id="byte_exact_payload_dedup",
-        label="Exact schema, embedding, and media deduplication",
-        version=METHOD_VERSION,
-        supported_surfaces=("chat", "responses", "messages", "embeddings", "image", "audio", "video", "batch"),
-        required_capabilities=(),
-        safety_invariants=("same_endpoint_identity", "byte_exact_duplicate_only", "result_order_restored"),
-        telemetry_fields=("duplicate_items_removed", "physical_input_tokens_removed", "dedup_ms"),
-        quality_validator="surface_exactness",
-    ),
-    "byte_agent_loop_recall": MethodSpec(
-        method_id="byte_agent_loop_recall",
-        label="Deterministic agent-loop recall",
-        version=METHOD_VERSION,
-        supported_surfaces=("chat", "responses", "messages", "stream"),
-        required_capabilities=("tools",),
-        safety_invariants=("same_endpoint_identity", "tool_name_exact", "arguments_exact", "result_exact", "tool_pairing_preserved"),
-        telemetry_fields=("duplicate_tool_results_suppressed", "recall_handles", "physical_input_tokens_removed"),
-        quality_validator="tool_trace",
-    ),
-    "byte_coding_context_graph": MethodSpec(
-        method_id="byte_coding_context_graph",
-        label="Coding context state graph",
-        version=METHOD_VERSION,
-        supported_surfaces=("chat", "responses", "messages", "stream", "batch"),
-        required_capabilities=("tools",),
+        touched_regions=("messages", "rag_context", "tool_results"),
         safety_invariants=(
-            "same_endpoint_identity",
+            "same_endpoint_contract",
             "tool_pairing_preserved",
+            "user_constraints_preserved",
+            "failed_and_open_tools_preserved",
             "one_hop_reconstruction",
             "local_sha256_verification",
             "prefix_stable_encoding",
@@ -182,6 +193,135 @@ METHOD_REGISTRY: dict[str, MethodSpec] = {
             "component_effects",
         ),
         quality_validator="tool_trace_and_task_oracle",
+    ),
+    "byte_tool_graph": MethodSpec(
+        method_id="byte_tool_graph",
+        label="Byte tool graph",
+        version=METHOD_VERSION,
+        proof_class="model_interpreted",
+        default_enabled=False,
+        supported_surfaces=(
+            "chat",
+            "responses",
+            "messages",
+            "interactions",
+            "generate",
+            "stream",
+            "batch",
+        ),
+        required_capabilities=("tools",),
+        touched_regions=("tools",),
+        safety_invariants=(
+            "same_endpoint_contract",
+            "tool_name_exact",
+            "arguments_exact",
+            "result_exact",
+            "tool_pairing_preserved",
+            "schema_reconstruction_exact",
+        ),
+        telemetry_fields=(
+            "schema_nodes",
+            "deferred_tools",
+            "schema_tokens_removed",
+            "tool_graph_ms",
+        ),
+        quality_validator="tool_names_arguments_results",
+    ),
+    "byte_asset_ledger": MethodSpec(
+        method_id="byte_asset_ledger",
+        label="Byte asset ledger",
+        version=METHOD_VERSION,
+        proof_class="algebraic_exact",
+        default_enabled=True,
+        supported_surfaces=(
+            "chat",
+            "responses",
+            "messages",
+            "interactions",
+            "generate",
+            "embeddings",
+            "image",
+            "audio",
+            "video",
+            "batch",
+        ),
+        required_capabilities=(),
+        touched_regions=("embeddings", "rag_assets", "media", "files"),
+        safety_invariants=(
+            "same_endpoint_contract",
+            "exact_content_hash",
+            "result_order_restored",
+        ),
+        telemetry_fields=(
+            "duplicate_items_removed",
+            "asset_cache_hits",
+            "provider_asset_handles",
+            "physical_input_tokens_removed",
+            "dedup_ms",
+        ),
+        quality_validator="surface_exactness",
+    ),
+    "byte_exact_work": MethodSpec(
+        method_id="byte_exact_work",
+        label="Byte exact work",
+        version=METHOD_VERSION,
+        proof_class="algebraic_exact",
+        default_enabled=True,
+        supported_surfaces=(
+            "chat",
+            "completions",
+            "responses",
+            "messages",
+            "interactions",
+            "generate",
+            "stream",
+            "embeddings",
+        ),
+        required_capabilities=(),
+        touched_regions=("provider_call",),
+        safety_invariants=(
+            "exact_request_identity",
+            "same_endpoint_contract",
+            "explicit_idempotency_or_concurrent_duplicate",
+            "leader_result_passthrough",
+        ),
+        telemetry_fields=(
+            "coalesced_requests",
+            "idempotent_retries",
+            "queue_wait_ms",
+            "cache_skipped_input_tokens",
+        ),
+        quality_validator="exact_response",
+    ),
+    "byte_verbatim_rail": MethodSpec(
+        method_id="byte_verbatim_rail",
+        label="Byte verbatim rail",
+        version=METHOD_VERSION,
+        proof_class="research",
+        default_enabled=False,
+        supported_surfaces=(
+            "chat",
+            "responses",
+            "messages",
+            "interactions",
+            "generate",
+            "batch",
+        ),
+        required_capabilities=("vision",),
+        touched_regions=("messages", "media"),
+        safety_invariants=(
+            "same_endpoint_contract",
+            "risky_atoms_verbatim",
+            "verbatim_probe_zero_failures",
+            "research_certification_required",
+        ),
+        telemetry_fields=(
+            "verbatim_atoms",
+            "dense_regions",
+            "secondary_channel_tokens",
+            "verbatim_failures",
+        ),
+        quality_validator="verbatim_and_task_oracle",
     ),
 }
 
@@ -211,6 +351,8 @@ def method_supports_request(
                 messages
             ):
                 return False
+        if capability == "vision" and not bool(capabilities.get("vision")):
+            return False
     return True
 
 
@@ -222,7 +364,7 @@ def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def _normalized_endpoint_url(value: str) -> str:
+def _normalized_endpoint_url(value: str, *, bind_credentials: bool = True) -> str:
     parsed = urlsplit(str(value or "").strip())
     path = parsed.path.rstrip("/")
     secret_query_names = {"api_key", "apikey", "key", "token", "access_token", "signature"}
@@ -230,7 +372,11 @@ def _normalized_endpoint_url(value: str) -> str:
         sorted(
             (
                 name,
-                f"[secret:{hashlib.sha256(item.encode('utf-8')).hexdigest()}]"
+                (
+                    f"[secret:{hashlib.sha256(item.encode('utf-8')).hexdigest()}]"
+                    if bind_credentials
+                    else "[credential]"
+                )
                 if name.lower() in secret_query_names
                 else item,
             )
@@ -248,7 +394,6 @@ _ENDPOINT_GENERATION_FIELDS = (
     "top_k",
     "stop",
     "response_format",
-    "tools",
     "tool_choice",
     "seed",
     "n",
@@ -309,10 +454,9 @@ def endpoint_identity(payload: dict[str, Any], *, api_surface: str) -> str:
 def endpoint_capability_fingerprint(payload: dict[str, Any], capabilities: dict[str, Any] | None = None) -> str:
     return _sha256(
         {
-            "endpoint_url": _normalized_endpoint_url(str(payload.get("endpoint_url") or "")),
-            "credential_fingerprint": hashlib.sha256(
-                str(payload.get("secret_key") or "").encode("utf-8")
-            ).hexdigest(),
+            "endpoint_url": _normalized_endpoint_url(
+                str(payload.get("endpoint_url") or ""), bind_credentials=False
+            ),
             "adapter_profile": str(payload.get("adapter_profile") or ""),
             "model_ref": str(payload.get("model_ref") or ""),
             "capabilities": capabilities or {},
@@ -448,10 +592,39 @@ class GateDimensions:
     tool_mode: str
     modality: str
     harness: str
+    provider_family: str = ""
+    model_revision: str = ""
+    capability_signature: str = ""
+    context_regime: str = ""
 
     @property
     def fingerprint(self) -> str:
-        return _sha256(asdict(self))
+        return _sha256(
+            {
+                "adapter_profile": self.adapter_profile,
+                "endpoint_fingerprint": self.endpoint_fingerprint,
+                "provider_family": self.provider_family,
+                "model_revision": self.model_revision or self.model_alias,
+                "api_surface": self.api_surface,
+                "capability_signature": self.capability_signature,
+                "context_regime": self.context_regime or self.workload_family,
+                "modality": self.modality,
+            }
+        )
+
+
+def _provider_family(adapter_profile: str) -> str:
+    return {
+        "byte_messages": "anthropic",
+        "byte_generative": "gemini",
+        "byte_vertex": "vertex",
+        "byte_azure": "azure",
+        "byte_bedrock": "bedrock",
+        "byte_cohere": "cohere",
+        "byte_reasoning": "openai_compatible",
+        "byte_compatible": "openai_compatible",
+        "byte_private": "private",
+    }.get(adapter_profile, "openai_compatible")
 
 
 def gate_dimensions(
@@ -490,6 +663,10 @@ def gate_dimensions(
         ),
         modality=modality,
         harness=(harness or "unknown")[:80],
+        provider_family=_provider_family(str(payload.get("adapter_profile") or "")),
+        model_revision=str(payload.get("model_ref") or model_alias)[:240],
+        capability_signature=_sha256(capabilities or {}),
+        context_regime=workload_family,
     )
 
 
@@ -521,7 +698,18 @@ def embedding_gate_dimensions(
     )
 
 
-_GATE_CACHE: dict[tuple[int, str], tuple[float, dict[str, tuple[int, str, float]]]] = {}
+@dataclass(frozen=True, slots=True)
+class MethodActivation:
+    state: str
+    budget_ms: float
+    certification_id: str = ""
+    compatibility_id: str = ""
+
+
+_GATE_CACHE: dict[
+    tuple[int, str],
+    tuple[float, dict[str, MethodActivation]],
+] = {}
 _GATE_CACHE_TTL_SECONDS = 30.0
 
 
@@ -533,57 +721,189 @@ def invalidate_gate_cache(org_id: int | None = None) -> None:
         _GATE_CACHE.pop(key, None)
 
 
-async def demote_gate_cell(
+async def active_methods_for_cell(
     session: AsyncSession,
-    *,
     org_id: int,
-    gate_cell_id: int,
-    reason: str,
-) -> bool:
-    gate = await session.get(ByteOptimizationGateCell, int(gate_cell_id))
-    if gate is None or gate.org_id != int(org_id) or gate.activation_state != "active":
-        return False
-    gate.activation_state = "demoted"
-    gate.consecutive_passing_windows = 0
-    gate.last_failure_reason = str(reason or "gate_failure")[:240]
-    gate.demoted_at = datetime.now(UTC)
-    await session.flush()
-    invalidate_gate_cache(org_id)
-    return True
-
-
-async def active_methods_for_cell(session: AsyncSession, org_id: int, dimensions: GateDimensions) -> dict[str, tuple[int, str, float]]:
+    dimensions: GateDimensions,
+) -> dict[str, MethodActivation]:
     key = (int(org_id), dimensions.fingerprint)
     cached = _GATE_CACHE.get(key)
     now = time.monotonic()
     if cached is not None and now - cached[0] <= _GATE_CACHE_TTL_SECONDS:
         return dict(cached[1])
-    rows = (
+    scope_keys = (
+        [f"org:{int(org_id)}"]
+        if dimensions.provider_family == "private"
+        else ["global", f"org:{int(org_id)}"]
+    )
+    compatibility = (
         await session.execute(
-            select(ByteOptimizationGateCell).where(
-                ByteOptimizationGateCell.org_id == int(org_id),
-                ByteOptimizationGateCell.cell_fingerprint == dimensions.fingerprint,
-                ByteOptimizationGateCell.activation_state == "active",
+            select(ByteEndpointCompatibility).where(
+                ByteEndpointCompatibility.scope_key.in_(scope_keys),
+                ByteEndpointCompatibility.endpoint_fingerprint
+                == dimensions.endpoint_fingerprint,
+                ByteEndpointCompatibility.model_revision
+                == (dimensions.model_revision or dimensions.model_alias),
+                ByteEndpointCompatibility.native_surface == dimensions.api_surface,
+                ByteEndpointCompatibility.capability_signature
+                == dimensions.capability_signature,
+                ByteEndpointCompatibility.status == "compatible",
             )
         )
-    ).scalars()
-    active = {
-        str(row.method_id): (
-            int(row.id),
-            str(row.activation_state),
-            preflight_budget_ms(float(row.observed_direct_p50_ms or 0.0)),
-        )
-        for row in rows
-        if str(row.method_id) in METHOD_REGISTRY
-        and str(row.method_version) == METHOD_REGISTRY[str(row.method_id)].version
-        and int(row.latest_window_samples or 0) >= MIN_GATE_SAMPLES
-        and int(row.eligible_samples or 0) >= MIN_GATE_SAMPLES
-        and float(row.observed_direct_p50_ms or 0.0) > 0.0
-        and float(row.predicted_overhead_ms or 0.0)
-        <= preflight_budget_ms(float(row.observed_direct_p50_ms or 0.0))
+    ).scalars().first()
+    certifications = list(
+        (
+            await session.execute(
+                select(ByteMethodCertification).where(
+                    ByteMethodCertification.scope_key.in_(scope_keys),
+                    ByteMethodCertification.provider_family
+                    == dimensions.provider_family,
+                    ByteMethodCertification.model_revision
+                    == (dimensions.model_revision or dimensions.model_alias),
+                    ByteMethodCertification.native_surface == dimensions.api_surface,
+                    ByteMethodCertification.capability_signature
+                    == dimensions.capability_signature,
+                    ByteMethodCertification.modality == dimensions.modality,
+                    or_(
+                        ByteMethodCertification.context_regime
+                        == (dimensions.context_regime or dimensions.workload_family),
+                        ByteMethodCertification.context_regime == "*",
+                    ),
+                )
+            )
+        ).scalars()
+    )
+    blocked_methods = {
+        str(row.method_id)
+        for row in certifications
+        if row.activation_state == "demoted"
     }
+    active: dict[str, MethodActivation] = {
+        method_id: MethodActivation(state="active_exact", budget_ms=25.0)
+        for method_id, spec in METHOD_REGISTRY.items()
+        if spec.proof_class == "algebraic_exact" and spec.default_enabled
+        and method_id not in blocked_methods
+    }
+    if compatibility is not None and "byte_cache_lattice" not in blocked_methods:
+        active["byte_cache_lattice"] = MethodActivation(
+            state="active_probed",
+            budget_ms=25.0,
+            compatibility_id=str(compatibility.id),
+        )
+    for row in certifications:
+        method_id = str(row.method_id)
+        spec = METHOD_REGISTRY.get(method_id)
+        required_windows = 1 if spec and spec.proof_class == "provider_contract" else REQUIRED_PASSING_WINDOWS
+        if (
+            row.activation_state != "active"
+            or spec is None
+            or method_id in blocked_methods
+            or str(row.method_version) != spec.version
+            or int(row.consecutive_passing_windows or 0) < required_windows
+            or int(row.latest_window_samples or 0) < MIN_GATE_SAMPLES
+            or int(row.eligible_samples or 0) < MIN_GATE_SAMPLES
+            or float(row.cost_reduction_lcb_pct or 0.0) <= 0.0
+            or int(row.direct_pass_byte_fail_count or 0) > 0
+            or int(row.endpoint_mismatch_count or 0) > 0
+            or int(row.verbatim_failure_count or 0) > 0
+            or max(
+                float(row.ttft_delta_ucb_ms or 0.0),
+                float(row.p50_delta_ucb_ms or 0.0),
+                float(row.p95_delta_ucb_ms or 0.0),
+            )
+            > 0.0
+        ):
+            continue
+        budget = preflight_budget_ms(float(row.observed_direct_p50_ms or 0.0))
+        if float(row.predicted_overhead_ms or 0.0) > budget:
+            continue
+        active[method_id] = MethodActivation(
+            state="active_certified",
+            budget_ms=budget,
+            certification_id=str(row.id),
+        )
     _GATE_CACHE[key] = (now, active)
     return dict(active)
+
+
+async def demote_method_activations(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    dimensions: GateDimensions,
+    activations: dict[str, MethodActivation],
+    reason: str,
+) -> None:
+    """Block the exact v3 cell locally after a verified runtime invariant failure."""
+    now = datetime.now(UTC)
+    failure_reason = str(reason or "runtime_invariant_failure")[:240]
+    for method_id in activations:
+        spec = METHOD_REGISTRY.get(method_id)
+        if spec is None:
+            continue
+        blocker = (
+            await session.execute(
+                select(ByteMethodCertification).where(
+                    ByteMethodCertification.scope_key == f"org:{int(org_id)}",
+                    ByteMethodCertification.provider_family
+                    == dimensions.provider_family,
+                    ByteMethodCertification.model_revision
+                    == (dimensions.model_revision or dimensions.model_alias),
+                    ByteMethodCertification.native_surface == dimensions.api_surface,
+                    ByteMethodCertification.capability_signature
+                    == dimensions.capability_signature,
+                    ByteMethodCertification.modality == dimensions.modality,
+                    ByteMethodCertification.context_regime
+                    == (dimensions.context_regime or dimensions.workload_family),
+                    ByteMethodCertification.method_id == method_id,
+                    ByteMethodCertification.method_version == spec.version,
+                )
+            )
+        ).scalar_one_or_none()
+        if blocker is None:
+            blocker = ByteMethodCertification(
+                id=str(uuid4()),
+                org_id=int(org_id),
+                scope_key=f"org:{int(org_id)}",
+                provider_family=dimensions.provider_family,
+                model_revision=dimensions.model_revision or dimensions.model_alias,
+                native_surface=dimensions.api_surface,
+                capability_signature=dimensions.capability_signature,
+                modality=dimensions.modality,
+                context_regime=dimensions.context_regime
+                or dimensions.workload_family,
+                method_id=method_id,
+                method_version=spec.version,
+                proof_class=spec.proof_class,
+            )
+            session.add(blocker)
+        blocker.activation_state = "demoted"
+        blocker.consecutive_passing_windows = 0
+        blocker.last_failure_reason = failure_reason
+        blocker.demoted_at = now
+        blocker.updated_at = now
+        if failure_reason == "quality_regression":
+            blocker.direct_pass_byte_fail_count = max(
+                1, int(blocker.direct_pass_byte_fail_count or 0)
+            )
+        if failure_reason == "endpoint_identity_violation":
+            blocker.endpoint_mismatch_count = max(
+                1, int(blocker.endpoint_mismatch_count or 0)
+            )
+        if method_id == "byte_verbatim_rail" and "verbatim" in failure_reason:
+            blocker.verbatim_failure_count = max(
+                1, int(blocker.verbatim_failure_count or 0)
+            )
+        blocker.evidence_json = _canonical_json(
+            {
+                "source": "runtime",
+                "reason": failure_reason,
+                "cell_fingerprint": dimensions.fingerprint,
+                "observed_at": now.isoformat(),
+            }
+        )
+    await session.flush()
+    invalidate_gate_cache(org_id)
 
 
 @dataclass(slots=True)
@@ -599,21 +919,25 @@ class MethodEffect:
     provider_cache_write_input_tokens: int = 0
     measured_savings_usd: float = 0.0
     overhead_ms: float = 0.0
-    gate_cell_id: int | None = None
+    certification_id: str = ""
+    compatibility_id: str = ""
     activation_state: str = "observing"
     telemetry: dict[str, Any] = field(default_factory=dict)
 
 
-def initial_method_effects(active: dict[str, tuple[int, str, float]]) -> dict[str, MethodEffect]:
+def initial_method_effects(
+    active: dict[str, MethodActivation],
+) -> dict[str, MethodEffect]:
     effects: dict[str, MethodEffect] = {}
     for method_id in METHOD_REGISTRY:
         gate = active.get(method_id)
         effects[method_id] = MethodEffect(
             method_id=method_id,
             eligible=gate is not None,
-            reason="gate_active" if gate else "gate_not_active",
-            gate_cell_id=gate[0] if gate else None,
-            activation_state=gate[1] if gate else "observing",
+            reason="certification_active" if gate else "certification_not_active",
+            certification_id=gate.certification_id if gate else "",
+            compatibility_id=gate.compatibility_id if gate else "",
+            activation_state=gate.state if gate else "observing",
         )
     return effects
 
@@ -624,39 +948,6 @@ def _message_dict(message: Any) -> dict[str, Any]:
     if hasattr(message, "model_dump"):
         return message.model_dump(exclude_none=True)
     return {"role": str(getattr(message, "role", "")), "content": getattr(message, "content", "")}
-
-
-def compact_exact_duplicates(messages: Sequence[Any], *, min_tokens: int = 96) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    started = time.perf_counter()
-    seen: dict[tuple[str, str], str] = {}
-    compacted: list[dict[str, Any]] = []
-    removed = 0
-    handles: list[str] = []
-    for raw in messages:
-        message = _message_dict(raw)
-        role = str(message.get("role") or "")
-        content = message.get("content")
-        if not isinstance(content, str) or estimated_tokens(content) < min_tokens or role not in {"tool", "system", "user"}:
-            compacted.append(message)
-            continue
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:20]
-        key = (role, digest)
-        first_handle = seen.get(key)
-        if first_handle is None:
-            handle = f"byte_recall:{digest}"
-            seen[key] = handle
-            compacted.append(message)
-            continue
-        replacement = f"[Byte exact duplicate; recall {first_handle}. The content is byte-identical to its earlier occurrence.]"
-        removed += max(0, estimated_tokens(content) - estimated_tokens(replacement))
-        handles.append(first_handle)
-        compacted.append({**message, "content": replacement})
-    return compacted, {
-        "status": "applied" if removed else "no_safe_opportunity",
-        "physical_input_tokens_removed": removed,
-        "recall_handles": sorted(set(handles)),
-        "overhead_ms": (time.perf_counter() - started) * 1000.0,
-    }
 
 
 def compact_agent_loop_duplicates(
@@ -730,30 +1021,6 @@ def compact_agent_loop_duplicates(
     }
 
 
-def deduplicate_exact_tools(tools: Sequence[dict[str, Any]] | None) -> tuple[list[dict[str, Any]] | None, dict[str, Any]]:
-    started = time.perf_counter()
-    if not tools:
-        return None if tools is None else [], {"status": "no_safe_opportunity", "duplicate_items_removed": 0, "physical_input_tokens_removed": 0, "overhead_ms": 0.0}
-    seen: set[str] = set()
-    kept: list[dict[str, Any]] = []
-    removed_tokens = 0
-    for tool in tools:
-        encoded = _canonical_json(tool)
-        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-        if digest in seen:
-            removed_tokens += estimated_tokens(encoded)
-            continue
-        seen.add(digest)
-        kept.append(tool)
-    removed = len(tools) - len(kept)
-    return kept, {
-        "status": "applied" if removed else "no_safe_opportunity",
-        "duplicate_items_removed": removed,
-        "physical_input_tokens_removed": removed_tokens,
-        "overhead_ms": (time.perf_counter() - started) * 1000.0,
-    }
-
-
 _MEDIA_PART_TYPES = {
     "image",
     "image_url",
@@ -771,46 +1038,30 @@ def deduplicate_exact_media(
     media_items: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     started = time.perf_counter()
-    seen: set[str] = set()
-    duplicate_parts = 0
-    bytes_removed = 0
-    output_messages: list[dict[str, Any]] = []
-    for raw_message in messages:
-        message = dict(raw_message)
+    # Repeated media occurrences are semantically observable (for example, image
+    # position in a comparison). Keep every occurrence until a same-endpoint file
+    # handle can replace the bytes without changing the ordered prompt structure.
+    output_messages = [dict(message) for message in messages]
+    kept_media = [dict(item) for item in media_items or []]
+    hashes: list[str] = []
+    for message in output_messages:
         content = message.get("content")
         if not isinstance(content, list):
-            output_messages.append(message)
             continue
-        kept_parts: list[Any] = []
         for part in content:
-            if not isinstance(part, dict) or str(part.get("type") or "") not in _MEDIA_PART_TYPES:
-                kept_parts.append(part)
-                continue
-            encoded = _canonical_json(part)
-            digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-            if digest in seen:
-                duplicate_parts += 1
-                bytes_removed += len(encoded.encode("utf-8"))
-                continue
-            seen.add(digest)
-            kept_parts.append(part)
-        message["content"] = kept_parts
-        output_messages.append(message)
-
-    kept_media: list[dict[str, Any]] = []
-    for item in media_items or []:
-        encoded = _canonical_json(item)
-        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-        if digest in seen:
-            duplicate_parts += 1
-            bytes_removed += len(encoded.encode("utf-8"))
-            continue
-        seen.add(digest)
-        kept_media.append(dict(item))
+            if isinstance(part, dict) and str(part.get("type") or "") in _MEDIA_PART_TYPES:
+                hashes.append(hashlib.sha256(_canonical_json(part).encode("utf-8")).hexdigest())
+    hashes.extend(
+        hashlib.sha256(_canonical_json(item).encode("utf-8")).hexdigest()
+        for item in kept_media
+    )
+    duplicates_observed = len(hashes) - len(set(hashes))
     return output_messages, kept_media, {
-        "status": "applied" if duplicate_parts else "no_safe_opportunity",
-        "duplicate_media_removed": duplicate_parts,
-        "physical_bytes_removed": bytes_removed,
+        "status": "no_safe_opportunity",
+        "reason": "provider_asset_handle_required" if duplicates_observed else "no_exact_duplicate_asset",
+        "duplicate_media_observed": duplicates_observed,
+        "duplicate_media_removed": 0,
+        "physical_bytes_removed": 0,
         "physical_input_tokens_removed": 0,
         "overhead_ms": (time.perf_counter() - started) * 1000.0,
     }
@@ -916,13 +1167,19 @@ class GateEvaluation:
     reason: str
 
 
-def evaluate_gate_window(samples: Sequence[PairedMeasurement], *, now: datetime | None = None) -> GateEvaluation:
+def evaluate_gate_window(
+    samples: Sequence[PairedMeasurement],
+    *,
+    now: datetime | None = None,
+    required_cost_reduction_pct: float = 0.0,
+    include_ineligible: bool = False,
+) -> GateEvaluation:
     current = now or datetime.now(UTC)
     cutoff = current - timedelta(days=GATE_WINDOW_DAYS)
     eligible = [
         sample
         for sample in samples
-        if sample.eligible
+        if (include_ineligible or sample.eligible)
         and (
             sample.created_at
             if sample.created_at.tzinfo is not None
@@ -944,7 +1201,7 @@ def evaluate_gate_window(samples: Sequence[PairedMeasurement], *, now: datetime 
     reason = "passed"
     if regressions:
         reason = "quality_regression"
-    elif cost_lcb < REQUIRED_COST_REDUCTION_PCT:
+    elif cost_lcb <= required_cost_reduction_pct:
         reason = "cost_reduction_below_slo"
     elif max(ttft_ucb, p50_ucb, p95_ucb) > 0:
         reason = "latency_regression"
@@ -959,6 +1216,20 @@ def evaluate_gate_window(samples: Sequence[PairedMeasurement], *, now: datetime 
         p95_delta_ucb_ms=p95_ucb,
         direct_pass_byte_fail_count=regressions,
         reason=reason,
+    )
+
+
+def evaluate_portfolio_window(
+    samples: Sequence[PairedMeasurement],
+    *,
+    now: datetime | None = None,
+) -> GateEvaluation:
+    """Evaluate the product SLO over every request, including measured no-op traffic."""
+    return evaluate_gate_window(
+        samples,
+        now=now,
+        required_cost_reduction_pct=REQUIRED_COST_REDUCTION_PCT,
+        include_ineligible=True,
     )
 
 

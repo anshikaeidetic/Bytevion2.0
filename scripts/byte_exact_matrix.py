@@ -26,13 +26,12 @@ from byte_api.exact_optimization import (
 from byte_api.harness_catalog import HARNESS_CATALOG, render_configuration
 
 EXPECTED_METHODS = {
-    "byte_exact_reuse",
-    "byte_request_coalescing",
-    "byte_provider_prefix_cache",
-    "byte_reversible_compaction",
-    "byte_exact_payload_dedup",
-    "byte_agent_loop_recall",
-    "byte_coding_context_graph",
+    "byte_cache_lattice",
+    "byte_causal_context",
+    "byte_tool_graph",
+    "byte_asset_ledger",
+    "byte_exact_work",
+    "byte_verbatim_rail",
 }
 
 REQUIRED_PATHS = {
@@ -44,7 +43,7 @@ REQUIRED_PATHS = {
     "/v1/models",
     "/api/v1/optimizations",
     "/api/v1/optimizations/registry",
-    "/api/v1/optimizations/gates",
+    "/api/v1/optimizations/certifications",
     "/api/v1/optimizations/paired-samples",
     "/api/v1/optimizations/matrix",
     "/api/v1/integrations",
@@ -337,13 +336,12 @@ def _live_corpus() -> list[tuple[str, dict[str, Any]]]:
         "metadata": {"quality_validator": "numeric", "expected": 777},
     }
     return [
-        ("byte_exact_reuse", standard),
-        ("byte_request_coalescing", standard),
-        ("byte_provider_prefix_cache", standard),
-        ("byte_reversible_compaction", standard),
-        ("byte_exact_payload_dedup", {**standard, "tools": [tool, tool]}),
-        ("byte_agent_loop_recall", agent),
-        ("byte_coding_context_graph", coding_graph),
+        ("byte_cache_lattice", standard),
+        ("byte_causal_context", coding_graph),
+        ("byte_tool_graph", {**standard, "tools": [tool, tool]}),
+        ("byte_asset_ledger", agent),
+        ("byte_exact_work", standard),
+        ("byte_verbatim_rail", coding_graph),
     ]
 
 

@@ -44,6 +44,7 @@ export function SettingsView() {
   const [mfa, setMfa] = useState<{ secret: string; otpauth_uri: string } | null>(null);
   const [mfaCode, setMfaCode] = useState("");
   const [retention, setRetention] = useState("");
+  const [rawContentRetention, setRawContentRetention] = useState(false);
   const [confirmDialog, confirm] = useConfirm();
 
   const reloadSecurity = async () => {
@@ -62,6 +63,10 @@ export function SettingsView() {
       ByteAPI.health.check(),
     ]);
     setAccount(valueOf(accountResult, null) as unknown as JsonRecord | null);
+    if (accountResult.status === "fulfilled") {
+      setRetention(String(accountResult.value.org.retention_days ?? 0));
+      setRawContentRetention(Boolean(accountResult.value.org.raw_content_retention));
+    }
     setConnections(valueOf(connectionResult, []));
     setModels(valueOf(modelResult, []));
     setKeys(valueOf(keyResult, []));
@@ -139,6 +144,17 @@ export function SettingsView() {
   const saveRetention = () =>
     runSecurity("retention", () => ByteAPI.security.setRetention(Math.max(0, Number.parseInt(retention || "0", 10) || 0)), false);
 
+  const saveContentRetention = (enabled: boolean) =>
+    runSecurity(
+      "content-retention",
+      async () => {
+        const result = await ByteAPI.security.setContentRetention(enabled);
+        setRawContentRetention(result.raw_content_retention);
+        await reload();
+      },
+      false,
+    );
+
   const exportAccount = () =>
     runSecurity("export", async () => {
       const data = await ByteAPI.security.exportData();
@@ -156,7 +172,7 @@ export function SettingsView() {
   const currentRole = readString(user, "role", "member");
   const isOwner = currentRole === "owner";
   const isManager = currentRole === "owner" || currentRole === "admin";
-  const roleOptions = isOwner ? ["owner", "admin", "member", "billing", "viewer"] : ["admin", "member", "billing", "viewer"];
+  const roleOptions = isOwner ? ["owner", "admin", "manager", "member", "billing", "viewer"] : ["admin", "manager", "member", "billing", "viewer"];
   const enabledModels = models.filter((item) => item.enabled).length;
   const pricedModels = models.filter((item) => item.pricing_status === "verified").length;
   const activeKeys = keys.filter((item) => item.active).length;
@@ -214,7 +230,7 @@ export function SettingsView() {
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium text-foreground">{readString(member, "email", memberId)}</p>
                         <p className="text-xs text-muted">
-                          {Boolean(member["google_linked"]) ? "Google · " : ""}
+                          {Boolean(member["google_linked"]) ? "Google / " : ""}
                           {Boolean(member["mfa_enabled"]) ? "MFA on" : "MFA off"}
                         </p>
                       </div>
@@ -319,6 +335,23 @@ export function SettingsView() {
                 Export
               </Button>
             </div>
+            {isManager ? (
+              <label className="mt-4 flex min-w-0 items-start gap-3 border-t border-line pt-4">
+                <input
+                  type="checkbox"
+                  className="focus-ring mt-0.5 size-4 shrink-0 accent-[var(--accent)]"
+                  checked={rawContentRetention}
+                  disabled={busy === "content-retention"}
+                  onChange={(event) => void saveContentRetention(event.target.checked)}
+                />
+                <span className="min-w-0">
+                  <span className="block text-sm font-medium text-foreground">Retain raw request content</span>
+                  <span className="mt-0.5 block text-xs leading-5 text-muted">
+                    Off by default. Byte otherwise stores hashes, usage, attribution, tool names, status, and timing only.
+                  </span>
+                </span>
+              </label>
+            ) : null}
           </Panel>
 
         </Section>
@@ -326,9 +359,9 @@ export function SettingsView() {
         <Section title="Optimization" summary="Automatic exact-endpoint policy and activation state.">
           <Panel className="xl:col-span-4" title="Policy" eyebrow={overview?.policy.version ?? "loading"}>
             <SignalRow label="Mode" value="automatic" />
-            <SignalRow label="Cost target" value={`${overview?.policy.target_cost_reduction_pct ?? 25}% minimum`} />
+            <SignalRow label="Cost target" value={`${overview?.policy.target_cost_reduction_lcb_pct ?? 25}% LCB`} />
             <SignalRow label="Latency" status={overview?.policy.latency_contract ?? "checking"} />
-            <SignalRow label="Active gates" value={`${compactNumber(overview?.summary.active_gate_cells)} / ${compactNumber(overview?.summary.gate_cells)}`} />
+            <SignalRow label="Active certifications" value={`${compactNumber(overview?.summary.active_certification_cells)} / ${compactNumber(overview?.summary.certification_cells)}`} />
           </Panel>
 
           <Panel className="xl:col-span-4" title="Proof state" eyebrow="paired measurements">
@@ -340,8 +373,8 @@ export function SettingsView() {
 
           <Panel className="xl:col-span-4" title="Coverage" eyebrow="eligibility">
             <SignalRow label="Eligibility rate" value={`${(overview?.summary.eligibility_rate_pct ?? 0).toFixed(2)}%`} />
-            <SignalRow label="Observing" value={compactNumber(overview?.summary.observing_gate_cells)} />
-            <SignalRow label="Demoted" value={compactNumber(overview?.summary.demoted_gate_cells)} />
+            <SignalRow label="Observing" value={compactNumber(overview?.summary.observing_certification_cells)} />
+            <SignalRow label="Demoted" value={compactNumber(overview?.summary.demoted_certification_cells)} />
             <SignalRow label="Usage untrusted" value={compactNumber(overview?.summary.usage_untrusted_samples)} />
           </Panel>
 
@@ -350,22 +383,22 @@ export function SettingsView() {
               rows={(overview?.methods ?? []).map((method) => ({
                 label: method.label,
                 status: method.applied_requests > 0 ? "measured" : "observing",
-                detail: `${compactNumber(method.applied_requests)} applied ? ${compactNumber(method.physical_input_tokens_removed)} physical tokens ? $${method.measured_savings_usd.toFixed(6)}`,
+                detail: `${compactNumber(method.applied_requests)} applied / ${compactNumber(method.physical_input_tokens_removed)} physical tokens / $${method.measured_savings_usd.toFixed(6)}`,
               }))}
             />
           </Panel>
 
-          <Panel className="xl:col-span-6" title="Gate cells" eyebrow="latest window">
-            {(overview?.gates ?? []).length ? (
+          <Panel className="xl:col-span-6" title="Certification cells" eyebrow="latest window">
+            {(overview?.certifications ?? []).length ? (
               <StatusRows
-                rows={(overview?.gates ?? []).slice(0, 12).map((gate) => ({
-                  label: `${gate.harness} ? ${gate.model_alias} ? ${gate.method_id}`,
-                  status: gate.activation_state,
-                  detail: `${compactNumber(gate.eligible_samples)} samples ? ${gate.cost_reduction_lcb_pct.toFixed(2)}% cost LCB ? ${gate.p95_delta_ucb_ms.toFixed(1)} ms p95 UCB`,
+                rows={(overview?.certifications ?? []).slice(0, 12).map((certification) => ({
+                  label: `${certification.provider_family} / ${certification.model_revision} / ${certification.method_id}`,
+                  status: certification.activation_state,
+                  detail: `${compactNumber(certification.samples)} samples / ${certification.cost_reduction_lcb_pct.toFixed(2)}% cost LCB / ${certification.p95_delta_ucb_ms.toFixed(1)} ms p95 UCB`,
                 }))}
               />
             ) : (
-              <EmptyState title="No gate cells yet" body="Paired samples populate exact endpoint gate cells." />
+              <EmptyState title="No certification cells yet" body="Paired samples populate exact endpoint certifications." />
             )}
           </Panel>
         </Section>

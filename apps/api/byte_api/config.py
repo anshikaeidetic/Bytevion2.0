@@ -50,7 +50,7 @@ class Settings:
         self.attachment_ready_timeout_seconds = max(0.0, float(os.getenv('BYTE_ATTACHMENT_READY_TIMEOUT_SECONDS', '8.0')))
         self.video_keyframes_per_scene_max = max(1, int(os.getenv('BYTE_VIDEO_KEYFRAMES_PER_SCENE_MAX', '4')))
         self.video_chapter_min_seconds = max(5, int(os.getenv('BYTE_VIDEO_CHAPTER_MIN_SECONDS', '20')))
-        self.run_recorder_enabled = os.getenv('BYTE_RUN_RECORDER', '1').strip().lower() in {'1', 'true', 'on', 'yes'}
+        self.run_recorder_enabled = os.getenv('BYTE_RUN_RECORDER', '0').strip().lower() in {'1', 'true', 'on', 'yes'}
         self.run_recorder_retention_bundles = max(1, int(os.getenv('BYTE_RUN_RECORDER_RETENTION_BUNDLES', '200')))
         self.billing_currency_default = os.getenv('BYTE_BILLING_CURRENCY_DEFAULT', 'INR').strip().upper() or 'INR'
         self.billing_enabled = os.getenv('BYTE_BILLING_ENABLED', '0') == '1'

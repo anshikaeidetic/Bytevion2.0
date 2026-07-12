@@ -17,7 +17,7 @@
     "lint:python:fix": "python -B -m ruff check apps/api scripts --fix",
     "check:web": "npm --prefix apps/web run check",
     "check:api": "python scripts/check_api_syntax.py",
-    "check:migrations": "python -B scripts/check_alembic_graph.py && python -B scripts/check_migration_0112.py && python -B scripts/check_schema_drift.py",
+    "check:migrations": "python -B scripts/check_alembic_graph.py && python -B scripts/check_migration_0112.py && python -B scripts/check_migration_0114.py && python -B scripts/check_schema_drift.py",
     "test:api": "python -B -m pytest apps/api/tests",
     "security:audit": "python -B scripts/security_audit.py",
     "quality:audit": "python -B scripts/code_quality_audit.py",

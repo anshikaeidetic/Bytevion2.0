@@ -1,6 +1,7 @@
 ﻿import type {
   ApiKeyCreateResponse,
   ApiKeyRecord,
+  AnalyticsOverview,
   AttachmentRecord,
   AuthResponse,
   BatchJob,
@@ -10,14 +11,20 @@
   HealthResponse,
   IntegrationDefinition,
   JsonRecord,
+  BudgetRecord,
+  ConnectorRecord,
+  CostCenterRecord,
   MetricsSummary,
   ModelConnection,
   OptimizationsResponse,
   Organization,
   ProviderModel,
+  PrincipalRecord,
   RequestListResponse,
   RequestSummary,
   RuntimeResponse,
+  SpendAnalytics,
+  TeamRecord,
   UsageTimeseries,
   User,
 } from "./types";
@@ -231,6 +238,33 @@ async function uploadFile<T>(path: string, file: File): Promise<T> {
   return JSON.parse(text) as T;
 }
 
+async function uploadForm<T>(path: string, values: Record<string, string>, file: File): Promise<T> {
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const form = new FormData();
+  for (const [key, value] of Object.entries(values)) form.append(key, value);
+  form.append("file", file);
+  let response: Response;
+  try {
+    response = await fetch(`${API_PREFIX}${path}`, {
+      method: "POST",
+      headers,
+      credentials: "include",
+      body: form,
+    });
+  } catch (error) {
+    normalizeFetchError(error);
+  }
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    const parsed = parseErrorDetail(detail, `BYTE_API_${response.status}`);
+    throw new ByteAPIError({ status: response.status, code: parsed.code, detail: parsed.detail });
+  }
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
 export async function* streamSSE(
   url: string,
   body: unknown,
@@ -338,6 +372,11 @@ export const ByteAPI = {
     exportData: () => request<JsonRecord>("/account/export"),
     deleteAccount: () => request<{ status: string }>("/account", { method: "DELETE" }),
     setRetention: (retention_days: number) => request<{ retention_days: number }>("/org/retention", { method: "PATCH", body: { retention_days } }),
+    setContentRetention: (enabled: boolean) =>
+      request<{ raw_content_retention: boolean; recording_available: boolean; purged_bundles: number; purged_context_nodes: number }>(
+        "/org/content-retention",
+        { method: "PATCH", body: { enabled } },
+      ),
   },
   account: {
     reset: () => request<JsonRecord>("/account/reset", { method: "POST" }),
@@ -380,7 +419,7 @@ export const ByteAPI = {
   },
   keys: {
     list: async () => unwrapArray<ApiKeyRecord>(await request<unknown>("/keys"), "keys"),
-    create: (body: { name: string; harness: string; model_alias: string }) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body }),
+    create: (body: { name: string; harness: string; model_alias: string; principal_id?: string; team_id?: string; cost_center_id?: string; key_type?: "person" | "service" }) => request<ApiKeyCreateResponse>("/keys", { method: "POST", body }),
     rotate: (id: string) => request<ApiKeyCreateResponse>(`/keys/${seg(id)}/rotate`, { method: "POST", body: {} }),
     remove: (id: string) => request<void>(`/keys/${seg(id)}`, { method: "DELETE" }),
   },
@@ -420,7 +459,6 @@ export const ByteAPI = {
   optimizations: {
     overview: () => request<OptimizationsResponse>("/optimizations"),
     registry: () => request<JsonRecord>("/optimizations/registry"),
-    gates: async () => unwrapArray<JsonRecord>(await request<unknown>("/optimizations/gates"), "items"),
     pairedSamples: async (limit = 100) =>
       unwrapArray<JsonRecord>(await request<unknown>(`/optimizations/paired-samples?limit=${limit}`), "items"),
     requestEffects: async (requestId: string | number) =>
@@ -435,6 +473,38 @@ export const ByteAPI = {
   },
   cache: {
     stats: () => request<JsonRecord>("/cache/stats"),
+  },
+  analytics: {
+    overview: (days = 30) => request<AnalyticsOverview>(`/analytics/overview?days=${days}`),
+    spend: (days = 30, filters?: Record<string, string>) => {
+      const params = new URLSearchParams({ days: String(days), ...(filters ?? {}) });
+      return request<SpendAnalytics>(`/analytics/spend?${params}`);
+    },
+    people: (days = 30) => request<{ people: JsonRecord[] }>(`/analytics/people?days=${days}`),
+    tools: (days = 30) => request<{ tools: JsonRecord[] }>(`/analytics/tools?days=${days}`),
+    requests: (params?: Record<string, string>) => request<{ requests: JsonRecord[] }>(`/analytics/requests${params ? `?${new URLSearchParams(params)}` : ""}`),
+    subscriptions: () => request<{ subscriptions: JsonRecord[]; duplicate_assignees: number; identity_redacted: boolean }>("/analytics/subscriptions"),
+    reconciliation: (days = 30) => request<JsonRecord>(`/analytics/reconciliation?days=${days}`),
+  },
+  enterprise: {
+    principals: async () => unwrapArray<PrincipalRecord>(await request<unknown>("/principals"), "principals"),
+    createPrincipal: (body: { display_name: string; email?: string; principal_type: "person" | "service"; principal_key?: string }) => request<PrincipalRecord>("/principals", { method: "POST", body }),
+    teams: async () => unwrapArray<TeamRecord>(await request<unknown>("/teams"), "teams"),
+    createTeam: (body: { name: string; manager_principal_id?: string }) => request<TeamRecord>("/teams", { method: "POST", body }),
+    costCenters: async () => unwrapArray<CostCenterRecord>(await request<unknown>("/cost-centers"), "cost_centers"),
+    createCostCenter: (body: { code: string; name: string; owner_principal_id?: string }) => request<CostCenterRecord>("/cost-centers", { method: "POST", body }),
+    budgets: () => request<{ budgets: BudgetRecord[]; open_alerts: JsonRecord[] }>("/budgets"),
+    createBudget: (body: JsonRecord) => request<BudgetRecord>("/budgets", { method: "POST", body }),
+    connectors: async () => request<{ connectors: ConnectorRecord[]; supported_providers: string[] }>("/connectors"),
+    createConnector: (body: JsonRecord) => request<ConnectorRecord>("/connectors", { method: "POST", body }),
+    updateConnector: (id: string, body: JsonRecord) => request<ConnectorRecord>(`/connectors/${seg(id)}`, { method: "PATCH", body }),
+    removeConnector: (id: string) => request<{ deleted: boolean }>(`/connectors/${seg(id)}`, { method: "DELETE" }),
+    testConnector: (id: string) => request<JsonRecord>(`/connectors/${seg(id)}/test`, { method: "POST" }),
+    syncConnector: (id: string) => request<JsonRecord>(`/connectors/${seg(id)}/sync`, { method: "POST" }),
+    importConnector: (id: string, file: File, vendor: string) => uploadForm<JsonRecord>(`/connectors/${seg(id)}/import`, { vendor }, file),
+    certifications: async () => unwrapArray<JsonRecord>(await request<unknown>("/optimizations/certifications"), "certifications"),
+    calibrationJobs: async () => unwrapArray<JsonRecord>(await request<unknown>("/optimizations/calibration-jobs"), "jobs"),
+    optimizationSlo: () => request<JsonRecord>("/optimizations/slo"),
   },
   proofs: {
     run: (body: { suite: string[]; samples_per_task?: number; model: string; harness?: string; method_ids?: string[]; stream?: boolean }) => request<JsonRecord>("/prove", { method: "POST", body }),

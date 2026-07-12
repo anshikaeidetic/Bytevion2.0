@@ -1,6 +1,6 @@
 """Tests for the BYTE_NATIVE_REQUEST_FAILED request path: distinct codes for distinct
 failure modes, the real upstream reason surfaced end-to-end, transient retry/backoff
-tuning, and the OpenAI/Anthropic-compatible error envelopes the CLI parses.
+tuning, and the native-compatible error envelopes harness clients parse.
 
 These guard the fix that stopped a genuine upstream failure from being swallowed into a
 200 "Byte request failed." body (non-stream) or an opaque code-only SSE frame (stream)."""
@@ -112,12 +112,8 @@ def test_compatible_chat_failure_returns_envelope_with_provider_reason(monkeypat
         # The upstream 400 is mirrored, not masked as a 200.
         assert resp.status_code == 400, resp.text
         body = resp.json()
-        # OpenAI-compatible error union: {error:{message,type,code}}.
-        assert body["error"]["code"] == "BYTE_NATIVE_BAD_REQUEST"
-        assert "context_length_exceeded" in body["error"]["message"]
-        assert body["error"]["type"] == "byte_gateway_error"
-        # Legacy detail key preserved for first-party callers.
-        assert body["detail"] == "BYTE_NATIVE_BAD_REQUEST"
+        # Native provider status and body are returned without a Byte wrapper.
+        assert body == {"error": {"message": "context_length_exceeded"}}
 
 
 def test_compatible_messages_failure_returns_anthropic_envelope(monkeypatch: Any) -> None:
@@ -136,10 +132,7 @@ def test_compatible_messages_failure_returns_anthropic_envelope(monkeypatch: Any
             json={"model": alias, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
         )
         assert resp.status_code == 502, resp.text
-        body = resp.json()
-        assert body["type"] == "error"
-        assert body["error"]["code"] == "BYTE_NATIVE_REQUEST_FAILED"
-        assert "upstream 502" in body["error"]["message"]
+        assert resp.text == "boom"
 
 
 # --------------------------------------------------------------------------- #
@@ -149,7 +142,14 @@ def test_compatible_messages_failure_returns_anthropic_envelope(monkeypatch: Any
 
 def test_stream_error_frame_includes_provider_reason(monkeypatch: Any) -> None:
     async def _fail_stream(payload: dict[str, Any], timeout_seconds: float):
-        raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", "detail", status=503, provider_message="service unavailable")
+        raise ByteNativeError(
+            "BYTE_NATIVE_REQUEST_FAILED",
+            json.dumps(
+                {"error": {"message": "service unavailable", "type": "upstream_error"}}
+            ),
+            status=503,
+            provider_message="service unavailable",
+        )
         yield  # pragma: no cover - generator marker
 
     monkeypatch.setattr(services, "native_stream", _fail_stream)
@@ -165,12 +165,9 @@ def test_stream_error_frame_includes_provider_reason(monkeypatch: Any) -> None:
         )
         assert resp.status_code == 200  # SSE transport is 200; the error rides in a frame.
         frames = [line[len("data: ") :] for line in resp.text.splitlines() if line.startswith("data: ") and "[DONE]" not in line]
-        errors = [json.loads(f) for f in frames if '"error"' in f]
-        assert errors, resp.text
-        err = errors[0]["error"]
-        assert err["code"] == "BYTE_NATIVE_REQUEST_FAILED"
-        assert "service unavailable" in err["message"]
-        assert err["param"] == "upstream_status=503"
+        assert [json.loads(frame) for frame in frames] == [
+            {"error": {"message": "service unavailable", "type": "upstream_error"}}
+        ]
 
 
 def test_stream_error_event_carries_detail(monkeypatch: Any) -> None:
@@ -195,6 +192,7 @@ def test_stream_error_event_carries_detail(monkeypatch: Any) -> None:
         assert err_events[0]["error"] == "BYTE_NATIVE_RATE_LIMITED"
         assert err_events[0]["error_detail"] == "slow down"
         assert err_events[0]["error_status"] == 429
+        assert err_events[0]["upstream_error_body"] == "rate"
         # Metrics persist the reason for observability.
         assert events[-1]["metrics"]["error_code"] == "BYTE_NATIVE_RATE_LIMITED"
         assert events[-1]["metrics"]["error_detail"] == "slow down"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -69,6 +70,7 @@ from .models import (
     ByteChatMessage,
     ByteChatSession,
     ByteCodeProject,
+    ByteContextNode,
     ByteEndpoint,
     ByteMcpServer,
     ByteModelCapabilityObservation,
@@ -76,6 +78,8 @@ from .models import (
     ByteProviderModel,
     ByteRefreshToken,
     ByteRequest,
+    ByteRunBundle,
+    ByteRunTurn,
     ByteUser,
     Organization,
 )
@@ -149,6 +153,9 @@ class MfaVerifyIn(BaseModel):
 class RetentionUpdateIn(BaseModel):
     retention_days: int = Field(ge=0, le=3650)
 
+class RawContentRetentionUpdateIn(BaseModel):
+    enabled: bool
+
 class ChatSessionCreate(BaseModel):
     title: str = Field(default="New session", max_length=240)
     mode: str = Field(default="chat", pattern=r"^(chat|compare|code)$")
@@ -195,7 +202,7 @@ class ProveCreate(BaseModel):
     samples_per_task: int = Field(default=1, ge=1, le=byte_prove.MAX_SAMPLES_PER_TASK)
     model: str | None = Field(default=None, min_length=1, max_length=120)
     harness: str = Field(default="admin", min_length=1, max_length=80)
-    method_ids: list[str] = Field(default_factory=lambda: ["byte_exact_reuse"], min_length=1, max_length=6)
+    method_ids: list[str] = Field(default_factory=lambda: ["byte_exact_work"], min_length=1, max_length=6)
     stream: bool = False
 
     @field_validator("suite")
@@ -735,6 +742,22 @@ def _batch_job_out(job: ByteBatchJob) -> dict[str, Any]:
         "completed_at": serialize_dt(job.completed_at) if job.completed_at else None,
     }
 
+
+def _batch_prefix_key(job: ByteBatchJob) -> str:
+    try:
+        messages = json.loads(job.messages_json or "[]")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        messages = []
+    stable_prefix = messages[:-1] if isinstance(messages, list) and messages else []
+    encoded = json.dumps(
+        {"model": job.model, "stable_prefix": stable_prefix},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
 async def _run_batch_job(session: AsyncSession, job: ByteBatchJob, org_id: int) -> ByteBatchJob:
     if job.org_id != org_id:
         raise ValueError("BYTE_BATCH_JOB_NOT_FOUND")
@@ -1250,6 +1273,69 @@ def register_product_routes(app: FastAPI) -> None:
         await audit(session, "byte.org.retention_changed", str(payload.retention_days), actor=current, request=request, detail={"retention_days": payload.retention_days})
         return {"retention_days": org.retention_days}
 
+    @app.patch("/api/v1/org/content-retention")
+    async def set_org_content_retention(
+        payload: RawContentRetentionUpdateIn,
+        request: Request,
+        current: CurrentUser = Depends(require_admin),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        org = await session.get(Organization, current.org_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="BYTE_ORG_MISSING")
+        org.raw_content_retention = payload.enabled
+        purged_bundles = 0
+        purged_context_nodes = 0
+        if not payload.enabled:
+            bundle_ids = select(ByteRunBundle.id).where(
+                ByteRunBundle.org_id == current.org_id
+            )
+            await session.execute(
+                delete(ByteRunTurn).where(ByteRunTurn.bundle_id.in_(bundle_ids))
+            )
+            bundle_result = await session.execute(
+                delete(ByteRunBundle).where(ByteRunBundle.org_id == current.org_id)
+            )
+            purged_bundles = int(bundle_result.rowcount or 0)
+            context_nodes = list(
+                (
+                    await session.execute(
+                        select(ByteContextNode).where(
+                            ByteContextNode.org_id == current.org_id,
+                            ByteContextNode.payload_cipher != "",
+                        )
+                    )
+                ).scalars()
+            )
+            for node in context_nodes:
+                node.payload_cipher = ""
+                try:
+                    metadata = json.loads(node.metadata_json or "{}")
+                except (TypeError, ValueError):
+                    metadata = {}
+                metadata["raw_retained"] = False
+                node.metadata_json = json.dumps(metadata, sort_keys=True)
+            purged_context_nodes = len(context_nodes)
+        await session.commit()
+        await audit(
+            session,
+            "byte.org.raw_content_retention_changed",
+            "enabled" if payload.enabled else "disabled",
+            actor=current,
+            request=request,
+            detail={
+                "enabled": payload.enabled,
+                "purged_bundles": purged_bundles,
+                "purged_context_nodes": purged_context_nodes,
+            },
+        )
+        return {
+            "raw_content_retention": org.raw_content_retention,
+            "recording_available": get_settings().run_recorder_enabled,
+            "purged_bundles": purged_bundles,
+            "purged_context_nodes": purged_context_nodes,
+        }
+
     @app.get("/api/v1/auth/me")
     async def auth_me(current: CurrentUser = Depends(require_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
         user = await session.get(ByteUser, current.id)
@@ -1330,7 +1416,17 @@ def register_product_routes(app: FastAPI) -> None:
                     count_when(ByteRequest.harness != ""),
                     count_when(ByteRequest.method_ids_json != "[]"),
                     count_when(ByteRequest.opportunity_state == "no_safe_opportunity"),
-                    count_when(ByteRequest.measurement_basis.in_(["cache_skipped", "provider_reported", "paired_measured"])),
+                    count_when(
+                        ByteRequest.measurement_basis.in_(
+                            [
+                                "provider_counted_counterfactual",
+                                "provider_usage_delta",
+                                "cache_skipped",
+                                "paired_certified",
+                                "external_billing_reconciled",
+                            ]
+                        )
+                    ),
                     sum_when(ByteRequest.bcu_total_micro),
                 ).where(ByteRequest.org_id == current.org_id)
             )
@@ -1599,7 +1695,14 @@ def register_product_routes(app: FastAPI) -> None:
         trusted = [
             row
             for row in rows
-            if row.measurement_basis in {"cache_skipped", "provider_reported", "paired_measured"}
+            if row.measurement_basis
+            in {
+                "provider_counted_counterfactual",
+                "provider_usage_delta",
+                "cache_skipped",
+                "paired_certified",
+                "external_billing_reconciled",
+            }
             and row.usage_source != "usage_untrusted"
             and row.endpoint_identity_match
         ]
@@ -2026,10 +2129,15 @@ def register_product_routes(app: FastAPI) -> None:
                 )
             ).scalars()
         )
-        completed: list[dict[str, Any]] = []
-        for job in jobs:
+        indexed_jobs = list(enumerate(jobs))
+        grouped_jobs = sorted(
+            indexed_jobs,
+            key=lambda item: (_batch_prefix_key(item[1]), item[0]),
+        )
+        completed: list[dict[str, Any] | None] = [None] * len(jobs)
+        for original_index, job in grouped_jobs:
             completed_job = await _run_batch_job(session, job, current.org_id)
-            completed.append(
+            completed[original_index] = (
                 {
                     "id": completed_job.id,
                     "status": completed_job.status,
@@ -2038,9 +2146,10 @@ def register_product_routes(app: FastAPI) -> None:
             )
         return {
             "submitted": len(jobs),
-            "completed": sum(1 for item in completed if item["status"] == "completed"),
-            "failed": sum(1 for item in completed if item["status"] == "failed"),
-            "jobs": completed,
+            "completed": sum(1 for item in completed if item and item["status"] == "completed"),
+            "failed": sum(1 for item in completed if item and item["status"] == "failed"),
+            "prefix_groups": len({_batch_prefix_key(job) for job in jobs}),
+            "jobs": [item for item in completed if item is not None],
         }
 
     @app.post("/api/v1/compare/chat")
@@ -2103,7 +2212,7 @@ def register_product_routes(app: FastAPI) -> None:
                     session,
                     current.org_id,
                     request=chat,
-                    method_id="byte_exact_reuse",
+                    method_id="byte_exact_work",
                     harness="admin",
                     api_surface="chat",
                 )
@@ -2147,7 +2256,7 @@ def register_product_routes(app: FastAPI) -> None:
                     "verifier_state": quality_state,
                     "dominance_status": str(result.get("dominance") or "neutral"),
                     "method_family": "exact_endpoint",
-                    "method_id": "byte_exact_reuse",
+                    "method_id": "byte_exact_work",
                     "measurement_basis": sample.measurement_basis,
                     "opportunity_state": "eligible" if sample.eligible else "no_safe_opportunity",
                     "no_opportunity_reason": sample.no_opportunity_reason,

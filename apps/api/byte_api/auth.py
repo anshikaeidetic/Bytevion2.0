@@ -54,7 +54,16 @@ def public_user(user: ByteUser) -> dict[str, object]:
 
 
 def public_org(org: Organization) -> dict[str, object]:
-    return {"id": org.id, "name": org.name, "slug": org.slug, "plan": org.plan, "token_limit": org.token_limit}
+    return {
+        "id": org.id,
+        "name": org.name,
+        "slug": org.slug,
+        "plan": org.plan,
+        "token_limit": org.token_limit,
+        "retention_days": org.retention_days,
+        "raw_content_retention": org.raw_content_retention,
+        "base_currency": org.base_currency,
+    }
 
 
 def access_token_for(user: ByteUser) -> str:
@@ -237,9 +246,9 @@ async def cookie_refresh_token(byte_refresh: str | None = Cookie(default=None)) 
 # --- Role-based access control ---------------------------------------------------------
 # owner > admin > member ≈ billing > viewer. Capability checks compare against this rank
 # so adding a role later never silently widens access.
-ROLE_RANK = {"viewer": 0, "billing": 1, "member": 1, "admin": 2, "owner": 3}
+ROLE_RANK = {"viewer": 0, "billing": 1, "member": 1, "manager": 1, "admin": 2, "owner": 3}
 ADMIN_ROLES = ("owner", "admin")
-ASSIGNABLE_ROLES = ("owner", "admin", "member", "billing", "viewer")
+ASSIGNABLE_ROLES = ("owner", "admin", "manager", "member", "billing", "viewer")
 
 
 def role_at_least(role: str, minimum: str) -> bool:

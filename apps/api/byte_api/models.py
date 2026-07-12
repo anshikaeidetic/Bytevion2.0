@@ -55,6 +55,8 @@ class Organization(Base):
     plan: Mapped[str] = mapped_column(String(40), default="free")
     token_limit: Mapped[int] = mapped_column(Integer, default=1_000_000)
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
+    raw_content_retention: Mapped[bool] = mapped_column(Boolean, default=False)
+    base_currency: Mapped[str] = mapped_column(String(8), default="USD")
     # Provider supply mode (Wave 3). ``byok`` (default, additive) = the org brings its own provider keys, so
     # Byte never bills the provider cost: customer_bill = the BCU fee only (provider cost stays informational
     # on the savings/proof ledger). ``managed`` = Byte procures the provider supply and resells it, so the
@@ -442,12 +444,18 @@ class ByteClientKey(Base):
     key_prefix: Mapped[str] = mapped_column(String(32))
     harness: Mapped[str] = mapped_column(String(80), default="")
     model_alias: Mapped[str] = mapped_column(String(120), default="")
+    principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    team_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    cost_center_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    key_type: Mapped[str] = mapped_column(String(24), default="person")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-class ByteOptimizationGateCell(Base):
+class ByteHistoricalOptimizationGateCell(Base):
+    """Read-only schema mapping retained for pre-v3 savings receipts."""
+
     __tablename__ = "byte_optimization_gate_cells"
     __table_args__ = (
         UniqueConstraint(
@@ -508,9 +516,12 @@ class ByteOptimizationPairedSample(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     pair_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
-    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
-    gate_cell_id: Mapped[int] = mapped_column(ForeignKey("byte_optimization_gate_cells.id"), index=True)
+    org_id: Mapped[int | None] = mapped_column(
+        ForeignKey("byte_organizations.id"), nullable=True, index=True
+    )
+    gate_cell_id: Mapped[int | None] = mapped_column(ForeignKey("byte_optimization_gate_cells.id"), nullable=True, index=True)
     request_id: Mapped[int | None] = mapped_column(ForeignKey("byte_requests.id"), nullable=True, index=True)
+    certification_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     randomized_order: Mapped[str] = mapped_column(String(20))
     direct_endpoint_identity: Mapped[str] = mapped_column(String(64))
     byte_endpoint_identity: Mapped[str] = mapped_column(String(64))
@@ -519,7 +530,7 @@ class ByteOptimizationPairedSample(Base):
     endpoint_identity_match: Mapped[bool] = mapped_column(Boolean, default=True)
     eligible: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     no_opportunity_reason: Mapped[str] = mapped_column(String(120), default="")
-    measurement_basis: Mapped[str] = mapped_column(String(40), default="paired_measured")
+    measurement_basis: Mapped[str] = mapped_column(String(40), default="paired_certified")
     direct_usage_state: Mapped[str] = mapped_column(String(24), default="trusted")
     byte_usage_state: Mapped[str] = mapped_column(String(24), default="trusted")
     direct_input_tokens: Mapped[int] = mapped_column(Integer, default=0)
@@ -560,6 +571,7 @@ class ByteRequestMethodEffect(Base):
     request_id: Mapped[int] = mapped_column(ForeignKey("byte_requests.id"), index=True)
     paired_sample_id: Mapped[int | None] = mapped_column(ForeignKey("byte_optimization_paired_samples.id"), nullable=True, index=True)
     gate_cell_id: Mapped[int | None] = mapped_column(ForeignKey("byte_optimization_gate_cells.id"), nullable=True, index=True)
+    certification_id: Mapped[str] = mapped_column(String(36), default="", index=True)
     method_id: Mapped[str] = mapped_column(String(80))
     method_version: Mapped[str] = mapped_column(String(40))
     eligibility_state: Mapped[str] = mapped_column(String(40), default="ineligible")
@@ -577,6 +589,227 @@ class ByteRequestMethodEffect(Base):
     quality_result: Mapped[str] = mapped_column(String(24), default="not_measured")
     endpoint_identity_match: Mapped[bool] = mapped_column(Boolean, default=True)
     telemetry_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteMethodCertification(Base):
+    __tablename__ = "byte_method_certifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_key",
+            "provider_family",
+            "model_revision",
+            "native_surface",
+            "capability_signature",
+            "modality",
+            "context_regime",
+            "method_id",
+            "method_version",
+            name="uq_byte_method_certification_cell",
+        ),
+        Index(
+            "ix_byte_method_certifications_runtime",
+            "provider_family",
+            "model_revision",
+            "native_surface",
+            "capability_signature",
+            "activation_state",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int | None] = mapped_column(
+        ForeignKey("byte_organizations.id"), nullable=True, index=True
+    )
+    scope_key: Mapped[str] = mapped_column(String(64), default="global")
+    provider_family: Mapped[str] = mapped_column(String(80), index=True)
+    model_revision: Mapped[str] = mapped_column(String(240), index=True)
+    native_surface: Mapped[str] = mapped_column(String(80), index=True)
+    capability_signature: Mapped[str] = mapped_column(String(64), index=True)
+    modality: Mapped[str] = mapped_column(String(40), default="text")
+    context_regime: Mapped[str] = mapped_column(String(80), default="general")
+    method_id: Mapped[str] = mapped_column(String(80), index=True)
+    method_version: Mapped[str] = mapped_column(String(40))
+    proof_class: Mapped[str] = mapped_column(String(40))
+    activation_state: Mapped[str] = mapped_column(String(24), default="observing", index=True)
+    consecutive_passing_windows: Mapped[int] = mapped_column(Integer, default=0)
+    latest_window_samples: Mapped[int] = mapped_column(Integer, default=0)
+    eligible_samples: Mapped[int] = mapped_column(Integer, default=0)
+    cost_reduction_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_reduction_lcb_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    ttft_delta_ucb_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    p50_delta_ucb_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    p95_delta_ucb_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    observed_direct_p50_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    predicted_overhead_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    direct_pass_byte_fail_count: Mapped[int] = mapped_column(Integer, default=0)
+    endpoint_mismatch_count: Mapped[int] = mapped_column(Integer, default=0)
+    verbatim_failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_failure_reason: Mapped[str] = mapped_column(String(240), default="")
+    evidence_json: Mapped[str] = mapped_column(Text, default="{}")
+    last_evaluated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    demoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteEndpointCompatibility(Base):
+    __tablename__ = "byte_endpoint_compatibility"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_key",
+            "endpoint_fingerprint",
+            "model_revision",
+            "native_surface",
+            "capability_signature",
+            name="uq_byte_endpoint_compatibility_cell",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int | None] = mapped_column(
+        ForeignKey("byte_organizations.id"), nullable=True, index=True
+    )
+    scope_key: Mapped[str] = mapped_column(String(64), default="global")
+    endpoint_fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    provider_family: Mapped[str] = mapped_column(String(80), index=True)
+    model_revision: Mapped[str] = mapped_column(String(240), index=True)
+    native_surface: Mapped[str] = mapped_column(String(80), index=True)
+    capability_signature: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    capabilities_json: Mapped[str] = mapped_column(Text, default="{}")
+    probe_result_json: Mapped[str] = mapped_column(Text, default="{}")
+    last_error: Mapped[str] = mapped_column(String(240), default="")
+    probed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteContextSession(Base):
+    __tablename__ = "byte_context_sessions"
+    __table_args__ = (
+        UniqueConstraint("org_id", "session_hash", name="uq_byte_context_session_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    session_hash: Mapped[str] = mapped_column(String(64), index=True)
+    lineage_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    endpoint_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    model_revision: Mapped[str] = mapped_column(String(240), default="")
+    native_surface: Mapped[str] = mapped_column(String(80), default="chat")
+    last_node_digest: Mapped[str] = mapped_column(String(64), default="")
+    checkpoint_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class BytePrefixSurvivalStat(Base):
+    __tablename__ = "byte_prefix_survival_stats"
+    __table_args__ = (
+        UniqueConstraint(
+            "org_id",
+            "provider_account_id",
+            "model_revision",
+            "native_surface",
+            "segment",
+            "prefix_digest",
+            name="uq_byte_prefix_survival_stat",
+        ),
+        Index(
+            "ix_byte_prefix_survival_scope",
+            "org_id",
+            "provider_account_id",
+            "model_revision",
+            "native_surface",
+            "segment",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    provider_account_id: Mapped[int] = mapped_column(Integer, index=True)
+    model_revision: Mapped[str] = mapped_column(String(240), index=True)
+    native_surface: Mapped[str] = mapped_column(String(80), index=True)
+    segment: Mapped[str] = mapped_column(String(40), index=True)
+    prefix_digest: Mapped[str] = mapped_column(String(64), index=True)
+    observations: Mapped[int] = mapped_column(Integer, default=0)
+    survivals: Mapped[int] = mapped_column(Integer, default=0)
+    survival_probability: Mapped[float] = mapped_column(Float, default=0.0)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ByteContextNode(Base):
+    __tablename__ = "byte_context_nodes"
+    __table_args__ = (
+        UniqueConstraint("org_id", "node_digest", name="uq_byte_context_node_digest"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("byte_context_sessions.id"), index=True)
+    node_digest: Mapped[str] = mapped_column(String(64), index=True)
+    parent_digest: Mapped[str] = mapped_column(String(64), default="", index=True)
+    node_type: Mapped[str] = mapped_column(String(40), index=True)
+    resource_key_hash: Mapped[str] = mapped_column(String(64), default="")
+    source_digest: Mapped[str] = mapped_column(String(64))
+    reconstructed_digest: Mapped[str] = mapped_column(String(64))
+    payload_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteAssetReference(Base):
+    __tablename__ = "byte_asset_references"
+    __table_args__ = (
+        UniqueConstraint(
+            "org_id",
+            "endpoint_fingerprint",
+            "model_revision",
+            "content_hash",
+            name="uq_byte_asset_reference",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    endpoint_fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    model_revision: Mapped[str] = mapped_column(String(240), index=True)
+    content_hash: Mapped[str] = mapped_column(String(64), index=True)
+    media_type: Mapped[str] = mapped_column(String(80), default="application/octet-stream")
+    byte_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    provider_handle_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    reference_count: Mapped[int] = mapped_column(Integer, default=1)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteCalibrationJob(Base):
+    __tablename__ = "byte_calibration_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("byte_organizations.id"), nullable=True, index=True)
+    state: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    method_id: Mapped[str] = mapped_column(String(80), index=True)
+    provider_family: Mapped[str] = mapped_column(String(80), index=True)
+    model_revision: Mapped[str] = mapped_column(String(240), index=True)
+    native_surface: Mapped[str] = mapped_column(String(80), default="chat")
+    capability_signature: Mapped[str] = mapped_column(String(64), default="")
+    dimensions_json: Mapped[str] = mapped_column(Text, default="{}")
+    credential_env_name: Mapped[str] = mapped_column(String(120), default="")
+    customer_funded: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    last_error: Mapped[str] = mapped_column(String(240), default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 class ByteRequest(Base):
@@ -614,6 +847,18 @@ class ByteRequest(Base):
     endpoint_identity: Mapped[str] = mapped_column(String(64), default="")
     endpoint_identity_match: Mapped[bool] = mapped_column(Boolean, default=True)
     harness: Mapped[str] = mapped_column(String(80), default="")
+    client_key_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    team_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    cost_center_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    session_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    tool_id: Mapped[str] = mapped_column(String(80), default="", index=True)
+    attribution_confidence: Mapped[str] = mapped_column(String(24), default="exact")
+    direct_input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    actual_input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    theoretical_saving_ceiling_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    certification_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    transform_regions_json: Mapped[str] = mapped_column(Text, default="[]")
     provider_call_skipped: Mapped[bool] = mapped_column(Boolean, default=False)
     physical_input_tokens_removed: Mapped[int] = mapped_column(Integer, default=0)
     cache_skipped_input_tokens: Mapped[int] = mapped_column(Integer, default=0)
@@ -859,7 +1104,8 @@ class ByteRunBundle(Base):
     the substrate ``run-diff`` replays counterfactually with the recorded tool results PINNED.
 
     ``bundle_id`` is an opaque per-bundle id (indexed) surfaced in the admin portal; the raw I/O lives
-    encrypted in the child ``ByteRunTurn`` rows. Rows appear only when ``BYTE_RUN_RECORDER`` is on."""
+    encrypted in the child ``ByteRunTurn`` rows. Rows require organization retention opt-in and the
+    ``BYTE_RUN_RECORDER`` deployment ceiling."""
 
     __tablename__ = "byte_run_bundles"
     __table_args__ = (UniqueConstraint("org_id", "bundle_id", name="uq_byte_run_bundles_org_bundle"),)
@@ -1138,3 +1384,279 @@ class ByteReceiptCheckpoint(Base):
     schema_version: Mapped[str] = mapped_column(String(40), default="")
     signature: Mapped[str] = mapped_column(String(64), default="")
     signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class BytePrincipal(Base):
+    __tablename__ = "byte_principals"
+    __table_args__ = (
+        UniqueConstraint("org_id", "principal_key", name="uq_byte_principal_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("byte_users.id"), nullable=True, index=True)
+    principal_key: Mapped[str] = mapped_column(String(160), index=True)
+    principal_type: Mapped[str] = mapped_column(String(24), default="person", index=True)
+    display_name: Mapped[str] = mapped_column(String(160), default="")
+    email: Mapped[str] = mapped_column(String(320), default="", index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+    scim_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteTeam(Base):
+    __tablename__ = "byte_teams"
+    __table_args__ = (UniqueConstraint("org_id", "name", name="uq_byte_team_name"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    name: Mapped[str] = mapped_column(String(160), index=True)
+    manager_principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    external_id: Mapped[str] = mapped_column(String(160), default="", index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteCostCenter(Base):
+    __tablename__ = "byte_cost_centers"
+    __table_args__ = (UniqueConstraint("org_id", "code", name="uq_byte_cost_center_code"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    code: Mapped[str] = mapped_column(String(80), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    owner_principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteTeamMembership(Base):
+    __tablename__ = "byte_team_memberships"
+    __table_args__ = (
+        UniqueConstraint("team_id", "principal_id", name="uq_byte_team_membership"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    team_id: Mapped[str] = mapped_column(ForeignKey("byte_teams.id"), index=True)
+    principal_id: Mapped[str] = mapped_column(ForeignKey("byte_principals.id"), index=True)
+    membership_role: Mapped[str] = mapped_column(String(24), default="member")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteIdentityLink(Base):
+    __tablename__ = "byte_identity_links"
+    __table_args__ = (
+        UniqueConstraint("org_id", "source", "external_subject", name="uq_byte_identity_link"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    principal_id: Mapped[str] = mapped_column(ForeignKey("byte_principals.id"), index=True)
+    source: Mapped[str] = mapped_column(String(40), index=True)
+    external_subject: Mapped[str] = mapped_column(String(320), index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    attributes_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteToolEvent(Base):
+    __tablename__ = "byte_tool_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("byte_requests.id"), nullable=True, index=True)
+    principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    session_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    harness: Mapped[str] = mapped_column(String(80), default="", index=True)
+    tool_name: Mapped[str] = mapped_column(String(160), index=True)
+    call_id_hash: Mapped[str] = mapped_column(String(64), default="")
+    arguments_hash: Mapped[str] = mapped_column(String(64), default="")
+    result_hash: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(24), default="unknown", index=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class ByteExternalAccount(Base):
+    __tablename__ = "byte_external_accounts"
+    __table_args__ = (
+        UniqueConstraint("org_id", "provider", "name", name="uq_byte_external_account"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    provider: Mapped[str] = mapped_column(String(40), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    base_url: Mapped[str] = mapped_column(String(500), default="")
+    secret_config: Mapped[str] = mapped_column(EncryptedText, default="")
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    scopes_json: Mapped[str] = mapped_column(Text, default="[]")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[str] = mapped_column(String(24), default="configured", index=True)
+    cursor_cipher: Mapped[str] = mapped_column(EncryptedText, default="")
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String(240), default="")
+    created_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ByteAiSubscription(Base):
+    __tablename__ = "byte_ai_subscriptions"
+    __table_args__ = (
+        UniqueConstraint("org_id", "source_key", name="uq_byte_ai_subscription_source"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    external_account_id: Mapped[str | None] = mapped_column(ForeignKey("byte_external_accounts.id"), nullable=True, index=True)
+    source_key: Mapped[str] = mapped_column(String(240), index=True)
+    vendor: Mapped[str] = mapped_column(String(80), index=True)
+    product: Mapped[str] = mapped_column(String(160), index=True)
+    billing_period: Mapped[str] = mapped_column(String(24), default="monthly")
+    unit_price: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    purchased_seats: Mapped[int] = mapped_column(Integer, default=0)
+    active_seats: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    renews_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteAiSeat(Base):
+    __tablename__ = "byte_ai_seats"
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "seat_key", name="uq_byte_ai_seat"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    subscription_id: Mapped[str] = mapped_column(ForeignKey("byte_ai_subscriptions.id"), index=True)
+    seat_key: Mapped[str] = mapped_column(String(240), index=True)
+    principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    assignee_email: Mapped[str] = mapped_column(String(320), default="", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="assigned", index=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteExternalCostEvent(Base):
+    __tablename__ = "byte_external_cost_events"
+    __table_args__ = (
+        UniqueConstraint("external_account_id", "source_event_id", name="uq_byte_external_cost_event"),
+        Index("ix_byte_external_cost_events_period", "org_id", "occurred_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    external_account_id: Mapped[str] = mapped_column(ForeignKey("byte_external_accounts.id"), index=True)
+    source_event_id: Mapped[str] = mapped_column(String(240))
+    source_priority: Mapped[int] = mapped_column(Integer, default=2)
+    granularity: Mapped[str] = mapped_column(String(24), default="invoice-only", index=True)
+    vendor: Mapped[str] = mapped_column(String(80), index=True)
+    service: Mapped[str] = mapped_column(String(120), default="", index=True)
+    model: Mapped[str] = mapped_column(String(240), default="", index=True)
+    tool: Mapped[str] = mapped_column(String(80), default="", index=True)
+    principal_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    team_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    cost_center_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    request_external_id: Mapped[str] = mapped_column(String(240), default="", index=True)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    usage_quantity: Mapped[float] = mapped_column(Float, default=0.0)
+    source_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    source_currency: Mapped[str] = mapped_column(String(8), default="USD")
+    normalized_amount_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    attribution_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    source_payload_hash: Mapped[str] = mapped_column(String(64), default="")
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteExternalInvoice(Base):
+    __tablename__ = "byte_external_invoices"
+    __table_args__ = (
+        UniqueConstraint("external_account_id", "invoice_number", name="uq_byte_external_invoice"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    external_account_id: Mapped[str] = mapped_column(ForeignKey("byte_external_accounts.id"), index=True)
+    invoice_number: Mapped[str] = mapped_column(String(160), index=True)
+    vendor: Mapped[str] = mapped_column(String(80), index=True)
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    source_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    source_currency: Mapped[str] = mapped_column(String(8), default="USD")
+    normalized_amount_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(24), default="open", index=True)
+    source_hash: Mapped[str] = mapped_column(String(64), default="")
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteConnectorSyncRun(Base):
+    __tablename__ = "byte_connector_sync_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    external_account_id: Mapped[str] = mapped_column(ForeignKey("byte_external_accounts.id"), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="running", index=True)
+    cursor_before_hash: Mapped[str] = mapped_column(String(64), default="")
+    cursor_after_hash: Mapped[str] = mapped_column(String(64), default="")
+    rows_read: Mapped[int] = mapped_column(Integer, default=0)
+    rows_written: Mapped[int] = mapped_column(Integer, default=0)
+    rows_deduplicated: Mapped[int] = mapped_column(Integer, default=0)
+    error_code: Mapped[str] = mapped_column(String(80), default="")
+    error_detail: Mapped[str] = mapped_column(String(240), default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ByteBudget(Base):
+    __tablename__ = "byte_budgets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    scope_type: Mapped[str] = mapped_column(String(24), default="organization", index=True)
+    scope_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    period: Mapped[str] = mapped_column(String(24), default="monthly")
+    amount: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    warning_threshold_pct: Mapped[float] = mapped_column(Float, default=80.0)
+    critical_threshold_pct: Mapped[float] = mapped_column(Float, default=100.0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ByteAlert(Base):
+    __tablename__ = "byte_alerts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    budget_id: Mapped[str | None] = mapped_column(ForeignKey("byte_budgets.id"), nullable=True, index=True)
+    alert_type: Mapped[str] = mapped_column(String(40), index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="warning", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="open", index=True)
+    title: Mapped[str] = mapped_column(String(160))
+    detail_json: Mapped[str] = mapped_column(Text, default="{}")
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ByteScimToken(Base):
+    __tablename__ = "byte_scim_tokens"
+    __table_args__ = (UniqueConstraint("token_hash", name="uq_byte_scim_token_hash"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("byte_organizations.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

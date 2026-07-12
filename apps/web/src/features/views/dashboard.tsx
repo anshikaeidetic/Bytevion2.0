@@ -87,9 +87,9 @@ export function DashboardView() {
         />
         <StatTile
           icon={Circuitry}
-          label="Active gates"
-          value={compactNumber(measured?.active_gate_cells)}
-          sub={`${compactNumber(measured?.gate_cells)} measured cells`}
+          label="Active certifications"
+          value={compactNumber(measured?.active_certification_cells)}
+          sub={`${compactNumber(measured?.certification_cells)} measured cells`}
           loading={firstLoad}
         />
         <StatTile
@@ -111,16 +111,16 @@ export function DashboardView() {
         </Panel>
 
         <Panel className="xl:col-span-4" title="Latency distribution" eyebrow="caller-visible duration">
-          <SignalRow label="TTFT p50" value={`${ms(latency?.direct_ttft_p50_ms)} direct · ${ms(latency?.byte_ttft_p50_ms)} Byte`} />
-          <SignalRow label="Latency p50" value={`${ms(latency?.direct_p50_ms)} direct · ${ms(latency?.byte_p50_ms)} Byte`} />
-          <SignalRow label="Latency p95" value={`${ms(latency?.direct_p95_ms)} direct · ${ms(latency?.byte_p95_ms)} Byte`} />
+          <SignalRow label="TTFT p50" value={`${ms(latency?.direct_ttft_p50_ms)} direct / ${ms(latency?.byte_ttft_p50_ms)} Byte`} />
+          <SignalRow label="Latency p50" value={`${ms(latency?.direct_p50_ms)} direct / ${ms(latency?.byte_p50_ms)} Byte`} />
+          <SignalRow label="Latency p95" value={`${ms(latency?.direct_p95_ms)} direct / ${ms(latency?.byte_p95_ms)} Byte`} />
           <SignalRow label="Contract" status={optimizations?.policy.latency_contract ?? "checking"} />
         </Panel>
 
         <Panel className="xl:col-span-4" title="Integrity" eyebrow="activation blockers">
           <SignalRow label="Endpoint identity" value={compactNumber(measured?.endpoint_identity_violations)} status={measured?.endpoint_identity_violations ? "failed" : "verified"} />
-          <SignalRow label="Demoted cells" value={compactNumber(measured?.demoted_gate_cells)} status={measured?.demoted_gate_cells ? "review" : "clear"} />
-          <SignalRow label="Observing cells" value={compactNumber(measured?.observing_gate_cells)} />
+          <SignalRow label="Demoted cells" value={compactNumber(measured?.demoted_certification_cells)} status={measured?.demoted_certification_cells ? "review" : "clear"} />
+          <SignalRow label="Observing cells" value={compactNumber(measured?.observing_certification_cells)} />
           <SignalRow label="API" status={health?.status ?? "checking"} />
         </Panel>
 
@@ -152,16 +152,15 @@ export function DashboardView() {
           )}
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Gate cells" eyebrow="latest 100 samples · 30 days">
+        <Panel className="xl:col-span-12" title="Certification cells" eyebrow="latest 100 samples / 30 days">
           <DataTable
-            rows={optimizations?.gates ?? []}
-            empty="Gate cells appear after paired exact-endpoint measurements."
+            rows={optimizations?.certifications ?? []}
+            empty="Certification cells appear after paired exact-endpoint measurements."
             columns={[
-              { key: "scope", header: "Cell", render: (row) => <span className="text-xs text-foreground">{row.harness} · {row.model_alias} · {row.api_surface}</span> },
+              { key: "scope", header: "Cell", render: (row) => <span className="text-xs text-foreground">{row.provider_family} / {row.model_revision} / {row.native_surface}</span> },
               { key: "method", header: "Method", render: (row) => <span className="font-mono text-xs">{row.method_id}</span> },
-              { key: "samples", header: "Samples", render: (row) => compactNumber(row.eligible_samples) },
+              { key: "samples", header: "Samples", render: (row) => compactNumber(row.samples) },
               { key: "cost", header: "Cost LCB", render: (row) => percent(row.cost_reduction_lcb_pct / 100) },
-              { key: "overhead", header: "Predicted overhead", render: (row) => ms(row.predicted_overhead_ms) },
               { key: "p95", header: "p95 UCB", render: (row) => ms(row.p95_delta_ucb_ms) },
               { key: "state", header: "State", render: (row) => <StatusPill status={row.activation_state} /> },
             ]}

@@ -6,15 +6,21 @@ import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import {
   ChatCircleText,
+  Chart,
   Circuitry,
   Database,
   FileText,
   GearSix,
   GitBranch,
   Key,
+  Landmark,
   ListMagnifyingGlass,
   PlugsConnected,
+  Receipt,
   SquaresFour,
+  Users,
+  WalletCards,
+  Wrench,
 } from "@/components/ui/icon";
 import { ByteAPI, clearToken, getToken, setToken } from "@/lib/api";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -22,27 +28,51 @@ import type { HealthResponse, User, Organization } from "@/lib/types";
 import { Button, StatusPill } from "@/components/ui/primitives";
 import { asText } from "@/lib/format";
 
-// Grouped nav; a top border separates groups. Dashboard leads on its own.
 const navGroups = [
-  [{ href: "/dashboard", label: "Dashboard", icon: SquaresFour }],
-  [
-    { href: "/setup", label: "Setup", icon: PlugsConnected },
-    { href: "/onboarding", label: "Integrations", icon: FileText },
-    { href: "/models", label: "Models", icon: Circuitry },
-    { href: "/keys", label: "Keys", icon: Key },
-  ],
-  [
-    { href: "/chat", label: "Chat", icon: ChatCircleText },
-    { href: "/compare", label: "Compare", icon: GitBranch },
-    { href: "/requests", label: "Requests", icon: ListMagnifyingGlass },
-  ],
-  [
-    { href: "/operations", label: "Operations", icon: Database },
-    { href: "/mcp", label: "MCP", icon: PlugsConnected },
-    { href: "/settings", label: "Settings", icon: GearSix },
-  ],
+  {
+    label: "Intelligence",
+    items: [
+      { href: "/spend", label: "AI Spend", icon: Chart },
+      { href: "/people", label: "People", icon: Users },
+      { href: "/tools", label: "Tools", icon: Wrench },
+      { href: "/requests", label: "Requests", icon: ListMagnifyingGlass },
+    ],
+  },
+  {
+    label: "Optimization",
+    items: [
+      { href: "/operations", label: "Optimization Lab", icon: Database },
+      { href: "/dashboard", label: "Runtime overview", icon: SquaresFour },
+      { href: "/compare", label: "Compare", icon: GitBranch },
+    ],
+  },
+  {
+    label: "Configuration",
+    items: [
+      { href: "/connections", label: "Connections", icon: Landmark },
+      { href: "/models", label: "Models", icon: Circuitry },
+      { href: "/keys", label: "Keys", icon: Key },
+      { href: "/onboarding", label: "Integrations", icon: FileText },
+      { href: "/setup", label: "Setup", icon: PlugsConnected },
+    ],
+  },
+  {
+    label: "Governance",
+    items: [
+      { href: "/budgets", label: "Budgets", icon: WalletCards },
+      { href: "/reconciliation", label: "Reconciliation", icon: Receipt },
+      { href: "/settings", label: "Settings", icon: GearSix },
+    ],
+  },
+  {
+    label: "Workspace",
+    items: [
+      { href: "/chat", label: "Chat", icon: ChatCircleText },
+      { href: "/mcp", label: "MCP", icon: PlugsConnected },
+    ],
+  },
 ];
-const navItems = navGroups.flat();
+const navItems = navGroups.flatMap((group) => group.items);
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -161,20 +191,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background text-foreground">
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[88px] flex-col border-r border-line bg-panel/86 backdrop-blur-xl lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-56 flex-col border-r border-line bg-panel/92 backdrop-blur-xl lg:flex">
         <Link
           href="/dashboard"
-          className="focus-ring mx-4 mt-4 flex h-11 items-center justify-center rounded-md bg-foreground font-mono text-sm font-semibold text-background"
+          className="focus-ring mx-4 mt-4 flex h-11 items-center gap-2 rounded-md bg-foreground px-3 font-mono text-sm font-semibold text-background"
         >
-          &gt;b_
+          <span>&gt;b_</span><span className="font-sans text-xs font-medium">Byte Admin</span>
         </Link>
-        <nav className="mt-6 flex flex-col px-3">
-          {navGroups.map((group, groupIndex) => (
+        <nav className="mt-5 flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-4 scrollbar-thin">
+          {navGroups.map((group) => (
             <div
-              key={group[0].href}
-              className={clsx("flex flex-col gap-1", groupIndex > 0 && "mt-3 border-t border-line/70 pt-3")}
+              key={group.label}
+              className="mb-4 flex flex-col gap-1"
             >
-              {group.map((item) => {
+              <p className="px-2 pb-1 text-[0.62rem] font-semibold uppercase tracking-wider text-subtle">{group.label}</p>
+              {group.items.map((item) => {
                 const Icon = item.icon;
                 const active = pathname === item.href;
                 return (
@@ -184,13 +215,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     title={item.label}
                     aria-current={active ? "page" : undefined}
                     className={clsx(
-                      "focus-ring relative flex h-11 flex-col items-center justify-center gap-1 rounded-md text-[0.6rem] font-medium transition-colors duration-150",
+                      "focus-ring relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-xs font-medium transition-colors duration-150",
                       active ? "bg-panel-strong text-foreground" : "text-subtle hover:bg-panel-strong hover:text-foreground",
                     )}
                   >
                     {active ? <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent" aria-hidden /> : null}
-                    <Icon size={18} weight="regular" className={clsx(active && "text-accent")} />
-                    <span>{item.label}</span>
+                    <Icon size={16} weight="regular" className={clsx("shrink-0", active && "text-accent")} />
+                    <span className="truncate">{item.label}</span>
                   </Link>
                 );
               })}
@@ -202,7 +233,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
 
-      <header className="sticky top-0 z-30 border-b border-line bg-panel/86 backdrop-blur-xl lg:ml-[88px]">
+      <header className="sticky top-0 z-30 border-b border-line bg-panel/86 backdrop-blur-xl lg:ml-56">
         <div className="mx-auto grid max-w-[1500px] gap-3 px-4 py-3.5 sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -220,7 +251,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <StatusPill status={health?.status ?? "checking"} />
               <div className="hidden max-w-[20rem] truncate rounded-md border border-line bg-background/55 px-3 py-2 text-xs text-muted sm:block">
                 {org?.name ?? (user ? "Local workspace" : "Signed out")}
-                {user ? <span className="text-subtle"> · {user.email}</span> : null}
+                {user ? <span className="text-subtle"> / {user.email}</span> : null}
               </div>
               <ThemeToggle className="focus-ring flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted transition-colors duration-150 hover:border-accent/50 hover:text-accent lg:hidden" />
               <Button variant="quiet" onClick={user ? logout : () => router.push("/login")}>
@@ -258,7 +289,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ) : null}
       </header>
 
-      <div className="lg:ml-[88px]">
+      <div className="lg:ml-56">
         <main id="main-content" className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6">
           {children}
         </main>

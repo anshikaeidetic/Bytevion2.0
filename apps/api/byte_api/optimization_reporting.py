@@ -43,7 +43,13 @@ def _add_effect(rollup: dict[str, Any], effect: Any) -> None:
     rollup["applied_requests"] += int(bool(effect.applied))
     if (
         effect.measurement_basis
-        in {"provider_reported", "cache_skipped", "paired_measured"}
+        in {
+            "provider_counted_counterfactual",
+            "provider_usage_delta",
+            "cache_skipped",
+            "paired_certified",
+            "external_billing_reconciled",
+        }
         and effect.usage_state == "trusted"
     ):
         rollup["measured_savings_usd"] += float(effect.measured_savings_usd or 0.0)

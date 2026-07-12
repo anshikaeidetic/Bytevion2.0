@@ -14,6 +14,9 @@ export interface Organization {
   slug: string;
   plan: string;
   token_limit?: number;
+  retention_days?: number;
+  raw_content_retention?: boolean;
+  base_currency?: string;
 }
 
 export interface AuthResponse {
@@ -156,6 +159,10 @@ export interface ApiKeyRecord {
   active: boolean;
   harness: string;
   model_alias: string;
+  principal_id: string;
+  team_id: string;
+  cost_center_id: string;
+  key_type: "person" | "service";
   last_used_at?: string | null;
   expires_at?: string | null;
   created_at?: string;
@@ -291,64 +298,160 @@ export interface OptimizationMethod {
   verified_reconstructions: number;
 }
 
-export interface OptimizationGate {
+export interface OptimizationCertification {
   id: number;
-  cell_fingerprint: string;
-  adapter_profile: string;
-  endpoint_fingerprint: string;
-  model_alias: string;
-  api_surface: string;
-  workload_family: string;
-  stream_mode: string;
-  tool_mode: string;
+  provider_family: string;
+  model_revision: string;
+  native_surface: string;
   modality: string;
-  harness: string;
+  context_regime: string;
   method_id: string;
-  method_version: string;
   activation_state: "observing" | "active" | "demoted";
-  consecutive_passing_windows: number;
-  latest_window_samples: number;
-  eligible_samples: number;
-  cost_reduction_pct: number;
+  samples: number;
   cost_reduction_lcb_pct: number;
   ttft_delta_ucb_ms: number;
   p50_delta_ucb_ms: number;
   p95_delta_ucb_ms: number;
-  observed_direct_p50_ms: number;
-  predicted_overhead_ms: number;
-  direct_pass_byte_fail_count: number;
-  last_failure_reason: string;
-  last_evaluated_at?: string | null;
-  activated_at?: string | null;
-  demoted_at?: string | null;
+  quality_regressions: number;
+  failure_reason: string;
 }
 
 export interface OptimizationsResponse {
   policy: {
     name: string;
     version: string;
-    target_cost_reduction_pct: number;
+    target_cost_reduction_lcb_pct: number;
     latency_contract: string;
+    traffic_basis: string;
   };
   summary: {
     paired_samples: number;
     eligible_samples: number;
     eligibility_rate_pct: number;
     weighted_cost_reduction_pct: number;
+    cost_reduction_lcb_pct: number;
+    slo_passing: boolean;
     direct_cost_usd: number;
     byte_cost_usd: number;
-    gate_cells: number;
-    active_gate_cells: number;
-    observing_gate_cells: number;
-    demoted_gate_cells: number;
+    certification_cells: number;
+    active_certification_cells: number;
+    observing_certification_cells: number;
+    demoted_certification_cells: number;
     quality_regressions: number;
     endpoint_identity_violations: number;
     usage_untrusted_samples: number;
   };
   latency: Record<string, number>;
+  cache_lattice: {
+    prefix_cells: number;
+    observations: number;
+    survival_rate_pct: number;
+    content_retained: boolean;
+  };
   methods: OptimizationMethod[];
-  gates: OptimizationGate[];
+  certifications: OptimizationCertification[];
   no_opportunity_reasons: { reason: string; count: number }[];
+}
+
+export interface PrincipalRecord {
+  id: string;
+  display_name: string;
+  email: string;
+  principal_type: "person" | "service";
+  active: boolean;
+}
+
+export interface TeamRecord {
+  id: string;
+  name: string;
+  manager_principal_id: string;
+  active: boolean;
+}
+
+export interface CostCenterRecord {
+  id: string;
+  code: string;
+  name: string;
+  active: boolean;
+}
+
+export interface ConnectorRecord {
+  id: string;
+  provider: string;
+  name: string;
+  base_url: string;
+  scopes: string[];
+  config: JsonRecord;
+  enabled: boolean;
+  status: string;
+  has_secret: boolean;
+  last_sync_at?: string | null;
+  last_error: string;
+  created_at?: string | null;
+}
+
+export interface AnalyticsOverview {
+  period: { start: string; end: string };
+  spend: {
+    byte_traffic_usd: number;
+    direct_counterfactual_usd: number;
+    external_usd: number;
+    total_observed_usd: number;
+    savings_usd: number;
+  };
+  slo: {
+    weighted_cost_reduction_pct: number;
+    cost_reduction_lcb_pct: number;
+    target_lcb_pct: number;
+    passing: boolean;
+  };
+  requests: {
+    total: number;
+    optimized: number;
+    eligibility_rate_pct: number;
+    quality_regressions: number;
+    endpoint_mismatches: number;
+  };
+  source_freshness: {
+    latest_external_event?: string | null;
+    connected_sources: number;
+  };
+}
+
+export interface SpendAnalytics {
+  period: { start: string; end: string };
+  total_usd: number;
+  forecast_usd: number;
+  trend_pct: number;
+  by_vendor: { vendor: string; cost_usd: number }[];
+  daily: { date: string; cost_usd: number }[];
+  anomalies: { date: string; cost_usd: number; baseline_usd: number; severity: string }[];
+  unconverted_rows: number;
+  attribution: {
+    request: number;
+    user_hour: number;
+    workspace_day: number;
+    invoice_only: number;
+    average_confidence: number;
+  };
+}
+
+export interface BudgetRecord {
+  id: string;
+  name: string;
+  scope_type: string;
+  scope_id: string;
+  period: string;
+  amount: number;
+  currency: string;
+  warning_threshold_pct: number;
+  critical_threshold_pct: number;
+  active: boolean;
+  spent: number;
+  remaining: number;
+  percent_used: number;
+  state: string;
+  period_start: string;
 }
 
 export interface BatchJob {

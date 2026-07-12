@@ -38,6 +38,7 @@ _SKIP_SUFFIXES = {
     ".webp",
 }
 _SKIP_FILES = {
+    ".byte-brand-denylist",
     "coverage.json",
     "coverage_baseline.json",
     "package-lock.json",

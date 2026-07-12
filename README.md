@@ -1,65 +1,65 @@
 # Byte
 
-Byte is a self-hosted control plane and exact-endpoint optimization gateway for native model APIs. A Byte key is bound to one harness and one model. Every request keeps the configured provider, endpoint, credential, model, generation parameters, tools, modality, and requested capabilities.
+Byte is a self-hosted AI spend control plane and exact-endpoint optimization gateway. Each Byte key is bound to a harness, model, person or service principal, team, and optional cost center. The gateway preserves the configured provider account, endpoint, model revision, native API surface, tools, generation parameters, modality, and requested capabilities.
 
-Byte activates an optimization only after paired direct and Byte measurements prove that the exact provider/model/workload/harness cell clears the cost, latency, and quality contract. Requests with no safe opportunity pass through unchanged and are reported as `no_safe_opportunity`.
+Savings are reported only from provider usage, skipped provider work, paired certification, or external billing reconciliation. Requests without a safe opportunity pass through unchanged and remain in the all-traffic SLO denominator.
 
 ## Repository
 
 | Path | Responsibility |
 |---|---|
-| `apps/api` | FastAPI control plane, compatible gateway, exact policy, proof system, and telemetry. |
+| `apps/api` | FastAPI control plane, native gateway, savings policy, proof worker, and enterprise analytics. |
 | `apps/web` | Next.js admin portal. |
-| `engines/byte-gateway` | Go streaming sidecar for the same configured endpoint. |
+| `engines/byte-gateway` | Go streaming sidecar for native provider traffic. |
 | `deploy/aws` | Container and infrastructure definitions. |
-| `scripts` | Local build, audit, migration, and exact-matrix checks. |
+| `scripts` | Build, security, migration, brand, and exact-endpoint matrix checks. |
 
-## API surfaces
+## Gateway
 
-The control plane is under `/api/v1`. It manages identity, provider connections, models, scoped keys, billing, receipts, run bundles, MCP, batch work, diagnostics, request inspection, integrations, and optimization proof.
+The key-authenticated gateway supports chat completions, text completions, Responses, Messages, embeddings, Gemini generateContent and Interactions, Cohere, Vertex, Bedrock, Azure, batch, streaming, tools, and multimodal requests. A request stays on its key-scoped endpoint and model. Cross-dialect translation is used only when that provider does not expose the harness dialect.
 
-The key-authenticated gateway exposes:
+`model: auto` resolves to the model bound to the key. A model mismatch is rejected before the provider call. Legacy unscoped keys work only when the workspace has one enabled model.
 
-- `/v1/chat/completions`
-- `/v1/completions`
-- `/v1/responses`
-- `/v1/messages`
-- `/v1/embeddings`
-- `/v1/models`
+Same-endpoint retries preserve provider errors. `BYTE_NATIVE_UNAVAILABLE` is reserved for an empty or unreachable upstream response.
 
-`model: auto` resolves to the model bound to the Byte key. A different model is rejected before any provider call. Legacy unscoped keys resolve only when their workspace has exactly one enabled model.
+## Savings Fabric
 
-Provider failures are returned in the matching gateway error envelope after same-endpoint retries. Byte never switches the endpoint or model.
+Byte composes methods over disjoint request regions:
 
-## Automatic policy
-
-The runtime contains six optimization methods:
-
-| Method | Eligible work |
+| Method | Function |
 |---|---|
-| Deterministic exact reuse | Identical, tool-free requests with the same endpoint identity. |
-| Duplicate-request coalescing | Concurrent requests with identical endpoint and request identity. |
-| Provider-prefix caching | Content-preserving cache controls on endpoints that support them. |
-| Reversible context compaction | Exact duplicate context, RAG, and tool-output segments with recall handles. |
-| Exact payload deduplication | Duplicate schemas, embedding inputs, and media while restoring result order. |
-| Deterministic agent-loop recall | Repeated tool results with exact tool name, arguments, result, and turn pairing. |
+| `byte_cache_lattice` | Selects exact prefix cache geometry, breakpoints, cache objects, and TTLs from expected net cost. |
+| `byte_causal_context` | Stores typed content states and sends reconstructable context deltas while retaining constraints, failures, citations, and current resource state. |
+| `byte_tool_graph` | Content-addresses stable tool schemas and applies certified native deferred loading or schema factoring. |
+| `byte_asset_ledger` | Deduplicates embeddings and deterministic assets while restoring exact order and reusing same-endpoint handles. |
+| `byte_exact_work` | Coalesces concurrent identical calls and reuses explicit idempotent retries without replaying ordinary stochastic responses. |
+| `byte_verbatim_rail` | Off-by-default research path for certified vision models with an exact rail for identifiers, literals, numbers, hashes, negations, citations, and checksums. |
 
-Verifiers, capability observations, receipts, and the savings ledger are proof infrastructure. They do not create savings or optimization method IDs.
+Every request starts as a `NativeRequestEnvelope` containing the untouched payload, normalized IR, endpoint contract hash, semantic proof hash, and capability signature. Planning is bounded by `min(25 ms, 10% of observed direct p50)`. Timeout or uncertainty returns the untouched request.
 
-Each gate cell includes the adapter, endpoint capability fingerprint, model, API surface, workload family, stream mode, tool mode, modality, harness, and method version. Promotion requires two consecutive passing windows with at least 30 paired eligible samples each. The latest 100 samples within 30 days are evaluated.
+Algebraically exact methods activate immediately. Provider-contract methods require a successful capability probe. Model-interpreted methods require two independent windows of at least 30 eligible pairs. A certification activates only with positive cost-reduction LCB, zero direct-pass-to-Byte-fail cases, no endpoint mismatch, and non-positive TTFT, p50, and p95 latency UCBs.
 
-A passing window requires:
+The product SLO is calculated over rolling all-traffic spend:
 
-- at least 25% weighted cost reduction at the 95% lower confidence bound;
-- no direct-pass-to-Byte-fail case;
-- TTFT, p50 latency, and p95 latency deltas no greater than zero at their 95% upper confidence bounds;
-- trusted usage, matching endpoint identity, and a passing task validator.
+```text
+reduction = sum(direct_cost - byte_cost) / sum(direct_cost)
+```
 
-Any verified quality regression, latency failure, accounting inconsistency, or endpoint mismatch demotes the cell immediately. Only provider-reported, cache-skipped, or paired-measured savings enter headline telemetry.
+The target is a 95% lower confidence bound of at least 25%. No-op traffic remains in the denominator. Any verified quality regression, accounting inconsistency, latency failure, malformed native output, or endpoint mismatch demotes the affected certification immediately.
+
+## Enterprise Intelligence
+
+The admin portal provides AI Spend, People, Tools, Requests, Optimization Lab, Connections, Budgets, and Reconciliation. It combines Byte request attribution with read-only provider, cloud billing, seat, FOCUS, CSV, and invoice sources. Imported rows retain source granularity and attribution confidence; shared spend stays unallocated when the source cannot support user attribution.
+
+Reconciliation uses invoice totals first, provider cost APIs second, and verified pricing calculations third. Source amount and currency are preserved. Connector secrets are encrypted, write-only, scope-checked, and redacted from logs.
+
+SCIM Users and Groups, SSO identity links, principals, teams, cost centers, subscriptions, seats, budgets, and alerts use organization-scoped RBAC. Owners and admins see the workspace; managers see assigned teams; billing users receive redacted financial views; members see their usage; viewers receive aggregates only.
+
+Raw prompt, response, tool-result, and stream recording is off by default. Byte stores hashes, usage, attribution, tool names, status, and timing unless an organization administrator explicitly enables raw retention. Disabling the setting purges retained run bundles and context payloads.
 
 ## Development
 
-Prerequisites: Node.js 20 or newer, Python 3.12 or newer, and Go for the sidecar.
+Prerequisites are Node.js 20 or newer, Python 3.12 or newer, and Go.
 
 ```powershell
 npm --prefix apps/web install
@@ -82,11 +82,11 @@ npm run dev:web
 | Admin portal | `http://127.0.0.1:3000` |
 | Streaming sidecar | `http://127.0.0.1:8090` |
 
-In the admin portal, connect a provider, enable one or more models, then create a key bound to one harness and one model. The Integrations page contains searchable setup and downloadable configuration for all supported harnesses.
+The Integrations page contains searchable setup and downloadable configuration for all 53 registered harnesses.
 
 ## Configuration
 
-`.env.example` contains the active environment contract. Shared deployments should set at least:
+`.env.example` contains the environment contract. Shared deployments should set at least:
 
 ```dotenv
 BYTE_ENV=production
@@ -97,7 +97,7 @@ BYTE_WEB_ORIGIN=https://admin.example.com
 NEXT_PUBLIC_BYTE_API_URL=https://admin.example.com
 ```
 
-Inject `BYTE_SECRET` and provider credentials from a secret store. Do not commit them. Local development defaults to SQLite; shared deployments use PostgreSQL and run `alembic upgrade head`.
+Provider certification credentials are read from worker environment variables and are never stored or printed. Customer-funded private endpoint jobs use encrypted organization credentials only after explicit opt-in. Shared deployments use PostgreSQL and run `alembic upgrade head`.
 
 ## Verification
 
@@ -107,9 +107,9 @@ npm run test:api
 npm run coverage:gate
 npm run build:web
 npm run brand:scan
-go test ./...
+go test -race ./...
 ```
 
-`npm run exact:matrix` checks the six-method registry, gate statistics, task validators, API surfaces, and all 53 integration configurations without live credentials. A live matrix is run through the authenticated admin endpoint and reads its token and model only from process environment.
+`npm run exact:matrix` validates the six-method registry, native surfaces, validators, all-traffic accounting, and all 53 harness configurations without live credentials. Live provider tests read credentials only from process environment.
 
 Security reporting and control details are in `SECURITY.md`. Report vulnerabilities privately to security@bytevion.com.

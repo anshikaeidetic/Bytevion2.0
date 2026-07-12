@@ -17,7 +17,17 @@ from .models import ByteReceiptCheckpoint, ByteReceiptEntry, ByteRequest
 RECEIPT_SCHEMA_VERSION = "byte.exact.receipt.v1"
 CHECKPOINT_SCHEMA_VERSION = "byte.exact.receipt.checkpoint.v1"
 GENESIS_PREV_HASH = "0" * 64
-TRUSTED_MEASUREMENT_BASES = frozenset({"provider_reported", "cache_skipped", "paired_measured"})
+CURRENT_MEASUREMENT_BASES = frozenset(
+    {
+        "provider_counted_counterfactual",
+        "provider_usage_delta",
+        "cache_skipped",
+        "paired_certified",
+        "external_billing_reconciled",
+    }
+)
+LEGACY_MEASUREMENT_BASES = frozenset({"provider_reported", "paired_measured"})
+TRUSTED_MEASUREMENT_BASES = CURRENT_MEASUREMENT_BASES | LEGACY_MEASUREMENT_BASES
 TRUSTED_USAGE_STATES = frozenset({"provider_reported", "cache_skipped"})
 
 _HASH_FIELDS = (

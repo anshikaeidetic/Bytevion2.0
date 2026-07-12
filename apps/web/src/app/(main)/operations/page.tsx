@@ -1,7 +1,7 @@
 import { OperationsView } from "@/features/portal-pages";
 
 export const metadata = {
-  title: "Operations",
+  title: "Optimization Lab",
 };
 
 export default function OperationsPage() {

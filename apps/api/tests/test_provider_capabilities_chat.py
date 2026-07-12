@@ -1,9 +1,11 @@
 ﻿from __future__ import annotations
 
 from byte_api.provider_capabilities import (
+    capabilities_for,
     filter_candidates_by_capability,
     is_non_chat_model,
     prompt_cache_control,
+    requires_vision,
 )
 from byte_api.schemas import ChatRequest
 
@@ -67,3 +69,46 @@ def test_prompt_cache_controls_are_limited_to_supported_native_dialects() -> Non
         )
         == "none"
     )
+
+
+def test_native_cache_controls_cover_bedrock_azure_and_empty_models() -> None:
+    assert prompt_cache_control("byte_bedrock", "nova-pro", "") == "bedrock"
+    assert (
+        prompt_cache_control(
+            "byte_azure", "deployment-a", "https://example.openai.azure.com"
+        )
+        == "key"
+    )
+    assert (
+        prompt_cache_control("byte_azure", "", "https://example.openai.azure.com")
+        == "none"
+    )
+
+
+def test_profile_mismatch_falls_through_without_claiming_capabilities() -> None:
+    capability = capabilities_for("byte_compatible", "claude-sonnet-4")
+    assert capability.prompt_caching is False
+    assert capability.max_context_tokens == 200_000
+
+
+def test_vision_and_context_filters_keep_only_compatible_candidates() -> None:
+    request = _chat_request()
+    object.__setattr__(request.messages[0], "_byte_images", ["image"])
+    assert requires_vision(request) is True
+    candidates = [
+        {"model_ref": "o3-mini", "adapter_profile": "byte_compatible"},
+        {"model_ref": "gpt-4o", "adapter_profile": "byte_compatible"},
+    ]
+    assert filter_candidates_by_capability(candidates, request) == [candidates[1]]
+
+    long_request = ChatRequest(
+        model="auto",
+        messages=[{"role": "user", "content": "x" * 40_000}],
+    )
+    context_candidates = [
+        {"model_ref": "command", "adapter_profile": "byte_cohere"},
+        {"model_ref": "unknown-large", "adapter_profile": "byte_compatible"},
+    ]
+    assert filter_candidates_by_capability(context_candidates, long_request) == [
+        context_candidates[1]
+    ]

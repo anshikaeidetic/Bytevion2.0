@@ -1,6 +1,6 @@
 param(
-  [string]$ProjectName = "bytevion2",
-  [string]$StackName = "bytevion2",
+  [string]$ProjectName = "byte",
+  [string]$StackName = "byte",
   [string]$Region = "",
   [int]$DesiredCount = 1,
   [string]$CertificateArn = "",

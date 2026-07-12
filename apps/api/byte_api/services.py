@@ -37,6 +37,11 @@ from .byte_utils import (
     usage_count,
 )
 from .config import get_settings
+from .context_persistence import (
+    derive_context_session_id,
+    register_context_lineage,
+    schedule_context_persistence,
+)
 from .context_policy import apply_payload_methods, automatic_policy_flags
 from .crypto import (
     decrypt_text,
@@ -46,20 +51,24 @@ from .crypto import (
 )
 from .exact_optimization import (
     METHOD_REGISTRY,
+    METHOD_VERSION,
+    GateDimensions,
+    MethodActivation,
     active_methods_for_cell,
-    canonical_api_surface,
     capture_direct_payload,
     current_exact_measurement,
+    demote_method_activations,
+    endpoint_capability_fingerprint,
     endpoint_identity,
     gate_dimensions,
     initial_method_effects,
-    invalidate_gate_cache,
     method_supports_request,
     payload_hash,
     preflight_budget_ms,
     validate_provider_usage,
     validate_task_output,
 )
+from .gemini_cache import cached_content_for_payload, schedule_cached_content
 from .models import (
     ByteAlias,
     ByteAuditEvent,
@@ -70,7 +79,6 @@ from .models import (
     ByteEndpoint,
     ByteIdempotency,
     ByteModelConnection,
-    ByteOptimizationGateCell,
     BytePlan,
     BytePlanNode,
     BytePricingSnapshot,
@@ -79,6 +87,7 @@ from .models import (
     ByteRequestMethodEffect,
     ByteSeat,
     ByteSubscription,
+    ByteToolEvent,
     ByteUsageLedger,
     ByteUsageMeter,
     ByteWebhookEvent,
@@ -108,6 +117,12 @@ from .native_adapters import (
 )
 from .native_adapters import (
     stream as native_stream,
+)
+from .native_envelope import (
+    NativeRequestEnvelope,
+    capability_signature,
+    endpoint_contract_hash,
+    semantic_proof_hash,
 )
 from .optimization_runtime import (
     accrue_usage_meter_atomic as _accrue_usage_meter_atomic,
@@ -1478,6 +1493,10 @@ async def create_client_key(
     *,
     harness: str,
     model_alias: str,
+    principal_id: str = "",
+    team_id: str = "",
+    cost_center_id: str = "",
+    key_type: str = "person",
 ) -> tuple[str, ByteClientKey]:
     org = await ensure_org(session) if org_id is None else None
     selected_org_id = org.id if org is not None else org_id
@@ -1490,6 +1509,10 @@ async def create_client_key(
         key_prefix=raw[:24],
         harness=harness,
         model_alias=model_alias,
+        principal_id=principal_id,
+        team_id=team_id,
+        cost_center_id=cost_center_id,
+        key_type=key_type,
     )
     session.add(record)
     await session.commit()
@@ -1664,7 +1687,7 @@ async def build_workload_plan(
                 "task": task_text,
                 "model_alias": alias.alias,
                 "policy": "exact_endpoint",
-                "method_version": METHOD_REGISTRY["byte_exact_reuse"].version,
+                "method_version": METHOD_VERSION,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -1825,7 +1848,7 @@ async def verify_workload_plan(
                 }
             },
         ),
-        method_id="byte_exact_reuse",
+        method_id="byte_exact_work",
         harness="admin-plan",
         api_surface="chat",
     )
@@ -1979,13 +2002,25 @@ def _append_generation_fields(payload: dict[str, Any], request: ChatRequest) -> 
         key: value
         for key, value in (request.model_extra or {}).items()
         if not key.startswith("_byte_")
-        and key not in {"byte_native_api_surface", "byte_native_prompt"}
+        and key
+        not in {
+            "byte_native_api_surface",
+            "byte_native_prompt",
+            "byte_native_payload",
+        }
         and value is not None
     }
     if extras:
         payload["provider_parameters"] = extras
-    if (request.model_extra or {}).get("byte_native_api_surface") == "completions":
-        payload["native_api_surface"] = "completions"
+    native_api_surface = str(
+        (request.model_extra or {}).get("byte_native_api_surface") or ""
+    )
+    if native_api_surface:
+        payload["native_api_surface"] = native_api_surface
+    native_payload = (request.model_extra or {}).get("byte_native_payload")
+    if isinstance(native_payload, dict):
+        payload["native_request_body"] = copy.deepcopy(native_payload)
+    if native_api_surface == "completions":
         payload["prompt"] = copy.deepcopy(
             (request.model_extra or {}).get("byte_native_prompt", "")
         )
@@ -2163,6 +2198,14 @@ def _response_reuse_allowed(request: ChatRequest, optimizations: dict[str, Any],
         return False, "exact reuse gate inactive"
     if "direct" in surface:
         return False, "direct baseline"
+    idempotency_key = str(
+        (request.metadata or {}).get("_byte_idempotency_key")
+        or (request.metadata or {}).get("byte_idempotency_key")
+        or (request.model_extra or {}).get("idempotency_key")
+        or ""
+    ).strip()
+    if not idempotency_key:
+        return False, "explicit idempotency key required"
     if request.tools:
         return False, "tool-bearing requests require an exact live tool turn"
     if _tool_result_items(request):
@@ -2268,28 +2311,56 @@ async def _demote_effect_gates(
     org_id: int,
     effects: dict[str, Any],
     reason: str,
+    dimensions: dict[str, Any] | GateDimensions | None = None,
 ) -> None:
     def value(effect: Any, key: str) -> Any:
         return effect.get(key) if isinstance(effect, dict) else getattr(effect, key, None)
 
-    gate_ids = {
-        int(value(effect, "gate_cell_id"))
-        for effect in effects.values()
-        if bool(value(effect, "eligible")) and value(effect, "gate_cell_id")
-    }
-    changed = False
-    for gate_id in gate_ids:
-        gate = await session.get(ByteOptimizationGateCell, gate_id)
-        if gate is None or gate.org_id != org_id or gate.activation_state != "active":
+    if isinstance(dimensions, GateDimensions):
+        cell = dimensions
+    elif isinstance(dimensions, dict):
+        allowed = {field.name for field in dataclasses.fields(GateDimensions)}
+        values = {key: value for key, value in dimensions.items() if key in allowed}
+        if not all(
+            key in values
+            for key in (
+                "adapter_profile",
+                "endpoint_fingerprint",
+                "model_alias",
+                "api_surface",
+                "workload_family",
+                "stream_mode",
+                "tool_mode",
+                "modality",
+                "harness",
+            )
+        ):
+            return
+        cell = GateDimensions(**values)
+    else:
+        return
+    activations: dict[str, MethodActivation] = {}
+    for method_id, effect in effects.items():
+        if (
+            method_id not in METHOD_REGISTRY
+            or not bool(value(effect, "eligible"))
+            or not bool(value(effect, "applied"))
+        ):
             continue
-        gate.activation_state = "demoted"
-        gate.consecutive_passing_windows = 0
-        gate.last_failure_reason = reason[:240]
-        gate.demoted_at = datetime.now(UTC)
-        changed = True
-    if changed:
-        await session.flush()
-        invalidate_gate_cache(org_id)
+        activations[method_id] = MethodActivation(
+            state=str(value(effect, "activation_state") or "active"),
+            budget_ms=25.0,
+            certification_id=str(value(effect, "certification_id") or ""),
+            compatibility_id=str(value(effect, "compatibility_id") or ""),
+        )
+    if activations:
+        await demote_method_activations(
+            session,
+            org_id=org_id,
+            dimensions=cell,
+            activations=activations,
+            reason=reason,
+        )
 
 
 async def _prepare_exact_endpoint_payload(
@@ -2335,11 +2406,79 @@ async def _prepare_exact_endpoint_payload(
         "model_ref": model_ref,
         "messages": direct_messages,
         "adapter_profile": adapter_profile,
+        "byte_org_id": selected_org_id,
+        "byte_provider_account_id": endpoint.id,
+        "input_price_per_million": float(alias.input_price_per_million or 0.0),
+        "byte_cache_read_ratio": cached_input_price_ratio(
+            model_ref,
+            adapter_profile,
+            fallback=get_settings().provider_cached_input_price_ratio,
+        ),
     }
     if raw_images and adapter_profile not in compatible_profiles:
         direct_payload["byte_vision_images"] = raw_images
     _append_generation_fields(direct_payload, request)
-    direct_snapshot = capture_direct_payload(direct_payload, api_surface=surface)
+    requested_native_surface = str(
+        direct_payload.get("native_api_surface")
+        or (
+            "responses"
+            if "responses" in surface
+            else "messages"
+            if "messages" in surface
+            else "completions"
+            if "completion" in surface and "chat" not in surface
+            else "chat"
+        )
+    )
+    direct_payload["native_inbound_surface"] = requested_native_surface
+    if adapter_profile in compatible_profiles:
+        outbound_surface = (
+            requested_native_surface
+            if requested_native_surface in {"chat", "completions", "responses"}
+            else "chat"
+        )
+    elif adapter_profile == "byte_messages":
+        outbound_surface = "messages"
+    elif adapter_profile in {"byte_generative", "byte_vertex"}:
+        outbound_surface = (
+            "interactions"
+            if requested_native_surface == "interactions"
+            else "generate"
+        )
+    elif adapter_profile == "byte_cohere":
+        outbound_surface = "cohere_chat"
+    elif adapter_profile == "byte_bedrock":
+        outbound_surface = "bedrock_converse"
+    else:
+        outbound_surface = "chat"
+    direct_payload["native_api_surface"] = outbound_surface
+    explicit_session = str(
+        (request.metadata or {}).get("_byte_session_id")
+        or (request.metadata or {}).get("byte_session_id")
+        or (request.metadata or {}).get("session_id")
+        or client.get("session_id")
+        or ""
+    )
+    session_endpoint_fingerprint = endpoint_capability_fingerprint(direct_payload)
+    explicit_session = derive_context_session_id(
+        explicit_session_id=explicit_session,
+        org_id=selected_org_id,
+        endpoint_fingerprint=session_endpoint_fingerprint,
+        model_revision=model_ref,
+        messages=direct_messages,
+    )
+    direct_payload["byte_session_id"] = explicit_session[:128]
+    register_context_lineage(
+        session_id=explicit_session,
+        org_id=selected_org_id,
+        endpoint_fingerprint=session_endpoint_fingerprint,
+        model_revision=model_ref,
+        messages=direct_messages,
+    )
+    direct_snapshot = capture_direct_payload(
+        direct_payload,
+        api_surface=outbound_surface,
+    )
     payload = dict(direct_payload)
     payload["messages"] = [dict(message) for message in direct_messages]
     if isinstance(direct_payload.get("tools"), list):
@@ -2348,12 +2487,17 @@ async def _prepare_exact_endpoint_payload(
     optimization_started = time.perf_counter()
     measurement = current_exact_measurement()
     harness = str((measurement.harness if measurement else "") or client.get("harness") or client.get("integration") or "unknown")
-    api_surface = canonical_api_surface(surface, stream=bool(request.stream))
+    api_surface = requested_native_surface
     provider_capabilities = dataclasses.asdict(capabilities_for(adapter_profile, model_ref))
     provider_capabilities["prompt_cache_control"] = prompt_cache_control(
         adapter_profile,
         model_ref,
         endpoint_url,
+    )
+    provider_capabilities["native_tool_search"] = (
+        api_surface in {"responses", "messages"}
+        and adapter_profile
+        in {"byte_auto", "byte_compatible", "byte_reasoning", "byte_messages"}
     )
     dimensions = gate_dimensions(
         payload=direct_payload,
@@ -2368,11 +2512,15 @@ async def _prepare_exact_endpoint_payload(
     elif measurement.lane == "direct":
         active_methods = {}
     else:
-        gate_ids = measurement.gates()
+        certification_ids = measurement.certifications()
         active_methods = {
-            method_id: (int(gate_ids[method_id]), "observing", 25.0)
+            method_id: MethodActivation(
+                state="candidate",
+                budget_ms=25.0,
+                certification_id=certification_ids[method_id],
+            )
             for method_id in measurement.forced_method_ids
-            if method_id in gate_ids
+            if method_id in certification_ids
         }
     gated_methods = dict(active_methods)
     active_methods = {
@@ -2385,6 +2533,16 @@ async def _prepare_exact_endpoint_payload(
             capabilities=provider_capabilities,
         )
     }
+    if (
+        "byte_cache_lattice" in active_methods
+        and provider_capabilities.get("prompt_cache_control") == "gemini"
+        and outbound_surface == "generate"
+    ):
+        cached_content = cached_content_for_payload(payload)
+        if cached_content is not None:
+            payload["cached_content_name"] = cached_content.name
+            payload["gemini_cached_system_and_tools"] = True
+            payload["byte_explicit_cache_storage_cost_known"] = False
     effects = initial_method_effects(active_methods)
     for method_id, effect in effects.items():
         if not method_supports_request(
@@ -2396,19 +2554,49 @@ async def _prepare_exact_endpoint_payload(
             effect.reason = "surface_or_capability_unsupported"
     flags = automatic_policy_flags(active_methods)
     active_budgets = [
-        float(gate[2])
+        float(gate.budget_ms)
         for gate in active_methods.values()
-        if len(gate) > 2 and float(gate[2]) > 0
+        if float(gate.budget_ms) > 0
     ]
     deadline_ms = (
         min(active_budgets)
         if active_budgets
         else preflight_budget_ms((request.metadata or {}).get("direct_p50_ms"))
     )
-    apply_payload_methods(payload, effects, request, provider_capabilities)
+    transform_proofs = apply_payload_methods(
+        payload,
+        effects,
+        request,
+        provider_capabilities,
+    )
+    cache_effect = effects.get("byte_cache_lattice")
+    if (
+        cache_effect is not None
+        and cache_effect.eligible
+        and provider_capabilities.get("prompt_cache_control") == "gemini"
+        and outbound_surface == "generate"
+        and not payload.get("cached_content_name")
+        and str(cache_effect.telemetry.get("status") or "") == "planned"
+    ):
+        schedule_cached_content(payload)
+    transformed_regions = {
+        str(proof.get("region") or "")
+        for proof in transform_proofs
+        if isinstance(proof, dict)
+    }
+    payload["byte_messages_transformed"] = bool(
+        transformed_regions & {"messages", "media", "rag_context", "tool_results"}
+    )
+    payload["byte_tools_transformed"] = "tools" in transformed_regions
+    payload["byte_payload_transformed"] = bool(
+        payload["byte_messages_transformed"] or payload["byte_tools_transformed"]
+    )
 
     preflight_ms = (time.perf_counter() - optimization_started) * 1000.0
-    identity_match = endpoint_identity(payload, api_surface=surface) == direct_snapshot["endpoint_identity"]
+    identity_match = endpoint_identity(
+        payload,
+        api_surface=outbound_surface,
+    ) == direct_snapshot["endpoint_identity"]
     preflight_failure_reason = ""
     if preflight_ms > deadline_ms or not identity_match:
         failure_reason = (
@@ -2422,6 +2610,7 @@ async def _prepare_exact_endpoint_payload(
             selected_org_id,
             effects,
             failure_reason,
+            dimensions,
         )
         payload = dict(direct_payload)
         payload["messages"] = [dict(message) for message in direct_messages]
@@ -2433,17 +2622,109 @@ async def _prepare_exact_endpoint_payload(
         identity_match = True
 
     moved_tokens = sum(effect.physical_input_tokens_removed for effect in effects.values() if effect.applied)
+    generation_contract = {
+        key: direct_payload.get(key)
+        for key in (
+            "temperature",
+            "max_tokens",
+            "max_completion_tokens",
+            "top_p",
+            "top_k",
+            "stop",
+            "tool_choice",
+            "seed",
+            "n",
+            "reasoning_effort",
+            "thinking",
+            "parallel_tool_calls",
+            "service_tier",
+            "frequency_penalty",
+            "presence_penalty",
+            "logprobs",
+            "top_logprobs",
+            "verbosity",
+            "modalities",
+            "audio",
+            "prediction",
+            "stream_options",
+            "user",
+            "response_format",
+            "store",
+        )
+        if key in direct_payload
+    }
+    if isinstance(direct_payload.get("provider_parameters"), dict):
+        generation_contract["provider_parameters"] = copy.deepcopy(
+            direct_payload["provider_parameters"]
+        )
+    envelope = NativeRequestEnvelope(
+        inbound_surface=requested_native_surface,
+        outbound_surface=outbound_surface,
+        raw_payload=copy.deepcopy(
+            direct_payload.get("native_request_body")
+            if isinstance(direct_payload.get("native_request_body"), dict)
+            else {}
+        ),
+        normalized_ir={
+            "messages": copy.deepcopy(payload.get("messages") or []),
+            "tools": copy.deepcopy(payload.get("tools") or []),
+        },
+        endpoint_contract_hash=endpoint_contract_hash(
+            endpoint_identity=str(direct_snapshot["endpoint_identity"]),
+            inbound_surface=requested_native_surface,
+            outbound_surface=outbound_surface,
+            model_ref=model_ref,
+            generation=generation_contract,
+        ),
+        semantic_proof_hash=semantic_proof_hash(
+            direct_payload,
+            payload,
+            transform_proofs,
+        ),
+        capability_signature=capability_signature(
+            adapter_profile=adapter_profile,
+            model_ref=model_ref,
+            outbound_surface=outbound_surface,
+            capabilities=provider_capabilities,
+        ),
+    )
+    direct_input_tokens = max(
+        1,
+        approx_tokens(
+            json.dumps(
+                {
+                    "messages": direct_messages,
+                    "tools": direct_payload.get("tools") or [],
+                },
+                sort_keys=True,
+                default=str,
+            )
+        ),
+    )
+    opportunity_ceiling_pct = min(
+        100.0,
+        max(0.0, moved_tokens / direct_input_tokens * 100.0),
+    )
     flags.update(
         {
             "automatic_policy": True,
-            "method_registry_version": METHOD_REGISTRY["byte_exact_reuse"].version,
+            "method_registry_version": METHOD_VERSION,
             "gate_cell_fingerprint": dimensions.fingerprint,
             "gate_dimensions": dataclasses.asdict(dimensions),
             "active_method_ids": sorted(active_methods),
+            "certification_ids": sorted(
+                {
+                    str(gate.certification_id)
+                    for gate in active_methods.values()
+                    if str(gate.certification_id)
+                }
+            ),
             "method_effects": {key: dataclasses.asdict(value) for key, value in effects.items()},
             "endpoint_identity": direct_snapshot["endpoint_identity"],
             "endpoint_identity_match": identity_match,
             "byte_payload_hash": payload_hash(payload),
+            "native_request_envelope": envelope.public_payload(),
+            "transform_proofs": transform_proofs,
             "_provider_payload_for_usage": copy.deepcopy(payload),
             "direct_payload_snapshot": direct_snapshot,
             "response_reuse_lookup_messages": direct_messages,
@@ -2452,12 +2733,13 @@ async def _prepare_exact_endpoint_payload(
             "context_kind": str((request.metadata or {}).get("context_kind") or ("code" if surface in {"byte_code", "byte_code_compare"} or _request_has_code_block(request) else "chat")),
             "provider_call_skipped": False,
             "physical_input_tokens_removed": moved_tokens,
+            "opportunity_ceiling_pct": opportunity_ceiling_pct,
             "opportunity_state": "eligible" if active_methods else "no_safe_opportunity",
             "no_opportunity_reason": ""
             if active_methods
             else "surface_or_capability_unsupported"
             if gated_methods
-            else "gate_not_active",
+            else "certification_not_active",
             "stage_timings_ms": {"planning_ms": int(preflight_ms)},
             "preflight_budget_ms": deadline_ms,
             "preflight_ms": preflight_ms,
@@ -2508,10 +2790,49 @@ async def _complete_same_endpoint(
         try:
             result = await native_complete(payload, get_settings().request_timeout_seconds)
             tool_calls = list(result.tool_calls or [])
-            allow_empty = bool(tool_calls)
+            native_surface = str(payload.get("native_api_surface") or "")
+            native_terminal = bool(
+                native_surface == "generate"
+                and isinstance(result.raw, dict)
+                and (
+                    isinstance(result.raw.get("candidates"), list)
+                    or isinstance(result.raw.get("promptFeedback"), dict)
+                )
+            )
+            allow_empty = bool(tool_calls) or native_terminal
             if not str(result.content or "").strip() and not allow_empty and not _finish_reason_hit_budget(result.finish_reason):
                 raise ByteNativeError("BYTE_NATIVE_EMPTY_RESPONSE")
             telemetry = dict(result.usage or {})
+            if (
+                str(payload.get("native_api_surface") or "") == "responses"
+                and isinstance(result.raw, dict)
+                and str(result.raw.get("object") or "") == "response"
+                and isinstance(result.raw.get("output"), list)
+            ):
+                telemetry["_native_response"] = dict(result.raw)
+            if (
+                str(payload.get("native_api_surface") or "") == "interactions"
+                and isinstance(result.raw, dict)
+                and str(result.raw.get("object") or "") == "interaction"
+                and isinstance(result.raw.get("steps"), list)
+            ):
+                telemetry["_native_response"] = dict(result.raw)
+            if (
+                native_surface == "generate"
+                and isinstance(result.raw, dict)
+                and (
+                    isinstance(result.raw.get("candidates"), list)
+                    or isinstance(result.raw.get("promptFeedback"), dict)
+                )
+            ):
+                telemetry["_native_response"] = dict(result.raw)
+            if (
+                native_surface == "messages"
+                and isinstance(result.raw, dict)
+                and str(result.raw.get("type") or "") == "message"
+                and isinstance(result.raw.get("content"), list)
+            ):
+                telemetry["_native_response"] = dict(result.raw)
             choices = result.raw.get("choices") if isinstance(result.raw, dict) else None
             if isinstance(choices, list):
                 telemetry["_provider_choices"] = [dict(choice) for choice in choices if isinstance(choice, dict)]
@@ -2693,7 +3014,7 @@ async def _complete_with_coalescing(
         if waiters == 0:
             _mark_exact_method_effect(
                 optimizations,
-                "byte_request_coalescing",
+                "byte_exact_work",
                 applied=False,
                 reason="no_concurrent_exact_duplicate",
             )
@@ -2739,6 +3060,102 @@ def _mark_exact_method_effect(
     )
     if telemetry:
         effect["telemetry"] = {**dict(effect.get("telemetry") or {}), **telemetry}
+
+
+def _tool_hash(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _record_tool_events(
+    session: AsyncSession,
+    *,
+    request: ChatRequest,
+    record: ByteRequest,
+    usage: dict[str, Any],
+) -> None:
+    calls: dict[str, dict[str, Any]] = {}
+    for message in request.messages:
+        message_dict = message.model_dump(exclude_none=True)
+        if message.role == "assistant":
+            for call in message_dict.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                function = (
+                    call.get("function")
+                    if isinstance(call.get("function"), dict)
+                    else {}
+                )
+                call_id = str(call.get("id") or "")
+                if call_id:
+                    calls[call_id] = {
+                        "name": str(function.get("name") or call.get("name") or ""),
+                        "arguments": function.get("arguments") or {},
+                    }
+        elif message.role == "tool":
+            call_id = str(message_dict.get("tool_call_id") or "")
+            call = calls.get(call_id, {})
+            content = message_dict.get("content") or ""
+            failed = bool(
+                message_dict.get("is_error")
+                or str(message_dict.get("status") or "").lower()
+                in {"error", "failed", "failure"}
+                or re.search(
+                    r"(?im)^\s*(?:error|failed)\s*:|command exited with code\s+(?!0\b)-?\d+",
+                    str(content),
+                )
+            )
+            session.add(
+                ByteToolEvent(
+                    org_id=record.org_id,
+                    request_id=record.id,
+                    principal_id=record.principal_id,
+                    session_id=record.session_id,
+                    harness=record.harness,
+                    tool_name=str(call.get("name") or message_dict.get("name") or "unknown")[:160],
+                    call_id_hash=_tool_hash(call_id),
+                    arguments_hash=_tool_hash(call.get("arguments") or {}),
+                    result_hash=_tool_hash(content),
+                    status="failed" if failed else "completed",
+                    duration_ms=max(
+                        0,
+                        int(
+                            (request.metadata or {}).get("tool_duration_ms")
+                            or 0
+                        ),
+                    ),
+                )
+            )
+    for call in usage.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        function = (
+            call.get("function")
+            if isinstance(call.get("function"), dict)
+            else {}
+        )
+        call_id = str(call.get("id") or "")
+        session.add(
+            ByteToolEvent(
+                org_id=record.org_id,
+                request_id=record.id,
+                principal_id=record.principal_id,
+                session_id=record.session_id,
+                harness=record.harness,
+                tool_name=str(function.get("name") or call.get("name") or "unknown")[:160],
+                call_id_hash=_tool_hash(call_id),
+                arguments_hash=_tool_hash(function.get("arguments") or {}),
+                result_hash="",
+                status="requested",
+                duration_ms=0,
+            )
+        )
 
 async def _record_exact_endpoint_metrics(
     session: AsyncSession,
@@ -2808,7 +3225,7 @@ async def _record_exact_endpoint_metrics(
         accounted_in = 0
         reported_out = 0
         kind = str(response_reuse.get("kind") or "")
-        method_id = "byte_request_coalescing" if "coalesced" in kind else "byte_exact_reuse"
+        method_id = "byte_exact_work"
         _mark_exact_method_effect(
             optimizations,
             method_id,
@@ -2834,7 +3251,7 @@ async def _record_exact_endpoint_metrics(
         savings_usd = direct_cost_usd
         measurement_basis = "cache_skipped"
         kind = str(response_reuse.get("kind") or "")
-        method_id = "byte_request_coalescing" if "coalesced" in kind else "byte_exact_reuse"
+        method_id = "byte_exact_work"
         _mark_exact_method_effect(
             optimizations,
             method_id,
@@ -2851,11 +3268,17 @@ async def _record_exact_endpoint_metrics(
         write_premium = cache_write_tokens * input_price * 0.25
         provider_cache_net_savings_usd = read_discount - write_premium
         byte_cost_usd = max(0.0, regular_cost_usd - provider_cache_net_savings_usd)
-        prefix_effect = effects.get("byte_provider_prefix_cache")
+        prefix_effect = effects.get("byte_cache_lattice")
         prefix_attributable = (
             isinstance(prefix_effect, dict)
             and bool(prefix_effect.get("eligible"))
             and bool(prefix_effect.get("applied"))
+            and not (
+                provider_payload.get("cached_content_name")
+                and not provider_payload.get(
+                    "byte_explicit_cache_storage_cost_known"
+                )
+            )
         )
         observation = {
             "provider_cached_input_tokens": cached_input_tokens,
@@ -2868,10 +3291,10 @@ async def _record_exact_endpoint_metrics(
         if prefix_attributable:
             direct_cost_usd = regular_cost_usd
             savings_usd = provider_cache_net_savings_usd
-            measurement_basis = "provider_reported"
+            measurement_basis = "provider_usage_delta"
             _mark_exact_method_effect(
                 optimizations,
-                "byte_provider_prefix_cache",
+                "byte_cache_lattice",
                 applied=True,
                 reason="provider_reported_cache_usage",
                 measurement_basis=measurement_basis,
@@ -2882,64 +3305,23 @@ async def _record_exact_endpoint_metrics(
             )
         else:
             direct_cost_usd = byte_cost_usd
-
-    paired_effect = next(
-        (
-            (method_id, effect)
-            for method_id, effect in effects.items()
-            if method_id
-            in {
-                "byte_reversible_compaction",
-                "byte_exact_payload_dedup",
-                "byte_agent_loop_recall",
-                "byte_coding_context_graph",
-            }
-            and isinstance(effect, dict)
-            and bool(effect.get("eligible"))
-            and bool(effect.get("applied"))
-            and effect.get("gate_cell_id")
-        ),
-        None,
-    )
-    if (
-        paired_effect is not None
-        and measurement_basis == "none"
-        and trust.state == "trusted"
-        and status == "ok"
-        and byte_cost_usd > 0
-    ):
-        method_id, effect = paired_effect
-        gate = await session.get(ByteOptimizationGateCell, int(effect["gate_cell_id"]))
-        if (
-            gate is not None
-            and gate.org_id == selected_org_id
-            and gate.method_id == method_id
-            and gate.activation_state == "active"
-            and float(gate.cost_reduction_lcb_pct or 0.0) >= 25.0
-            and int(gate.direct_pass_byte_fail_count or 0) == 0
-        ):
-            reduction_pct = min(95.0, max(0.0, float(gate.cost_reduction_pct or 0.0)))
-            if reduction_pct > 0:
-                direct_cost_usd = byte_cost_usd / (1.0 - reduction_pct / 100.0)
-                savings_usd = direct_cost_usd - byte_cost_usd
-                measurement_basis = "paired_measured"
-                gate_measurement = {
-                    "gate_cell_id": gate.id,
-                    "cost_reduction_pct": reduction_pct,
-                    "cost_reduction_lcb_pct": float(gate.cost_reduction_lcb_pct or 0.0),
-                    "latest_window_samples": int(gate.latest_window_samples or 0),
-                }
-                optimizations["paired_measurement"] = gate_measurement
+            if (
+                isinstance(prefix_effect, dict)
+                and provider_payload.get("cached_content_name")
+            ):
                 _mark_exact_method_effect(
                     optimizations,
-                    method_id,
+                    "byte_cache_lattice",
                     applied=True,
-                    reason="active_paired_measurement",
-                    measurement_basis=measurement_basis,
-                    measured_savings_usd=savings_usd,
-                    telemetry=gate_measurement,
+                    reason="explicit_cache_storage_cost_unreconciled",
+                    measurement_basis="none",
+                    provider_cached_input_tokens=cached_input_tokens,
+                    provider_cache_write_input_tokens=cache_write_tokens,
+                    measured_savings_usd=0.0,
+                    telemetry=observation,
                 )
-    prefix_effect = effects.get("byte_provider_prefix_cache")
+
+    prefix_effect = effects.get("byte_cache_lattice")
     if (
         isinstance(prefix_effect, dict)
         and bool(prefix_effect.get("eligible"))
@@ -2949,7 +3331,7 @@ async def _record_exact_endpoint_metrics(
     ):
         _mark_exact_method_effect(
             optimizations,
-            "byte_provider_prefix_cache",
+            "byte_cache_lattice",
             applied=False,
             reason="provider_reported_no_cache_usage",
         )
@@ -2962,6 +3344,7 @@ async def _record_exact_endpoint_metrics(
             selected_org_id,
             effects,
             "accounting_inconsistency",
+            optimizations.get("gate_dimensions"),
         )
 
     method_ids = sorted(method_id for method_id, effect in effects.items() if method_id in METHOD_REGISTRY and isinstance(effect, dict) and bool(effect.get("eligible")) and bool(effect.get("applied")))
@@ -2976,6 +3359,7 @@ async def _record_exact_endpoint_metrics(
             selected_org_id,
             effects,
             "endpoint_identity_violation",
+            optimizations.get("gate_dimensions"),
         )
     opportunity_state = "optimized" if method_ids else "no_safe_opportunity"
     effect_reasons = [
@@ -2984,7 +3368,7 @@ async def _record_exact_endpoint_metrics(
         if isinstance(effect, dict)
         and bool(effect.get("eligible"))
         and not bool(effect.get("applied"))
-        and str(effect.get("reason") or "") not in {"", "gate_active"}
+        and str(effect.get("reason") or "") not in {"", "certification_active"}
     ]
     no_opportunity_reason = (
         ""
@@ -3019,6 +3403,21 @@ async def _record_exact_endpoint_metrics(
         "error": {"detail": str(error_detail or "")[:500], "status": int(error_status or 0)},
     }
     client_context = dict((request.metadata or {}).get("_byte_client") or {})
+    certification_ids = [
+        str(value)
+        for value in optimizations.get("certification_ids") or []
+        if str(value)
+    ]
+    transform_regions = sorted(
+        {
+            str(proof.get("region") or "")
+            for proof in optimizations.get("transform_proofs") or []
+            if isinstance(proof, dict) and str(proof.get("region") or "")
+        }
+    )
+    direct_input_count = (
+        skipped_input_tokens if provider_call_skipped else max(0, int(accounted_in))
+    )
     stage_timings = dict(optimizations.get("stage_timings_ms") or {})
     endpoint_identity_value = str(snapshot.get("endpoint_identity") or optimizations.get("endpoint_identity") or "")
     plan = await _org_plan_slug(session, selected_org_id)
@@ -3078,6 +3477,20 @@ async def _record_exact_endpoint_metrics(
         endpoint_identity=endpoint_identity_value,
         endpoint_identity_match=endpoint_match,
         harness=str(client_context.get("harness") or ""),
+        client_key_id=int(client_context.get("key_id") or 0) or None,
+        principal_id=str(client_context.get("principal_id") or ""),
+        team_id=str(client_context.get("team_id") or ""),
+        cost_center_id=str(client_context.get("cost_center_id") or ""),
+        session_id=str((request.metadata or {}).get("_byte_session_id") or "")[:128],
+        tool_id=str(client_context.get("integration") or "")[:80],
+        attribution_confidence="exact" if client_context.get("key_id") else "derived",
+        direct_input_tokens=direct_input_count,
+        actual_input_tokens=max(0, int(accounted_in)),
+        theoretical_saving_ceiling_pct=float(
+            optimizations.get("opportunity_ceiling_pct") or 0.0
+        ),
+        certification_ids_json=json.dumps(certification_ids),
+        transform_regions_json=json.dumps(transform_regions),
         provider_call_skipped=provider_call_skipped,
         physical_input_tokens_removed=physical_tokens_removed,
         cache_skipped_input_tokens=skipped_input_tokens if provider_call_skipped else 0,
@@ -3122,6 +3535,12 @@ async def _record_exact_endpoint_metrics(
     )
     session.add(record)
     await session.flush()
+    _record_tool_events(
+        session,
+        request=request,
+        record=record,
+        usage=usage,
+    )
     for method_id, effect in effects.items():
         if method_id not in METHOD_REGISTRY or not isinstance(effect, dict):
             continue
@@ -3129,7 +3548,8 @@ async def _record_exact_endpoint_metrics(
             ByteRequestMethodEffect(
                 org_id=selected_org_id,
                 request_id=record.id,
-                gate_cell_id=effect.get("gate_cell_id"),
+                gate_cell_id=None,
+                certification_id=str(effect.get("certification_id") or ""),
                 method_id=method_id,
                 method_version=METHOD_REGISTRY[method_id].version,
                 eligibility_state="eligible" if effect.get("eligible") else "ineligible",
@@ -3172,6 +3592,24 @@ async def _record_exact_endpoint_metrics(
         record_fields=record_fields,
     )
     await session.commit()
+    schedule_context_persistence(
+        session_id=str((request.metadata or {}).get("_byte_session_id") or "")
+        or str(optimizations.get("direct_payload_snapshot", {}).get("payload", {}).get("byte_session_id") or ""),
+        org_id=selected_org_id,
+        endpoint_fingerprint=str(
+            (optimizations.get("gate_dimensions") or {}).get("endpoint_fingerprint")
+            or endpoint_identity_value
+        ),
+        model_revision=str(
+            (optimizations.get("gate_dimensions") or {}).get("model_revision")
+            or alias.alias
+        ),
+        native_surface=str(
+            (optimizations.get("native_request_envelope") or {}).get("outbound_surface")
+            or surface
+        ),
+        messages=[message.model_dump(exclude_none=True) for message in request.messages],
+    )
     public_snapshot = {key: value for key, value in snapshot.items() if key != "payload"}
     public_optimizations = {
         **{
@@ -3228,7 +3666,7 @@ def _exact_response_cache_key(
     identity = {
         "request_key": request_key,
         "endpoint_identity": str(optimizations.get("endpoint_identity") or ""),
-        "method_version": METHOD_REGISTRY["byte_exact_reuse"].version,
+        "method_version": METHOD_VERSION,
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -3397,6 +3835,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     status = "ok"
     error_code = ""
     error_detail = ""
+    upstream_error_body = ""
     error_status = 0
     content = ""
     telemetry: dict[str, Any] = {}
@@ -3416,7 +3855,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         if reuse.get("status") != "hit":
             _mark_exact_method_effect(
                 optimizations,
-                "byte_exact_reuse",
+                "byte_exact_work",
                 applied=False,
                 reason=str(reuse.get("reason") or "no_exact_reuse_hit"),
                 telemetry={"lookup_ms": float(reuse.get("lookup_ms") or 0.0)},
@@ -3459,6 +3898,7 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
     except ByteNativeError as exc:
         status = "error"
         error_code = exc.code
+        upstream_error_body = str(exc.detail or "")
         error_detail = getattr(exc, "provider_message", "") or exc.detail
         error_status = int(getattr(exc, "status", 0) or 0)
         content = "Byte request failed."
@@ -3495,6 +3935,12 @@ async def execute_chat(session: AsyncSession, request: ChatRequest, surface: str
         metrics["tool_calls"] = list(telemetry["tool_calls"])
     if isinstance(telemetry.get("_provider_choices"), list):
         metrics["provider_choices"] = list(telemetry["_provider_choices"])
+    if isinstance(telemetry.get("_native_response"), dict):
+        metrics["native_response"] = dict(telemetry["_native_response"])
+    # This value is response-scoped only. It is intentionally added after persistence
+    # so an upstream body can be returned exactly without entering request retention.
+    if upstream_error_body and error_status:
+        metrics["_upstream_error_body"] = upstream_error_body
     return content, metrics
 
 async def _stream_coalescing_join(key: str, enabled: bool) -> tuple[bool, asyncio.Queue[dict[str, Any]] | None, int]:
@@ -3553,6 +3999,7 @@ async def execute_chat_stream_events(
     status = "ok"
     error_code = ""
     error_detail = ""
+    upstream_error_body = ""
     error_status = 0
     selected_org_id = int(org_id or 0)
     stream_key = ""
@@ -3586,7 +4033,7 @@ async def execute_chat_stream_events(
         if reuse.get("status") != "hit":
             _mark_exact_method_effect(
                 optimizations,
-                "byte_exact_reuse",
+                "byte_exact_work",
                 applied=False,
                 reason=str(reuse.get("reason") or "no_exact_reuse_hit"),
                 telemetry={"lookup_ms": float(reuse.get("lookup_ms") or 0.0)},
@@ -3635,6 +4082,31 @@ async def execute_chat_stream_events(
                             first_delta_at = first_delta_at or time.perf_counter()
                             content_parts.append(delta)
                             yield {"done": False, "delta": delta}
+                    elif item_type == "native_event":
+                        raw_event = (
+                            dict(item.get("raw_event") or {})
+                            if isinstance(item.get("raw_event"), dict)
+                            else {}
+                        )
+                        delta = str(item.get("delta") or "")
+                        calls = [
+                            call
+                            for call in item.get("tool_calls") or []
+                            if isinstance(call, dict)
+                        ]
+                        if delta:
+                            first_delta_at = first_delta_at or time.perf_counter()
+                            content_parts.append(delta)
+                        if calls:
+                            first_delta_at = first_delta_at or time.perf_counter()
+                            tool_calls.extend(calls)
+                        if raw_event:
+                            yield {
+                                "done": False,
+                                "raw_event": raw_event,
+                                "delta": delta,
+                                "tool_calls": calls,
+                            }
                     elif item_type == "tool_calls":
                         calls = [call for call in item.get("tool_calls") or [] if isinstance(call, dict)]
                         if calls:
@@ -3691,6 +4163,39 @@ async def execute_chat_stream_events(
                             telemetry = _merge_stream_usage(telemetry, dict(event.usage or {}))
                             if event.finish_reason:
                                 telemetry["finish_reason"] = event.finish_reason
+                            raw_event = dict(getattr(event, "raw_event", None) or {})
+                            if raw_event:
+                                calls = [
+                                    dict(call)
+                                    for call in event.tool_calls
+                                    if isinstance(call, dict)
+                                ]
+                                if event.delta:
+                                    emitted = True
+                                    first_delta_at = first_delta_at or time.perf_counter()
+                                    content_parts.append(event.delta)
+                                if calls:
+                                    emitted = True
+                                    first_delta_at = first_delta_at or time.perf_counter()
+                                    tool_calls.extend(calls)
+                                native_event = {
+                                    "type": "native_event",
+                                    "raw_event": raw_event,
+                                    "delta": event.delta,
+                                    "tool_calls": calls,
+                                }
+                                await _stream_coalescing_publish(
+                                    stream_key,
+                                    native_event,
+                                    committed=bool(event.delta or calls),
+                                )
+                                yield {
+                                    "done": False,
+                                    "raw_event": raw_event,
+                                    "delta": event.delta,
+                                    "tool_calls": calls,
+                                }
+                                continue
                             event_choices = list(getattr(event, "choices", None) or [])
                             if event_choices:
                                 emitted = True
@@ -3743,7 +4248,7 @@ async def execute_chat_stream_events(
                 if coalesced_requests == 0:
                     _mark_exact_method_effect(
                         optimizations,
-                        "byte_request_coalescing",
+                        "byte_exact_work",
                         applied=False,
                         reason="no_concurrent_exact_duplicate",
                     )
@@ -3773,15 +4278,22 @@ async def execute_chat_stream_events(
     except ByteNativeError as exc:
         status = "error"
         error_code = exc.code
+        upstream_error_body = str(exc.detail or "")
         error_detail = getattr(exc, "provider_message", "") or exc.detail
         error_status = int(getattr(exc, "status", 0) or 0)
         if stream_key and stream_leader:
             await _stream_coalescing_publish(
                 stream_key,
-                {"type": "error", "error": error_code, "detail": error_detail, "status": error_status},
+                {"type": "error", "error": error_code, "detail": upstream_error_body or error_detail, "status": error_status},
                 final=True,
             )
-        yield {"done": False, "error": error_code, "error_detail": error_detail, "error_status": error_status}
+        yield {
+            "done": False,
+            "error": error_code,
+            "error_detail": error_detail,
+            "error_status": error_status,
+            "upstream_error_body": upstream_error_body,
+        }
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         if stream_key and stream_leader:
             await _stream_coalescing_publish(stream_key, {"type": "error", "error": "BYTE_REQUEST_CANCELLED"}, final=True)
@@ -3957,9 +4469,15 @@ async def execute_chat_stream(session: AsyncSession, request: ChatRequest, surfa
                 # ``message`` carries the real upstream reason (e.g. the provider's "model not
                 # found" / "context_length_exceeded") so users see why it failed, not just the
                 # opaque code; ``code`` keeps the machine-readable Byte code for tooling.
+                upstream_body = str(event.get("upstream_error_body") or "")
+                upstream_status = int(event.get("error_status") or 0)
+                if upstream_body and upstream_status:
+                    yield f"data: {upstream_body}\n\n".encode()
+                    yield b"data: [DONE]\n\n"
+                    stream_failed = True
+                    continue
                 code = str(event["error"] or "BYTE_GATEWAY_ERROR")
                 detail = str(event.get("error_detail") or "").strip()
-                upstream_status = int(event.get("error_status") or 0)
                 message = f"{code}: {detail}" if detail else code
                 error_obj: dict[str, Any] = {"message": message, "type": "byte_gateway_error", "code": code}
                 if upstream_status:
@@ -4245,9 +4763,23 @@ async def execute_messages_stream(session: AsyncSession, request: ChatRequest, o
     next_index = 0
     tool_blocks: dict[int, int] = {}
     stop_reason = "end_turn"
+    native_passthrough = False
     async for event in execute_chat_stream_events(session, request, "byte_messages_compat", org_id=org_id):
         if errored:
             # drain the source generator to completion so it closes cleanly
+            continue
+        upstream_body = str(event.get("upstream_error_body") or "")
+        if event.get("error") and upstream_body and int(event.get("error_status") or 0):
+            yield f"event: error\ndata: {upstream_body}\n\n".encode()
+            errored = True
+            continue
+        raw_event = event.get("raw_event")
+        if isinstance(raw_event, dict):
+            native_passthrough = True
+            event_type = str(raw_event.get("type") or "message_event")
+            yield f"event: {event_type}\ndata: {json.dumps(raw_event)}\n\n".encode()
+            continue
+        if native_passthrough and event.get("done"):
             continue
         if not started and (event.get("delta") or event.get("tool_calls") or event.get("error") or event.get("done")):
             started = True
@@ -4344,7 +4876,13 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
         float(row.savings_usd or 0.0)
         for row in trusted
         if json.loads(row.attribution_json or "{}").get("measurement_basis")
-        in {"provider_reported", "cache_skipped", "paired_measured"}
+        in {
+            "provider_counted_counterfactual",
+            "provider_usage_delta",
+            "cache_skipped",
+            "paired_certified",
+            "external_billing_reconciled",
+        }
     )
     aliases_query = select(func.count(ByteAlias.id))
     endpoints_query = select(func.count(ByteEndpoint.id))
@@ -4376,12 +4914,12 @@ async def metrics_summary(session: AsyncSession, org_id: int | None = None) -> d
             if json.loads(row.attribution_json or "{}").get("endpoint_identity_match") is False
         ),
         "modules": [
-            "Byte Exact Reuse",
-            "Byte Request Coalescing",
-            "Byte Provider Prefix Cache",
-            "Byte Reversible Compaction",
-            "Byte Exact Payload Deduplication",
-            "Byte Agent Loop Recall",
+            "Byte Cache Lattice",
+            "Byte Causal Context",
+            "Byte Tool Graph",
+            "Byte Asset Ledger",
+            "Byte Exact Work",
+            "Byte Verbatim Rail",
         ],
     }
 

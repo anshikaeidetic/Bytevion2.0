@@ -10,6 +10,7 @@ import {
   ChevronRight as LuChevronRight,
   CircleAlert as LuCircleAlert,
   CircleCheck as LuCircleCheck,
+  ChartNoAxesCombined as LuChartNoAxesCombined,
   CircuitBoard as LuCircuitBoard,
   Coins as LuCoins,
   Compass as LuCompass,
@@ -24,6 +25,7 @@ import {
   FileMusic as LuFileMusic,
   FileText as LuFileText,
   Gauge as LuGauge,
+  Landmark as LuLandmark,
   GitBranch as LuGitBranch,
   Image as LuImage,
   Info as LuInfo,
@@ -47,6 +49,9 @@ import {
   Terminal as LuTerminal,
   Trash2 as LuTrash2,
   TrendingDown as LuTrendingDown,
+  Users as LuUsers,
+  WalletCards as LuWalletCards,
+  Wrench as LuWrench,
   X as LuX,
   Zap as LuZap,
 } from "lucide-react";
@@ -107,6 +112,7 @@ export const CaretRight: Icon = adapt(LuChevronRight, "CaretRight");
 export const ArrowsClockwise: Icon = adapt(LuRefreshCw, "ArrowsClockwise");
 export const ChatCircleText: Icon = adapt(LuMessageSquareText, "ChatCircleText");
 export const CheckCircle: Icon = adapt(LuCircleCheck, "CheckCircle");
+export const Chart: Icon = adapt(LuChartNoAxesCombined, "Chart");
 export const Circuitry: Icon = adapt(LuCircuitBoard, "Circuitry");
 export const Coins: Icon = adapt(LuCoins, "Coins");
 export const Compass: Icon = adapt(LuCompass, "Compass");
@@ -128,6 +134,7 @@ export const GitBranch: Icon = adapt(LuGitBranch, "GitBranch");
 export const Image: Icon = adapt(LuImage, "Image");
 export const Info: Icon = adapt(LuInfo, "Info");
 export const Key: Icon = adapt(LuKey, "Key");
+export const Landmark: Icon = adapt(LuLandmark, "Landmark");
 export const Lightning: Icon = adapt(LuZap, "Lightning");
 export const LinkSimple: Icon = adapt(LuLink, "LinkSimple");
 export const ListMagnifyingGlass: Icon = adapt(LuSearch, "ListMagnifyingGlass");
@@ -144,6 +151,9 @@ export const Sun: Icon = adapt(LuSun, "Sun");
 export const Terminal: Icon = adapt(LuTerminal, "Terminal");
 export const Trash: Icon = adapt(LuTrash2, "Trash");
 export const TrendDown: Icon = adapt(LuTrendingDown, "TrendDown");
+export const Users: Icon = adapt(LuUsers, "Users");
+export const WalletCards: Icon = adapt(LuWalletCards, "WalletCards");
+export const Wrench: Icon = adapt(LuWrench, "Wrench");
 export const WarningCircle: Icon = adapt(LuCircleAlert, "WarningCircle");
 export const Waveform: Icon = adapt(LuAudioLines, "Waveform");
 export const X: Icon = adapt(LuX, "X");

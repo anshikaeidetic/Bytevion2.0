@@ -135,6 +135,7 @@ def test_batch_submit_runs_every_job_through_exact_runtime_and_preserves_paramet
         assert body["submitted"] == 3
         assert body["completed"] == 3
         assert body["failed"] == 0
+        assert body["prefix_groups"] == 2
         assert len(body["jobs"]) == 3
         assert "endpoint" not in submitted.text.lower()
         assert "provider" not in submitted.text.lower()
@@ -186,7 +187,7 @@ def test_receipts_include_only_trusted_exact_measurements_and_preserve_signed_sa
                     measurement_basis="paired_measured",
                     usage_source="provider_reported",
                     opportunity_state="optimized",
-                    method_ids_json='["byte_reversible_compaction"]',
+                    method_ids_json='["byte_causal_context"]',
                     raw_cost_usd=1.0,
                     byte_cost_usd=byte_cost,
                     savings_usd=1.0 - byte_cost,

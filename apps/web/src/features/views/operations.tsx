@@ -39,7 +39,7 @@ export function OperationsView() {
   const [batchModel, setBatchModel] = useState("");
   const [batchPrompt, setBatchPrompt] = useState("");
   const [proofPrompt, setProofPrompt] = useState("");
-  const [proofMethod, setProofMethod] = useState("byte_exact_reuse");
+  const [proofMethod, setProofMethod] = useState("byte_exact_work");
   const [planTask, setPlanTask] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -105,7 +105,7 @@ export function OperationsView() {
 
   const runProof = () => runAction("proof", () => ByteAPI.proofs.run({
     suite: [proofPrompt],
-    samples_per_task: 1,
+    samples_per_task: 30,
     model: batchModel,
     harness: "admin",
     method_ids: [proofMethod],
@@ -136,8 +136,8 @@ export function OperationsView() {
   return (
     <div>
       {pageTitle(
-        "Operations",
-        "Runtime, paired measurements, batch, proofs, and diagnostics.",
+        "Optimization Lab",
+        "Certification, paired evidence, exact-endpoint methods, and runtime diagnostics.",
         <div className="flex items-center gap-2">
           <LiveBadge lastUpdated={lastUpdated} loading={loading} />
           <RefreshButton onClick={() => void refresh()} loading={loading} />
@@ -147,7 +147,7 @@ export function OperationsView() {
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile icon={ShieldCheck} label="Health issues" value={compactNumber(healthIssues)} sub="Readiness checks" tone={healthIssues ? "warn" : "good"} loading={loading && !lastUpdated} />
-        <StatTile icon={Circuitry} label="Gate cells" value={compactNumber(summary?.gate_cells)} sub={`${compactNumber(summary?.active_gate_cells)} active`} loading={loading && !lastUpdated} />
+        <StatTile icon={Circuitry} label="Certification cells" value={compactNumber(summary?.certification_cells)} sub={`${compactNumber(summary?.active_certification_cells)} active`} loading={loading && !lastUpdated} />
         <StatTile icon={Receipt} label="Run bundles" value={compactNumber(runs.length)} sub="Recorded proofs" loading={loading && !lastUpdated} />
         <StatTile icon={WarningCircle} label="Failed jobs" value={compactNumber(failedJobs)} sub={`${compactNumber(batchJobs.length)} batch jobs`} tone={failedJobs ? "bad" : "neutral"} loading={loading && !lastUpdated} />
       </div>
@@ -200,11 +200,18 @@ export function OperationsView() {
               <SignalRow label="Full p50" value={`${ms(overview?.latency.direct_p50_ms)} / ${ms(overview?.latency.byte_p50_ms)}`} />
               <SignalRow label="Full p95" value={`${ms(overview?.latency.direct_p95_ms)} / ${ms(overview?.latency.byte_p95_ms)}`} />
             </Panel>
-            <Panel className="xl:col-span-4" title="Gate coverage" eyebrow="cell activation">
-              <SignalRow label="Active" value={compactNumber(summary?.active_gate_cells)} status="active" />
-              <SignalRow label="Observing" value={compactNumber(summary?.observing_gate_cells)} status="observing" />
-              <SignalRow label="Demoted" value={compactNumber(summary?.demoted_gate_cells)} status={summary?.demoted_gate_cells ? "failed" : "clear"} />
-              <SignalRow label="Total" value={compactNumber(summary?.gate_cells)} />
+            <Panel className="xl:col-span-4" title="Certification coverage" eyebrow="cell activation">
+              <SignalRow label="Active" value={compactNumber(summary?.active_certification_cells)} status="active" />
+              <SignalRow label="Observing" value={compactNumber(summary?.observing_certification_cells)} status="observing" />
+              <SignalRow label="Demoted" value={compactNumber(summary?.demoted_certification_cells)} status={summary?.demoted_certification_cells ? "failed" : "clear"} />
+              <SignalRow label="Total" value={compactNumber(summary?.certification_cells)} />
+            </Panel>
+            <Panel className="xl:col-span-12" title="Cache survival model" eyebrow="exact prefix evidence">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <SignalRow label="Prefix cells" value={compactNumber(overview?.cache_lattice.prefix_cells)} />
+                <SignalRow label="Transitions" value={compactNumber(overview?.cache_lattice.observations)} />
+                <SignalRow label="Observed survival" value={`${(overview?.cache_lattice.survival_rate_pct ?? 0).toFixed(2)}%`} detail="Content is represented by SHA-256 digests only." />
+              </div>
             </Panel>
             <Panel className="xl:col-span-12" title="Measured methods" eyebrow="trusted attribution">
               <DataTable
@@ -221,20 +228,19 @@ export function OperationsView() {
                 ]}
               />
             </Panel>
-            <Panel className="xl:col-span-12" title="Gate cells" eyebrow="exact endpoint matrix">
+            <Panel className="xl:col-span-12" title="Certification cells" eyebrow="provider and model matrix">
               <DataTable
-                rows={overview?.gates ?? []}
-                empty="No gate cells measured."
+                rows={overview?.certifications ?? []}
+                empty="No certification cells measured."
                 columns={[
-                  { key: "cell", header: "Harness / workload", render: (row) => <div><div className="text-foreground">{row.harness}</div><div className="text-xs">{row.workload_family} / {row.stream_mode} / {row.tool_mode}</div></div> },
-                  { key: "endpoint", header: "Model / surface", render: (row) => <div><div>{row.model_alias}</div><div className="text-xs">{row.adapter_profile} / {row.api_surface}</div></div> },
+                  { key: "provider", header: "Provider / model", render: (row) => <div><div className="text-foreground">{row.provider_family}</div><div className="text-xs">{row.model_revision}</div></div> },
+                  { key: "surface", header: "Surface / context", render: (row) => <div><div>{row.native_surface}</div><div className="text-xs">{row.modality} / {row.context_regime}</div></div> },
                   { key: "method", header: "Method", render: (row) => <span className="font-mono text-xs">{row.method_id}</span> },
                   { key: "state", header: "State", render: (row) => <StatusPill status={row.activation_state} /> },
-                  { key: "window", header: "Windows / samples", render: (row) => `${row.consecutive_passing_windows}/2 / ${row.latest_window_samples}/30` },
+                  { key: "window", header: "Samples", render: (row) => `${row.samples}/30` },
                   { key: "cost", header: "Cost LCB", render: (row) => percent(row.cost_reduction_lcb_pct / 100) },
-                  { key: "overhead", header: "Predicted overhead", render: (row) => ms(row.predicted_overhead_ms) },
                   { key: "latency", header: "TTFT / p50 / p95 UCB", render: (row) => `${ms(row.ttft_delta_ucb_ms)} / ${ms(row.p50_delta_ucb_ms)} / ${ms(row.p95_delta_ucb_ms)}` },
-                  { key: "failure", header: "Last failure", render: (row) => row.last_failure_reason || "-" },
+                  { key: "failure", header: "Last failure", render: (row) => row.failure_reason || "-" },
                 ]}
               />
             </Panel>

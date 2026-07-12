@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -39,7 +40,12 @@ from .native_breaker import (
 from .native_breaker import (
     breaker_reset as breaker_reset,
 )
-from .provider_cache import apply_messages_history_cache_breakpoint, cache_affinity_headers, content_blocks
+from .provider_cache import (
+    apply_messages_history_cache_breakpoint,
+    apply_openai_explicit_cache_breakpoints,
+    cache_affinity_headers,
+    content_blocks,
+)
 
 logger = logging.getLogger("byte.native_adapters")
 
@@ -287,6 +293,7 @@ class ByteNativeDelta:
     done: bool = False
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     choices: list[dict[str, Any]] = field(default_factory=list)
+    raw_event: dict[str, Any] = field(default_factory=dict)
 
 
 def _from_codes(codes: list[int]) -> str:
@@ -454,6 +461,10 @@ def _chat_url(
     if profile == BYTE_MESSAGES:
         return f"{root}/messages"
     if profile == BYTE_GENERATIVE:
+        if api_surface == "interactions":
+            separator = "&" if "?" in root else "?"
+            suffix = "&alt=sse" if stream else ""
+            return f"{root}/interactions{separator}key={secret_key}{suffix}"
         safe_model = model_ref if model_ref.startswith("models/") else f"models/{model_ref}"
         action = "streamGenerateContent" if stream else "generateContent"
         separator = "&" if "?" in root else "?"
@@ -463,7 +474,13 @@ def _chat_url(
         # The base_url already carries /openai/deployments/{deployment}; we only append the
         # data-plane action plus the required api-version query string.
         separator = "&" if "?" in root else "?"
-        action = "completions" if api_surface == "completions" else "chat/completions"
+        action = (
+            "responses"
+            if api_surface == "responses"
+            else "completions"
+            if api_surface == "completions"
+            else "chat/completions"
+        )
         return f"{root}/{action}{separator}api-version={_azure_api_version()}"
     if profile == BYTE_COHERE:
         return f"{root}/v2/chat"
@@ -475,7 +492,13 @@ def _chat_url(
             f"https://{region}-aiplatform.googleapis.com/v1/projects/{project}"
             f"/locations/{region}/publishers/google/models/{model_ref}:{action}{suffix}"
         )
-    action = "completions" if api_surface == "completions" else "chat/completions"
+    action = (
+        "responses"
+        if api_surface == "responses"
+        else "completions"
+        if api_surface == "completions"
+        else "chat/completions"
+    )
     return f"{root}/{action}"
 
 
@@ -631,16 +654,16 @@ async def _bedrock_signed_request(payload: dict[str, Any], body: dict[str, Any],
     if response.status_code == 429:
         _on_provider_429(host)
         breaker_record_failure(url, breaker_scope)
-        raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text[:500], status=429)
+        raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text, status=429)
     if response.status_code in {401, 403}:
-        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
+        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text, status=response.status_code)
     if response.status_code == 404:
-        raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", response.text[:500], status=404)
+        raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", response.text, status=404)
     if response.status_code >= 500:
         breaker_record_failure(url, breaker_scope)
-        raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
+        raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text, status=response.status_code)
     if response.status_code >= 400:
-        raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text[:500], status=response.status_code)
+        raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text, status=response.status_code)
     breaker_record_success(url, breaker_scope)
     return response
 
@@ -823,23 +846,23 @@ async def _request_json(method: str, url: str, *, headers: dict[str, str] | None
                     continue
                 if response.status_code in {401, 403}:
                     logger.debug("provider auth rejected: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
-                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text[:500], status=response.status_code)
+                    raise ByteNativeError("BYTE_MODEL_KEY_REJECTED", response.text, status=response.status_code)
                 if response.status_code == 404:
                     logger.debug("provider route missing: status=%s host=%s url=%s", response.status_code, host, url)
-                    raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", response.text[:500], status=404)
+                    raise ByteNativeError("BYTE_NATIVE_ENDPOINT_NOT_FOUND", response.text, status=404)
                 if response.status_code == 429:
                     # Survived every retry -- report as throttling, not a generic failure,
                     # and feed the breaker so a sustained rate-limit short-circuits fast.
                     logger.warning("provider 429 after retries: host=%s body=%r", host, response.text[:300])
                     breaker_record_failure(url, breaker_scope)
-                    raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text[:500], status=429)
+                    raise ByteNativeError("BYTE_NATIVE_RATE_LIMITED", response.text, status=429)
                 if response.status_code >= 500:
                     logger.warning("provider 5xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
                     breaker_record_failure(url, breaker_scope)
-                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text[:500], status=response.status_code)
+                    raise ByteNativeError("BYTE_NATIVE_REQUEST_FAILED", response.text, status=response.status_code)
                 if response.status_code >= 400:
                     logger.warning("provider 4xx: status=%s host=%s body=%r", response.status_code, host, response.text[:300])
-                    raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text[:500], status=response.status_code)
+                    raise ByteNativeError("BYTE_NATIVE_BAD_REQUEST", response.text, status=response.status_code)
                 try:
                     payload_out = response.json()
                 except Exception as exc:
@@ -890,6 +913,7 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "prompt_cache_key",
         "prompt_cache_affinity",
         "prompt_cache_retention",
+        "prompt_cache_options",
         "prompt_cache_enabled",
         "prompt_cache_boundary",
         "prompt_cache_breakpoints",
@@ -914,6 +938,7 @@ def _generation(payload: dict[str, Any]) -> dict[str, Any]:
         "service_tier",
         "stream_options",
         "user",
+        "byte_tool_search_enabled",
         # Gemini structured-output enforcement, staged by the output compiler. Inert on every other
         # family (the compatible/messages payload builders never read them); on the generative family
         # _generate_payload promotes them into generationConfig. Absent == today's behaviour.
@@ -1177,16 +1202,50 @@ def _messages_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
         body["output_config"] = {"effort": generation["adaptive_effort"]}
     converted_tools: list[dict[str, Any]] = []
     for tool in _openai_tool_defs(generation):
+        tool_type = str(tool.get("type") or "")
+        if tool_type.startswith("tool_search_tool_"):
+            converted_tools.append(
+                {
+                    "type": tool_type,
+                    "name": str(tool.get("name") or "tool_search_tool_regex"),
+                }
+            )
+            continue
         if isinstance(tool.get("input_schema"), dict):
-            converted_tools.append({key: tool[key] for key in ("name", "description", "input_schema") if key in tool})
+            converted_tools.append(
+                {
+                    key: tool[key]
+                    for key in (
+                        "name",
+                        "description",
+                        "input_schema",
+                        "defer_loading",
+                    )
+                    if key in tool
+                }
+            )
             continue
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else None
         if fn and fn.get("name"):
-            converted_tools.append({
+            converted = {
                 "name": str(fn.get("name")),
                 "description": str(fn.get("description") or ""),
                 "input_schema": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
-            })
+            }
+            if fn.get("defer_loading") is not None:
+                converted["defer_loading"] = bool(fn.get("defer_loading"))
+            converted_tools.append(converted)
+    if generation.get("byte_tool_search_enabled") and not any(
+        str(tool.get("type") or "").startswith("tool_search_tool_")
+        for tool in converted_tools
+    ):
+        converted_tools.insert(
+            0,
+            {
+                "type": "tool_search_tool_regex_20251119",
+                "name": "tool_search_tool_regex",
+            },
+        )
     if converted_tools:
         # Tools-block cache breakpoint (plan B / C6): when the planner placed a "tools" segment
         # breakpoint, mark the LAST tool definition with cache_control so the (byte-stable, front-of-
@@ -1338,6 +1397,46 @@ def _generate_payload(messages: list[dict[str, Any]], generation: dict[str, Any]
     return body
 
 
+def _native_generate_payload(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    generation: dict[str, Any],
+) -> dict[str, Any]:
+    raw = (
+        payload.get("native_request_body")
+        if payload.get("native_inbound_surface") == "generate"
+        and isinstance(payload.get("native_request_body"), dict)
+        else None
+    )
+    messages_changed = bool(payload.get("byte_messages_transformed"))
+    tools_changed = bool(payload.get("byte_tools_transformed"))
+    if raw is not None and not messages_changed and not tools_changed:
+        body = copy.deepcopy(raw)
+        cached_content = str(generation.get("cached_content_name") or "")
+        if cached_content:
+            body["cachedContent"] = cached_content
+            if payload.get("gemini_cached_system_and_tools"):
+                body.pop("systemInstruction", None)
+                body.pop("tools", None)
+                body.pop("toolConfig", None)
+        return body
+
+    body = _generate_payload(messages, generation)
+    if raw is not None:
+        generated_fields = {
+            "cachedContent",
+            "contents",
+            "generationConfig",
+            "systemInstruction",
+            "toolConfig",
+            "tools",
+        }
+        for key, value in raw.items():
+            if key not in generated_fields:
+                body[key] = copy.deepcopy(value)
+    return body
+
+
 def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
     model_ref = str(payload.get("model_ref") or "")
     generation = _generation(payload)
@@ -1345,7 +1444,14 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     # turn before any provider sees the body. Every OpenAI-dialect call flows through here,
     # so no request can emit an orphan tool turn and trip a provider 400. A well-paired
     # transcript is unchanged.
-    raw_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    raw_messages = (
+        payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    )
+    raw_messages = apply_openai_explicit_cache_breakpoints(
+        raw_messages,
+        payload,
+        text_type="text",
+    )
     body: dict[str, Any] = {
         "model": model_ref,
         "messages": _restore_reasoning_history(normalize_tool_message_pairing(raw_messages), model_ref, str(payload.get("endpoint_url") or "")),
@@ -1369,6 +1475,252 @@ def _chat_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         host = urllib.parse.urlsplit(str(payload.get("endpoint_url") or "")).hostname
         if host == "api.openai.com":
             body.setdefault("stream_options", {"include_usage": True})
+    return body
+
+
+def _interaction_steps_from_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    steps: list[dict[str, Any]] = []
+    system: list[str] = []
+    for message in normalize_tool_message_pairing(messages):
+        role = str(message.get("role") or "user")
+        text = _message_text(message.get("content"))
+        if role in {"system", "developer"}:
+            system.append(text)
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            if text:
+                steps.append(
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": text}],
+                    }
+                )
+            for spec in _tool_call_specs(message):
+                steps.append(
+                    {
+                        "type": "function_call",
+                        "id": spec["id"],
+                        "name": spec["name"],
+                        "arguments": spec["input"],
+                    }
+                )
+            continue
+        if role == "tool":
+            steps.append(
+                {
+                    "type": "function_result",
+                    "call_id": str(message.get("tool_call_id") or ""),
+                    "result": text,
+                }
+            )
+            continue
+        step_type = "model_output" if role == "assistant" else "user_input"
+        steps.append(
+            {"type": step_type, "content": [{"type": "text", "text": text}]}
+        )
+    return steps, "\n\n".join(part for part in system if part)
+
+
+def _interactions_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    raw = payload.get("native_request_body")
+    body = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    body["model"] = str(payload.get("model_ref") or body.get("model") or "")
+    messages_transformed = bool(payload.get("byte_messages_transformed"))
+    tools_transformed = bool(payload.get("byte_tools_transformed"))
+    if messages_transformed or "input" not in body:
+        steps, system = _interaction_steps_from_messages(
+            payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        )
+        body["input"] = steps
+        if system:
+            body["system_instruction"] = system
+        body.setdefault("store", False)
+    generation = _generation(payload)
+    config = body.get("generation_config") if isinstance(body.get("generation_config"), dict) else {}
+    for source, target in (
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("top_k", "top_k"),
+        ("max_tokens", "max_output_tokens"),
+        ("stop", "stop_sequences"),
+        ("thinking_level", "thinking_level"),
+    ):
+        if generation.get(source) is not None:
+            config[target] = generation[source]
+    if config:
+        body["generation_config"] = config
+    if tools_transformed and isinstance(payload.get("tools"), list):
+        body["tools"] = _responses_tools(payload["tools"])
+    if stream:
+        body["stream"] = True
+    return body
+
+
+def _responses_input_content(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"type": "input_text", "text": content}]
+    parts: list[dict[str, Any]] = []
+    if not isinstance(content, list):
+        return parts
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "")
+        if kind in {"text", "input_text", "output_text"}:
+            parts.append({"type": "input_text", "text": str(item.get("text") or "")})
+        elif kind in {"image_url", "input_image"}:
+            ref = item.get("image_url") if item.get("image_url") is not None else item.get("url")
+            parts.append({"type": "input_image", "image_url": ref})
+    return parts
+
+
+def _responses_input_from_messages(
+    messages: list[dict[str, Any]],
+    *,
+    instructions: str,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    skipped_instructions = False
+    for message in normalize_tool_message_pairing(messages):
+        role = str(message.get("role") or "user")
+        content = message.get("content")
+        if (
+            role in {"system", "developer"}
+            and instructions
+            and str(content or "").strip() == instructions.strip()
+            and not skipped_instructions
+        ):
+            skipped_instructions = True
+            continue
+        tool_calls = message.get("tool_calls")
+        if role == "assistant" and isinstance(tool_calls, list):
+            if content:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": _responses_input_content(content),
+                    }
+                )
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": str(call.get("id") or ""),
+                        "name": str(function.get("name") or ""),
+                        "arguments": function.get("arguments")
+                        if isinstance(function.get("arguments"), str)
+                        else json.dumps(function.get("arguments") or {}),
+                    }
+                )
+            continue
+        if role in {"tool", "function"}:
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": str(message.get("tool_call_id") or message.get("name") or ""),
+                    "output": str(content or ""),
+                }
+            )
+            continue
+        items.append(
+            {
+                "type": "message",
+                "role": role,
+                "content": _responses_input_content(content),
+            }
+        )
+    return items
+
+
+def _responses_tools(tools: Any) -> list[dict[str, Any]]:
+    if not isinstance(tools, list):
+        return []
+    output: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if str(tool.get("type") or "function") != "function":
+            output.append(copy.deepcopy(tool))
+            continue
+        function = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        item = {
+            "type": "function",
+            "name": str(function.get("name") or ""),
+            "description": str(function.get("description") or ""),
+            "parameters": function.get("parameters")
+            if isinstance(function.get("parameters"), dict)
+            else {"type": "object", "properties": {}},
+        }
+        if function.get("strict") is not None:
+            item["strict"] = bool(function.get("strict"))
+        if function.get("defer_loading") is not None:
+            item["defer_loading"] = bool(function.get("defer_loading"))
+        output.append(item)
+    return output
+
+
+def _responses_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    raw = payload.get("native_request_body")
+    body = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    body["model"] = str(payload.get("model_ref") or body.get("model") or "")
+    messages_transformed = bool(payload.get("byte_messages_transformed"))
+    tools_transformed = bool(payload.get("byte_tools_transformed"))
+    if messages_transformed or "input" not in body:
+        body["input"] = _responses_input_from_messages(
+            payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+            instructions=str(body.get("instructions") or ""),
+        )
+    if tools_transformed and isinstance(payload.get("tools"), list):
+        body["tools"] = _responses_tools(payload.get("tools"))
+    generation = _generation(payload)
+    mapping = {
+        "max_tokens": "max_output_tokens",
+        "reasoning_effort": "reasoning",
+    }
+    for key, value in generation.items():
+        if key.startswith("prompt_cache_") or key in {
+            "cached_content_name",
+            "thinking_budget",
+            "thinking_level",
+            "adaptive_effort",
+        }:
+            continue
+        target = mapping.get(key, key)
+        if key == "reasoning_effort":
+            existing = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+            body["reasoning"] = {**existing, "effort": value}
+        elif key == "tools":
+            if tools_transformed:
+                body["tools"] = _responses_tools(value)
+        elif key == "response_format":
+            existing = body.get("text") if isinstance(body.get("text"), dict) else {}
+            body["text"] = {**existing, "format": value}
+        else:
+            body[target] = value
+    if payload.get("prompt_cache_key"):
+        body["prompt_cache_key"] = payload["prompt_cache_key"]
+    if isinstance(payload.get("prompt_cache_options"), dict):
+        body["prompt_cache_options"] = dict(payload["prompt_cache_options"])
+        raw_input = body.get("input")
+        if isinstance(raw_input, list):
+            body["input"] = apply_openai_explicit_cache_breakpoints(
+                [item for item in raw_input if isinstance(item, dict)],
+                payload,
+                text_type="input_text",
+            )
+    if payload.get("byte_tool_search_enabled"):
+        tools = body.setdefault("tools", [])
+        if isinstance(tools, list) and not any(
+            isinstance(tool, dict) and tool.get("type") == "tool_search"
+            for tool in tools
+        ):
+            tools.append({"type": "tool_search"})
+    if stream:
+        body["stream"] = True
     return body
 
 
@@ -1671,6 +2023,23 @@ def _bedrock_payload(messages: list[dict[str, Any]], generation: dict[str, Any])
         inference["stopSequences"] = generation["stop"] if isinstance(generation["stop"], list) else [generation["stop"]]
     if inference:
         body["inferenceConfig"] = inference
+    breakpoints = {
+        str(item.get("segment") or item.get("segment_kind") or "")
+        for item in generation.get("prompt_cache_breakpoints") or []
+        if isinstance(item, dict)
+    }
+    if generation.get("prompt_cache_enabled") and breakpoints:
+        cache_point: dict[str, Any] = {"type": "default"}
+        ttl = str(generation.get("prompt_cache_ttl") or "")
+        if ttl in {"5m", "1h"}:
+            cache_point["ttl"] = ttl
+        block = {"cachePoint": cache_point}
+        if "tools" in breakpoints and "toolConfig" in body:
+            body["toolConfig"]["tools"].append(block)
+        if "system" in breakpoints and body.get("system"):
+            body["system"].append(block)
+        if "stable_history" in breakpoints and len(body_messages) > 1:
+            body_messages[-2]["content"].append(block)
     return body
 
 
@@ -1687,6 +2056,11 @@ def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
         BYTE_REASONING,
     }
     if (
+        str(payload.get("native_api_surface") or "") == "responses"
+        and profile in compatible_profiles
+    ):
+        body = _responses_payload(payload, stream=stream)
+    elif (
         str(payload.get("native_api_surface") or "") == "completions"
         and profile in compatible_profiles
     ):
@@ -1702,7 +2076,30 @@ def _request_body(payload: dict[str, Any], *, stream: bool = False) -> dict[str,
     elif profile == BYTE_MESSAGES:
         body = _messages_payload(messages, generation, model_ref, stream=stream)
     elif profile == BYTE_GENERATIVE:
-        body = _generate_payload(messages, generation)
+        body = (
+            _interactions_payload(payload, stream=stream)
+            if str(payload.get("native_api_surface") or "") == "interactions"
+            else _native_generate_payload(
+                payload,
+                [
+                    message
+                    for message in messages
+                    if not (
+                        payload.get("gemini_cached_system_and_tools")
+                        and str(message.get("role") or "")
+                        in {"system", "developer"}
+                    )
+                ],
+                {
+                    key: value
+                    for key, value in generation.items()
+                    if not (
+                        payload.get("gemini_cached_system_and_tools")
+                        and key in {"tools", "tool_choice"}
+                    )
+                },
+            )
+        )
     elif profile == BYTE_VERTEX:
         # Vertex publisher-model generateContent reuses the Gemini generative body verbatim.
         body = _generate_payload(messages, generation)
@@ -1882,6 +2279,86 @@ def _generate_content(payload: dict[str, Any]) -> tuple[str, str]:
     return text, str(first.get("finishReason") or "")
 
 
+def _interaction_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    input_tokens = usage.get("total_input_tokens")
+    output_tokens = usage.get("total_output_tokens")
+    total = usage.get("total_tokens")
+    return _merge_usage(
+        dict(usage),
+        {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+            "total_tokens": total,
+            "cached_tokens": usage.get("total_cached_tokens"),
+        },
+    )
+
+
+def _interaction_content(payload: dict[str, Any]) -> tuple[str, str]:
+    steps = payload.get("steps") if isinstance(payload.get("steps"), list) else []
+    parts: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict) or step.get("type") != "model_output":
+            continue
+        content = step.get("content") if isinstance(step.get("content"), list) else []
+        parts.extend(
+            str(item.get("text") or "")
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+    status = str(payload.get("status") or "")
+    return "".join(parts), "stop" if status == "completed" else status
+
+
+def _interaction_tool_calls(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    steps = payload.get("steps") if isinstance(payload.get("steps"), list) else []
+    calls: list[dict[str, Any]] = []
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or step.get("type") != "function_call":
+            continue
+        arguments = step.get("arguments")
+        calls.append(
+            {
+                "index": index,
+                "id": str(step.get("id") or step.get("call_id") or f"call_{index}"),
+                "type": "function",
+                "function": {
+                    "name": str(step.get("name") or ""),
+                    "arguments": arguments
+                    if isinstance(arguments, str)
+                    else json.dumps(arguments or {}),
+                },
+            }
+        )
+    return calls
+
+
+def _interaction_delta(payload: dict[str, Any]) -> ByteNativeDelta:
+    event_type = str(payload.get("event_type") or "")
+    delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+    interaction = (
+        payload.get("interaction")
+        if isinstance(payload.get("interaction"), dict)
+        else {}
+    )
+    text = str(delta.get("text") or "") if delta.get("type") == "text" else ""
+    tool_calls: list[dict[str, Any]] = []
+    if delta.get("type") == "function_call":
+        tool_calls = _interaction_tool_calls({"steps": [delta]})
+    return ByteNativeDelta(
+        delta=text,
+        usage=_interaction_usage(interaction),
+        finish_reason="stop" if event_type == "interaction.completed" else "",
+        tool_calls=tool_calls,
+        raw_event=dict(payload),
+    )
+
+
 def _cohere_content(payload: dict[str, Any]) -> tuple[str, str]:
     """Cohere v2 returns {"message": {"content": [{"type": "text", "text": ...}]}, "finish_reason": ...}."""
     message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
@@ -1930,6 +2407,8 @@ def _bedrock_usage(payload: dict[str, Any]) -> dict[str, Any]:
     input_tokens = usage.get("inputTokens")
     output_tokens = usage.get("outputTokens")
     total = usage.get("totalTokens")
+    cache_read = usage.get("cacheReadInputTokens")
+    cache_write = usage.get("cacheWriteInputTokens")
     if total is None and (input_tokens is not None or output_tokens is not None):
         total = int(input_tokens or 0) + int(output_tokens or 0)
     return _merge_usage(
@@ -1942,6 +2421,9 @@ def _bedrock_usage(payload: dict[str, Any]) -> dict[str, Any]:
             "tokens_in": input_tokens,
             "tokens_out": output_tokens,
             "total_tokens": total,
+            "cache_read_input_tokens": cache_read,
+            "cache_write_input_tokens": cache_write,
+            "input_excludes_cache_tokens": True,
         },
     )
 
@@ -2017,18 +2499,91 @@ def _extract_tool_calls(payload: dict[str, Any], profile: str) -> list[dict[str,
     return []
 
 
+def _responses_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    input_tokens = usage.get("input_tokens")
+    output_tokens = usage.get("output_tokens")
+    input_details = (
+        usage.get("input_tokens_details")
+        if isinstance(usage.get("input_tokens_details"), dict)
+        else {}
+    )
+    output_details = (
+        usage.get("output_tokens_details")
+        if isinstance(usage.get("output_tokens_details"), dict)
+        else {}
+    )
+    return _merge_usage(
+        dict(usage),
+        {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+            "cached_tokens": input_details.get("cached_tokens"),
+            "reasoning_tokens": output_details.get("reasoning_tokens"),
+        },
+    )
+
+
+def _responses_content(payload: dict[str, Any]) -> tuple[str, str]:
+    text: list[str] = []
+    tool_calls = False
+    for item in payload.get("output") if isinstance(payload.get("output"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function_call":
+            tool_calls = True
+        for part in item.get("content") if isinstance(item.get("content"), list) else []:
+            if isinstance(part, dict) and part.get("type") in {
+                "output_text",
+                "text",
+            }:
+                text.append(str(part.get("text") or ""))
+    status = str(payload.get("status") or "")
+    finish_reason = "tool_calls" if tool_calls else "stop" if status == "completed" else status
+    return "".join(text), finish_reason
+
+
+def _responses_tool_calls(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for index, item in enumerate(
+        payload.get("output") if isinstance(payload.get("output"), list) else []
+    ):
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        calls.append(
+            {
+                "index": index,
+                "id": str(item.get("call_id") or item.get("id") or f"call_{index}"),
+                "type": "function",
+                "function": {
+                    "name": str(item.get("name") or ""),
+                    "arguments": item.get("arguments")
+                    if isinstance(item.get("arguments"), str)
+                    else json.dumps(item.get("arguments") or {}),
+                },
+            }
+        )
+    return calls
+
+
 async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> ByteNativeResult:
     profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
     base_url = str(payload.get("endpoint_url") or default_base_url(profile)).strip().rstrip("/")
     secret_key = str(payload.get("secret_key") or "")
     model_ref = str(payload.get("model_ref") or "")
+    native_surface = str(payload.get("native_api_surface") or "chat")
     gateway_result = await _gateway_complete(payload, timeout_seconds)
     if gateway_result is not None:
         return gateway_result
     if profile == BYTE_BEDROCK:
-        # SigV4 signs the whole request, so Bedrock takes the dedicated signed transport instead of
-        # the unsigned _request_json/_headers path.
-        signed = await _bedrock_signed_request(payload, _request_body(payload), stream=False, timeout_seconds=timeout_seconds)
+        signed = await _bedrock_signed_request(
+            payload,
+            _request_body(payload),
+            stream=False,
+            timeout_seconds=timeout_seconds,
+        )
         try:
             response = signed.json()
         except Exception as exc:
@@ -2050,14 +2605,26 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
         profile,
         model_ref,
         secret_key,
-        api_surface=str(payload.get("native_api_surface") or "chat"),
+        api_surface=native_surface,
     )
     response = await _request_json("POST", url, headers={**_headers(profile, secret_key), **cache_affinity_headers(payload)}, payload=_request_body(payload), timeout_seconds=timeout_seconds, breaker_scope=secret_key)
     if not isinstance(response, dict):
         raise ByteNativeError("BYTE_NATIVE_RESPONSE_INVALID")
-    if profile == BYTE_MESSAGES:
+    if native_surface == "responses" and profile in {
+        BYTE_AUTO,
+        BYTE_COMPATIBLE,
+        BYTE_REASONING,
+        BYTE_PRIVATE,
+        BYTE_AZURE,
+    }:
+        content, finish_reason = _responses_content(response)
+        usage = _responses_usage(response)
+    elif profile == BYTE_MESSAGES:
         content, finish_reason = _messages_content(response)
         usage = _messages_usage(response)
+    elif native_surface == "interactions" and profile == BYTE_GENERATIVE:
+        content, finish_reason = _interaction_content(response)
+        usage = _interaction_usage(response)
     elif profile in {BYTE_GENERATIVE, BYTE_VERTEX}:
         content, finish_reason = _generate_content(response)
         usage = _generate_usage(response)
@@ -2070,7 +2637,13 @@ async def complete(payload: dict[str, Any], timeout_seconds: float = 60.0) -> By
         lp_mean = extract_logprob_mean(response)
         if lp_mean is not None:
             usage = {**usage, "logprob_mean": lp_mean}
-    tool_calls = _extract_tool_calls(response, profile)
+    tool_calls = (
+        _responses_tool_calls(response)
+        if native_surface == "responses"
+        else _interaction_tool_calls(response)
+        if native_surface == "interactions"
+        else _extract_tool_calls(response, profile)
+    )
     return ByteNativeResult(content=content, usage=usage, model=str(response.get("model") or model_ref), finish_reason=finish_reason, raw=response, tool_calls=tool_calls)
 
 
@@ -2080,7 +2653,7 @@ async def _stream_error_body(response: httpx.Response) -> str:
     any read error degrades to an empty string so error handling never raises."""
     try:
         await response.aread()
-        return response.text[:500]
+        return response.text
     except Exception:
         return ""
 
@@ -2151,6 +2724,102 @@ def _messages_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     return ByteNativeDelta(delta=text, usage=usage, finish_reason=str(delta.get("stop_reason") or ""))
 
 
+class _ResponsesStreamState:
+    """Translate Responses SSE while retaining tool argument fragment order."""
+
+    __slots__ = ("calls",)
+
+    def __init__(self) -> None:
+        self.calls: dict[int, dict[str, str]] = {}
+
+    def feed(self, payload: dict[str, Any]) -> ByteNativeDelta:
+        event_type = str(payload.get("type") or "")
+        output_index = int(payload.get("output_index") or 0)
+        if event_type == "response.output_text.delta":
+            return ByteNativeDelta(delta=str(payload.get("delta") or ""))
+        if event_type == "response.output_item.added":
+            item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+            if str(item.get("type") or "") != "function_call":
+                return ByteNativeDelta()
+            call = {
+                "id": str(item.get("call_id") or item.get("id") or f"call_{output_index}"),
+                "name": str(item.get("name") or ""),
+                "arguments": str(item.get("arguments") or ""),
+            }
+            self.calls[output_index] = call
+            return ByteNativeDelta(
+                tool_calls=[
+                    {
+                        "index": output_index,
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {"name": call["name"], "arguments": call["arguments"]},
+                    }
+                ]
+            )
+        if event_type == "response.function_call_arguments.delta":
+            call = self.calls.setdefault(
+                output_index,
+                {
+                    "id": str(payload.get("item_id") or f"call_{output_index}"),
+                    "name": "",
+                    "arguments": "",
+                },
+            )
+            fragment = str(payload.get("delta") or "")
+            call["arguments"] += fragment
+            return ByteNativeDelta(
+                tool_calls=[
+                    {
+                        "index": output_index,
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {"name": "", "arguments": fragment},
+                    }
+                ]
+            )
+        if event_type == "response.function_call_arguments.done":
+            call = self.calls.setdefault(
+                output_index,
+                {
+                    "id": str(payload.get("item_id") or f"call_{output_index}"),
+                    "name": str(payload.get("name") or ""),
+                    "arguments": "",
+                },
+            )
+            if payload.get("name"):
+                call["name"] = str(payload["name"])
+            if isinstance(payload.get("arguments"), str):
+                call["arguments"] = str(payload["arguments"])
+            return ByteNativeDelta()
+        if event_type == "response.output_item.done":
+            self.calls.pop(output_index, None)
+            return ByteNativeDelta()
+        if event_type == "response.completed":
+            response = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+            return ByteNativeDelta(
+                usage=_responses_usage(response),
+                finish_reason="stop",
+            )
+        if event_type in {"response.failed", "response.incomplete"}:
+            response = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+            return ByteNativeDelta(
+                usage=_responses_usage(response),
+                finish_reason=str(response.get("status") or "error"),
+            )
+        if isinstance(payload.get("choices"), list):
+            return _compatible_delta(payload)
+        if isinstance(payload.get("output"), list):
+            content, finish_reason = _responses_content(payload)
+            return ByteNativeDelta(
+                delta=content,
+                usage=_responses_usage(payload),
+                finish_reason=finish_reason,
+                tool_calls=_responses_tool_calls(payload),
+            )
+        return ByteNativeDelta()
+
+
 class _MessagesStreamState:
     """Stateful Anthropic Messages SSE -> ByteNativeDelta translator (one instance per stream).
 
@@ -2217,7 +2886,13 @@ def _generate_delta(payload: dict[str, Any]) -> ByteNativeDelta:
     text, finish_reason = _generate_content(payload)
     # Gemini streams each functionCall complete within a chunk's parts[], so the stateless extractor
     # yields a ready OpenAI-shape tool_call here (no cross-chunk accumulation needed).
-    return ByteNativeDelta(delta=text, usage=_generate_usage(payload), finish_reason=finish_reason, tool_calls=_extract_tool_calls(payload, BYTE_GENERATIVE))
+    return ByteNativeDelta(
+        delta=text,
+        usage=_generate_usage(payload),
+        finish_reason=finish_reason,
+        tool_calls=_extract_tool_calls(payload, BYTE_GENERATIVE),
+        raw_event=dict(payload),
+    )
 
 
 def _cohere_delta(payload: dict[str, Any]) -> ByteNativeDelta:
@@ -2290,20 +2965,40 @@ class _CohereStreamState:
 
 
 def _gateway_execute_url(payload: dict[str, Any]) -> str:
-    if str(payload.get("native_api_surface") or "") == "completions":
+    if (
+        str(payload.get("native_api_surface") or "") == "completions"
+        or normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
+        == BYTE_BEDROCK
+    ):
         return ""
     root = str(payload.get("byte_gateway_url") or "").strip().rstrip("/")
     return f"{root}/byte/execute" if root else ""
 
 
 def _gateway_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+    profile = normalize_adapter_profile(str(payload.get("adapter_profile") or ""))
+    native_surface = str(payload.get("native_api_surface") or "chat")
     body = {
         "endpoint_url": str(payload.get("endpoint_url") or ""),
         "secret_key": str(payload.get("secret_key") or ""),
         "model_ref": str(payload.get("model_ref") or ""),
         "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
-        "adapter_profile": normalize_adapter_profile(str(payload.get("adapter_profile") or "")),
+        "adapter_profile": profile,
+        "native_api_surface": native_surface,
+        "native_request_body": _request_body(payload, stream=stream),
+        "byte_payload_transformed": bool(payload.get("byte_payload_transformed")),
     }
+    base_url = str(
+        payload.get("endpoint_url") or default_base_url(profile)
+    ).strip().rstrip("/")
+    body["native_outbound_url"] = _chat_url(
+        base_url,
+        profile,
+        str(payload.get("model_ref") or ""),
+        str(payload.get("secret_key") or ""),
+        api_surface=native_surface,
+        stream=stream,
+    )
     body.update(_generation(payload))
     if stream:
         body["stream"] = True
@@ -2311,6 +3006,12 @@ def _gateway_payload(payload: dict[str, Any], *, stream: bool = False) -> dict[s
 
 
 def _delta_from_payload(profile: str, payload: dict[str, Any]) -> ByteNativeDelta:
+    if str(payload.get("event_type") or "").startswith(("interaction.", "step.")):
+        return _interaction_delta(payload)
+    if str(payload.get("type") or "").startswith("response.") or isinstance(
+        payload.get("output"), list
+    ):
+        return _ResponsesStreamState().feed(payload)
     if isinstance(payload.get("choices"), list):
         event = _compatible_delta(payload)
         if event.delta or event.usage or event.finish_reason or event.tool_calls:
@@ -2385,15 +3086,43 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
             return None
     if response.status_code == 429:
         _on_provider_429(host)
+    headers = getattr(response, "headers", {})
+    upstream_response = headers.get("x-byte-upstream-status") == "1"
     if response.status_code in {401, 403}:
-        raise ByteNativeError("BYTE_MODEL_KEY_REJECTED")
-    if response.status_code in {404, 405, 501}:
+        raise ByteNativeError(
+            "BYTE_MODEL_KEY_REJECTED",
+            response.text,
+            status=response.status_code,
+        )
+    if response.status_code in {404, 405, 501} and not upstream_response:
         return None
+    if response.status_code == 404:
+        raise ByteNativeError(
+            "BYTE_NATIVE_ENDPOINT_NOT_FOUND",
+            response.text,
+            status=response.status_code,
+        )
+    if response.status_code == 429:
+        raise ByteNativeError(
+            "BYTE_NATIVE_RATE_LIMITED",
+            response.text,
+            status=response.status_code,
+        )
     if response.status_code >= 500:
         breaker_record_failure(url, breaker_scope)
-        return None
+        if not upstream_response:
+            return None
+        raise ByteNativeError(
+            "BYTE_NATIVE_REQUEST_FAILED",
+            response.text,
+            status=response.status_code,
+        )
     if response.status_code >= 400:
-        return None
+        raise ByteNativeError(
+            "BYTE_NATIVE_BAD_REQUEST",
+            response.text,
+            status=response.status_code,
+        )
     breaker_record_success(url, breaker_scope)
     try:
         body = response.json()
@@ -2411,6 +3140,26 @@ async def _gateway_complete(payload: dict[str, Any], timeout_seconds: float) -> 
                 raw=body,
                 tool_calls=tool_calls,
             )
+    if str(payload.get("native_api_surface") or "") == "responses":
+        content, finish_reason = _responses_content(body)
+        return ByteNativeResult(
+            content=content,
+            usage=_responses_usage(body),
+            model=str(body.get("model") or model_ref),
+            finish_reason=finish_reason,
+            raw=body,
+            tool_calls=_responses_tool_calls(body),
+        )
+    if str(payload.get("native_api_surface") or "") == "interactions":
+        content, finish_reason = _interaction_content(body)
+        return ByteNativeResult(
+            content=content,
+            usage=_interaction_usage(body),
+            model=str(body.get("model") or model_ref),
+            finish_reason=finish_reason,
+            raw=body,
+            tool_calls=_interaction_tool_calls(body),
+        )
     result = _result_from_gateway_payload(body, model_ref=model_ref)
     if not result.content and not result.tool_calls and profile in {BYTE_AUTO, BYTE_COMPATIBLE, BYTE_REASONING, BYTE_PRIVATE}:
         return None
@@ -2427,12 +3176,23 @@ async def stream(payload: dict[str, Any], timeout_seconds: float = 60.0) -> Asyn
     saw_output = False
     # Anthropic and Cohere split tool calls across multiple stream events. Keep one state object per
     # request so parallel streams cannot mix call ids or argument fragments.
+    _responses_state = (
+        _ResponsesStreamState()
+        if str(payload.get("native_api_surface") or "") == "responses"
+        else None
+    )
     _messages_state = _MessagesStreamState() if profile == BYTE_MESSAGES else None
     _cohere_state = _CohereStreamState() if profile == BYTE_COHERE else None
 
     def _translate(data: dict[str, Any]) -> ByteNativeDelta:
+        if _responses_state is not None:
+            event = _responses_state.feed(data)
+            event.raw_event = dict(data)
+            return event
         if _messages_state is not None:
-            return _messages_state.feed(data)
+            event = _messages_state.feed(data)
+            event.raw_event = dict(data)
+            return event
         if _cohere_state is not None:
             return _cohere_state.feed(data)
         return _delta_from_payload(profile, data)

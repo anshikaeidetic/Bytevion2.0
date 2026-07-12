@@ -4,13 +4,15 @@ import contextlib
 import os
 import sqlite3
 import subprocess
-import sys
 from pathlib import Path
+
+from migration_check_support import MigrationUpgrade
 
 ROOT = Path(__file__).resolve().parents[1]
 API_DIR = ROOT / "apps" / "api"
 RUNTIME_DIR = ROOT / ".runtime"
 DATABASE_PATH = RUNTIME_DIR / f"migration-0112-{os.getpid()}.db"
+_upgrade = MigrationUpgrade(root=ROOT, api_dir=API_DIR, database_path=DATABASE_PATH)
 
 EXACT_TABLES = {
     "byte_optimization_gate_cells",
@@ -26,30 +28,6 @@ RETIRED_TABLES = {
     "byte_tool_result_cache",
     "byte_voice_fingerprints",
 }
-
-
-def _upgrade(revision: str) -> None:
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(API_DIR)
-    env["BYTE_DATABASE_URL"] = f"sqlite+aiosqlite:///{DATABASE_PATH.as_posix()}"
-    subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-m",
-            "alembic",
-            "-c",
-            str(API_DIR / "alembic.ini"),
-            "upgrade",
-            revision,
-        ],
-        cwd=ROOT,
-        env=env,
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
 
 
 def _tables(connection: sqlite3.Connection) -> set[str]:

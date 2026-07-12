@@ -7,10 +7,16 @@ from typing import Any
 
 import pytest
 from byte_api import app as app_module
-from byte_api.app import _completion_stream_events, _responses_to_chat_request
+from byte_api.app import (
+    _completion_stream_events,
+    _generate_to_chat_request,
+    _interactions_to_chat_request,
+    _responses_to_chat_request,
+)
 from byte_api.native_adapters import (
     BYTE_AZURE,
     BYTE_COMPATIBLE,
+    BYTE_GENERATIVE,
     _chat_payload,
     _chat_url,
     _compatible_delta,
@@ -54,6 +60,122 @@ def test_native_completions_url_preserves_compatible_and_azure_endpoints() -> No
         "secret",
         api_surface="completions",
     ).startswith("https://resource.test/openai/deployments/model-a/completions?api-version=")
+
+
+def test_gemini_interactions_preserves_native_fields_and_contract() -> None:
+    raw = {
+        "model": "gemini-3.5-flash",
+        "input": "continue",
+        "previous_interaction_id": "v1_previous",
+        "background": True,
+        "store": True,
+        "custom_future_field": {"enabled": True},
+    }
+    request = _interactions_to_chat_request(raw)
+    assert request.byte_native_payload == raw
+    payload = {
+        "adapter_profile": BYTE_GENERATIVE,
+        "endpoint_url": "https://generativelanguage.googleapis.com/v1beta",
+        "secret_key": "secret",
+        "model_ref": "gemini-3.5-flash",
+        "native_api_surface": "interactions",
+        "native_request_body": raw,
+        "messages": [
+            message.model_dump(exclude_none=True) for message in request.messages
+        ],
+    }
+    body = provider_request_body(payload)
+    assert body["previous_interaction_id"] == "v1_previous"
+    assert body["background"] is True
+    assert body["store"] is True
+    assert body["custom_future_field"] == {"enabled": True}
+    assert _chat_url(
+        payload["endpoint_url"],
+        BYTE_GENERATIVE,
+        payload["model_ref"],
+        payload["secret_key"],
+        api_surface="interactions",
+    ) == "https://generativelanguage.googleapis.com/v1beta/interactions?key=secret"
+
+
+def test_gemini_generate_content_preserves_raw_body_and_tool_pairing() -> None:
+    raw = {
+        "systemInstruction": {"parts": [{"text": "Keep exact paths."}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": "Read C:/work/file.py"}],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call-shell",
+                            "name": "run_commands",
+                            "args": {"command": "exit 1"},
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call-shell",
+                            "name": "run_commands",
+                            "response": {"exit_code": 1},
+                        }
+                    }
+                ],
+            },
+        ],
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "run_commands",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"command": {"type": "string"}},
+                        },
+                    }
+                ]
+            }
+        ],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 64},
+        "safetySettings": [{"category": "test", "threshold": "off"}],
+    }
+    request = _generate_to_chat_request("model-a", raw, stream=False)
+    assert request.byte_native_payload == raw
+    assert request.messages[3].tool_call_id == "call-shell"
+    assert request.tools and request.tools[0]["function"]["name"] == "run_commands"
+    payload = {
+        "adapter_profile": BYTE_GENERATIVE,
+        "endpoint_url": "https://generativelanguage.googleapis.com/v1beta",
+        "secret_key": "secret",
+        "model_ref": "provider-model-a",
+        "native_api_surface": "generate",
+        "native_inbound_surface": "generate",
+        "native_request_body": raw,
+        "messages": [
+            message.model_dump(exclude_none=True) for message in request.messages
+        ],
+        "tools": request.tools,
+    }
+    assert provider_request_body(payload) == raw
+    cached = provider_request_body(
+        {
+            **payload,
+            "cached_content_name": "cachedContents/byte-test",
+            "gemini_cached_system_and_tools": True,
+        }
+    )
+    assert cached["cachedContent"] == "cachedContents/byte-test"
+    assert "systemInstruction" not in cached
+    assert "tools" not in cached
+    assert cached["safetySettings"] == raw["safetySettings"]
 
 
 @pytest.mark.parametrize(
@@ -201,13 +323,20 @@ def test_responses_preserves_parallel_tools_and_failed_tool_outputs() -> None:
 @pytest.mark.parametrize(
     ("tool", "code"),
     [
-        ({"type": "web_search"}, "BYTE_RESPONSES_TOOL_UNSUPPORTED"),
         ({"type": "function", "description": "missing name"}, "BYTE_RESPONSES_TOOL_INVALID"),
     ],
 )
 def test_responses_rejects_capabilities_it_cannot_preserve(tool: dict[str, Any], code: str) -> None:
     with pytest.raises(ValueError, match=code):
         _responses_to_chat_request({"model": "model-a", "input": "prompt", "tools": [tool]})
+
+
+def test_responses_preserves_native_built_in_tools() -> None:
+    request = _responses_to_chat_request(
+        {"model": "model-a", "input": "search", "tools": [{"type": "web_search"}]}
+    )
+    assert request.tools == [{"type": "web_search"}]
+    assert request.byte_native_payload["tools"] == [{"type": "web_search"}]
 
 
 def test_unknown_compatible_hosts_receive_only_caller_supplied_stream_options() -> None:

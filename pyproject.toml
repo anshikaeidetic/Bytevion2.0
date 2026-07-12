@@ -4,7 +4,7 @@ testpaths = ["apps/api/tests"]
 addopts = [
   # Parallel by default: the suite always runs across every CPU (pytest-xdist), with
   # whole modules pinned to one worker (loadscope) so module-scoped fixtures stay safe.
-  # Tests must be hermetic under any ordering — never depend on another file's state.
+  # Tests must be hermetic under any ordering; never depend on another file's state.
   # Override locally with `-p no:xdist` only when step-debugging a single test.
   "-n",
   "auto",

@@ -7,7 +7,7 @@ import { BUTTON_ICON, Button, CopyButton, DataTable, Field, InlineError, Panel, 
 import { useConfirm } from "@/components/ui/confirm";
 import { ByteAPI, GATEWAY_BASE } from "@/lib/api";
 import { EMPTY, asText, compactNumber, dateTime } from "@/lib/format";
-import type { ApiKeyRecord, IntegrationDefinition, ProviderModel } from "@/lib/types";
+import type { ApiKeyRecord, CostCenterRecord, IntegrationDefinition, PrincipalRecord, ProviderModel, TeamRecord } from "@/lib/types";
 
 import { StatTile } from "./dashboard-parts";
 import { SectionGrid, pageTitle } from "./shared";
@@ -23,9 +23,15 @@ export function KeysView() {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationDefinition[]>([]);
+  const [principals, setPrincipals] = useState<PrincipalRecord[]>([]);
+  const [teams, setTeams] = useState<TeamRecord[]>([]);
+  const [costCenters, setCostCenters] = useState<CostCenterRecord[]>([]);
   const [name, setName] = useState("coding harness");
   const [harness, setHarness] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
+  const [principalId, setPrincipalId] = useState("");
+  const [teamId, setTeamId] = useState("");
+  const [costCenterId, setCostCenterId] = useState("");
   const [revealed, setRevealed] = useState<RevealedKey | null>(null);
   const [configuration, setConfiguration] = useState("");
   const [probeStatus, setProbeStatus] = useState<string | null>(null);
@@ -35,35 +41,49 @@ export function KeysView() {
   const [confirmDialog, confirm] = useConfirm();
 
   const load = async () => {
-    const [keyItems, modelItems, harnessItems] = await Promise.all([
+    const [keyItems, modelItems, harnessItems, principalItems, teamItems, centerItems] = await Promise.all([
       ByteAPI.keys.list(),
       ByteAPI.models.list(true),
       ByteAPI.integrations.list(),
+      ByteAPI.enterprise.principals(),
+      ByteAPI.enterprise.teams(),
+      ByteAPI.enterprise.costCenters(),
     ]);
     const enabled = modelItems.filter((model) => model.enabled && model.byte_alias);
     setKeys(keyItems);
     setModels(enabled);
     setIntegrations(harnessItems);
+    setPrincipals(principalItems);
+    setTeams(teamItems);
+    setCostCenters(centerItems);
     setHarness((current) => harnessItems.some((item) => item.key === current) ? current : harnessItems[0]?.key ?? "");
     setSelectedModel((current) => enabled.some((model) => model.byte_alias === current) ? current : enabled[0]?.byte_alias ?? "");
+    setPrincipalId((current) => principalItems.some((item) => item.id === current) ? current : principalItems[0]?.id ?? "");
   };
 
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
       try {
-        const [keyItems, modelItems, harnessItems] = await Promise.all([
+        const [keyItems, modelItems, harnessItems, principalItems, teamItems, centerItems] = await Promise.all([
           ByteAPI.keys.list(),
           ByteAPI.models.list(true),
           ByteAPI.integrations.list(),
+          ByteAPI.enterprise.principals(),
+          ByteAPI.enterprise.teams(),
+          ByteAPI.enterprise.costCenters(),
         ]);
         if (cancelled) return;
         const enabled = modelItems.filter((model) => model.enabled && model.byte_alias);
         setKeys(keyItems);
         setModels(enabled);
         setIntegrations(harnessItems);
+        setPrincipals(principalItems);
+        setTeams(teamItems);
+        setCostCenters(centerItems);
         setHarness(harnessItems[0]?.key ?? "");
         setSelectedModel(enabled[0]?.byte_alias ?? "");
+        setPrincipalId(principalItems[0]?.id ?? "");
       } catch (reason) {
         if (!cancelled) setError(asText(reason));
       } finally {
@@ -87,7 +107,16 @@ export function KeysView() {
     setError(null);
     setProbeStatus(null);
     try {
-      const response = await ByteAPI.keys.create({ name, harness, model_alias: selectedModel });
+      const selectedPrincipal = principals.find((item) => item.id === principalId);
+      const response = await ByteAPI.keys.create({
+        name,
+        harness,
+        model_alias: selectedModel,
+        principal_id: principalId,
+        team_id: teamId,
+        cost_center_id: costCenterId,
+        key_type: selectedPrincipal?.principal_type ?? "person",
+      });
       const next = { id: response.record.id, key: response.key, harness, model: selectedModel };
       setRevealed(next);
       await revealConfiguration(next);
@@ -163,7 +192,18 @@ export function KeysView() {
                 <option key={model.id} value={model.byte_alias ?? ""}>{model.display_label} ({model.byte_alias})</option>
               )) : <option value="">No enabled model</option>}
             </SelectField>
-            <Button type="submit" className="justify-self-start" busy={busy} disabled={!name.trim() || !harness || !selectedModel}>
+            <SelectField label="Principal" value={principalId} onChange={(event) => setPrincipalId(event.target.value)}>
+              {principals.map((item) => <option key={item.id} value={item.id}>{item.display_name} ({item.principal_type})</option>)}
+            </SelectField>
+            <SelectField label="Team" value={teamId} onChange={(event) => setTeamId(event.target.value)}>
+              <option value="">Unassigned</option>
+              {teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </SelectField>
+            <SelectField label="Cost center" value={costCenterId} onChange={(event) => setCostCenterId(event.target.value)}>
+              <option value="">Unassigned</option>
+              {costCenters.map((item) => <option key={item.id} value={item.id}>{item.code} / {item.name}</option>)}
+            </SelectField>
+            <Button type="submit" className="justify-self-start" busy={busy} disabled={!name.trim() || !harness || !selectedModel || !principalId}>
               <Key size={BUTTON_ICON} />
               Create key
             </Button>
@@ -195,6 +235,7 @@ export function KeysView() {
               { key: "name", header: "Name", render: (row) => <span className="text-foreground">{row.name}</span> },
               { key: "harness", header: "Harness", render: (row) => <span className="text-xs text-foreground">{row.harness}</span> },
               { key: "model", header: "Model", render: (row) => <span className="font-mono text-xs">{row.model_alias}</span> },
+              { key: "principal", header: "Principal / scope", render: (row) => <div><div className="font-mono text-xs">{row.principal_id.slice(0, 12)}</div><div className="text-xs">{row.team_id || "No team"} / {row.cost_center_id || "No cost center"}</div></div> },
               { key: "status", header: "Status", render: (row) => <StatusPill status={row.active} /> },
               {
                 key: "actions",
@@ -214,7 +255,7 @@ export function KeysView() {
           />
         </Panel>
 
-        <Panel className="xl:col-span-12" title="Harness configuration" eyebrow={revealed ? `${revealed.harness} · ${revealed.model}` : "create or rotate a key"}>
+        <Panel className="xl:col-span-12" title="Harness configuration" eyebrow={revealed ? `${revealed.harness} / ${revealed.model}` : "create or rotate a key"}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <code className="font-mono text-xs text-muted">{GATEWAY_BASE}</code>
             <CopyButton text={configuration} label="Copy configuration" />

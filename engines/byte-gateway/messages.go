@@ -10,14 +10,14 @@ func buildMessagesOutbound(request byteExecuteRequest) (*http.Request, error) {
 	systemParts := []string{}
 	for _, message := range request.Messages {
 		if message.Role == "system" {
-			systemParts = append(systemParts, message.Content)
+			systemParts = append(systemParts, messageText(message.Content))
 			continue
 		}
 		role := message.Role
 		if role != "assistant" {
 			role = "user"
 		}
-		messages = append(messages, map[string]any{"role": role, "content": message.Content})
+		messages = append(messages, map[string]any{"role": role, "content": messageText(message.Content)})
 	}
 	if request.PromptCacheEnabled && hasCacheBreakpoint(request, "stable_history") && len(messages) > 0 {
 		stableIndex := len(messages) - 1

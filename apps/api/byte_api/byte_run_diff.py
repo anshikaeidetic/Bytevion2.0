@@ -262,7 +262,7 @@ async def run_diff(
     *,
     bundle_id: str,
     samples: int | None = None,
-    method_id: str = "byte_exact_reuse",
+    method_id: str = "byte_exact_work",
     harness: str = "admin-run-diff",
     turn_runner: TurnRunner | None = None,
     generated_at: str,

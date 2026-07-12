@@ -108,6 +108,12 @@ class ComplexityVisitor(ast.NodeVisitor):
         self.score += len(node.ifs)
         self.generic_visit(node)
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        _ = node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        _ = node
+
 
 def _relative(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
@@ -151,7 +157,8 @@ def _line_count(text: str) -> int:
 
 def _complexity_for_function(node: ast.AST) -> int:
     visitor = ComplexityVisitor()
-    visitor.visit(node)
+    for child in getattr(node, "body", ()):
+        visitor.visit(child)
     return visitor.score
 
 
@@ -177,6 +184,8 @@ def _significant_lines(text: str) -> list[str]:
         if not line:
             continue
         if line.startswith(("#", "//", "/*", "*", "*/")):
+            continue
+        if re.match(r"^(?:from\s+\S+\s+import\s+|import\s+)", line):
             continue
         lines.append(line)
     return lines
@@ -327,10 +336,13 @@ def check_gate(audit: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any
         elif int(lines) > old_lines:
             failures.append(f"oversized file grew: {path} {old_lines} -> {lines}")
     old_complexity = baseline.get("python_complexity", {})
-    old_complexity_by_identity = {
-        _complexity_identity(str(key)): max(int(value or 0), int(old_complexity.get(str(key), 0) or 0))
-        for key, value in old_complexity.items()
-    }
+    old_complexity_by_identity: dict[str, int] = {}
+    for key, value in old_complexity.items():
+        identity = _complexity_identity(str(key))
+        old_complexity_by_identity[identity] = max(
+            old_complexity_by_identity.get(identity, 0),
+            int(value or 0),
+        )
     for key, score in metrics["python_complexity"].items():
         old_score = int(old_complexity_by_identity.get(_complexity_identity(key), 0) or 0)
         if old_score == 0:

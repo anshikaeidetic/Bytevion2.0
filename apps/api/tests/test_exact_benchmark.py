@@ -12,8 +12,8 @@ from byte_api.exact_benchmark import (
     _persist_pair,
     _quality_result,
     _run_direct_lane,
-    ensure_gate_cell,
-    evaluate_gate_cell,
+    ensure_certification_cell,
+    evaluate_certification_cell,
 )
 from byte_api.exact_optimization import (
     METHOD_REGISTRY,
@@ -30,9 +30,10 @@ from sqlalchemy import func, select
 
 
 def _dimensions(suffix: str) -> GateDimensions:
+    endpoint = f"endpoint-{suffix}"
     return GateDimensions(
         adapter_profile="byte_compatible",
-        endpoint_fingerprint=f"endpoint-{suffix}",
+        endpoint_fingerprint=endpoint,
         model_alias=f"model-{suffix}",
         api_surface="chat",
         workload_family="coding",
@@ -40,14 +41,19 @@ def _dimensions(suffix: str) -> GateDimensions:
         tool_mode="no_tools",
         modality="text",
         harness="cline",
+        provider_family="byte_compatible",
+        model_revision=f"model-{suffix}",
+        capability_signature=endpoint,
+        context_regime="coding",
     )
 
 
-def _sample(gate_id: int, org_id: int, *, index: int) -> ByteOptimizationPairedSample:
+def _sample(certification_id: str, org_id: int, *, index: int) -> ByteOptimizationPairedSample:
     return ByteOptimizationPairedSample(
         pair_id=str(uuid4()),
         org_id=org_id,
-        gate_cell_id=gate_id,
+        gate_cell_id=None,
+        certification_id=certification_id,
         randomized_order="direct_first" if index % 2 else "byte_first",
         direct_endpoint_identity="identity",
         byte_endpoint_identity="identity",
@@ -55,7 +61,7 @@ def _sample(gate_id: int, org_id: int, *, index: int) -> ByteOptimizationPairedS
         byte_payload_hash=f"byte-{index}",
         endpoint_identity_match=True,
         eligible=True,
-        measurement_basis="paired_measured",
+        measurement_basis="paired_certified",
         direct_usage_state="trusted",
         byte_usage_state="trusted",
         direct_input_tokens=100,
@@ -75,68 +81,68 @@ def _sample(gate_id: int, org_id: int, *, index: int) -> ByteOptimizationPairedS
         direct_quality_passed=True,
         byte_quality_passed=True,
         quality_result_json='{"passed":true}',
-        method_ids_json='["byte_reversible_compaction"]',
+        method_ids_json='["byte_causal_context"]',
     )
 
 
-def test_gate_cell_promotes_after_two_independent_30_sample_windows() -> None:
+def test_certification_promotes_after_two_independent_30_sample_windows() -> None:
     async def scenario() -> None:
         async with SessionLocal() as session:
             org = await ensure_org(session)
             dimensions = _dimensions(uuid4().hex[:8])
-            gate = await ensure_gate_cell(
+            certification = await ensure_certification_cell(
                 session,
                 org.id,
                 dimensions,
-                "byte_reversible_compaction",
+                "byte_causal_context",
             )
-            session.add_all([_sample(gate.id, org.id, index=index) for index in range(30)])
+            session.add_all([_sample(certification.id, org.id, index=index) for index in range(30)])
             await session.commit()
-            first = await evaluate_gate_cell(session, gate)
+            first = await evaluate_certification_cell(session, certification)
             assert first["evaluated"] is True
             assert first["activation_state"] == "observing"
-            assert gate.consecutive_passing_windows == 1
-            assert gate.observed_direct_p50_ms == 500.0
+            assert certification.consecutive_passing_windows == 1
+            assert certification.observed_direct_p50_ms == 500.0
 
-            session.add_all([_sample(gate.id, org.id, index=index + 30) for index in range(30)])
+            session.add_all([_sample(certification.id, org.id, index=index + 30) for index in range(30)])
             await session.commit()
-            second = await evaluate_gate_cell(session, gate)
+            second = await evaluate_certification_cell(session, certification)
             assert second["evaluated"] is True
             assert second["activation_state"] == "active"
-            assert gate.consecutive_passing_windows == 2
-            assert gate.cost_reduction_lcb_pct >= 25.0
-            assert gate.ttft_delta_ucb_ms <= 0
-            assert gate.p50_delta_ucb_ms <= 0
-            assert gate.p95_delta_ucb_ms <= 0
-            assert gate.predicted_overhead_ms == 4.0
+            assert certification.consecutive_passing_windows == 2
+            assert certification.cost_reduction_lcb_pct >= 25.0
+            assert certification.ttft_delta_ucb_ms <= 0
+            assert certification.p50_delta_ucb_ms <= 0
+            assert certification.p95_delta_ucb_ms <= 0
+            assert certification.predicted_overhead_ms == 4.0
 
             active = await active_methods_for_cell(session, org.id, dimensions)
-            assert "byte_reversible_compaction" in active
+            assert "byte_causal_context" in active
 
-            gate.predicted_overhead_ms = 26.0
+            certification.predicted_overhead_ms = 26.0
             await session.commit()
             invalidate_gate_cache(org.id)
             active = await active_methods_for_cell(session, org.id, dimensions)
-            assert "byte_reversible_compaction" not in active
+            assert "byte_causal_context" not in active
 
     with TestClient(create_app()) as client:
         assert client.portal is not None
         client.portal.call(scenario)
 
 
-def test_verified_quality_regression_immediately_demotes_active_gate() -> None:
+def test_verified_quality_regression_immediately_demotes_active_certification() -> None:
     async def scenario() -> None:
         async with SessionLocal() as session:
             org = await ensure_org(session)
-            method_id = "byte_reversible_compaction"
-            gate = await ensure_gate_cell(
+            method_id = "byte_causal_context"
+            certification = await ensure_certification_cell(
                 session,
                 org.id,
                 _dimensions(uuid4().hex[:8]),
                 method_id,
             )
-            gate.activation_state = "active"
-            gate.consecutive_passing_windows = 2
+            certification.activation_state = "active"
+            certification.consecutive_passing_windows = 2
             await session.commit()
             direct = LaneResult(
                 content="valid",
@@ -168,7 +174,7 @@ def test_verified_quality_regression_immediately_demotes_active_gate() -> None:
                             method_id: {
                                 "eligible": True,
                                 "applied": True,
-                                "gate_cell_id": gate.id,
+                                "certification_id": certification.id,
                                 "physical_input_tokens_removed": 30,
                             }
                         },
@@ -180,7 +186,7 @@ def test_verified_quality_regression_immediately_demotes_active_gate() -> None:
             await _persist_pair(
                 session,
                 org_id=org.id,
-                gate=gate,
+                certification=certification,
                 method_id=method_id,
                 randomized_order="direct_first",
                 direct=direct,
@@ -192,28 +198,28 @@ def test_verified_quality_regression_immediately_demotes_active_gate() -> None:
                 byte_quality_passed=False,
                 quality_result={"validator": "python_compile", "passed": False},
             )
-            assert gate.activation_state == "demoted"
-            assert gate.consecutive_passing_windows == 0
-            assert gate.last_failure_reason == "quality_regression"
+            assert certification.activation_state == "demoted"
+            assert certification.consecutive_passing_windows == 0
+            assert certification.last_failure_reason == "quality_regression"
 
     with TestClient(create_app()) as client:
         assert client.portal is not None
         client.portal.call(scenario)
 
 
-def test_single_slower_pair_does_not_reset_a_passing_gate_window() -> None:
+def test_single_slower_pair_does_not_reset_a_passing_certification_window() -> None:
     async def scenario() -> None:
         async with SessionLocal() as session:
             org = await ensure_org(session)
-            method_id = "byte_coding_context_graph"
-            gate = await ensure_gate_cell(
+            method_id = "byte_causal_context"
+            certification = await ensure_certification_cell(
                 session,
                 org.id,
                 _dimensions(uuid4().hex[:8]),
                 method_id,
             )
-            gate.activation_state = "observing"
-            gate.consecutive_passing_windows = 1
+            certification.activation_state = "observing"
+            certification.consecutive_passing_windows = 1
             await session.commit()
             direct = LaneResult(
                 content="777",
@@ -245,7 +251,7 @@ def test_single_slower_pair_does_not_reset_a_passing_gate_window() -> None:
                             method_id: {
                                 "eligible": True,
                                 "applied": True,
-                                "gate_cell_id": gate.id,
+                                "certification_id": certification.id,
                                 "physical_input_tokens_removed": 100,
                             }
                         },
@@ -258,22 +264,22 @@ def test_single_slower_pair_does_not_reset_a_passing_gate_window() -> None:
             await _persist_pair(
                 session,
                 org_id=org.id,
-                gate=gate,
+                certification=certification,
                 method_id=method_id,
                 randomized_order="direct_first",
                 direct=direct,
                 byte=byte,
                 eligible=True,
                 no_opportunity_reason="",
-                measurement_basis="paired_measured",
+                measurement_basis="paired_certified",
                 direct_quality_passed=True,
                 byte_quality_passed=True,
                 quality_result={"validator": "numeric", "passed": True},
             )
 
-            assert gate.activation_state == "observing"
-            assert gate.consecutive_passing_windows == 1
-            assert gate.last_failure_reason == ""
+            assert certification.activation_state == "observing"
+            assert certification.consecutive_passing_windows == 1
+            assert certification.last_failure_reason == ""
 
     with TestClient(create_app()) as client:
         assert client.portal is not None
@@ -351,7 +357,7 @@ def test_direct_lane_bypasses_byte_persistence_and_retries_only_same_endpoint(
 
 
 def test_registry_version_is_bound_to_persisted_method_effect() -> None:
-    assert METHOD_REGISTRY["byte_reversible_compaction"].version == "2"
+    assert METHOD_REGISTRY["byte_causal_context"].version == "3"
 
 
 def test_tool_quality_does_not_pass_on_equal_empty_tool_traces(
